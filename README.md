@@ -27,10 +27,10 @@ This repository addresses those root causes architecturally while remaining 100%
 
 ### Option 1: Use the Hosted TinkerNorth Receiver
 
-| Setting                      | Value                                                |
-| ---------------------------- | ---------------------------------------------------- |
-| Cast Receiver Application ID | `B6A716E6`                                           |
-| Receiver URL                 | `https://tinkernorth.github.io/jellyfin-chromecast/` |
+| Setting                      | Value                                    |
+| ---------------------------- | ---------------------------------------- |
+| Cast Receiver Application ID | `B6A716E6`                               |
+| Receiver URL                 | `https://jellyfin-cast.tinkernorth.com/` |
 
 On Jellyfin 10.9+ / 12.x, add a custom Cast Receiver entry in your Jellyfin server's `config/system.xml` (or via the Jellyfin API under `CastReceiverApplications`):
 

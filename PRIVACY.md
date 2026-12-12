@@ -18,7 +18,7 @@ When you cast media from a Jellyfin client to a Google Cast device running this 
 
 ## Third-Party Runtime Services
 
-- **Static hosting (GitHub Pages)**: When using the hosted receiver at `https://tinkernorth.github.io/jellyfin-chromecast/`, your Cast device downloads the static HTML/JS/CSS bundle from GitHub Pages subject to [GitHub's Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-privacy-statement). You can eliminate even this static fetch by self-hosting `dist/` on your own HTTPS server.
+- **Static hosting (GitHub Pages)**: When using the hosted receiver at `https://jellyfin-cast.tinkernorth.com/`, your Cast device downloads the static HTML/JS/CSS bundle from GitHub Pages subject to [GitHub's Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-privacy-statement). You can eliminate even this static fetch by self-hosting `dist/` on your own HTTPS server.
 - **Google Cast Receiver SDK**: The receiver loads Google's official Cast Application Framework Web Receiver runtime (`www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js`), which operates under Google's Cast platform terms and privacy policy.
 
 ## Contact
