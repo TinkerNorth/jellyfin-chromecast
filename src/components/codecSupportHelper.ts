@@ -1,6 +1,12 @@
 import { VideoRangeType } from '@jellyfin/sdk/lib/generated-client';
 
-const castContext = cast.framework.CastReceiverContext.getInstance();
+/**
+ * Resolve the active Cast receiver context.
+ * @returns Cast receiver context instance.
+ */
+function getCastContext(): framework.CastReceiverContext {
+    return cast.framework.CastReceiverContext.getInstance();
+}
 
 /**
  * Converts a codec string to the appropriate MIME type to use for testing support.
@@ -197,7 +203,7 @@ export enum VideoCodec {
  * @returns true if E-AC-3 can be played
  */
 export function hasEAC3Support(): boolean {
-    return castContext.canDisplayType('audio/mp4', 'ec-3');
+    return getCastContext().canDisplayType('audio/mp4', 'ec-3');
 }
 
 /**
@@ -211,7 +217,7 @@ export function hasEAC3Support(): boolean {
  * @returns true if AC-3 can be played
  */
 export function hasAC3Support(): boolean {
-    return castContext.canDisplayType('audio/mp4', 'ac-3');
+    return getCastContext().canDisplayType('audio/mp4', 'ac-3');
 }
 
 /**
@@ -220,7 +226,7 @@ export function hasAC3Support(): boolean {
  * @returns true if HDR video can be displayed.
  */
 export function hasHdrSupport(): boolean {
-    const deviceCaps = castContext.getDeviceCapabilities();
+    const deviceCaps = getCastContext().getDeviceCapabilities();
 
     return (
         deviceCaps?.[
@@ -250,7 +256,7 @@ export function getSupportedVideoCodecs(): VideoCodec[] {
  * @returns `true` if the device can display video.
  */
 export function hasVideoSupport(): boolean {
-    const deviceCaps = castContext.getDeviceCapabilities();
+    const deviceCaps = getCastContext().getDeviceCapabilities();
 
     return deviceCaps?.[
         cast.framework.system.DeviceCapabilities.DISPLAY_SUPPORTED
@@ -266,7 +272,7 @@ export function hasVideoCodecSupport(codec: VideoCodec): boolean {
     const mimeType = videoCodecToMimeType(codec);
     const codecString = getCodecString(codec);
 
-    return castContext.canDisplayType(mimeType, codecString);
+    return getCastContext().canDisplayType(mimeType, codecString);
 }
 
 /**
@@ -336,11 +342,21 @@ export function getVideoRangeSupport(
                 }
             })();
 
-            if (castContext.canDisplayType(mimeType, `dvhe.05.${doviLevel}`)) {
+            if (
+                getCastContext().canDisplayType(
+                    mimeType,
+                    `dvhe.05.${doviLevel}`
+                )
+            ) {
                 supportedRanges.add(VideoRangeType.Dovi);
             }
 
-            if (castContext.canDisplayType(mimeType, `dvhe.08.${doviLevel}`)) {
+            if (
+                getCastContext().canDisplayType(
+                    mimeType,
+                    `dvhe.08.${doviLevel}`
+                )
+            ) {
                 supportedRanges.add(VideoRangeType.DoviWithSdr);
                 supportedRanges.add(VideoRangeType.DoviWithHlg);
                 supportedRanges.add(VideoRangeType.DoviWithHdr10);
@@ -387,7 +403,7 @@ export function getVideoRangeSupport(
             // 16: Transfer Characteristics (PQ, SMPTE ST 2084)
             // 09: Matrix Coefficients (BT.2020 non-constant luminance)
             // 0: Studio swing representation
-            const hasHdr10Support = castContext.canDisplayType(
+            const hasHdr10Support = getCastContext().canDisplayType(
                 mimeType,
                 `${codecString}.110.09.16.09.0`
             );
@@ -402,7 +418,7 @@ export function getVideoRangeSupport(
             // 18: Transfer Characteristics (BT.2100 HLG, ARIB STD-B67)
             // 09: Matrix Coefficients (BT.2020 non-constant luminance)
             // 0: Studio swing representation
-            const hasHlgSupport = castContext.canDisplayType(
+            const hasHlgSupport = getCastContext().canDisplayType(
                 mimeType,
                 `${codecString}.110.09.18.09.0`
             );
@@ -412,7 +428,12 @@ export function getVideoRangeSupport(
             }
 
             // Dolby Vision with AV1 is profile 10.
-            if (castContext.canDisplayType(mimeType, `dav1.10.${doviLevel}`)) {
+            if (
+                getCastContext().canDisplayType(
+                    mimeType,
+                    `dav1.10.${doviLevel}`
+                )
+            ) {
                 supportedRanges.add(VideoRangeType.Dovi);
                 supportedRanges.add(VideoRangeType.DoviWithSdr);
                 supportedRanges.add(VideoRangeType.DoviWithHlg);
@@ -427,7 +448,7 @@ export function getVideoRangeSupport(
             // 16: Transfer Characteristics (PQ)
             // 09: Matrix Coefficients (BT.2020 non-constant luminance)
             // 01: Enforce legal color range
-            const hasHdr10Support = castContext.canDisplayType(
+            const hasHdr10Support = getCastContext().canDisplayType(
                 mimeType,
                 `${codecString}.01.09.16.09.01`
             );
@@ -480,7 +501,12 @@ export function getVideoRangeSupport(
                 }
             })();
 
-            if (castContext.canDisplayType(mimeType, `dvav.09.${doviLevel}`)) {
+            if (
+                getCastContext().canDisplayType(
+                    mimeType,
+                    `dvav.09.${doviLevel}`
+                )
+            ) {
                 supportedRanges.add(VideoRangeType.DoviWithSdr);
             }
 
@@ -552,7 +578,7 @@ export function getMaxResolutionSupported(
         })();
 
         if (
-            !castContext.canDisplayType(
+            !getCastContext().canDisplayType(
                 mimeType,
                 codecString,
                 newRes.width,
@@ -612,7 +638,7 @@ export function getMaxResolutionSupported(
 
     for (const newRes of otherResolutions) {
         if (
-            castContext.canDisplayType(
+            getCastContext().canDisplayType(
                 mimeType,
                 codecString,
                 newRes.width,
@@ -666,7 +692,7 @@ export function getVideoProfileSupport(codec: VideoCodec): string[] {
     const supportedProfiles = possibleProfiles.filter((profile) => {
         const codecString = getCodecString(codec, profile);
 
-        return castContext.canDisplayType(mimeType, codecString);
+        return getCastContext().canDisplayType(mimeType, codecString);
     });
 
     return supportedProfiles;
@@ -714,7 +740,10 @@ export function getVideoCodecHighestLevelSupport(
 
     for (const level of possibleLevels) {
         const codecString = getCodecString(codec, profile, level, bitDepth);
-        const supported = castContext.canDisplayType(mimeType, codecString);
+        const supported = getCastContext().canDisplayType(
+            mimeType,
+            codecString
+        );
 
         if (!supported) {
             break;
@@ -782,7 +811,7 @@ export function getVideoCodecHighestBitDepthSupport(
         const mimeType = videoCodecToMimeType(codec);
         const codecString = getCodecString(codec, profile, level, bitDepth);
 
-        return castContext.canDisplayType(mimeType, codecString);
+        return getCastContext().canDisplayType(mimeType, codecString);
     });
 }
 
@@ -817,7 +846,10 @@ export function getSupportedWebMVideoCodecs(): VideoCodec[] {
     const possibleCodecs = [VideoCodec.VP8, VideoCodec.VP9, VideoCodec.AV1];
 
     const supportedCodecs = possibleCodecs.filter((codec) => {
-        return castContext.canDisplayType('video/webm', getCodecString(codec));
+        return getCastContext().canDisplayType(
+            'video/webm',
+            getCodecString(codec)
+        );
     });
 
     return supportedCodecs;
@@ -831,7 +863,10 @@ export function getSupportedMP4VideoCodecs(): VideoCodec[] {
     const possibleCodecs = [VideoCodec.H264, VideoCodec.H265, VideoCodec.AV1];
 
     const supportedCodecs = possibleCodecs.filter((codec) => {
-        return castContext.canDisplayType('video/mp4', getCodecString(codec));
+        return getCastContext().canDisplayType(
+            'video/mp4',
+            getCodecString(codec)
+        );
     });
 
     return supportedCodecs;

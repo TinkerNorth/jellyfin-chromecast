@@ -741,5 +741,3 @@ export abstract class DocumentManager {
         return element;
     }
 }
-
-document.addEventListener('load', () => DocumentManager.initialize());

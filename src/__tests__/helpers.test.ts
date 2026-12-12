@@ -11,14 +11,6 @@ class MockTrack {
     ) {}
 }
 
-// The modules resolve the cast context on load, so the mock has to be in
-// place before they are imported.
-// Importing it for real boots the whole receiver, which needs a DOM. Nothing
-// it exports is reachable from createStreamInfo.
-vi.mock('../components/playbackManager', () => ({
-    PlaybackManager: {}
-}));
-
 const importHelpers = async (): Promise<typeof import('../helpers')> => {
     // @ts-expect-error cast is already defined globally, however since we're mocking it we need to redefine it.
     global.cast = {

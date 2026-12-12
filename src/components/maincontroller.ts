@@ -23,6 +23,7 @@ import {
     play,
     detectBitrate
 } from './jellyfinActions';
+import { DocumentManager } from './documentManager';
 import { getDeviceProfile } from './deviceprofileBuilder';
 import { JellyfinApi } from './jellyfinApi';
 import { PlaybackManager, type PlaybackState } from './playbackManager';
@@ -30,14 +31,13 @@ import { CommandHandler } from './commandHandler';
 import { getMaxBitrateSupport } from './codecSupportHelper';
 import type { BusMessageType, PlayRequest, StreamInfo } from '~/types/global';
 
-window.castReceiverContext = cast.framework.CastReceiverContext.getInstance();
-window.playerManager = window.castReceiverContext.getPlayerManager();
+export interface ReceiverRuntime {
+    readonly context: framework.CastReceiverContext;
+    readonly dispose: () => void;
+    readonly playerManager: framework.PlayerManager;
+}
 
-PlaybackManager.setPlayerManager(window.playerManager);
-
-CommandHandler.configure(window.playerManager);
-
-PlaybackManager.resetPlaybackScope();
+const CUSTOM_MESSAGE_NAMESPACE = 'urn:x-cast:com.connectsdk';
 
 let broadcastToServer = new Date();
 
@@ -152,36 +152,24 @@ export function disableTimeUpdateListener(): void {
     );
 }
 
-enableTimeUpdateListener();
+/**
+ * Handle player PLAY events.
+ */
+function onPlayerPlay(): void {
+    const playbackState = PlaybackManager.playbackState;
 
-window.addEventListener('beforeunload', () => {
-    disableTimeUpdateListener();
-});
+    play(playbackState);
+    reportPlaybackProgress(playbackState, getReportingParams(playbackState));
+}
 
-window.playerManager.addEventListener(
-    cast.framework.events.EventType.PLAY,
-    (): void => {
-        const playbackState = PlaybackManager.playbackState;
+/**
+ * Handle player PAUSE events.
+ */
+function onPlayerPause(): void {
+    const playbackState = PlaybackManager.playbackState;
 
-        play(playbackState);
-        reportPlaybackProgress(
-            playbackState,
-            getReportingParams(playbackState)
-        );
-    }
-);
-
-window.playerManager.addEventListener(
-    cast.framework.events.EventType.PAUSE,
-    (): void => {
-        const playbackState = PlaybackManager.playbackState;
-
-        reportPlaybackProgress(
-            playbackState,
-            getReportingParams(playbackState)
-        );
-    }
-);
+    reportPlaybackProgress(playbackState, getReportingParams(playbackState));
+}
 
 /**
  * defaultOnStop
@@ -190,81 +178,106 @@ function defaultOnStop(): void {
     PlaybackManager.onStop();
 }
 
-window.playerManager.addEventListener(
-    cast.framework.events.EventType.MEDIA_FINISHED,
-    async (mediaFinishedEvent): Promise<void> => {
-        const playbackState = PlaybackManager.playbackState;
+/**
+ * Handle player MEDIA_FINISHED events.
+ * @param mediaFinishedEvent - CAF media finished event payload.
+ * @returns Promise resolving after reporting completes.
+ */
+async function onMediaFinished(
+    mediaFinishedEvent: framework.events.MediaFinishedEvent
+): Promise<void> {
+    const playbackState = PlaybackManager.playbackState;
 
-        // Don't notify server or client if changing streams, but notify next time.
-        if (playbackState.isChangingStream) {
-            playbackState.isChangingStream = false;
+    if (playbackState.isChangingStream) {
+        playbackState.isChangingStream = false;
 
-            return;
-        }
-
-        // A new load replaced this media. playbackState already describes the
-        // new item, so reporting a stop here would stop the wrong item, and
-        // onStop would put the idle screen over the new item's video.
-        if (mediaFinishedEvent.endedReason === 'INTERRUPTED') {
-            return;
-        }
-
-        await reportPlaybackStopped(playbackState, {
-            ...getReportingParams(playbackState),
-            PositionTicks:
-                (mediaFinishedEvent.currentMediaTime ??
-                    getCurrentPositionTicks(playbackState)) * TicksPerSecond
-        });
-
-        defaultOnStop();
+        return;
     }
-);
 
-window.playerManager.addEventListener(
-    cast.framework.events.EventType.ABORT,
-    defaultOnStop
-);
-
-window.playerManager.addEventListener(
-    cast.framework.events.EventType.ENDED,
-    (): void => {
-        const playbackState = PlaybackManager.playbackState;
-
-        // If we're changing streams, do not report playback ended.
-        if (playbackState.isChangingStream) {
-            return;
-        }
-
-        PlaybackManager.resetPlaybackScope();
-
-        if (!PlaybackManager.playNextItem()) {
-            PlaybackManager.resetPlaylist();
-            PlaybackManager.onStop();
-        }
+    if (mediaFinishedEvent.endedReason === 'INTERRUPTED') {
+        return;
     }
-);
 
-// Notify of playback start as soon as the media is playing. Only then is the tick position good.
-window.playerManager.addEventListener(
-    cast.framework.events.EventType.PLAYING,
-    (): void => {
-        reportPlaybackStart(
-            PlaybackManager.playbackState,
-            getReportingParams(PlaybackManager.playbackState)
-        );
-    }
-);
+    await reportPlaybackStopped(playbackState, {
+        ...getReportingParams(playbackState),
+        PositionTicks:
+            (mediaFinishedEvent.currentMediaTime ??
+                getCurrentPositionTicks(playbackState)) * TicksPerSecond
+    });
 
-// Set the active subtitle track once the player has loaded
-window.playerManager.addEventListener(
-    cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
-    () => {
-        setTextTrack(
-            window.playerManager.getMediaInformation()?.customData
-                ?.subtitleStreamIndex ?? null
-        );
+    defaultOnStop();
+}
+
+/**
+ * Handle player ENDED events.
+ */
+function onPlayerEnded(): void {
+    const playbackState = PlaybackManager.playbackState;
+
+    if (playbackState.isChangingStream) {
+        return;
     }
-);
+
+    PlaybackManager.resetPlaybackScope();
+
+    if (!PlaybackManager.playNextItem()) {
+        PlaybackManager.resetPlaylist();
+        PlaybackManager.onStop();
+    }
+}
+
+/**
+ * Handle player PLAYING events for playback start reporting.
+ */
+function onPlayerPlayingStart(): void {
+    reportPlaybackStart(
+        PlaybackManager.playbackState,
+        getReportingParams(PlaybackManager.playbackState)
+    );
+}
+
+/**
+ * Handle player PLAYER_LOAD_COMPLETE events to activate subtitle tracks.
+ */
+function onPlayerLoadComplete(): void {
+    setTextTrack(
+        window.playerManager.getMediaInformation()?.customData
+            ?.subtitleStreamIndex ?? null
+    );
+}
+
+/**
+ * Handle incoming custom ConnectSDK namespace messages.
+ * @param evt - Custom Cast message event.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function onCustomMessage(evt: any): void {
+    let data = evt.data;
+
+    if (typeof data === 'string') {
+        data = JSON.parse(data);
+    }
+
+    data.options = data.options ?? {};
+    data.options.senderId = evt.senderId;
+    window.senderId = evt.senderId;
+
+    processMessage(data);
+}
+
+/**
+ * Handle window beforeunload cleanup.
+ */
+function onBeforeUnload(): void {
+    disableTimeUpdateListener();
+}
+
+/**
+ * Handle Cast receiver READY event.
+ */
+function onSystemReady(): void {
+    DocumentManager.initialize();
+}
 
 /**
  * reportDeviceCapabilities
@@ -529,31 +542,6 @@ export async function changeStream(
             params.SubtitleStreamIndex ?? state.subtitleStreamIndex
     });
 }
-
-// Create a message handler for the custome namespace channel
-// TODO save namespace somewhere global?
-window.castReceiverContext.addCustomMessageListener(
-    'urn:x-cast:com.connectsdk',
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (evt: any) => {
-        let data = evt.data;
-
-        // Apparently chromium likes to pass it as json, not as object.
-        // chrome on android works fine
-        if (typeof data === 'string') {
-            console.log('Event data is a string.. Chromium detected..');
-            data = JSON.parse(data);
-        }
-
-        data.options = data.options ?? {};
-        data.options.senderId = evt.senderId;
-        // TODO set it somewhere better perhaps
-        window.senderId = evt.senderId;
-
-        console.log(`Received message: ${JSON.stringify(data)}`);
-        processMessage(data);
-    }
-);
 
 /**
  * translateItems
@@ -872,59 +860,160 @@ export function createMediaInformation(
     return mediaInfo;
 }
 
-// Set the available buttons in the UI controls.
-const controls = cast.framework.ui.Controls.getInstance();
+/**
+ * Boot the Cast web receiver, wire CAF listeners, and start the receiver context.
+ * @param context - Optional CastReceiverContext override for dependency injection.
+ * @returns Runtime handle with dispose callback for teardown.
+ */
+export function startReceiver(
+    context: framework.CastReceiverContext = cast.framework.CastReceiverContext.getInstance()
+): ReceiverRuntime {
+    const playerManager = context.getPlayerManager();
 
-controls.clearDefaultSlotAssignments();
+    broadcastToServer = new Date();
+    hasReportedCapabilities = false;
+    lastBitrateDetect = 0;
+    detectedBitrate = 0;
 
-/* Disabled for now, dynamically set controls for each media type in the future.
-// Assign buttons to control slots.
-controls.assignButton(
-    cast.framework.ui.ControlsSlot.SLOT_SECONDARY_1,
-    cast.framework.ui.ControlsButton.CAPTIONS
-);*/
+    window.castReceiverContext = context;
+    window.playerManager = playerManager;
 
-controls.assignButton(
-    cast.framework.ui.ControlsSlot.SLOT_PRIMARY_1,
-    cast.framework.ui.ControlsButton.SEEK_BACKWARD_15
-);
-controls.assignButton(
-    cast.framework.ui.ControlsSlot.SLOT_PRIMARY_2,
-    cast.framework.ui.ControlsButton.SEEK_FORWARD_15
-);
+    PlaybackManager.setPlayerManager(playerManager);
+    CommandHandler.configure(playerManager);
+    PlaybackManager.resetPlaybackScope();
 
-const options = new cast.framework.CastReceiverOptions();
+    enableTimeUpdateListener();
+    window.addEventListener('beforeunload', onBeforeUnload);
 
-// Global variable set by Vite
-if (!import.meta.env.PROD) {
-    window.castReceiverContext.setLoggerLevel(cast.framework.LoggerLevel.DEBUG);
-    // Don't time out on me :(
-    // This is only normally allowed for non media apps, but in this case
-    // it's for debugging purposes.
-    options.disableIdleTimeout = true;
-    // This alternative seems to close sooner; I think it
-    // quits once the client closes the connection.
-    // options.maxInactivity = 3600;
+    playerManager.addEventListener(
+        cast.framework.events.EventType.PLAY,
+        onPlayerPlay
+    );
+    playerManager.addEventListener(
+        cast.framework.events.EventType.PAUSE,
+        onPlayerPause
+    );
+    playerManager.addEventListener(
+        cast.framework.events.EventType.MEDIA_FINISHED,
+        onMediaFinished
+    );
+    playerManager.addEventListener(
+        cast.framework.events.EventType.ABORT,
+        defaultOnStop
+    );
+    playerManager.addEventListener(
+        cast.framework.events.EventType.ENDED,
+        onPlayerEnded
+    );
+    playerManager.addEventListener(
+        cast.framework.events.EventType.PLAYING,
+        onPlayerPlayingStart
+    );
+    playerManager.addEventListener(
+        cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
+        onPlayerLoadComplete
+    );
 
-    options.shakaVariant = cast.framework.ShakaVariant.DEBUG;
+    context.addCustomMessageListener(CUSTOM_MESSAGE_NAMESPACE, onCustomMessage);
+    context.addEventListener(
+        cast.framework.system.EventType.READY,
+        onSystemReady
+    );
 
-    window.playerManager.addEventListener(
-        cast.framework.events.category.CORE,
-        (event: framework.events.Event) => {
+    const controls = cast.framework.ui.Controls.getInstance();
+
+    controls.clearDefaultSlotAssignments();
+    controls.assignButton(
+        cast.framework.ui.ControlsSlot.SLOT_PRIMARY_1,
+        cast.framework.ui.ControlsButton.SEEK_BACKWARD_15
+    );
+    controls.assignButton(
+        cast.framework.ui.ControlsSlot.SLOT_PRIMARY_2,
+        cast.framework.ui.ControlsButton.SEEK_FORWARD_15
+    );
+
+    const options = new cast.framework.CastReceiverOptions();
+    let coreEventLogger: ((event: framework.events.Event) => void) | null =
+        null;
+
+    if (!import.meta.env.PROD) {
+        context.setLoggerLevel(cast.framework.LoggerLevel.DEBUG);
+        options.disableIdleTimeout = true;
+        options.shakaVariant = cast.framework.ShakaVariant.DEBUG;
+
+        coreEventLogger = (event: framework.events.Event): void => {
             console.log(`Core event: ${event.type}`);
             console.log(event);
+        };
+
+        playerManager.addEventListener(
+            cast.framework.events.category.CORE,
+            coreEventLogger
+        );
+    } else {
+        context.setLoggerLevel(cast.framework.LoggerLevel.NONE);
+    }
+
+    options.useShakaForHls = true;
+    options.playbackConfig = new cast.framework.PlaybackConfig();
+    options.playbackConfig.autoResumeDuration = 5;
+    options.supportedCommands = cast.framework.messages.Command.ALL_BASIC_MEDIA;
+
+    context.start(options);
+
+    const dispose = (): void => {
+        disableTimeUpdateListener();
+        window.removeEventListener('beforeunload', onBeforeUnload);
+
+        playerManager.removeEventListener(
+            cast.framework.events.EventType.PLAY,
+            onPlayerPlay
+        );
+        playerManager.removeEventListener(
+            cast.framework.events.EventType.PAUSE,
+            onPlayerPause
+        );
+        playerManager.removeEventListener(
+            cast.framework.events.EventType.MEDIA_FINISHED,
+            onMediaFinished
+        );
+        playerManager.removeEventListener(
+            cast.framework.events.EventType.ABORT,
+            defaultOnStop
+        );
+        playerManager.removeEventListener(
+            cast.framework.events.EventType.ENDED,
+            onPlayerEnded
+        );
+        playerManager.removeEventListener(
+            cast.framework.events.EventType.PLAYING,
+            onPlayerPlayingStart
+        );
+        playerManager.removeEventListener(
+            cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
+            onPlayerLoadComplete
+        );
+
+        if (coreEventLogger) {
+            playerManager.removeEventListener(
+                cast.framework.events.category.CORE,
+                coreEventLogger
+            );
         }
-    );
-} else {
-    window.castReceiverContext.setLoggerLevel(cast.framework.LoggerLevel.NONE);
+
+        context.removeCustomMessageListener(
+            CUSTOM_MESSAGE_NAMESPACE,
+            onCustomMessage
+        );
+        context.removeEventListener(
+            cast.framework.system.EventType.READY,
+            onSystemReady
+        );
+    };
+
+    return Object.freeze({
+        context,
+        dispose,
+        playerManager
+    });
 }
-
-options.useShakaForHls = true;
-options.playbackConfig = new cast.framework.PlaybackConfig();
-// Set the player to start playback as soon as there are five seconds of
-// media content buffered. Default is 10.
-options.playbackConfig.autoResumeDuration = 5;
-options.supportedCommands = cast.framework.messages.Command.ALL_BASIC_MEDIA;
-
-console.log('Application is ready, starting system');
-window.castReceiverContext.start(options);
