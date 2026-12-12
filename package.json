@@ -11,6 +11,7 @@
         "@jellyfin/sdk": "0.13.0"
     },
     "devDependencies": {
+        "@playwright/test": "^1.66.0",
         "@types/chromecast-caf-receiver": "6.0.26",
         "@types/node": "26.6.6",
         "eslint": "9.39.5",
@@ -41,6 +42,7 @@
         "build": "vite build",
         "check": "npm run lint && npm run test && npm run build",
         "test": "vitest run",
+        "test:e2e": "playwright test",
         "test:watch": "vitest",
         "lint": "npm run lint:code && npm run lint:ts && npm run lint:css",
         "lint:code": "eslint",

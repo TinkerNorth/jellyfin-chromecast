@@ -5,4 +5,6 @@ tags
 # npm/yarn
 node_modules
 dist
+test-results
+playwright-report
 yarn-error.log
