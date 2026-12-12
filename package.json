@@ -1,11 +1,11 @@
 {
     "name": "jellyfin-chromecast",
-    "description": "Cast receiver for Jellyfin",
+    "description": "Google Cast Web Receiver for Jellyfin, maintained by TinkerNorth",
     "version": "0.0.0",
     "private": true,
     "type": "module",
     "bugs": {
-        "url": "https://github.com/jellyfin/jellyfin-chromecast/issues"
+        "url": "https://github.com/TinkerNorth/jellyfin-chromecast/issues"
     },
     "dependencies": {
         "@jellyfin/sdk": "0.13.0"
@@ -32,23 +32,27 @@
         "vite": "8.3.5",
         "vitest": "5.1.0"
     },
-    "homepage": "https://jellyfin.org/",
+    "homepage": "https://tinkernorth.github.io/jellyfin-chromecast/",
     "license": "GPL-2.0-or-later",
     "repository": {
         "type": "git",
-        "url": "git+https://github.com/jellyfin/jellyfin-chromecast.git"
+        "url": "git+https://github.com/TinkerNorth/jellyfin-chromecast.git"
     },
     "scripts": {
         "start": "vite",
         "build": "vite build",
-        "check": "npm run lint && npm run test && npm run build",
-        "test": "vitest run",
-        "test:e2e": "playwright test",
-        "test:watch": "vitest",
-        "lint": "npm run lint:code && npm run lint:ts && npm run lint:css",
-        "lint:code": "eslint",
+        "check": "npm run lint && npm run test:coverage && npm run build",
+        "format": "prettier --write .",
+        "format:check": "prettier --check .",
+        "hooks:install": "sh scripts/setup-hooks.sh",
+        "lint": "npm run format:check && npm run lint:code && npm run lint:ts && npm run lint:css",
+        "lint:code": "eslint --max-warnings=0",
+        "lint:css": "stylelint \"src/**/*.css\"",
         "lint:ts": "tsc --noEmit",
-        "lint:css": "stylelint src/**/*.css"
+        "test": "vitest run",
+        "test:coverage": "vitest run --coverage",
+        "test:e2e": "playwright test",
+        "test:watch": "vitest"
     },
     "engines": {
         "node": ">=24.0.0"
