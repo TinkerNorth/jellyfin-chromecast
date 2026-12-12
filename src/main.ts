@@ -13,12 +13,21 @@ const receiver = createReceiver({
     renderer
 });
 
-window.addEventListener(
-    'beforeunload',
-    () => {
-        receiver.dispose();
-    },
-    { once: true }
-);
+let shuttingDown = false;
+
+/**
+ * Flush active transcode sessions and dispose receiver resources once on page unload.
+ */
+function handleShutdown(): void {
+    if (shuttingDown) {
+        return;
+    }
+
+    shuttingDown = true;
+    receiver.shutdown();
+}
+
+window.addEventListener('pagehide', handleShutdown, { once: true });
+window.addEventListener('beforeunload', handleShutdown, { once: true });
 
 receiver.start();

@@ -1,3 +1,4 @@
+import type { CriticVerdict } from '../domain/formatting';
 import type { ReceiverViewModel } from '../domain/state';
 
 export interface DomRenderer {
@@ -7,6 +8,93 @@ export interface DomRenderer {
         signal?: AbortSignal
     ) => Promise<string | null>;
     readonly render: (viewModel: ReceiverViewModel) => void;
+}
+
+interface RenderCache {
+    criticRating: string | undefined;
+    criticVerdict: CriticVerdict | undefined;
+    criticVisible: boolean | undefined;
+    detailLogoCss: string | undefined;
+    detailPosterCss: string | undefined;
+    displayName: string | undefined;
+    genres: string | undefined;
+    loadingBackdropCss: string | undefined;
+    loadingSubtitle: string | undefined;
+    loadingTitle: string | undefined;
+    miscInfo: string | undefined;
+    mode: ReceiverViewModel['mode'] | undefined;
+    overview: string | undefined;
+    playedCountText: string | undefined;
+    playedOkVisible: boolean | undefined;
+    playedValueVisible: boolean | undefined;
+    playerBackdropCss: string | undefined;
+    progressPercentage: number | undefined;
+    progressVisible: boolean | undefined;
+    starRating: string | undefined;
+    starVisible: boolean | undefined;
+    statsText: string | undefined;
+    statsVisible: boolean | undefined;
+    waitingBackdropCss: string | undefined;
+    waitingDescription: string | undefined;
+}
+
+type BackgroundCacheKey =
+    | 'detailLogoCss'
+    | 'detailPosterCss'
+    | 'loadingBackdropCss'
+    | 'waitingBackdropCss';
+
+type TextCacheKey =
+    | 'criticRating'
+    | 'displayName'
+    | 'genres'
+    | 'loadingSubtitle'
+    | 'loadingTitle'
+    | 'miscInfo'
+    | 'overview'
+    | 'playedCountText'
+    | 'starRating'
+    | 'statsText'
+    | 'waitingDescription';
+
+type VisibilityCacheKey =
+    | 'playedOkVisible'
+    | 'playedValueVisible'
+    | 'progressVisible'
+    | 'statsVisible';
+
+/**
+ * Create an empty per-field render cache for DOM diffing.
+ * @returns RenderCache with all fields uninitialized.
+ */
+function createRenderCache(): RenderCache {
+    return {
+        criticRating: undefined,
+        criticVerdict: undefined,
+        criticVisible: undefined,
+        detailLogoCss: undefined,
+        detailPosterCss: undefined,
+        displayName: undefined,
+        genres: undefined,
+        loadingBackdropCss: undefined,
+        loadingSubtitle: undefined,
+        loadingTitle: undefined,
+        miscInfo: undefined,
+        mode: undefined,
+        overview: undefined,
+        playedCountText: undefined,
+        playedOkVisible: undefined,
+        playedValueVisible: undefined,
+        playerBackdropCss: undefined,
+        progressPercentage: undefined,
+        progressVisible: undefined,
+        starRating: undefined,
+        starVisible: undefined,
+        statsText: undefined,
+        statsVisible: undefined,
+        waitingBackdropCss: undefined,
+        waitingDescription: undefined
+    };
 }
 
 /**
@@ -26,12 +114,41 @@ function requireElement(doc: Document, selector: string): HTMLElement {
 }
 
 /**
- * Set or clear an element's CSS backgroundImage safely.
+ * Format an image URL into a safe CSS url("...") value restricted to http/https.
+ * @param url - Raw image URL or null.
+ * @returns Escaped CSS url("...") value, or empty string when invalid or disallowed.
+ */
+export function formatSafeCssUrl(url: string | null): string {
+    const trimmed = url?.trim();
+
+    if (!trimmed) {
+        return '';
+    }
+
+    let parsed: URL;
+
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return '';
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return '';
+    }
+
+    const escaped = parsed.href.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+
+    return `url("${escaped}")`;
+}
+
+/**
+ * Set or clear an element's CSS backgroundImage safely via formatSafeCssUrl.
  * @param element - Target HTMLElement.
  * @param url - Image URL or null to clear.
  */
 function setBackgroundImage(element: HTMLElement, url: string | null): void {
-    element.style.backgroundImage = url ? `url("${url}")` : '';
+    element.style.backgroundImage = formatSafeCssUrl(url);
 }
 
 /**
@@ -130,6 +247,43 @@ export function createDomRenderer(
         waitingDescription: requireElement(doc, '#waiting-description')
     };
 
+    let cache = createRenderCache();
+
+    const setText = (
+        key: TextCacheKey,
+        element: HTMLElement,
+        value: string
+    ): void => {
+        if (cache[key] !== value) {
+            element.textContent = value;
+            cache[key] = value;
+        }
+    };
+
+    const setBackground = (
+        key: BackgroundCacheKey,
+        element: HTMLElement,
+        url: string | null
+    ): void => {
+        const cssUrl = formatSafeCssUrl(url);
+
+        if (cache[key] !== cssUrl) {
+            setBackgroundImage(element, url);
+            cache[key] = cssUrl;
+        }
+    };
+
+    const setVisibility = (
+        key: VisibilityCacheKey,
+        element: HTMLElement,
+        visible: boolean
+    ): void => {
+        if (cache[key] !== visible) {
+            setVisible(element, visible);
+            cache[key] = visible;
+        }
+    };
+
     return Object.freeze({
         dispose: (): void => {
             doc.body.className = 'waiting';
@@ -138,6 +292,28 @@ export function createDomRenderer(
             setBackgroundImage(elements.detailLogo, null);
             setBackgroundImage(elements.loadingBackdrop, null);
             elements.videoPlayer.style.removeProperty('--background-image');
+            elements.waitingDescription.textContent = '';
+            elements.loadingTitle.textContent = '';
+            elements.loadingSubtitle.textContent = '';
+            elements.displayName.textContent = '';
+            elements.miscInfo.textContent = '';
+            elements.genres.textContent = '';
+            elements.overview.textContent = '';
+            elements.starRatingValue.textContent = '';
+            setVisible(elements.starRating, false);
+            setVisible(elements.starRatingValue, false);
+            elements.criticRating.classList.remove('fresh', 'rotten');
+            elements.criticRatingValue.textContent = '';
+            setVisible(elements.criticRating, false);
+            setVisible(elements.criticRatingValue, false);
+            elements.playedValue.textContent = '';
+            setVisible(elements.playedOk, false);
+            setVisible(elements.playedValue, false);
+            setVisible(elements.progressContainer, false);
+            elements.progressBar.value = 0;
+            elements.statsOverlay.textContent = '';
+            setVisible(elements.statsOverlay, false);
+            cache = createRenderCache();
         },
         preloadImage: (
             url: string | null,
@@ -148,113 +324,200 @@ export function createDomRenderer(
                 return;
             }
 
-            doc.body.className = viewModel.mode;
+            if (cache.mode !== viewModel.mode) {
+                doc.body.className = viewModel.mode;
+                cache.mode = viewModel.mode;
+            }
 
-            if (viewModel.playerBackdropUrl) {
-                elements.videoPlayer.style.setProperty(
-                    '--background-image',
-                    `url("${viewModel.playerBackdropUrl}")`
-                );
-            } else {
-                elements.videoPlayer.style.removeProperty('--background-image');
+            const playerBackdropCss = formatSafeCssUrl(
+                viewModel.playerBackdropUrl
+            );
+
+            if (cache.playerBackdropCss !== playerBackdropCss) {
+                if (playerBackdropCss) {
+                    elements.videoPlayer.style.setProperty(
+                        '--background-image',
+                        playerBackdropCss
+                    );
+                } else {
+                    elements.videoPlayer.style.removeProperty(
+                        '--background-image'
+                    );
+                }
+
+                cache.playerBackdropCss = playerBackdropCss;
             }
 
             if (viewModel.mode === 'waiting') {
-                setBackgroundImage(
+                setBackground(
+                    'waitingBackdropCss',
                     elements.waitingBackdrop,
                     viewModel.waiting.imageUrl
                 );
-                elements.waitingDescription.textContent =
-                    viewModel.waiting.title;
+                setText(
+                    'waitingDescription',
+                    elements.waitingDescription,
+                    viewModel.waiting.title
+                );
             }
 
             if (viewModel.loading) {
-                setBackgroundImage(
+                setBackground(
+                    'loadingBackdropCss',
                     elements.loadingBackdrop,
                     viewModel.loading.backdropUrl
                 );
-                elements.loadingTitle.textContent = viewModel.loading.title;
-                elements.loadingSubtitle.textContent =
-                    viewModel.loading.subtitle;
+                setText(
+                    'loadingTitle',
+                    elements.loadingTitle,
+                    viewModel.loading.title
+                );
+                setText(
+                    'loadingSubtitle',
+                    elements.loadingSubtitle,
+                    viewModel.loading.subtitle
+                );
             }
 
             if (viewModel.details) {
                 const { details } = viewModel;
 
                 if (viewModel.mode === 'details') {
-                    setBackgroundImage(
+                    setBackground(
+                        'waitingBackdropCss',
                         elements.waitingBackdrop,
                         details.backdropUrl
                     );
                 }
 
-                setBackgroundImage(elements.detailImage, details.posterUrl);
-                setBackgroundImage(elements.detailLogo, details.logoUrl);
-                elements.displayName.textContent = details.title;
-                elements.miscInfo.textContent = details.miscInfo;
-                elements.genres.textContent = details.genres;
-                elements.overview.textContent = details.overview;
+                setBackground(
+                    'detailPosterCss',
+                    elements.detailImage,
+                    details.posterUrl
+                );
+                setBackground(
+                    'detailLogoCss',
+                    elements.detailLogo,
+                    details.logoUrl
+                );
+                setText('displayName', elements.displayName, details.title);
+                setText('miscInfo', elements.miscInfo, details.miscInfo);
+                setText('genres', elements.genres, details.genres);
+                setText('overview', elements.overview, details.overview);
+
+                const hasCommunityRating = Boolean(details.communityRating);
 
                 if (details.communityRating) {
-                    elements.starRatingValue.textContent =
-                        details.communityRating;
-                    setVisible(elements.starRating, true);
-                    setVisible(elements.starRatingValue, true);
-                } else {
-                    setVisible(elements.starRating, false);
-                    setVisible(elements.starRatingValue, false);
+                    setText(
+                        'starRating',
+                        elements.starRatingValue,
+                        details.communityRating
+                    );
                 }
 
+                if (cache.starVisible !== hasCommunityRating) {
+                    setVisible(elements.starRating, hasCommunityRating);
+                    setVisible(elements.starRatingValue, hasCommunityRating);
+                    cache.starVisible = hasCommunityRating;
+                }
+
+                let hasCriticRating = false;
+
                 if (details.criticVerdict && details.criticRating) {
-                    elements.criticRating.classList.toggle(
-                        'fresh',
-                        details.criticVerdict === 'fresh'
+                    hasCriticRating = true;
+
+                    if (cache.criticVerdict !== details.criticVerdict) {
+                        elements.criticRating.classList.toggle(
+                            'fresh',
+                            details.criticVerdict === 'fresh'
+                        );
+                        elements.criticRating.classList.toggle(
+                            'rotten',
+                            details.criticVerdict === 'rotten'
+                        );
+                        cache.criticVerdict = details.criticVerdict;
+                    }
+
+                    setText(
+                        'criticRating',
+                        elements.criticRatingValue,
+                        details.criticRating
                     );
-                    elements.criticRating.classList.toggle(
-                        'rotten',
-                        details.criticVerdict === 'rotten'
-                    );
-                    elements.criticRatingValue.textContent =
-                        details.criticRating;
-                    setVisible(elements.criticRating, true);
-                    setVisible(elements.criticRatingValue, true);
-                } else {
-                    setVisible(elements.criticRating, false);
-                    setVisible(elements.criticRatingValue, false);
+                }
+
+                if (cache.criticVisible !== hasCriticRating) {
+                    setVisible(elements.criticRating, hasCriticRating);
+                    setVisible(elements.criticRatingValue, hasCriticRating);
+                    cache.criticVisible = hasCriticRating;
                 }
 
                 switch (details.playedIndicator.kind) {
                     case 'played':
-                        setVisible(elements.playedOk, true);
-                        setVisible(elements.playedValue, false);
+                        setVisibility(
+                            'playedOkVisible',
+                            elements.playedOk,
+                            true
+                        );
+                        setVisibility(
+                            'playedValueVisible',
+                            elements.playedValue,
+                            false
+                        );
                         break;
                     case 'count':
-                        elements.playedValue.textContent =
-                            details.playedIndicator.count.toString();
-                        setVisible(elements.playedOk, false);
-                        setVisible(elements.playedValue, true);
+                        setText(
+                            'playedCountText',
+                            elements.playedValue,
+                            details.playedIndicator.count.toString()
+                        );
+                        setVisibility(
+                            'playedOkVisible',
+                            elements.playedOk,
+                            false
+                        );
+                        setVisibility(
+                            'playedValueVisible',
+                            elements.playedValue,
+                            true
+                        );
                         break;
                     case 'hidden':
-                        setVisible(elements.playedOk, false);
-                        setVisible(elements.playedValue, false);
+                        setVisibility(
+                            'playedOkVisible',
+                            elements.playedOk,
+                            false
+                        );
+                        setVisibility(
+                            'playedValueVisible',
+                            elements.playedValue,
+                            false
+                        );
                         break;
                 }
 
-                setVisible(
+                setVisibility(
+                    'progressVisible',
                     elements.progressContainer,
                     details.progressBar.visible
                 );
-                elements.progressBar.value = details.progressBar.percentage;
+
+                if (
+                    cache.progressPercentage !== details.progressBar.percentage
+                ) {
+                    elements.progressBar.value = details.progressBar.percentage;
+                    cache.progressPercentage = details.progressBar.percentage;
+                }
             }
 
             if (viewModel.stats) {
                 const { stats } = viewModel;
+                const statsText = `${stats.playMethod} • ${stats.videoCodec} ${stats.resolution} • ${stats.audioCodec} • ${stats.container} • ${stats.bitrateMbps} • Sub: ${stats.subtitle}`;
 
-                elements.statsOverlay.textContent = `${stats.playMethod} • ${stats.videoCodec} ${stats.resolution} • ${stats.audioCodec} • ${stats.container} • ${stats.bitrateMbps} • Sub: ${stats.subtitle}`;
-                setVisible(elements.statsOverlay, true);
+                setText('statsText', elements.statsOverlay, statsText);
+                setVisibility('statsVisible', elements.statsOverlay, true);
             } else {
-                elements.statsOverlay.textContent = '';
-                setVisible(elements.statsOverlay, false);
+                setText('statsText', elements.statsOverlay, '');
+                setVisibility('statsVisible', elements.statsOverlay, false);
             }
         }
     });

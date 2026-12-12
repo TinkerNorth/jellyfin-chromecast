@@ -6,7 +6,6 @@ export default defineConfig({
         coverage: {
             exclude: [
                 '**/__tests__/**',
-                'cast/cafRuntime.ts',
                 'cast/types.ts',
                 'jellyfin/types.ts',
                 'main.ts',
@@ -17,10 +16,10 @@ export default defineConfig({
             reporter: ['text', 'lcov', 'json-summary'],
             reportsDirectory: '../coverage',
             thresholds: {
-                branches: 82,
-                functions: 90,
-                lines: 90,
-                statements: 90
+                branches: 100,
+                functions: 100,
+                lines: 100,
+                statements: 100
             }
         }
     }

@@ -267,7 +267,7 @@ export function resolvePlayedIndicator(
 export function resolveProgressBarState(item: JellyfinItem): ProgressBarState {
     const pct = item.UserData?.PlayedPercentage;
 
-    if (pct == null || pct <= 0 || pct >= 100) {
+    if (pct == null || !Number.isFinite(pct) || pct <= 0 || pct >= 100) {
         return Object.freeze({ percentage: 0, visible: false });
     }
 
@@ -333,7 +333,9 @@ export function buildPlaybackStats(
         playMethod: session.playMethod ?? 'Unknown',
         playSessionId: session.playSessionId ?? 'N/A',
         resolution,
-        subtitle: subtitleStream?.DisplayTitle ?? 'Off',
+        subtitle: subtitleStream
+            ? (subtitleStream.DisplayTitle ?? subtitleStream.Language ?? 'On')
+            : 'Off',
         videoCodec: (videoStream?.Codec ?? 'N/A').toUpperCase()
     });
 }

@@ -42,7 +42,8 @@ export function createQueue(
         return EMPTY_QUEUE;
     }
 
-    const clampedIndex = Math.max(0, Math.min(startIndex, items.length - 1));
+    const safeStart = Number.isFinite(startIndex) ? Math.trunc(startIndex) : 0;
+    const clampedIndex = Math.max(0, Math.min(safeStart, items.length - 1));
 
     return Object.freeze({
         currentIndex: clampedIndex,

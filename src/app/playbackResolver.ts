@@ -1,0 +1,316 @@
+import type { DeviceCapabilitiesSnapshot } from '../cast/capabilityProbe';
+import { buildDeviceProfile } from '../domain/deviceProfile';
+import {
+    buildStreamInfo,
+    normalizeMediaSource,
+    selectOptimalMediaSource
+} from '../domain/mediaSource';
+import { buildMediaLoadSpec } from '../domain/metadata';
+import type { PlayOptions, ReceiverEvent } from '../domain/state';
+import type { JellyfinClient } from '../jellyfin/client';
+import type { JellyfinItem, PlaybackInfoRequest } from '../jellyfin/types';
+
+export const BITRATE_CACHE_TTL_MS = 600_000;
+
+export interface BitrateResolveParams {
+    readonly client: JellyfinClient | null;
+    readonly maxBitrateOverride: number | null;
+    readonly signal?: AbortSignal;
+}
+
+export interface BitrateResolver {
+    readonly resolve: (params: BitrateResolveParams) => Promise<number>;
+}
+
+export interface PlaybackResolutionParams {
+    readonly bitrateResolver: BitrateResolver;
+    readonly capabilities: DeviceCapabilitiesSnapshot;
+    readonly client: JellyfinClient;
+    readonly generation: number;
+    readonly getCurrentTimeSec: () => number;
+    readonly isCurrentGeneration: () => boolean;
+    readonly item: JellyfinItem;
+    readonly maxBitrateOverride: number | null;
+    readonly options: PlayOptions;
+    readonly signal: AbortSignal;
+    readonly skipItemLookup: boolean;
+}
+
+/**
+ * Create a standardized AbortError instance for cancelled async operations.
+ * @returns Error with name set to AbortError.
+ */
+function createAbortError(): Error {
+    const error = new Error('Aborted');
+
+    error.name = 'AbortError';
+
+    return error;
+}
+
+/**
+ * Check whether an error originated from an AbortController cancellation.
+ * @param error - Unknown caught error.
+ * @returns True when the error represents an abort cancellation.
+ */
+export function isAbortError(error: unknown): boolean {
+    return (
+        error instanceof Error &&
+        (error.name === 'AbortError' || error.message === 'Aborted')
+    );
+}
+
+/**
+ * Race a shared non-abortable promise against an individual caller's AbortSignal.
+ * Detaches the abort listener once either settles so no listeners leak.
+ * @param promise - Shared promise to await.
+ * @param signal - Optional caller-specific AbortSignal.
+ * @returns Resolved value of the shared promise unless aborted first.
+ */
+async function raceWithAbort<T>(
+    promise: Promise<T>,
+    signal?: AbortSignal
+): Promise<T> {
+    if (!signal) {
+        return promise;
+    }
+
+    const listeners: (() => void)[] = [];
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+        const onAbort = (): void => {
+            reject(createAbortError());
+        };
+
+        signal.addEventListener('abort', onAbort, { once: true });
+        listeners.push(onAbort);
+    });
+
+    try {
+        return await Promise.race([promise, abortPromise]);
+    } finally {
+        for (const listener of listeners) {
+            signal.removeEventListener('abort', listener);
+        }
+    }
+}
+
+/**
+ * Create a device-level adaptive bitrate resolver with 600s caching and probe deduplication.
+ * Individual playback AbortSignals never abort the shared bitrate probe.
+ * @param maxDefaultBitrate - Hardware capability bitrate ceiling in bits per second.
+ * @param nowMs - Clock function returning current epoch milliseconds.
+ * @returns Immutable BitrateResolver handle.
+ */
+export function createBitrateResolver(
+    maxDefaultBitrate: number,
+    nowMs: () => number
+): BitrateResolver {
+    let cachedBitrate = 0;
+    let cachedBitrateAtMs = 0;
+    let pendingProbe: Promise<number> | null = null;
+
+    /**
+     * Resolve effective streaming bitrate honoring sender override, cache, and shared probe.
+     * @param params - Client, optional override, and optional caller AbortSignal.
+     * @returns Effective bitrate ceiling in bits per second.
+     */
+    async function resolve(params: BitrateResolveParams): Promise<number> {
+        if (params.signal?.aborted) {
+            throw createAbortError();
+        }
+
+        if (
+            params.maxBitrateOverride != null &&
+            params.maxBitrateOverride > 0
+        ) {
+            return params.maxBitrateOverride;
+        }
+
+        if (
+            cachedBitrate > 0 &&
+            nowMs() - cachedBitrateAtMs < BITRATE_CACHE_TTL_MS
+        ) {
+            return Math.min(cachedBitrate, maxDefaultBitrate);
+        }
+
+        const { client } = params;
+
+        if (!client) {
+            return maxDefaultBitrate;
+        }
+
+        pendingProbe ??= (async (): Promise<number> => {
+            try {
+                const measured = await client.detectBitrate();
+
+                cachedBitrate = measured;
+                cachedBitrateAtMs = nowMs();
+
+                return Math.min(measured, maxDefaultBitrate);
+            } catch {
+                return maxDefaultBitrate;
+            } finally {
+                pendingProbe = null;
+            }
+        })();
+
+        return raceWithAbort(pendingProbe, params.signal);
+    }
+
+    return Object.freeze({ resolve });
+}
+
+/**
+ * Resolve full item metadata, PlaybackInfo, and optional LiveStream for a queued item.
+ * @param params - Playback resolution dependencies, options, and cancellation signal.
+ * @returns Frozen PlaybackReady or PlaybackResolutionFailed event, or null when aborted/stale.
+ */
+export async function resolvePlaybackForItem(
+    params: PlaybackResolutionParams
+): Promise<ReceiverEvent | null> {
+    if (!params.item.Id) {
+        return null;
+    }
+
+    const isStale = (): boolean =>
+        params.signal.aborted || !params.isCurrentGeneration();
+
+    try {
+        const fullItem = params.skipItemLookup
+            ? params.item
+            : await params.client.getItem(params.item.Id, params.signal);
+
+        if (isStale()) {
+            return null;
+        }
+
+        const maxBitrate = await params.bitrateResolver.resolve({
+            client: params.client,
+            maxBitrateOverride: params.maxBitrateOverride,
+            signal: params.signal
+        });
+
+        if (isStale()) {
+            return null;
+        }
+
+        const deviceProfile = buildDeviceProfile(
+            params.capabilities,
+            maxBitrate
+        );
+        const playbackRequest: PlaybackInfoRequest = {
+            ...(params.options.audioStreamIndex != null
+                ? { AudioStreamIndex: params.options.audioStreamIndex }
+                : {}),
+            DeviceProfile: deviceProfile,
+            ...(params.options.forceTranscode
+                ? { EnableDirectPlay: false, EnableDirectStream: false }
+                : {}),
+            ...(params.options.liveStreamId
+                ? { LiveStreamId: params.options.liveStreamId }
+                : {}),
+            MaxStreamingBitrate: maxBitrate,
+            ...(params.options.mediaSourceId
+                ? { MediaSourceId: params.options.mediaSourceId }
+                : {}),
+            StartTimeTicks: params.options.startPositionTicks ?? 0,
+            ...(params.options.subtitleStreamIndex != null
+                ? { SubtitleStreamIndex: params.options.subtitleStreamIndex }
+                : {})
+        };
+
+        const resolvedItemId = fullItem.Id ?? params.item.Id;
+        const playbackInfo = await params.client.getPlaybackInfo(
+            resolvedItemId,
+            playbackRequest,
+            params.signal
+        );
+
+        if (isStale()) {
+            return null;
+        }
+
+        if (playbackInfo.ErrorCode) {
+            return Object.freeze({
+                errorCode: playbackInfo.ErrorCode,
+                generation: params.generation,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            });
+        }
+
+        const chosenSource = selectOptimalMediaSource(
+            playbackInfo.MediaSources ?? []
+        );
+
+        if (!chosenSource || !playbackInfo.PlaySessionId) {
+            return Object.freeze({
+                errorCode: 'NoCompatibleStream',
+                generation: params.generation,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            });
+        }
+
+        let playableSource = chosenSource;
+
+        if (chosenSource.RequiresOpening) {
+            const liveRes = await params.client.openLiveStream(
+                {
+                    AudioStreamIndex: params.options.audioStreamIndex ?? null,
+                    DeviceProfile: deviceProfile,
+                    ItemId: resolvedItemId,
+                    MaxStreamingBitrate: maxBitrate,
+                    OpenToken: chosenSource.OpenToken,
+                    PlaySessionId: playbackInfo.PlaySessionId,
+                    StartTimeTicks: params.options.startPositionTicks ?? 0,
+                    SubtitleStreamIndex:
+                        params.options.subtitleStreamIndex ?? null
+                },
+                params.signal
+            );
+
+            if (isStale()) {
+                return null;
+            }
+
+            if (liveRes.MediaSource) {
+                playableSource = normalizeMediaSource(liveRes.MediaSource);
+            }
+        }
+
+        const streamInfo = buildStreamInfo(
+            fullItem,
+            playableSource,
+            params.options.startPositionTicks ?? null,
+            params.client.auth.serverAddress,
+            params.client.auth.accessToken
+        );
+        const loadSpec = buildMediaLoadSpec(
+            playbackInfo.PlaySessionId,
+            fullItem,
+            streamInfo,
+            params.client.auth.serverAddress
+        );
+
+        return Object.freeze({
+            currentMediaTimeSec: params.getCurrentTimeSec(),
+            generation: params.generation,
+            item: fullItem,
+            loadSpec,
+            mediaSource: playableSource,
+            type: 'PlaybackReady'
+        });
+    } catch (error) {
+        if (isAbortError(error) || isStale()) {
+            return null;
+        }
+
+        return Object.freeze({
+            errorCode: 'ConnectionFailed',
+            generation: params.generation,
+            isConnectionError: true,
+            type: 'PlaybackResolutionFailed'
+        });
+    }
+}

@@ -24,14 +24,14 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
 
 - **Immutability by default**: Keep domain state (`ReceiverState`, `PlaybackSession`, `PlaybackQueue`, view models, stream info) immutable and frozen (`Object.freeze`). Never mutate incoming Jellyfin DTOs.
 - **Strict one-way layering & zero circular imports**: Keep pure logic in `src/domain/`, HTTP transport in `src/jellyfin/`, CAF adapters in `src/cast/`, DOM projection in `src/ui/`, and DI orchestration in `src/app/`. Circular imports are rejected by `import-x/no-cycle`.
-- **Zero globals, zero static singletons, zero suppressions**: Inject dependencies through constructors/factories instead of reading `window.*` globals. Do not add `eslint-disable`, `stylelint-disable`, `@ts-expect-error`, `@ts-ignore`, `@ts-nocheck`, or `as any` — enforced by `scripts/check_no_suppressions.py`.
+- **Zero globals, zero static singletons, zero suppressions**: Inject dependencies through constructors/factories instead of reading `window.*` globals. Do not add `eslint-disable`, `stylelint-disable`, `shellcheck disable`, `@ts-expect-error`, `@ts-ignore`, `@ts-nocheck`, `as any`, `noqa`, or `type: ignore` — enforced across source, tests, scripts, and workflows by `scripts/check_no_suppressions.py`.
 - **Tests instead of comments**: Express invariants and edge cases through clear unit, integration, and E2E tests rather than inline commentary. Keep JSDoc annotations accurate on declared functions as enforced by ESLint.
 - **Strict static checks**:
     - Formatting is enforced via Prettier (`npm run format` / `npm run format:check`).
     - ESLint runs `strictTypeChecked` with `--max-warnings=0`.
     - TypeScript compiles cleanly with `strict: true` and `ES2022` target (`npm run lint:ts`).
     - CSS is validated with Stylelint 18 (`npm run lint:css`).
-- **Coverage thresholds**: All pull requests must satisfy the Vitest V8 coverage thresholds in `vitest.config.ts` (≥90% lines/statements/functions, ≥82% branches).
+- **Coverage thresholds**: All pull requests must satisfy the Vitest V8 coverage thresholds in `vitest.config.ts` (**100% statements, branches, functions, and lines** across all covered runtime modules).
 
 ## Verification Commands
 

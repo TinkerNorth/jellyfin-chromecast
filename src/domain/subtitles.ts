@@ -28,20 +28,21 @@ export type SubtitleSwitchAction =
     | Readonly<{ kind: 'noop' }>
     | Readonly<{ kind: 'reload-stream'; subtitleStreamIndex: number }>;
 
-const FONT_SCALE_BY_SIZE: Readonly<Record<string, number>> = {
+const FONT_SCALE_BY_SIZE: Readonly<Record<string, number>> = Object.freeze({
     extralarge: 1.4,
     large: 1.2,
     small: 0.9,
     smaller: 0.75
-};
+});
 
-const EDGE_TYPE_BY_SHADOW: Readonly<Record<string, SubtitleEdgeType>> = {
-    depressed: 'DEPRESSED',
-    dropshadow: 'DROP_SHADOW',
-    none: 'NONE',
-    raised: 'RAISED',
-    uniform: 'OUTLINE'
-};
+const EDGE_TYPE_BY_SHADOW: Readonly<Record<string, SubtitleEdgeType>> =
+    Object.freeze({
+        depressed: 'DEPRESSED',
+        dropshadow: 'DROP_SHADOW',
+        none: 'NONE',
+        raised: 'RAISED',
+        uniform: 'OUTLINE'
+    });
 
 /**
  * Determine whether switching subtitles can happen in-place or requires a stream reload.

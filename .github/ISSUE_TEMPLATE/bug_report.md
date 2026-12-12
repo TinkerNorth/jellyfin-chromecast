@@ -23,7 +23,7 @@ assignees: ''
 
 ## Environment
 
-- **Receiver version / tag**: (e.g., `v2.0.0`, shown in Jellyfin Dashboard → Active Devices)
+- **Receiver version / tag**: (e.g., `v3.1.0`, shown in Jellyfin Dashboard → Active Devices)
 - **Cast device**: (e.g., Chromecast Ultra, Chromecast with Google TV 4K, Nest Hub)
 - **Jellyfin server version**: (e.g., 10.10.x / 12.x)
 - **Sender client**: (e.g., Jellyfin Android, Jellyfin Web on Chrome)

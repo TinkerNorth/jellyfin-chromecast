@@ -1,0 +1,710 @@
+import { describe, expect, test, vi } from 'vitest';
+import { probeDeviceCapabilities } from '../../cast/capabilityProbe';
+import {
+    createJellyfinClient,
+    type JellyfinClient
+} from '../../jellyfin/client';
+import type {
+    JellyfinItem,
+    LiveStreamResponse,
+    OpenLiveStreamRequest,
+    PlaybackInfoRequest,
+    PlaybackInfoResponse
+} from '../../jellyfin/types';
+import {
+    BITRATE_CACHE_TTL_MS,
+    createBitrateResolver,
+    isAbortError,
+    resolvePlaybackForItem
+} from '../playbackResolver';
+
+const AUTH = Object.freeze({
+    accessToken: 'tok-1',
+    clientVersion: '3.1.0',
+    deviceId: 'dev-1',
+    deviceName: 'Cast',
+    serverAddress: 'https://jf.example'
+});
+
+const CAPS = probeDeviceCapabilities(
+    (mimeType, codecs) =>
+        mimeType === 'video/mp4' && (!codecs || codecs.startsWith('avc1')),
+    { displaySupported: true, hdrSupported: false }
+);
+
+const MOVIE: JellyfinItem = {
+    Id: 'movie-1',
+    MediaType: 'Video',
+    Name: 'Sample Movie',
+    RunTimeTicks: 36_000_000_000,
+    Type: 'Movie'
+};
+
+const DIRECT_PLAY_INFO: PlaybackInfoResponse = {
+    MediaSources: [
+        {
+            Container: 'mp4',
+            Id: 'src-1',
+            MediaStreams: [],
+            Protocol: 'Http',
+            RunTimeTicks: 36_000_000_000,
+            SupportsDirectPlay: true,
+            SupportsDirectStream: true,
+            SupportsTranscoding: true
+        }
+    ],
+    PlaySessionId: 'ps-1'
+};
+
+/**
+ * Create a minimal mock JellyfinClient with overridable methods.
+ * @param overrides - Partial method overrides.
+ * @returns Mock JellyfinClient.
+ */
+function createMockClient(
+    overrides: Partial<JellyfinClient> = {}
+): JellyfinClient {
+    const base = createJellyfinClient(AUTH, () =>
+        Promise.resolve(new Response('{}', { status: 200 }))
+    );
+
+    return {
+        ...base,
+        detectBitrate: vi.fn(() => Promise.resolve(15_000_000)),
+        getItem: vi.fn(() => Promise.resolve(MOVIE)),
+        getPlaybackInfo: vi.fn(() => Promise.resolve(DIRECT_PLAY_INFO)),
+        openLiveStream: vi.fn(() => Promise.resolve({})),
+        ...overrides
+    };
+}
+
+describe('isAbortError', () => {
+    test('identifies AbortError name, Aborted message, and rejects other errors or primitives', () => {
+        const named = new Error('cancelled');
+
+        named.name = 'AbortError';
+        expect(isAbortError(named)).toBe(true);
+        expect(isAbortError(new Error('Aborted'))).toBe(true);
+        expect(isAbortError(new Error('Network failure'))).toBe(false);
+        expect(isAbortError('Aborted')).toBe(false);
+        expect(isAbortError(null)).toBe(false);
+    });
+});
+
+describe('createBitrateResolver', () => {
+    test('honors sender override, null client ceiling fallback, caching within TTL, and re-probing after TTL expiry', async () => {
+        let now = 1_000;
+        let measuredBitrate = 18_000_000;
+        const detectBitrate = vi.fn(() => Promise.resolve(measuredBitrate));
+        const client = createMockClient({ detectBitrate });
+        const resolver = createBitrateResolver(40_000_000, () => now);
+
+        expect(
+            await resolver.resolve({
+                client,
+                maxBitrateOverride: 12_000_000
+            })
+        ).toBe(12_000_000);
+        expect(detectBitrate).not.toHaveBeenCalled();
+
+        expect(
+            await resolver.resolve({
+                client: null,
+                maxBitrateOverride: null
+            })
+        ).toBe(40_000_000);
+
+        expect(
+            await resolver.resolve({
+                client,
+                maxBitrateOverride: 0
+            })
+        ).toBe(18_000_000);
+        expect(detectBitrate).toHaveBeenCalledTimes(1);
+
+        now += BITRATE_CACHE_TTL_MS - 1;
+        measuredBitrate = 25_000_000;
+        expect(
+            await resolver.resolve({
+                client,
+                maxBitrateOverride: null
+            })
+        ).toBe(18_000_000);
+        expect(detectBitrate).toHaveBeenCalledTimes(1);
+
+        now += 1;
+        measuredBitrate = 90_000_000;
+        expect(
+            await resolver.resolve({
+                client,
+                maxBitrateOverride: null
+            })
+        ).toBe(40_000_000);
+        expect(detectBitrate).toHaveBeenCalledTimes(2);
+    });
+
+    test('deduplicates concurrent probes and never aborts the shared probe when one movie switches mid-probe', async () => {
+        let now = 5_000;
+        let resolveProbe: ((bitrate: number) => void) | undefined;
+        const detectBitrate = vi.fn(
+            (signal?: AbortSignal) =>
+                new Promise<number>((resolve) => {
+                    expect(signal).toBeUndefined();
+                    resolveProbe = resolve;
+                })
+        );
+        const client = createMockClient({ detectBitrate });
+        const resolver = createBitrateResolver(40_000_000, () => now);
+
+        const abortA = new AbortController();
+        const abortB = new AbortController();
+
+        const movieAPromise = resolver.resolve({
+            client,
+            maxBitrateOverride: null,
+            signal: abortA.signal
+        });
+        const movieBPromise = resolver.resolve({
+            client,
+            maxBitrateOverride: null,
+            signal: abortB.signal
+        });
+
+        expect(detectBitrate).toHaveBeenCalledTimes(1);
+
+        abortA.abort();
+        await expect(movieAPromise).rejects.toMatchObject({
+            name: 'AbortError'
+        });
+
+        resolveProbe?.(22_000_000);
+        await expect(movieBPromise).resolves.toBe(22_000_000);
+
+        now += 1_000;
+        expect(
+            await resolver.resolve({
+                client,
+                maxBitrateOverride: null
+            })
+        ).toBe(22_000_000);
+        expect(detectBitrate).toHaveBeenCalledTimes(1);
+    });
+
+    test('rejects immediately on pre-aborted signal and falls back to ceiling on probe failure so subsequent probes can retry', async () => {
+        const now = 2_000;
+        let shouldFail = true;
+        const detectBitrate = vi.fn(() =>
+            shouldFail
+                ? Promise.reject(new Error('probe offline'))
+                : Promise.resolve(16_000_000)
+        );
+        const client = createMockClient({ detectBitrate });
+        const resolver = createBitrateResolver(30_000_000, () => now);
+
+        const preAborted = new AbortController();
+
+        preAborted.abort();
+        await expect(
+            resolver.resolve({
+                client,
+                maxBitrateOverride: null,
+                signal: preAborted.signal
+            })
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        expect(detectBitrate).not.toHaveBeenCalled();
+
+        expect(
+            await resolver.resolve({
+                client,
+                maxBitrateOverride: null
+            })
+        ).toBe(30_000_000);
+        expect(detectBitrate).toHaveBeenCalledTimes(1);
+
+        shouldFail = false;
+        expect(
+            await resolver.resolve({
+                client,
+                maxBitrateOverride: null
+            })
+        ).toBe(16_000_000);
+        expect(detectBitrate).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe('resolvePlaybackForItem', () => {
+    test('returns null when item has no Id and supports both getItem lookup and skipItemLookup with all PlayOptions', async () => {
+        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const recordedRequests: PlaybackInfoRequest[] = [];
+        const getItem = vi.fn(() =>
+            Promise.resolve({ ...MOVIE, Id: undefined })
+        );
+        const getPlaybackInfo = vi.fn(
+            (_id: string, request: PlaybackInfoRequest) => {
+                recordedRequests.push(request);
+
+                return Promise.resolve(DIRECT_PLAY_INFO);
+            }
+        );
+        const client = createMockClient({ getItem, getPlaybackInfo });
+        const abort = new AbortController();
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client,
+                generation: 1,
+                getCurrentTimeSec: () => 12,
+                isCurrentGeneration: () => true,
+                item: { Name: 'Missing Id' },
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abort.signal,
+                skipItemLookup: false
+            })
+        ).toBeNull();
+
+        const lookupEvent = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 1,
+            getCurrentTimeSec: () => 12,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: 20_000_000,
+            options: {
+                audioStreamIndex: 1,
+                forceTranscode: true,
+                items: [],
+                liveStreamId: 'ls-9',
+                mediaSourceId: 'ms-9',
+                startPositionTicks: 50_000_000,
+                subtitleStreamIndex: 3
+            },
+            signal: abort.signal,
+            skipItemLookup: false
+        });
+
+        expect(getItem).toHaveBeenCalledTimes(1);
+        expect(getPlaybackInfo).toHaveBeenCalledWith(
+            'movie-1',
+            expect.objectContaining({
+                AudioStreamIndex: 1,
+                EnableDirectPlay: false,
+                EnableDirectStream: false,
+                LiveStreamId: 'ls-9',
+                MaxStreamingBitrate: 20_000_000,
+                MediaSourceId: 'ms-9',
+                StartTimeTicks: 50_000_000,
+                SubtitleStreamIndex: 3
+            }),
+            abort.signal
+        );
+        expect(lookupEvent?.type).toBe('PlaybackReady');
+
+        const skippedEvent = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 2,
+            getCurrentTimeSec: () => 5,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: 20_000_000,
+            options: { items: [] },
+            signal: abort.signal,
+            skipItemLookup: true
+        });
+
+        expect(getItem).toHaveBeenCalledTimes(1);
+        expect(recordedRequests[1].StartTimeTicks).toBe(0);
+        expect(skippedEvent?.type).toBe('PlaybackReady');
+    });
+
+    test('handles PlaybackInfo ErrorCode, empty MediaSources, missing PlaySessionId, and network ConnectionFailed', async () => {
+        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const abort = new AbortController();
+
+        const errorCodeClient = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.resolve({ ErrorCode: 'RateLimitExceeded' })
+            )
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: errorCodeClient,
+                generation: 1,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abort.signal,
+                skipItemLookup: true
+            })
+        ).toStrictEqual({
+            errorCode: 'RateLimitExceeded',
+            generation: 1,
+            isConnectionError: false,
+            type: 'PlaybackResolutionFailed'
+        });
+
+        const emptySourcesClient = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.resolve({ PlaySessionId: 'ps-empty' })
+            )
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: emptySourcesClient,
+                generation: 2,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abort.signal,
+                skipItemLookup: true
+            })
+        ).toStrictEqual({
+            errorCode: 'NoCompatibleStream',
+            generation: 2,
+            isConnectionError: false,
+            type: 'PlaybackResolutionFailed'
+        });
+
+        const missingSessionClient = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.resolve({
+                    MediaSources: DIRECT_PLAY_INFO.MediaSources
+                })
+            )
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: missingSessionClient,
+                generation: 3,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abort.signal,
+                skipItemLookup: true
+            })
+        ).toStrictEqual({
+            errorCode: 'NoCompatibleStream',
+            generation: 3,
+            isConnectionError: false,
+            type: 'PlaybackResolutionFailed'
+        });
+
+        const offlineClient = createMockClient({
+            getPlaybackInfo: vi.fn(() => Promise.reject(new Error('offline')))
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: offlineClient,
+                generation: 4,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abort.signal,
+                skipItemLookup: true
+            })
+        ).toStrictEqual({
+            errorCode: 'ConnectionFailed',
+            generation: 4,
+            isConnectionError: true,
+            type: 'PlaybackResolutionFailed'
+        });
+    });
+
+    test('forwards audioStreamIndex and subtitleStreamIndex to openLiveStream and handles both returned and omitted MediaSource', async () => {
+        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const liveRequests: OpenLiveStreamRequest[] = [];
+        let liveResponse: LiveStreamResponse = {
+            MediaSource: {
+                Container: 'mkv',
+                Id: 'live-opened',
+                LiveStreamId: 'ls-opened',
+                SupportsTranscoding: true,
+                TranscodingContainer: 'mp4',
+                TranscodingSubProtocol: 'hls',
+                TranscodingUrl: '/videos/movie-1/live.m3u8'
+            }
+        };
+
+        const client = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.resolve({
+                    MediaSources: [
+                        {
+                            Container: 'ts',
+                            Id: 'live-raw',
+                            OpenToken: 'open-tok-1',
+                            RequiresOpening: true,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl: '/videos/movie-1/raw.m3u8'
+                        }
+                    ],
+                    PlaySessionId: 'ps-live'
+                })
+            ),
+            openLiveStream: vi.fn((req: OpenLiveStreamRequest) => {
+                liveRequests.push(req);
+
+                return Promise.resolve(liveResponse);
+            })
+        });
+        const abort = new AbortController();
+
+        const withIndexes = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 1,
+            getCurrentTimeSec: () => 0,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: 20_000_000,
+            options: {
+                audioStreamIndex: 2,
+                items: [],
+                startPositionTicks: 10_000_000,
+                subtitleStreamIndex: 5
+            },
+            signal: abort.signal,
+            skipItemLookup: true
+        });
+
+        expect(liveRequests[0]).toMatchObject({
+            AudioStreamIndex: 2,
+            ItemId: 'movie-1',
+            OpenToken: 'open-tok-1',
+            PlaySessionId: 'ps-live',
+            StartTimeTicks: 10_000_000,
+            SubtitleStreamIndex: 5
+        });
+        expect(withIndexes?.type).toBe('PlaybackReady');
+
+        if (withIndexes?.type === 'PlaybackReady') {
+            expect(withIndexes.mediaSource.LiveStreamId).toBe('ls-opened');
+        }
+
+        liveResponse = {};
+
+        const withoutIndexes = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 2,
+            getCurrentTimeSec: () => 0,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: 20_000_000,
+            options: { items: [] },
+            signal: abort.signal,
+            skipItemLookup: true
+        });
+
+        expect(liveRequests[1]).toMatchObject({
+            AudioStreamIndex: null,
+            StartTimeTicks: 0,
+            SubtitleStreamIndex: null
+        });
+        expect(withoutIndexes?.type).toBe('PlaybackReady');
+
+        if (withoutIndexes?.type === 'PlaybackReady') {
+            expect(withoutIndexes.mediaSource.Id).toBe('live-raw');
+        }
+    });
+
+    test('returns null cleanly when aborted or superseded at every async hop', async () => {
+        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+
+        let isCurrent = true;
+        const abortAfterGetItem = new AbortController();
+        const clientHop1 = createMockClient({
+            getItem: vi.fn(() => {
+                abortAfterGetItem.abort();
+
+                return Promise.resolve(MOVIE);
+            })
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: clientHop1,
+                generation: 1,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => isCurrent,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abortAfterGetItem.signal,
+                skipItemLookup: false
+            })
+        ).toBeNull();
+
+        const abortAfterBitrate = new AbortController();
+        const customBitrateResolver = {
+            resolve: vi.fn(() => {
+                isCurrent = false;
+
+                return Promise.resolve(20_000_000);
+            })
+        };
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver: customBitrateResolver,
+                capabilities: CAPS,
+                client: createMockClient(),
+                generation: 2,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => isCurrent,
+                item: MOVIE,
+                maxBitrateOverride: null,
+                options: { items: [] },
+                signal: abortAfterBitrate.signal,
+                skipItemLookup: true
+            })
+        ).toBeNull();
+
+        isCurrent = true;
+
+        const abortAfterPlaybackInfo = new AbortController();
+        const clientHop3 = createMockClient({
+            getPlaybackInfo: vi.fn(() => {
+                isCurrent = false;
+
+                return Promise.resolve(DIRECT_PLAY_INFO);
+            })
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: clientHop3,
+                generation: 3,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => isCurrent,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abortAfterPlaybackInfo.signal,
+                skipItemLookup: true
+            })
+        ).toBeNull();
+
+        isCurrent = true;
+
+        const abortAfterLive = new AbortController();
+        const clientHop4 = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.resolve({
+                    MediaSources: [
+                        {
+                            Container: 'ts',
+                            Id: 'live-1',
+                            OpenToken: 'tok',
+                            RequiresOpening: true,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl: '/live.m3u8'
+                        }
+                    ],
+                    PlaySessionId: 'ps-live'
+                })
+            ),
+            openLiveStream: vi.fn(() => {
+                abortAfterLive.abort();
+
+                return Promise.resolve({});
+            })
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: clientHop4,
+                generation: 4,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => isCurrent,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abortAfterLive.signal,
+                skipItemLookup: true
+            })
+        ).toBeNull();
+
+        const abortError = new Error('Aborted');
+
+        abortError.name = 'AbortError';
+
+        const abortingClient = createMockClient({
+            getPlaybackInfo: vi.fn(() => Promise.reject(abortError))
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: abortingClient,
+                generation: 5,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: new AbortController().signal,
+                skipItemLookup: true
+            })
+        ).toBeNull();
+
+        const staleErrorClient = createMockClient({
+            getPlaybackInfo: vi.fn(() => Promise.reject(new Error('reset')))
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: staleErrorClient,
+                generation: 6,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => false,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: new AbortController().signal,
+                skipItemLookup: true
+            })
+        ).toBeNull();
+    });
+});

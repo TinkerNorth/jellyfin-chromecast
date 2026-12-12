@@ -177,23 +177,18 @@ body {
     text-align: center;
 }
 
-.detailImageProgressContainer progress {
-    width: 100%;
-    margin: 0 auto;
-    height: 6px;
-}
-
 .itemProgressBar {
-    background: #000 !important;
+    width: 100%;
+    height: 6px;
+    background: #000;
     appearance: none;
-    border: 0 solid #222;
+    border: 0;
     border-radius: 0;
 }
 
 .itemProgressBar::-webkit-progress-value {
     border-radius: 0;
-    background-image: none;
-    background-color: #52b54b;
+    background: #52b54b;
 }
 
 .detailInfo {
@@ -213,8 +208,8 @@ body {
     margin: -4px 0 0;
 }
 
-.displayNameContainer {
-    margin-top: -6px !important;
+.detailInfo .displayNameContainer {
+    margin-top: -6px;
 }
 
 .displayName {
@@ -316,14 +311,14 @@ body {
 .waiting > #waiting-container-backdrop,
 .waiting > #waiting-container,
 .loading > #loading-overlay,
-.details .detailContent,
-.details .detailLogo,
-.details #waiting-container-backdrop {
+.details > .detailContent,
+.details > .detailLogo,
+.details > #waiting-container-backdrop {
     display: block;
 }
 
 cast-media-player {
-    --spinner-image: url('../img/spinner.png');
+    --spinner-image: url('../img/spinner.svg');
     --watermark-image: url('../img/banner.svg');
     --watermark-size: 225px;
     --watermark-position: top right;

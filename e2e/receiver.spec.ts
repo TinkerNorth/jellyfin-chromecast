@@ -23,6 +23,7 @@ interface TestServerHandle {
 }
 
 interface E2eBridge {
+    readonly emitShutdown: () => void;
     readonly getActiveTrackIds: () => number[];
     readonly getLoadCalls: () => {
         readonly activeTrackIds?: number[];
@@ -30,6 +31,7 @@ interface E2eBridge {
             readonly customData?: { readonly itemId?: string };
         };
     }[];
+    readonly probeManifestAuth: (url: string) => string | null;
     readonly sendLegacy: (payload: Record<string, unknown>) => void;
 }
 
@@ -64,6 +66,7 @@ const CAF_BROWSER_STUB = `
     let playerState = 'IDLE';
     let loadedTracks = [];
     let activeTrackIds = [];
+    let startOptions = null;
 
     const emitPlayer = (type, payload = {}) => {
         const event = { type, ...payload };
@@ -177,7 +180,8 @@ const CAF_BROWSER_STUB = `
         sendCustomMessage: (namespace, senderId, message) => {
             sentMessages.push({ message, namespace, senderId });
         },
-        start: () => {
+        start: (options) => {
+            startOptions = options ?? null;
             for (const fn of [...(systemListeners.get('ready') ?? [])]) {
                 fn({ type: 'ready' });
             }
@@ -272,6 +276,7 @@ const CAF_BROWSER_STUB = `
                 },
                 EventType: {
                     READY: 'ready',
+                    SHUTDOWN: 'shutdown',
                     SYSTEM_VOLUME_CHANGED: 'systemvolumechanged'
                 }
             },
@@ -294,8 +299,18 @@ const CAF_BROWSER_STUB = `
     };
 
     window.__testCast = {
+        emitShutdown: () => {
+            for (const fn of [...(systemListeners.get('shutdown') ?? [])]) {
+                fn({ type: 'shutdown' });
+            }
+        },
         getActiveTrackIds: () => [...activeTrackIds],
         getLoadCalls: () => loadCalls,
+        probeManifestAuth: (url) => {
+            const req = { headers: {}, url };
+            startOptions?.playbackConfig?.manifestRequestHandler?.(req);
+            return req.headers.Authorization ?? null;
+        },
         sendLegacy: (payload) => {
             const listeners = [
                 ...(customListeners.get('urn:x-cast:com.connectsdk') ?? [])
@@ -742,6 +757,79 @@ test('rapid PlayNow(A) followed by PlayNow(B) cancels A and loads only B with pl
         expect(result.loadedId).toBe('movie-b');
         expect(result.bodyClass).toBe('playback');
         expect(result.topId).toBe('video-player');
+    } finally {
+        await server.close();
+    }
+});
+
+test('scopes CAF auth headers strictly by origin+basePath, uses SVG spinner, and cleans up transcodes on Cast SHUTDOWN', async ({
+    page
+}) => {
+    const server = await startTestServer();
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 20_000_000,
+                options: { items: [{ Id: 'movie-a', Type: 'Movie' }] },
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 1
+        );
+
+        const checks = await page.evaluate((apiBaseUrl: string) => {
+            const player = document.getElementById('video-player');
+            const spinnerProp = player
+                ? getComputedStyle(player).getPropertyValue('--spinner-image')
+                : '';
+
+            return {
+                foreignAuth: window.__testCast?.probeManifestAuth(
+                    'https://evil.example/api/videos/main.m3u8'
+                ),
+                prefixBypassAuth: window.__testCast?.probeManifestAuth(
+                    `${apiBaseUrl}2/videos/main.m3u8`
+                ),
+                sameOriginAuth: window.__testCast?.probeManifestAuth(
+                    `${apiBaseUrl}/videos/main.m3u8`
+                ),
+                spinnerProp
+            };
+        }, server.apiBaseUrl);
+
+        expect(checks.sameOriginAuth).toContain('MediaBrowser ');
+        expect(checks.prefixBypassAuth).toBeNull();
+        expect(checks.foreignAuth).toBeNull();
+        expect(checks.spinnerProp).toContain('.svg');
+
+        await page.evaluate(() => {
+            window.__testCast?.emitShutdown();
+        });
+
+        await page.waitForTimeout(100);
+
+        expect(
+            server.requests.some(
+                (r) =>
+                    r.method === 'POST' &&
+                    r.url.includes('/Sessions/Playing/Stopped')
+            )
+        ).toBe(true);
+        expect(
+            server.requests.some(
+                (r) =>
+                    r.method === 'DELETE' &&
+                    r.url.includes('/Videos/ActiveEncodings') &&
+                    r.url.includes('playSessionId=ps-e2e-a')
+            )
+        ).toBe(true);
     } finally {
         await server.close();
     }

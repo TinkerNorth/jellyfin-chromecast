@@ -1,0 +1,410 @@
+import { getStreamByIndex, ticksToSeconds } from '../mediaSource';
+import {
+    advanceQueue,
+    createEmptyQueue,
+    enqueueItems,
+    retreatQueue
+} from '../queue';
+import { computePositionTicks, patchPlaybackSession } from '../reporting';
+import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
+import { resolveSubtitleSwitchAction } from '../subtitles';
+import {
+    beginQueueStep,
+    beginStreamReload,
+    buildProgressPair,
+    buildReloadOptions,
+    type ReduceResult,
+    transition
+} from './helpers';
+
+/**
+ * Handle PlayNow, PlayNext, and PlayLast requests from senders.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming PlayRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handlePlayRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'PlayRequested' }>
+): ReduceResult {
+    if (event.mode !== 'PlayNow') {
+        return transition(state, [
+            {
+                generation: state.loadGeneration,
+                mode: event.mode,
+                options: event.options,
+                type: 'ResolvePlayItems'
+            }
+        ]);
+    }
+
+    const generation = state.loadGeneration + 1;
+
+    return transition(
+        {
+            ...state,
+            loadGeneration: generation,
+            pendingItem: event.options.items[0] ?? null,
+            phase: 'resolving'
+        },
+        [
+            { type: 'StopBackdropRotation' },
+            {
+                generation,
+                mode: 'PlayNow',
+                options: event.options,
+                type: 'ResolvePlayItems'
+            }
+        ]
+    );
+}
+
+/**
+ * Initiate shuffle item resolution for the requested item.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming ShuffleRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleShuffleRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'ShuffleRequested' }>
+): ReduceResult {
+    const generation = state.loadGeneration + 1;
+
+    return transition(
+        {
+            ...state,
+            loadGeneration: generation,
+            pendingItem: event.item,
+            phase: 'resolving'
+        },
+        [
+            { type: 'StopBackdropRotation' },
+            {
+                generation,
+                item: event.item,
+                options: event.options,
+                type: 'ResolveShuffle'
+            }
+        ]
+    );
+}
+
+/**
+ * Initiate instant-mix resolution for the requested seed item.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming InstantMixRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleInstantMixRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'InstantMixRequested' }>
+): ReduceResult {
+    const generation = state.loadGeneration + 1;
+
+    return transition(
+        {
+            ...state,
+            loadGeneration: generation,
+            pendingItem: event.item,
+            phase: 'resolving'
+        },
+        [
+            { type: 'StopBackdropRotation' },
+            {
+                generation,
+                item: event.item,
+                options: event.options,
+                type: 'ResolveInstantMix'
+            }
+        ]
+    );
+}
+
+/**
+ * Stop active playback and invalidate in-flight loads, preserving session metadata for CAF's subsequent MediaFinished.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming StopRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleStopRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'StopRequested' }>
+): ReduceResult {
+    const effects: ReceiverEffect[] = [{ type: 'StopTranscoderPing' }];
+
+    if (
+        state.session.playMethod === 'Transcode' &&
+        state.session.playSessionId
+    ) {
+        effects.push({
+            playSessionId: state.session.playSessionId,
+            type: 'StopActiveEncodings'
+        });
+    }
+
+    if (!event.fromNativeCaf) {
+        effects.push({ type: 'PlayerStop' });
+    }
+
+    return transition(
+        {
+            ...state,
+            loadGeneration: state.loadGeneration + 1,
+            overlayIntent: 'waiting',
+            pendingItem: null,
+            phase: 'idle',
+            queue: createEmptyQueue()
+        },
+        effects
+    );
+}
+
+/**
+ * Advance the playback queue to the next item according to repeatMode.
+ * @param state - Current ReceiverState.
+ * @returns Frozen ReduceResult.
+ */
+export function handleNextTrackRequested(state: ReceiverState): ReduceResult {
+    return beginQueueStep(state, advanceQueue(state.queue, state.repeatMode));
+}
+
+/**
+ * Retreat the playback queue to the previous item when available.
+ * @param state - Current ReceiverState.
+ * @returns Frozen ReduceResult.
+ */
+export function handlePreviousTrackRequested(
+    state: ReceiverState
+): ReduceResult {
+    return beginQueueStep(state, retreatQueue(state.queue));
+}
+
+/**
+ * Append resolved items to the active playback queue.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming QueueItemsAppended event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleQueueItemsAppended(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'QueueItemsAppended' }>
+): ReduceResult {
+    return transition({
+        ...state,
+        queue: enqueueItems(state.queue, event.items)
+    });
+}
+
+/**
+ * Seek directly on the player when client-seekable, or reload the server-transcoded stream at the target ticks.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SeekRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSeekRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SeekRequested' }>
+): ReduceResult {
+    if (!state.session.itemId) {
+        return transition(state);
+    }
+
+    const targetTicks = Math.max(0, event.positionTicks);
+
+    if (state.session.canClientSeek) {
+        const positionSec = ticksToSeconds(targetTicks);
+        const { params, senderData } = buildProgressPair(state, positionSec);
+
+        return transition(state, [
+            {
+                positionSec,
+                type: 'PlayerSeek'
+            },
+            {
+                broadcastType: 'playbackprogress',
+                params,
+                reportToServer: true,
+                senderData,
+                type: 'ReportProgress'
+            }
+        ]);
+    }
+
+    return beginStreamReload(
+        state,
+        buildReloadOptions(state.session, {
+            startPositionTicks: targetTicks
+        })
+    );
+}
+
+/**
+ * Switch the active audio stream by reloading the current item at the active playback position.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SetAudioStreamIndexRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSetAudioStreamIndexRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SetAudioStreamIndexRequested' }>
+): ReduceResult {
+    const positionTicks = computePositionTicks(
+        state.session,
+        event.currentMediaTimeSec
+    );
+
+    return beginStreamReload(
+        state,
+        buildReloadOptions(state.session, {
+            audioStreamIndex: event.index,
+            startPositionTicks: positionTicks
+        })
+    );
+}
+
+/**
+ * Switch subtitle tracks in-place for external VTT tracks or reload the stream for burned-in subtitles.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SetSubtitleStreamIndexRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSetSubtitleStreamIndexRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SetSubtitleStreamIndexRequested' }>
+): ReduceResult {
+    if (!state.session.itemId) {
+        return transition(state);
+    }
+
+    const mediaStreams = state.session.mediaSource?.MediaStreams ?? [];
+    const currentStream =
+        state.session.subtitleStreamIndex != null
+            ? getStreamByIndex(
+                  mediaStreams,
+                  'Subtitle',
+                  state.session.subtitleStreamIndex
+              )
+            : undefined;
+    const targetStream =
+        event.index != null && event.index !== -1
+            ? getStreamByIndex(mediaStreams, 'Subtitle', event.index)
+            : undefined;
+    const action = resolveSubtitleSwitchAction(
+        currentStream,
+        event.index,
+        targetStream
+    );
+
+    switch (action.kind) {
+        case 'noop':
+            return transition(state);
+        case 'disable-text-track':
+            return transition(
+                {
+                    ...state,
+                    session: patchPlaybackSession(state.session, {
+                        subtitleStreamIndex: -1
+                    })
+                },
+                [
+                    {
+                        appearance: state.subtitleAppearance,
+                        trackIndex: null,
+                        type: 'ApplyTextTrack'
+                    }
+                ]
+            );
+        case 'activate-text-track':
+            return transition(
+                {
+                    ...state,
+                    session: patchPlaybackSession(state.session, {
+                        subtitleStreamIndex: action.trackIndex
+                    })
+                },
+                [
+                    {
+                        appearance: state.subtitleAppearance,
+                        trackIndex: action.trackIndex,
+                        type: 'ApplyTextTrack'
+                    }
+                ]
+            );
+        case 'reload-stream': {
+            const positionTicks = computePositionTicks(
+                state.session,
+                event.currentMediaTimeSec
+            );
+
+            return beginStreamReload(
+                state,
+                buildReloadOptions(state.session, {
+                    startPositionTicks: positionTicks,
+                    subtitleStreamIndex: action.subtitleStreamIndex
+                })
+            );
+        }
+    }
+}
+
+/**
+ * Update the queue repeat mode and broadcast the change to senders (and server when playing).
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SetRepeatModeRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSetRepeatModeRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SetRepeatModeRequested' }>
+): ReduceResult {
+    const nextState: ReceiverState = {
+        ...state,
+        repeatMode: event.repeatMode
+    };
+    const { params, senderData } = buildProgressPair(
+        nextState,
+        event.currentMediaTimeSec
+    );
+
+    return transition(nextState, [
+        {
+            broadcastType: 'repeatmodechange',
+            params,
+            reportToServer: Boolean(nextState.session.itemId),
+            senderData,
+            type: 'ReportProgress'
+        }
+    ]);
+}
+
+/**
+ * Toggle between play and pause commands based on the current phase.
+ * @param state - Current ReceiverState.
+ * @returns Frozen ReduceResult.
+ */
+export function handlePlayPauseRequested(state: ReceiverState): ReduceResult {
+    return transition(state, [
+        {
+            type: state.phase === 'paused' ? 'PlayerPlay' : 'PlayerPause'
+        }
+    ]);
+}
+
+/**
+ * Emit a PlayerPause effect.
+ * @param state - Current ReceiverState.
+ * @returns Frozen ReduceResult.
+ */
+export function handlePauseRequested(state: ReceiverState): ReduceResult {
+    return transition(state, [{ type: 'PlayerPause' }]);
+}
+
+/**
+ * Emit a PlayerPlay effect.
+ * @param state - Current ReceiverState.
+ * @returns Frozen ReduceResult.
+ */
+export function handleUnpauseRequested(state: ReceiverState): ReduceResult {
+    return transition(state, [{ type: 'PlayerPlay' }]);
+}

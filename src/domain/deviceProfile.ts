@@ -15,30 +15,28 @@ import type {
 
 const DOLBY_OR_MULTICHANNEL_AUDIO = new Set(['ac3', 'eac3', 'opus']);
 
-const AUDIO_CONTAINERS: Readonly<Record<string, string>> = {
+const AUDIO_CONTAINERS: Readonly<Record<string, string>> = Object.freeze({
     aac: 'm4a',
     mp3: 'mp3,mp4',
     opus: 'ogg,webm',
     vorbis: 'ogg,webm'
-};
+});
 
 /**
  * Create a frozen Jellyfin ProfileCondition object.
  * @param Property - Condition property name.
  * @param Condition - Comparison operator.
  * @param Value - Target comparison value.
- * @param IsRequired - Whether unknown values should be rejected.
  * @returns Frozen ProfileCondition.
  */
 function createCondition(
     Property: ProfileConditionValue,
     Condition: ProfileConditionType,
-    Value: string,
-    IsRequired = false
+    Value: string
 ): ProfileCondition {
     return Object.freeze({
         Condition,
-        IsRequired,
+        IsRequired: false,
         Property,
         Value
     });

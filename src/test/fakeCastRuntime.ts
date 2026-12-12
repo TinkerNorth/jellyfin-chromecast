@@ -127,6 +127,15 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 
     /**
+     * Emit CAF SHUTDOWN system event.
+     */
+    public emitShutdown(): void {
+        for (const sub of [...this.systemSubscribers]) {
+            sub.onShutdown();
+        }
+    }
+
+    /**
      * Emit CAF SYSTEM_VOLUME_CHANGED event.
      * @param level - Volume level 0..1.
      * @param muted - Muted flag.

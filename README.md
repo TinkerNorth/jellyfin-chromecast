@@ -10,13 +10,13 @@ A zero-dependency, clean-architecture Google Cast Web Receiver (CAF v3) for [Jel
 
 ## Highlights
 
-- **Zero runtime npm dependencies (~18 kB gzipped)** — Custom `fetch`-based Jellyfin client with `MediaBrowser` `Authorization` headers and native `AbortSignal` cancellation; no `@jellyfin/sdk` or `axios` overhead.
-- **Explicit immutable FSM core** — Pure `(state, event) → { state, effects }` transitions under `src/domain/`, strict dependency injection, zero `window.*` globals, zero static singletons, and zero circular imports.
+- **Zero runtime npm dependencies (~19 kB gzipped)** — Custom `fetch`-based Jellyfin client with strict origin-scoped `MediaBrowser` `Authorization` headers, `keepalive` shutdown reporting, and native `AbortSignal` cancellation; no `@jellyfin/sdk` or `axios` overhead.
+- **Explicit immutable FSM core** — Pure `(state, event) → { state, effects }` transitions under `src/domain/`, memoized DOM diffing, strict dependency injection, zero `window.*` globals, zero static singletons, and zero circular imports.
 - **Reliable movie switching & TV UX** — Aborts superseded HTTP loads mid-flight, ignores stale `INTERRUPTED` events, displays a branded loading/transcode overlay while resolving, and keeps `<cast-media-player>` visible through playback.
-- **Clean server resource hygiene** — Explicitly stops superseded FFmpeg transcode sessions on switch, stop, stream reload, and fatal errors; deduplicates playback start and pause reports.
+- **Clean server resource hygiene** — Explicitly stops superseded FFmpeg transcode sessions on switch, stop, stream reload, fatal errors, and Cast `SHUTDOWN` / page unload (`keepalive: true`); deduplicates playback start and pause reports.
 - **Fast startup & smart device profiles** — Keeps `activeTrackIds` empty when subtitles are off (preventing eager server-side MKV subtitle extraction stalls), orders video codecs most-capable first (`av1,hevc,h264` and `av1,vp9,vp8`), and applies realistic per-device bitrate ceilings while honoring explicit sender overrides.
 - **Native CAF v3 + legacy ConnectSDK compatibility** — Wire-compatible with official Jellyfin Web and Android senders (`urn:x-cast:com.connectsdk`) plus native Cast `SEEK`, `EDIT_TRACKS_INFO`, `STOP`, and `QUEUE_UPDATE` interceptors and optional on-screen playback diagnostics (`ToggleStats`).
-- **Zero-suppression, supply-chain-hardened engineering** — ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, enforced zero-suppression checks, Vitest V8 coverage gates (≥90% lines/statements/functions), Playwright real-Chromium E2E, CodeQL, OSV-Scanner, Gitleaks, SHA-pinned workflows, CycloneDX SBOMs, and automated tag releases.
+- **Zero-suppression, 100%-covered engineering** — ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, repo-wide zero-suppression checks (source, tests, scripts, and workflows), **100% Vitest V8 coverage gates** (statements, branches, functions, and lines across all 24 runtime modules), Playwright real-Chromium E2E, CodeQL, OSV-Scanner, Gitleaks, SHA-pinned workflows, CycloneDX SBOMs, and automated tag releases.
 
 ## Using the Receiver with Jellyfin
 

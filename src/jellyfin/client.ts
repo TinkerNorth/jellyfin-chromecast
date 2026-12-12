@@ -113,6 +113,46 @@ export function buildServerUrl(serverAddress: string, path: string): string {
 }
 
 /**
+ * Check whether a request URL belongs to the configured Jellyfin server origin and base path.
+ * Prevents prefix-bypass leaks such as https://jf.example.evil.com matching https://jf.example.
+ * @param serverAddress - Authenticated Jellyfin server base URL.
+ * @param requestUrl - Outgoing CAF or fetch request URL.
+ * @returns True only when origin matches and pathname stays within the server base path.
+ */
+export function isSameServerOrigin(
+    serverAddress: string,
+    requestUrl: string
+): boolean {
+    const trimmedServer = serverAddress.trim();
+
+    if (!trimmedServer || !requestUrl.trim()) {
+        return false;
+    }
+
+    try {
+        const expected = new URL(trimmedServer);
+        const actual = new URL(requestUrl);
+
+        if (expected.origin !== actual.origin) {
+            return false;
+        }
+
+        const expectedBasePath = expected.pathname.replace(/\/+$/, '');
+
+        if (!expectedBasePath) {
+            return true;
+        }
+
+        return (
+            actual.pathname === expectedBasePath ||
+            actual.pathname.startsWith(`${expectedBasePath}/`)
+        );
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Build an authenticated Jellyfin image URL for a given item and tag.
  * @param serverAddress - Jellyfin server base URL.
  * @param itemId - Jellyfin item identifier.
@@ -265,11 +305,13 @@ export interface JellyfinClient {
     ) => Promise<void>;
     readonly reportPlaybackStopped: (
         payload: PlaybackProgressPayload,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        keepalive?: boolean
     ) => Promise<void>;
     readonly stopActiveEncodings: (
         playSessionId: string,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        keepalive?: boolean
     ) => Promise<void>;
 }
 
@@ -293,13 +335,15 @@ export function createJellyfinClient(
      * @param path - Relative Jellyfin endpoint path.
      * @param body - Optional JSON-serializable body.
      * @param signal - Optional AbortSignal.
+     * @param keepalive - Keep request alive during page unload/shutdown.
      * @returns Verified Response object.
      */
     async function request(
         method: 'DELETE' | 'GET' | 'POST',
         path: string,
         body?: unknown,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        keepalive = false
     ): Promise<Response> {
         const url = buildServerUrl(auth.serverAddress, path);
         const headers: Record<string, string> = {
@@ -313,6 +357,7 @@ export function createJellyfinClient(
         const response = await fetchFn(url, {
             body: body !== undefined ? JSON.stringify(body) : undefined,
             headers,
+            ...(keepalive ? { keepalive: true } : {}),
             method,
             signal
         });
@@ -541,13 +586,21 @@ export function createJellyfinClient(
         },
         reportPlaybackStopped: async (
             payload: PlaybackProgressPayload,
-            signal?: AbortSignal
+            signal?: AbortSignal,
+            keepalive = false
         ): Promise<void> => {
-            await request('POST', 'Sessions/Playing/Stopped', payload, signal);
+            await request(
+                'POST',
+                'Sessions/Playing/Stopped',
+                payload,
+                signal,
+                keepalive
+            );
         },
         stopActiveEncodings: async (
             playSessionId: string,
-            signal?: AbortSignal
+            signal?: AbortSignal,
+            keepalive = false
         ): Promise<void> => {
             if (!playSessionId) {
                 return;
@@ -562,7 +615,8 @@ export function createJellyfinClient(
                 'DELETE',
                 `Videos/ActiveEncodings?${params.toString()}`,
                 undefined,
-                signal
+                signal,
+                keepalive
             );
         }
     });

@@ -33,6 +33,7 @@ export interface CastInterceptorHandlers {
 
 export interface CastSystemEventCallbacks {
     readonly onReady: () => void;
+    readonly onShutdown: () => void;
     readonly onVolumeChanged: (level: number, muted: boolean) => void;
 }
 

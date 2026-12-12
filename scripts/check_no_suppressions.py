@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce zero lint and type suppressions across source, test, and config files.
+"""Enforce zero lint and type suppressions across source, test, script, workflow, and config files.
 
 Usage:
     python3 scripts/check_no_suppressions.py [path ...]
@@ -14,22 +14,49 @@ from pathlib import Path
 DEFAULT_TARGETS = (
     Path("src"),
     Path("e2e"),
+    Path("scripts"),
+    Path(".github/workflows"),
     Path("vite.config.ts"),
     Path("vitest.config.ts"),
     Path("playwright.config.ts"),
     Path("eslint.config.mjs"),
 )
 
-SCAN_EXTENSIONS = {".ts", ".js", ".mjs", ".css", ".html"}
+SCAN_EXTENSIONS = {
+    ".ts",
+    ".js",
+    ".mjs",
+    ".css",
+    ".html",
+    ".py",
+    ".sh",
+    ".yml",
+    ".yaml",
+}
+
+SELF_PATHS = frozenset(
+    {
+        Path(__file__).resolve(),
+        Path(__file__).resolve().with_name("check_no_suppressions_test.py"),
+    }
+)
 
 FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("eslint-disable", re.compile(r"eslint-disable")),
     ("stylelint-disable", re.compile(r"stylelint-disable")),
+    ("shellcheck disable", re.compile(r"shellcheck\s+disable")),
     ("@ts-expect-error", re.compile(r"@ts-expect-error")),
     ("@ts-ignore", re.compile(r"@ts-ignore")),
     ("@ts-nocheck", re.compile(r"@ts-nocheck")),
     ("as any", re.compile(r"\bas\s+any\b")),
+    ("noqa", re.compile(r"\bnoqa\b")),
+    ("type: ignore", re.compile(r"type:\s*ignore")),
 )
+
+
+def is_skipped_self_file(path: Path) -> bool:
+    """Return True when path points to this checker or its unit test module."""
+    return path.resolve() in SELF_PATHS
 
 
 def iter_files(targets: tuple[Path, ...]) -> list[Path]:
@@ -37,10 +64,15 @@ def iter_files(targets: tuple[Path, ...]) -> list[Path]:
     files: list[Path] = []
     for target in targets:
         if target.is_file():
-            files.append(target)
+            if not is_skipped_self_file(target):
+                files.append(target)
         elif target.is_dir():
             for child in sorted(target.rglob("*")):
-                if child.is_file() and child.suffix in SCAN_EXTENSIONS:
+                if (
+                    child.is_file()
+                    and child.suffix in SCAN_EXTENSIONS
+                    and not is_skipped_self_file(child)
+                ):
                     files.append(child)
     return sorted(set(files))
 

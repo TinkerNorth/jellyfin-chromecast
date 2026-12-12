@@ -536,6 +536,9 @@ export function createCafRuntime(): CastRuntimePort {
             const onReady = (): void => {
                 callbacks.onReady();
             };
+            const onShutdown = (): void => {
+                callbacks.onShutdown();
+            };
             const onVolume = (event: framework.system.Event): void => {
                 const record: unknown = event;
                 const volumeData =
@@ -556,10 +559,12 @@ export function createCafRuntime(): CastRuntimePort {
             };
 
             context.addEventListener(EventType.READY, onReady);
+            context.addEventListener(EventType.SHUTDOWN, onShutdown);
             context.addEventListener(EventType.SYSTEM_VOLUME_CHANGED, onVolume);
 
             return (): void => {
                 context.removeEventListener(EventType.READY, onReady);
+                context.removeEventListener(EventType.SHUTDOWN, onShutdown);
                 context.removeEventListener(
                     EventType.SYSTEM_VOLUME_CHANGED,
                     onVolume

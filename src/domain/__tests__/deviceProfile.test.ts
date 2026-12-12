@@ -3,7 +3,8 @@ import {
     formatCodecString,
     getMinimumBitDepth,
     probeDeviceCapabilities,
-    type CanDisplayTypeFn
+    type CanDisplayTypeFn,
+    type DeviceCapabilitiesSnapshot
 } from '../../cast/capabilityProbe';
 import type {
     CodecProfile,
@@ -425,5 +426,185 @@ describe('capabilityProbe and deviceProfile', () => {
                     entry.Container === 'webm'
             )
         ).toBe(true);
+    });
+
+    test('handles edge-case capability snapshots: empty video profiles, HTTP MP4 fallback, custom audio containers, and low bitrate caps', () => {
+        const snapshot: DeviceCapabilitiesSnapshot = Object.freeze({
+            ac3Supported: true,
+            audioCodecs: Object.freeze(['aac', 'flac', 'ac3', 'alac']),
+            displaySupported: true,
+            eac3Supported: false,
+            hdrSupported: false,
+            hlsFmp4AudioCodecs: Object.freeze([]),
+            hlsFmp4VideoCodecs: Object.freeze([]),
+            hlsTsAudioCodecs: Object.freeze(['aac']),
+            hlsTsVideoCodecs: Object.freeze([]),
+            maxDefaultBitrate: 10_000_000,
+            mp4AudioCodecs: Object.freeze(['aac']),
+            mp4VideoCodecs: Object.freeze(['h264'] as const),
+            videoCodecs: Object.freeze([
+                Object.freeze({
+                    codec: 'av1' as const,
+                    profiles: Object.freeze([])
+                }),
+                Object.freeze({
+                    codec: 'h264' as const,
+                    profiles: Object.freeze([
+                        Object.freeze({
+                            maxBitDepth: 8,
+                            maxLevel: 41,
+                            maxResolution: Object.freeze({
+                                height: 1080,
+                                width: 1920
+                            }),
+                            minBitDepth: 8,
+                            profile: 'high',
+                            ranges: Object.freeze(['SDR'] as const)
+                        }),
+                        Object.freeze({
+                            maxBitDepth: 8,
+                            maxLevel: 40,
+                            maxResolution: Object.freeze({
+                                height: 1080,
+                                width: 1920
+                            }),
+                            minBitDepth: 8,
+                            profile: 'main',
+                            ranges: Object.freeze(['SDR'] as const)
+                        })
+                    ])
+                }),
+                Object.freeze({
+                    codec: 'hevc' as const,
+                    profiles: Object.freeze([
+                        Object.freeze({
+                            maxBitDepth: 10,
+                            maxLevel: 120,
+                            maxResolution: Object.freeze({
+                                height: 2160,
+                                width: 3840
+                            }),
+                            minBitDepth: 8,
+                            profile: 'main 10',
+                            ranges: Object.freeze(['SDR', 'HDR10'] as const)
+                        }),
+                        Object.freeze({
+                            maxBitDepth: 10,
+                            maxLevel: 120,
+                            maxResolution: Object.freeze({
+                                height: 2160,
+                                width: 3840
+                            }),
+                            minBitDepth: 8,
+                            profile: 'main',
+                            ranges: Object.freeze(['SDR', 'HLG'] as const)
+                        })
+                    ])
+                })
+            ]),
+            webmAudioCodecs: Object.freeze([]),
+            webmVideoCodecs: Object.freeze([])
+        });
+
+        const lowBitrateProfile = buildDeviceProfile(snapshot, 128_000);
+
+        expect(Object.isFrozen(lowBitrateProfile)).toBe(true);
+        expect(lowBitrateProfile.MusicStreamingTranscodingBitrate).toBe(
+            128_000
+        );
+        expect(lowBitrateProfile.MaxStreamingBitrate).toBe(128_000);
+
+        const audioDirectPlay = lowBitrateProfile.DirectPlayProfiles.filter(
+            (entry) => entry.Type === 'Audio'
+        );
+
+        expect(audioDirectPlay).toStrictEqual([
+            { AudioCodec: 'aac', Container: 'm4a', Type: 'Audio' },
+            { AudioCodec: 'flac', Container: 'flac', Type: 'Audio' },
+            { AudioCodec: 'ac3', Container: 'ac3', Type: 'Audio' },
+            { AudioCodec: 'alac', Container: 'alac', Type: 'Audio' }
+        ]);
+
+        expect(
+            lowBitrateProfile.CodecProfiles.some(
+                (entry) => entry.Type === 'Video' && entry.Codec === 'av1'
+            )
+        ).toBe(false);
+        expect(
+            lowBitrateProfile.CodecProfiles.filter(
+                (entry) => entry.Type === 'Video' && entry.Codec === 'h264'
+            )
+        ).toHaveLength(3);
+        expect(
+            lowBitrateProfile.CodecProfiles.filter(
+                (entry) => entry.Type === 'Video' && entry.Codec === 'hevc'
+            )
+        ).toHaveLength(3);
+
+        const httpMp4Fallback = lowBitrateProfile.TranscodingProfiles.find(
+            (entry) =>
+                entry.Type === 'Video' &&
+                entry.Protocol === 'http' &&
+                entry.Container === 'mp4'
+        );
+
+        expect(httpMp4Fallback).toStrictEqual({
+            AudioCodec: 'aac',
+            Container: 'mp4',
+            Context: 'Streaming',
+            MinSegments: 1,
+            Protocol: 'http',
+            Type: 'Video',
+            VideoCodec: 'h264'
+        });
+
+        const noVideoCodecs = buildDeviceProfile(
+            Object.freeze({
+                ...snapshot,
+                mp4VideoCodecs: Object.freeze([]),
+                videoCodecs: Object.freeze([])
+            }),
+            5_000_000
+        );
+
+        expect(noVideoCodecs.MusicStreamingTranscodingBitrate).toBe(192_000);
+        expect(
+            noVideoCodecs.DirectPlayProfiles.some(
+                (entry) => entry.Type === 'Video'
+            )
+        ).toBe(false);
+        expect(
+            noVideoCodecs.TranscodingProfiles.some(
+                (entry) => entry.Type === 'Video'
+            )
+        ).toBe(false);
+    });
+
+    test('emits TS-only or fMP4-only HLS transcoding profiles when only one HLS container has codecs', () => {
+        const base = probeDeviceCapabilities(createCanDisplayType({}), {
+            displaySupported: true,
+            hdrSupported: false
+        });
+        const fmp4Only = buildDeviceProfile(
+            Object.freeze({
+                ...base,
+                hlsTsVideoCodecs: Object.freeze([])
+            }),
+            20_000_000
+        );
+        const tsOnly = buildDeviceProfile(
+            Object.freeze({
+                ...base,
+                hlsFmp4AudioCodecs: Object.freeze([])
+            }),
+            20_000_000
+        );
+
+        expect(
+            videoHlsProfiles(fmp4Only).map((entry) => entry.Container)
+        ).toStrictEqual(['mp4']);
+        expect(
+            videoHlsProfiles(tsOnly).map((entry) => entry.Container)
+        ).toStrictEqual(['ts']);
     });
 });

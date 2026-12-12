@@ -253,7 +253,10 @@ export function buildStreamInfo(
     serverAddress: string,
     accessToken: string
 ): StreamInfo {
-    const requestedStart = Math.max(0, startPositionTicks ?? 0);
+    const requestedStart =
+        startPositionTicks != null && Number.isFinite(startPositionTicks)
+            ? Math.max(0, startPositionTicks)
+            : 0;
     const isAudio = item.MediaType?.toLowerCase() === 'audio';
     const tracks = buildExternalSubtitleTracks(mediaSource, serverAddress);
     const subtitleStreamIndex = mediaSource.DefaultSubtitleStreamIndex ?? null;
@@ -292,11 +295,6 @@ export function buildStreamInfo(
 
     const hls = isHlsMediaSource(mediaSource);
     const transcodingUrl = mediaSource.TranscodingUrl ?? '';
-    const canClientSeek = hls || !mediaSource.IsInfiniteStream;
-    const isServerSeekedProgressive = !hls && requestedStart > 0;
-    const playerStartPositionTicks = isServerSeekedProgressive
-        ? 0
-        : requestedStart;
     const container = mediaSource.TranscodingContainer ?? 'mp4';
 
     return Object.freeze({
@@ -306,7 +304,7 @@ export function buildStreamInfo(
         hlsSegmentFormat: resolveHlsSegmentFormat(mediaSource),
         isLive: Boolean(mediaSource.IsInfiniteStream),
         mediaSource,
-        playerStartPositionTicks: canClientSeek ? playerStartPositionTicks : 0,
+        playerStartPositionTicks: hls ? requestedStart : 0,
         playMethod: 'Transcode',
         startPositionTicks: requestedStart,
         subtitleStreamIndex,

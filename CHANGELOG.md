@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-12
+
+### Security
+
+- Hardened CAF `Authorization` header scoping via strict `URL` origin and base-path boundary validation (`isSameServerOrigin` in `src/jellyfin/client.ts`), preventing URL prefix-bypass leaks.
+- Hardened CSS `backgroundImage` and `--background-image` assignments with `formatSafeCssUrl` (`src/ui/renderer.ts`), permitting only `http:`/`https:` URLs and escaping quotes/backslashes.
+
+### Added
+
+- Cast `SHUTDOWN` (`cast.framework.system.EventType.SHUTDOWN`) and page `pagehide`/`beforeunload` cleanup dispatching `ShutdownRequested` with `keepalive: true` `reportPlaybackStopped` and `stopActiveEncodings` calls so Jellyfin terminates active transcode sessions immediately when casting disconnects.
+- Modular domain reducer split under `src/domain/reducer/` (`helpers.ts`, `playbackCommands.ts`, `playerEvents.ts`, `sessionCommands.ts`) and modular app runtime split under `src/app/` (`playbackResolver.ts`, `overlayResolver.ts`, `castBindings.ts`).
+- Full unit test coverage of `src/cast/cafRuntime.ts` (`cafRuntime.test.ts`), `src/cast/capabilityProbe.ts` (`capabilityProbe.test.ts`), `src/app/playbackResolver.ts`, `src/app/overlayResolver.ts`, and `src/app/castBindings.ts`, locking Vitest V8 coverage gates at **100% statements, 100% branches, 100% functions, and 100% lines** across all 24 runtime modules.
+- Expanded `scripts/check_no_suppressions.py` to scan `scripts/` (`.py`, `.sh`) and `.github/workflows/` (`.yml`) for `shellcheck disable`, `noqa`, and `type: ignore` in addition to TypeScript/JavaScript/CSS/HTML suppressions.
+- Expanded Playwright real-Chromium E2E tests verifying strict origin+base-path auth header scoping, vector spinner asset resolution, and Cast `SHUTDOWN` transcode cleanup.
+
+### Changed
+
+- Replaced the 19.2 kB raster `src/img/spinner.png` with a 307-byte vector `src/img/spinner.svg` (98.4% asset reduction, cutting the packaged release archive nearly in half).
+- Added per-field memoized DOM diffing in `src/ui/renderer.ts` so unchanged `TIME_UPDATE` ticks perform zero redundant DOM/style mutations on Cast devices.
+- Decoupled the shared device-level bitrate probe (`createBitrateResolver`) from individual movie load `AbortSignal`s so switching movies mid-probe no longer aborts the probe for the incoming movie.
+
+### Fixed
+
+- Forwarded `options.audioStreamIndex` and `options.subtitleStreamIndex` into `openLiveStream` instead of hardcoding `null`.
+- Emitted `StopTranscoderPing` alongside `StopActiveEncodings` when superseding an active transcode with DirectPlay.
+- Simplified `src/domain/mediaSource.ts` transcode seek math (`canClientSeek: hls`, `playerStartPositionTicks: hls ? requestedStart : 0`), added `Number.isFinite` guards on seek/progress/queue indices, guarded idle subtitle switches, and restored `playing` phase when an empty play resolution arrives during active playback.
+
 ## [3.0.1] - 2026-12-12
 
 ### Fixed

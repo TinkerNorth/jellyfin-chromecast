@@ -186,6 +186,10 @@ export type ReceiverEvent =
           type: 'SetSubtitleStreamIndexRequested';
       }>
     | Readonly<{
+          currentMediaTimeSec: number;
+          type: 'ShutdownRequested';
+      }>
+    | Readonly<{
           item: JellyfinItem;
           options: PlayOptions;
           type: 'ShuffleRequested';
@@ -242,6 +246,7 @@ export type ReceiverEffect =
           type: 'ReportStart';
       }>
     | Readonly<{
+          keepalive?: boolean;
           params: PlaybackProgressPayload;
           senderData: SenderReportingPayload;
           type: 'ReportStopped';
@@ -277,7 +282,11 @@ export type ReceiverEffect =
       }>
     | Readonly<{ type: 'StartBackdropRotation' }>
     | Readonly<{ playSessionId: string; type: 'StartTranscoderPing' }>
-    | Readonly<{ playSessionId: string; type: 'StopActiveEncodings' }>
+    | Readonly<{
+          keepalive?: boolean;
+          playSessionId: string;
+          type: 'StopActiveEncodings';
+      }>
     | Readonly<{ type: 'StopBackdropRotation' }>
     | Readonly<{ type: 'StopTranscoderPing' }>;
 
