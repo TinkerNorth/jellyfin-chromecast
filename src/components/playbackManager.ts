@@ -26,6 +26,7 @@ import {
     type PlaybackSession,
     type PlaybackSessionPatch
 } from '../playback/playbackSession';
+import { resolveInitialActiveTrackIds } from '../playback/streamBuilder';
 import {
     broadcastConnectionErrorMessage,
     createStreamInfo,
@@ -372,6 +373,9 @@ export abstract class PlaybackManager {
 
         loadRequestData.media = mediaInfo;
         loadRequestData.autoplay = true;
+        loadRequestData.activeTrackIds = resolveInitialActiveTrackIds(
+            streamInfo.subtitleStreamIndex
+        );
 
         const playerStartPositionTicks =
             streamInfo.playerStartPositionTicks ?? 0;

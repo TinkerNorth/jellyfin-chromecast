@@ -27,11 +27,10 @@ type BusMessageType =
     | 'repeatmodechange'
     | 'volumechange';
 
-// Messagebus message
 export interface BusMessage {
     type: BusMessageType;
     message?: string;
-    data?: string;
+    data?: unknown;
 }
 
 //
@@ -82,12 +81,17 @@ export interface DataMessage {
 type SupportedCommands = Record<string, (data: DataMessage) => void>;
 // /From commandHandler
 
+interface StreamChangeParams {
+    readonly AudioStreamIndex?: number;
+    readonly SubtitleStreamIndex?: number;
+}
+
 interface SubtitleAppearance {
-    dropShadow: TextTrackEdgeType;
-    font: string;
-    textColor: string;
-    textBackground: string;
-    textSize: 'smaller' | 'small' | 'large' | 'larger' | 'extralarge';
+    dropShadow?: TextTrackEdgeType | '';
+    font?: string;
+    textColor?: string;
+    textBackground?: string;
+    textSize?: 'smaller' | 'small' | 'large' | 'larger' | 'extralarge';
 }
 
 interface StreamInfo {

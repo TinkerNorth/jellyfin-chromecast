@@ -3,15 +3,28 @@ import { getItemsApi, getUserLibraryApi } from '@jellyfin/sdk/lib/utils/api';
 import { GenerationGate } from '../playback/generationGate';
 import { AppStatus } from '../types/appStatus';
 import {
+    formatDisplayName,
+    formatMiscInfo,
+    resolveBackdropImageUrl,
+    resolveCriticVerdict,
+    resolveLogoImageUrl,
+    resolvePlayedIndicator,
+    resolvePrimaryImageUrl,
+    resolveProgressBarState
+} from '../ui/itemFormatting';
+import {
     deriveViewState,
     type OverlayIntent,
     type ReceiverViewState
 } from '../ui/viewState';
-import { parseISO8601Date, TicksPerSecond, ticksToSeconds } from '../helpers';
 import { JellyfinApi } from './jellyfinApi';
 import { hasVideoSupport } from './codecSupportHelper';
 
-const MISC_INFO_SEPARATOR = '\u00A0\u00A0\u00A0\u00A0';
+const createJellyfinImageUrl = (
+    itemId: string,
+    imageType: string,
+    imageTag: string
+): string => JellyfinApi.createImageUrl(itemId, imageType, imageTag);
 
 // eslint-disable-next-line @typescript-eslint/no-extraneous-class
 export abstract class DocumentManager {
@@ -128,11 +141,7 @@ export abstract class DocumentManager {
         element: HTMLElement,
         src: string | null
     ): void {
-        if (src) {
-            element.style.backgroundImage = `url("${src}")`;
-        } else {
-            element.style.backgroundImage = '';
-        }
+        element.style.backgroundImage = src ? `url("${src}")` : '';
     }
 
     /**
@@ -159,67 +168,6 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Resolve and preload the primary poster image for an item.
-     * @param item - Jellyfin item.
-     * @returns Preloaded URL or null.
-     */
-    private static getPrimaryImageUrl(
-        item: BaseItemDto
-    ): Promise<string | null> {
-        let src: string | null = null;
-
-        if (item.AlbumPrimaryImageTag && item.AlbumId) {
-            src = JellyfinApi.createImageUrl(
-                item.AlbumId,
-                'Primary',
-                item.AlbumPrimaryImageTag
-            );
-        } else if (item.ImageTags?.Primary && item.Id) {
-            src = JellyfinApi.createImageUrl(
-                item.Id,
-                'Primary',
-                item.ImageTags.Primary
-            );
-        }
-
-        if (
-            item.UserData?.PlayedPercentage &&
-            item.UserData.PlayedPercentage < 100 &&
-            !item.IsFolder &&
-            src != null
-        ) {
-            src += `&PercentPlayed=${item.UserData.PlayedPercentage}`;
-        }
-
-        return this.preloadImage(src);
-    }
-
-    /**
-     * Resolve and preload the logo image for an item.
-     * @param item - Jellyfin item.
-     * @returns Preloaded URL or null.
-     */
-    private static getLogoUrl(item: BaseItemDto): Promise<string | null> {
-        let src: string | null = null;
-
-        if (item.ImageTags?.Logo && item.Id) {
-            src = JellyfinApi.createImageUrl(
-                item.Id,
-                'Logo',
-                item.ImageTags.Logo
-            );
-        } else if (item.ParentLogoItemId && item.ParentLogoImageTag) {
-            src = JellyfinApi.createImageUrl(
-                item.ParentLogoItemId,
-                'Logo',
-                item.ParentLogoImageTag
-            );
-        }
-
-        return this.preloadImage(src);
-    }
-
-    /**
      * Render details for a browsed library item when the receiver is idle.
      * @param item - Jellyfin item to display.
      * @param existingGeneration - Optional active overlay generation token.
@@ -240,8 +188,10 @@ export abstract class DocumentManager {
 
         const urls = await Promise.all([
             this.getWaitingBackdropUrl(item),
-            this.getPrimaryImageUrl(item),
-            this.getLogoUrl(item)
+            this.preloadImage(
+                resolvePrimaryImageUrl(item, createJellyfinImageUrl)
+            ),
+            this.preloadImage(resolveLogoImageUrl(item, createJellyfinImageUrl))
         ]);
 
         if (!this.overlayGate.isCurrent(generation)) {
@@ -253,67 +203,81 @@ export abstract class DocumentManager {
                 return;
             }
 
-            this.setWaitingBackdrop(urls[0], item);
-            this.setDetailImage(urls[1]);
-            this.setLogo(urls[2]);
-
-            this.setOverview(item.Overview ?? null);
-            this.setGenres(item.Genres?.join(' / ') ?? null);
-            this.setDisplayName(item);
-            this.setMiscInfo(item);
-            this.setRating(item);
-
-            if (item.UserData?.Played) {
-                this.setPlayedIndicator(true);
-            } else if (item.UserData?.UnplayedItemCount) {
-                this.setPlayedIndicator(item.UserData.UnplayedItemCount);
-            } else {
-                this.setPlayedIndicator(false);
-            }
-
-            const playedPercentage = item.UserData?.PlayedPercentage ?? 0;
-
-            if (
-                playedPercentage > 0 &&
-                playedPercentage < 100 &&
-                !item.IsFolder
-            ) {
-                this.setHasPlayedPercentage(true);
-                this.setPlayedPercentage(playedPercentage);
-            } else {
-                this.setHasPlayedPercentage(false);
-                this.setPlayedPercentage(0);
-            }
-
-            const playerState =
-                window.playerManager?.getPlayerState() ??
-                cast.framework.messages.PlayerState.IDLE;
-
-            this.setOverlayIntent('details', playerState, false);
+            this.renderItemDetails(item, urls);
         });
     }
 
     /**
-     * Set value of played indicator.
-     * @param value - True if played, false to hide, or number of unplayed items.
+     * Commit preloaded artwork and formatted metadata into the details DOM elements.
+     * @param item - Jellyfin item to display.
+     * @param urls - Preloaded backdrop, primary poster, and logo URLs.
      */
-    private static setPlayedIndicator(value: boolean | number): void {
+    private static renderItemDetails(
+        item: BaseItemDto,
+        urls: readonly [string | null, string | null, string | null]
+    ): void {
+        this.setWaitingBackdrop(urls[0], item);
+        this.setDetailImage(urls[1]);
+        this.setLogo(urls[2]);
+
+        this.querySelector('.overview').textContent = item.Overview ?? '';
+        this.querySelector('.genres').textContent =
+            item.Genres?.join(' / ') ?? '';
+        this.querySelector('.displayName').textContent =
+            formatDisplayName(item);
+        this.getElementById('miscInfo').textContent = formatMiscInfo(item);
+        this.setRating(item);
+        this.applyPlayedIndicator(item);
+        this.applyProgressBar(item);
+
+        const playerState =
+            window.playerManager?.getPlayerState() ??
+            cast.framework.messages.PlayerState.IDLE;
+
+        this.setOverlayIntent('details', playerState, false);
+    }
+
+    /**
+     * Apply the derived played/unplayed badge state to the DOM.
+     * @param item - Jellyfin item.
+     */
+    private static applyPlayedIndicator(item: BaseItemDto): void {
         const playedIndicatorOk = this.getElementById('played-indicator-ok');
         const playedIndicatorValue = this.getElementById(
             'played-indicator-value'
         );
+        const indicator = resolvePlayedIndicator(item);
 
-        if (value === true) {
-            this.setVisibility(playedIndicatorValue, false);
-            this.setVisibility(playedIndicatorOk, true);
-        } else if (value === false) {
-            this.setVisibility(playedIndicatorValue, false);
-            this.setVisibility(playedIndicatorOk, false);
-        } else {
-            playedIndicatorValue.textContent = value.toString();
-            this.setVisibility(playedIndicatorValue, true);
-            this.setVisibility(playedIndicatorOk, false);
+        switch (indicator.kind) {
+            case 'played':
+                this.setVisibility(playedIndicatorValue, false);
+                this.setVisibility(playedIndicatorOk, true);
+                break;
+            case 'count':
+                playedIndicatorValue.textContent = indicator.count.toString();
+                this.setVisibility(playedIndicatorValue, true);
+                this.setVisibility(playedIndicatorOk, false);
+                break;
+            case 'hidden':
+                this.setVisibility(playedIndicatorValue, false);
+                this.setVisibility(playedIndicatorOk, false);
+                break;
         }
+    }
+
+    /**
+     * Apply the derived progress bar state to the DOM.
+     * @param item - Jellyfin item.
+     */
+    private static applyProgressBar(item: BaseItemDto): void {
+        const state = resolveProgressBarState(item);
+        const container = this.querySelector('.detailImageProgressContainer');
+        const progress = this.querySelector(
+            '.itemProgressBar'
+        ) as HTMLProgressElement;
+
+        this.setVisibility(container, state.visible);
+        progress.value = state.percentage;
     }
 
     /**
@@ -322,23 +286,27 @@ export abstract class DocumentManager {
      * @returns Promise resolving after rendering is scheduled.
      */
     public static async showItemId(itemId: string): Promise<void> {
-        if (!hasVideoSupport()) {
+        if (!hasVideoSupport() || !itemId) {
             return;
         }
 
         const { generation } = this.overlayGate.begin();
 
-        const response = await getUserLibraryApi(
-            JellyfinApi.jellyfinApi
-        ).getItem({
-            itemId
-        });
+        try {
+            const response = await getUserLibraryApi(
+                JellyfinApi.jellyfinApi
+            ).getItem({
+                itemId
+            });
 
-        if (!this.overlayGate.isCurrent(generation)) {
+            if (!this.overlayGate.isCurrent(generation)) {
+                return;
+            }
+
+            await DocumentManager.showItem(response.data, generation);
+        } catch {
             return;
         }
-
-        await DocumentManager.showItem(response.data, generation);
     }
 
     /**
@@ -360,17 +328,14 @@ export abstract class DocumentManager {
 
         const criticRating = this.getElementById('critic-rating');
         const criticRatingValue = this.getElementById('critic-rating-value');
+        const verdict = resolveCriticVerdict(item.CriticRating);
 
-        if (item.CriticRating != null) {
-            const verdict = item.CriticRating >= 60 ? 'fresh' : 'rotten';
-
+        if (verdict && item.CriticRating != null) {
             criticRating.classList.add(verdict);
             criticRating.classList.remove(
                 verdict === 'fresh' ? 'rotten' : 'fresh'
             );
-
             criticRatingValue.textContent = item.CriticRating.toString();
-
             this.setVisibility(criticRating, true);
             this.setVisibility(criticRatingValue, true);
         } else {
@@ -387,28 +352,9 @@ export abstract class DocumentManager {
     public static getWaitingBackdropUrl(
         item: BaseItemDto | null
     ): Promise<string | null> {
-        let src: string | null = null;
-
-        if (item != null) {
-            if (item.BackdropImageTags?.length && item.Id) {
-                src = JellyfinApi.createImageUrl(
-                    item.Id,
-                    'Backdrop',
-                    item.BackdropImageTags[0]
-                );
-            } else if (
-                item.ParentBackdropItemId &&
-                item.ParentBackdropImageTags?.length
-            ) {
-                src = JellyfinApi.createImageUrl(
-                    item.ParentBackdropItemId,
-                    'Backdrop',
-                    item.ParentBackdropImageTags[0]
-                );
-            }
-        }
-
-        return this.preloadImage(src);
+        return this.preloadImage(
+            resolveBackdropImageUrl(item, createJellyfinImageUrl)
+        );
     }
 
     /**
@@ -459,7 +405,6 @@ export abstract class DocumentManager {
             }
 
             const result = response.data;
-
             let src: string | null = null;
             let item: BaseItemDto | null = null;
 
@@ -532,24 +477,10 @@ export abstract class DocumentManager {
             return;
         }
 
-        let backdropUrl: string | null = null;
-
-        if (item.BackdropImageTags?.length && item.Id) {
-            backdropUrl = JellyfinApi.createImageUrl(
-                item.Id,
-                'Backdrop',
-                item.BackdropImageTags[0]
-            );
-        } else if (
-            item.ParentBackdropItemId &&
-            item.ParentBackdropImageTags?.length
-        ) {
-            backdropUrl = JellyfinApi.createImageUrl(
-                item.ParentBackdropItemId,
-                'Backdrop',
-                item.ParentBackdropImageTags[0]
-            );
-        }
+        const backdropUrl = resolveBackdropImageUrl(
+            item,
+            createJellyfinImageUrl
+        );
 
         if (backdropUrl != null) {
             window.mediaElement?.style.setProperty(
@@ -566,9 +497,7 @@ export abstract class DocumentManager {
      * @param src - Logo URL or null.
      */
     public static setLogo(src: string | null): void {
-        const element = this.querySelector('.detailLogo');
-
-        this.setBackgroundImage(element, src);
+        this.setBackgroundImage(this.querySelector('.detailLogo'), src);
     }
 
     /**
@@ -576,205 +505,7 @@ export abstract class DocumentManager {
      * @param src - Poster URL or null.
      */
     public static setDetailImage(src: string | null): void {
-        const element = this.querySelector('.detailImage');
-
-        this.setBackgroundImage(element, src);
-    }
-
-    /**
-     * Format and set the item display title.
-     * @param item - Jellyfin item.
-     */
-    private static setDisplayName(item: BaseItemDto): void {
-        const name = item.EpisodeTitle ?? item.Name ?? '';
-
-        let displayName = name;
-
-        if (item.Type === 'TvChannel') {
-            if (item.Number) {
-                displayName = `${item.Number} ${name}`;
-            }
-        } else if (
-            item.Type === 'Episode' &&
-            item.IndexNumber != null &&
-            item.ParentIndexNumber != null
-        ) {
-            let episode = `S${item.ParentIndexNumber}, E${item.IndexNumber}`;
-
-            if (item.IndexNumberEnd) {
-                episode += `-${item.IndexNumberEnd}`;
-            }
-
-            displayName = `${episode} - ${name}`;
-        }
-
-        const element = this.querySelector('.displayName');
-
-        element.textContent = displayName;
-    }
-
-    /**
-     * Set the genres line text.
-     * @param name - Genres string or null.
-     */
-    private static setGenres(name: string | null): void {
-        const element = this.querySelector('.genres');
-
-        element.textContent = name ?? '';
-    }
-
-    /**
-     * Set the overview summary text.
-     * @param name - Overview string or null.
-     */
-    private static setOverview(name: string | null): void {
-        const element = this.querySelector('.overview');
-
-        element.textContent = name ?? '';
-    }
-
-    /**
-     * Set the details page progress bar value.
-     * @param value - Completion percentage (0-100).
-     */
-    private static setPlayedPercentage(value = 0): void {
-        const element = this.querySelector(
-            '.itemProgressBar'
-        ) as HTMLProgressElement;
-
-        element.value = value;
-    }
-
-    /**
-     * Toggle visibility of the details page progress bar.
-     * @param value - True to display the progress bar.
-     */
-    private static setHasPlayedPercentage(value: boolean): void {
-        const element = this.querySelector('.detailImageProgressContainer');
-
-        this.setVisibility(element, value);
-    }
-
-    /**
-     * Format a duration in Jellyfin ticks as h:mm:ss or m:ss.
-     * @param ticks - Duration in Jellyfin ticks.
-     * @returns Human-readable duration string.
-     */
-    private static formatRunningTime(ticks: number): string {
-        const ticksPerMinute = TicksPerSecond * 60;
-        const ticksPerHour = ticksPerMinute * 60;
-
-        const parts: string[] = [];
-
-        const hours = Math.floor(ticks / ticksPerHour);
-
-        if (hours) {
-            parts.push(hours.toString());
-        }
-
-        let remaining = ticks - hours * ticksPerHour;
-        const minutes = Math.floor(remaining / ticksPerMinute);
-
-        remaining -= minutes * ticksPerMinute;
-
-        if (minutes < 10 && hours) {
-            parts.push(`0${minutes.toString()}`);
-        } else {
-            parts.push(minutes.toString());
-        }
-
-        const seconds = Math.floor(ticksToSeconds(remaining));
-
-        if (seconds < 10) {
-            parts.push(`0${seconds.toString()}`);
-        } else {
-            parts.push(seconds.toString());
-        }
-
-        return parts.join(':');
-    }
-
-    /**
-     * Render year, runtime, rating, and 3D metadata on the details page.
-     * @param item - Jellyfin item.
-     */
-    private static setMiscInfo(item: BaseItemDto): void {
-        const info: string[] = [];
-
-        if (item.Type === 'Episode' && item.PremiereDate) {
-            const parsed = parseISO8601Date(item.PremiereDate);
-
-            if (!Number.isNaN(parsed.getTime())) {
-                info.push(parsed.toLocaleDateString());
-            }
-        }
-
-        if (item.StartDate) {
-            const parsed = parseISO8601Date(item.StartDate);
-
-            if (!Number.isNaN(parsed.getTime())) {
-                info.push(parsed.toLocaleDateString());
-            }
-        }
-
-        if (item.ProductionYear && item.Type === 'Series') {
-            if (item.Status === 'Continuing') {
-                info.push(`${item.ProductionYear}-Present`);
-            } else {
-                let text = item.ProductionYear.toString();
-
-                if (item.EndDate) {
-                    const parsedEnd = parseISO8601Date(item.EndDate);
-
-                    if (
-                        !Number.isNaN(parsedEnd.getTime()) &&
-                        parsedEnd.getFullYear() !== item.ProductionYear
-                    ) {
-                        text += `-${parsedEnd.getFullYear()}`;
-                    }
-                }
-
-                info.push(text);
-            }
-        }
-
-        if (item.Type !== 'Series' && item.Type !== 'Episode') {
-            if (item.ProductionYear) {
-                info.push(item.ProductionYear.toString());
-            } else if (item.PremiereDate) {
-                const parsed = parseISO8601Date(item.PremiereDate);
-
-                if (!Number.isNaN(parsed.getTime())) {
-                    info.push(parsed.getFullYear().toString());
-                }
-            }
-        }
-
-        if (item.RunTimeTicks && item.Type !== 'Series') {
-            if (item.Type === 'Audio') {
-                info.push(this.formatRunningTime(item.RunTimeTicks));
-            } else {
-                const minutes = item.RunTimeTicks / 600000000 || 1;
-
-                info.push(`${Math.round(minutes)}min`);
-            }
-        }
-
-        if (
-            item.OfficialRating &&
-            item.Type !== 'Season' &&
-            item.Type !== 'Episode'
-        ) {
-            info.push(item.OfficialRating);
-        }
-
-        if (item.Video3DFormat) {
-            info.push('3D');
-        }
-
-        const element = this.getElementById('miscInfo');
-
-        element.textContent = info.join(MISC_INFO_SEPARATOR);
+        this.setBackgroundImage(this.querySelector('.detailImage'), src);
     }
 
     /**

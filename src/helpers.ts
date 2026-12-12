@@ -1,18 +1,17 @@
 import type {
-    BaseItemDtoQueryResult,
-    PlaybackProgressInfo,
-    MediaSourceInfo,
-    MediaStream,
     BaseItemDto,
-    BaseItemPerson,
-    TvShowsApiGetEpisodesRequest,
-    UserDto,
+    BaseItemDtoQueryResult,
     InstantMixApiGetInstantMixFromAlbumRequest,
-    InstantMixApiGetInstantMixFromPlaylistRequest,
     InstantMixApiGetInstantMixFromArtistsRequest,
+    InstantMixApiGetInstantMixFromPlaylistRequest,
     InstantMixApiGetInstantMixFromSongRequest,
     ItemFields,
-    ItemsApiGetItemsRequest
+    ItemsApiGetItemsRequest,
+    MediaSourceInfo,
+    MediaStream,
+    PlaybackProgressInfo,
+    TvShowsApiGetEpisodesRequest,
+    UserDto
 } from '@jellyfin/sdk/lib/generated-client';
 import {
     getInstantMixApi,
@@ -20,18 +19,21 @@ import {
     getTvShowsApi,
     getUserApi
 } from '@jellyfin/sdk/lib/utils/api';
-import type {
-    GenericMediaMetadata,
-    MovieMediaMetadata,
-    MusicTrackMediaMetadata,
-    PhotoMediaMetadata,
-    TvShowMediaMetadata
-} from 'chromecast-caf-receiver/cast.framework.messages';
+import {
+    buildMediaMetadata,
+    type CastMediaMetadata
+} from './playback/mediaMetadata';
+import {
+    buildReportingParams,
+    buildSenderReportingData,
+    type SenderReportingPayload
+} from './playback/mediaSourceSelection';
 import {
     computePositionTicks,
     TICKS_PER_SECOND,
     type PlaybackSession
 } from './playback/playbackSession';
+import { buildStreamInfo, isHlsMediaSource } from './playback/streamBuilder';
 import { JellyfinApi } from './components/jellyfinApi';
 import { PlaybackManager } from './components/playbackManager';
 import type { BusMessage, StreamInfo } from './types/global';
@@ -43,6 +45,8 @@ type InstantMixApiRequest =
     | InstantMixApiGetInstantMixFromPlaylistRequest;
 
 export const TicksPerSecond = TICKS_PER_SECOND;
+
+const requiredItemFields: ItemFields[] = ['MediaSources', 'Chapters'];
 
 /**
  * Get current playback position in ticks, adjusted for server seeking.
@@ -64,450 +68,74 @@ export function getCurrentPositionTicks(state: PlaybackSession): number {
 export function getReportingParams(
     state: PlaybackSession
 ): PlaybackProgressInfo {
-    return {
-        AudioStreamIndex: state.audioStreamIndex,
-        CanSeek: state.canSeek,
-        IsMuted: window.volume?.muted ?? false,
-        IsPaused:
-            window.playerManager.getPlayerState() ===
+    return buildReportingParams(
+        state,
+        window.playerManager.getCurrentTimeSec(),
+        window.playerManager.getPlayerState() ===
             cast.framework.messages.PlayerState.PAUSED,
-        ItemId: state.itemId,
-        LiveStreamId: state.liveStreamId,
-        MediaSourceId: state.mediaSourceId,
-        PlayMethod: state.playMethod,
-        PlaySessionId: state.playSessionId,
-        PositionTicks: getCurrentPositionTicks(state),
-        RepeatMode: window.repeatMode,
-        SubtitleStreamIndex: state.subtitleStreamIndex,
-        VolumeLevel: Math.round((window.volume?.level ?? 0) * 100)
-    };
+        window.volume,
+        window.repeatMode
+    );
 }
 
 /**
- * getSenderReportingData
- * This is used in playback reporting to find out information
- * about the item that is currently playing. This is sent over the cast protocol over to
- * the connected client (or clients?).
- * @param playbackState - playback state.
- * @param reportingData - object full of random information
- * @returns lots of data for the connected client
+ * Build playback status payload broadcast over the Cast custom message bus.
+ * @param playbackState - Active playback session.
+ * @param reportingData - PlaybackProgressInfo for the active session.
+ * @returns Immutable sender reporting payload.
  */
 export function getSenderReportingData(
     playbackState: PlaybackSession,
     reportingData: PlaybackProgressInfo
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-): any {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const state: any = {
-        ItemId: reportingData.ItemId,
-        PlayState: reportingData
-    };
+): SenderReportingPayload {
+    const nextMediaType = playbackState.playNextItemBool
+        ? PlaybackManager.getNextPlaybackItemInfo()?.item.MediaType
+        : undefined;
 
-    state.NowPlayingItem = {
-        Id: reportingData.ItemId,
-        RunTimeTicks: playbackState.runtimeTicks
-    };
-
-    const item = playbackState.item;
-
-    if (item) {
-        const nowPlayingItem = state.NowPlayingItem;
-
-        nowPlayingItem.ServerId = item.ServerId;
-        nowPlayingItem.Chapters = item.Chapters ?? [];
-
-        const mediaSource = item.MediaSources?.find((m: MediaSourceInfo) => {
-            return m.Id == reportingData.MediaSourceId;
-        });
-
-        nowPlayingItem.MediaStreams = mediaSource
-            ? mediaSource.MediaStreams
-            : [];
-
-        nowPlayingItem.MediaType = item.MediaType;
-        nowPlayingItem.Type = item.Type;
-        nowPlayingItem.Name = item.Name;
-
-        nowPlayingItem.IndexNumber = item.IndexNumber;
-        nowPlayingItem.IndexNumberEnd = item.IndexNumberEnd;
-        nowPlayingItem.ParentIndexNumber = item.ParentIndexNumber;
-        nowPlayingItem.ProductionYear = item.ProductionYear;
-        nowPlayingItem.PremiereDate = item.PremiereDate;
-        nowPlayingItem.SeriesName = item.SeriesName;
-        nowPlayingItem.Album = item.Album;
-        nowPlayingItem.Artists = item.Artists;
-
-        const imageTags = item.ImageTags ?? {};
-
-        if (item.SeriesPrimaryImageTag) {
-            nowPlayingItem.PrimaryImageItemId = item.SeriesId;
-            nowPlayingItem.PrimaryImageTag = item.SeriesPrimaryImageTag;
-        } else if (imageTags.Primary) {
-            nowPlayingItem.PrimaryImageItemId = item.Id;
-            nowPlayingItem.PrimaryImageTag = imageTags.Primary;
-        } else if (item.AlbumPrimaryImageTag) {
-            nowPlayingItem.PrimaryImageItemId = item.AlbumId;
-            nowPlayingItem.PrimaryImageTag = item.AlbumPrimaryImageTag;
-        }
-
-        if (item.BackdropImageTags?.length) {
-            nowPlayingItem.BackdropItemId = item.Id;
-            nowPlayingItem.BackdropImageTag = item.BackdropImageTags[0];
-        } else if (item.ParentBackdropImageTags?.length) {
-            nowPlayingItem.BackdropItemId = item.ParentBackdropItemId;
-            nowPlayingItem.BackdropImageTag = item.ParentBackdropImageTags[0];
-        }
-
-        if (imageTags.Thumb) {
-            nowPlayingItem.ThumbItemId = item.Id;
-            nowPlayingItem.ThumbImageTag = imageTags.Thumb;
-        }
-
-        if (imageTags.Logo) {
-            nowPlayingItem.LogoItemId = item.Id;
-            nowPlayingItem.LogoImageTag = imageTags.Logo;
-        } else if (item.ParentLogoImageTag) {
-            nowPlayingItem.LogoItemId = item.ParentLogoItemId;
-            nowPlayingItem.LogoImageTag = item.ParentLogoImageTag;
-        }
-
-        if (playbackState.playNextItemBool) {
-            const nextItemInfo = PlaybackManager.getNextPlaybackItemInfo();
-
-            if (nextItemInfo) {
-                state.NextMediaType = nextItemInfo.item.MediaType;
-            }
-        }
-    }
-
-    return state;
+    return buildSenderReportingData(
+        playbackState,
+        reportingData,
+        nextMediaType
+    );
 }
 
 /**
- * Create CAF-native metadata for a given item
- * @param item - item to look up
- * @returns one of the metadata classes in cast.framework.messages.*Metadata
+ * Create CAF-native metadata for a given Jellyfin item.
+ * @param item - Jellyfin item to describe.
+ * @returns CAF MediaMetadata instance.
  */
-export function getMetadata(
-    item: BaseItemDto
-):
-    | GenericMediaMetadata
-    | MovieMediaMetadata
-    | MusicTrackMediaMetadata
-    | PhotoMediaMetadata
-    | TvShowMediaMetadata {
-    let metadata:
-        | GenericMediaMetadata
-        | MovieMediaMetadata
-        | MusicTrackMediaMetadata
-        | PhotoMediaMetadata
-        | TvShowMediaMetadata;
-    let posterUrl = '';
-
-    if (item.SeriesPrimaryImageTag) {
-        posterUrl = JellyfinApi.createUrl(
-            `Items/${item.SeriesId}/Images/Primary?tag=${item.SeriesPrimaryImageTag}`
-        );
-    } else if (item.AlbumPrimaryImageTag) {
-        posterUrl = JellyfinApi.createUrl(
-            `Items/${item.AlbumId}/Images/Primary?tag=${item.AlbumPrimaryImageTag}`
-        );
-    } else if (item.ImageTags?.Primary) {
-        posterUrl = JellyfinApi.createUrl(
-            `Items/${item.Id}/Images/Primary?tag=${item.ImageTags.Primary}`
-        );
-    }
-
-    if (item.Type == 'Episode') {
-        const tvShowMedata = new cast.framework.messages.TvShowMediaMetadata();
-
-        tvShowMedata.seriesTitle = item.SeriesName ?? undefined;
-
-        if (item.PremiereDate) {
-            tvShowMedata.originalAirdate = parseISO8601Date(
-                item.PremiereDate
-            ).toISOString();
-        }
-
-        if (item.IndexNumber != null) {
-            tvShowMedata.episode = item.IndexNumber;
-        }
-
-        if (item.ParentIndexNumber != null) {
-            tvShowMedata.season = item.ParentIndexNumber;
-        }
-
-        metadata = tvShowMedata;
-    } else if (item.Type == 'Photo') {
-        const photoMetadata = new cast.framework.messages.PhotoMediaMetadata();
-
-        if (item.PremiereDate) {
-            photoMetadata.creationDateTime = parseISO8601Date(
-                item.PremiereDate
-            ).toISOString();
-        }
-        // TODO more metadata?
-
-        metadata = photoMetadata;
-    } else if (item.Type == 'Audio') {
-        const musicTrackMetadata =
-            new cast.framework.messages.MusicTrackMediaMetadata();
-
-        musicTrackMetadata.songName = item.Name ?? undefined;
-        musicTrackMetadata.artist = item.Artists?.length
-            ? item.Artists.join(', ')
-            : '';
-        musicTrackMetadata.albumArtist = item.AlbumArtist ?? undefined;
-        musicTrackMetadata.albumName = item.Album ?? undefined;
-
-        if (item.PremiereDate) {
-            musicTrackMetadata.releaseDate = parseISO8601Date(
-                item.PremiereDate
-            ).toISOString();
-        }
-
-        if (item.IndexNumber != null) {
-            musicTrackMetadata.trackNumber = item.IndexNumber;
-        }
-
-        if (item.ParentIndexNumber != null) {
-            musicTrackMetadata.discNumber = item.ParentIndexNumber;
-        }
-
-        // previously: p.PersonType == 'Type'.. wtf?
-        const composer = (item.People ?? []).find(
-            (p: BaseItemPerson) => p.Type == 'Composer'
-        );
-
-        if (composer?.Name) {
-            musicTrackMetadata.composer = composer.Name;
-        }
-
-        metadata = musicTrackMetadata;
-    } else if (item.Type == 'Movie') {
-        const movieMetadata = new cast.framework.messages.MovieMediaMetadata();
-
-        if (item.PremiereDate) {
-            movieMetadata.releaseDate = parseISO8601Date(
-                item.PremiereDate
-            ).toISOString();
-        }
-
-        if (item.Studios?.length && item.Studios[0].Name) {
-            movieMetadata.studio = item.Studios[0].Name;
-        }
-
-        metadata = movieMetadata;
-    } else {
-        const genericMetadata =
-            new cast.framework.messages.GenericMediaMetadata();
-
-        if (item.PremiereDate) {
-            genericMetadata.releaseDate = parseISO8601Date(
-                item.PremiereDate
-            ).toISOString();
-        }
-
-        metadata = genericMetadata;
-    }
-
-    metadata.title = item.Name ?? '????';
-    metadata.images = [new cast.framework.messages.Image(posterUrl)];
-
-    return metadata;
+export function getMetadata(item: BaseItemDto): CastMediaMetadata {
+    return buildMediaMetadata(item, (path) => JellyfinApi.createUrl(path));
 }
 
 /**
- * Check if a media source is an HLS stream
- * @param mediaSource - mediaSource
- * @returns boolean
+ * Check if a media source uses HLS transcoding delivery.
+ * @param mediaSource - Jellyfin media source.
+ * @returns True when TranscodingSubProtocol is hls.
  */
 export function isHlsStream(mediaSource: MediaSourceInfo): boolean {
-    return mediaSource.TranscodingSubProtocol == 'hls';
+    return isHlsMediaSource(mediaSource);
 }
 
 /**
- * Describe the segments of an HLS stream to the Cast player.
- *
- * Without this the player assumes MPEG-TS segments and fails to start on the
- * fMP4 playlists the server produces for our `mp4` HLS transcoding profile.
- *
- * See: https://developers.google.com/cast/docs/media/streaming_protocols
- * @param mediaSource - MediaSourceInfo of the HLS stream.
- * @returns The audio and video segment formats to announce.
- */
-function getHlsSegmentFormats(mediaSource: MediaSourceInfo): {
-    hlsSegmentFormat: framework.messages.HlsSegmentFormat;
-    hlsVideoSegmentFormat: framework.messages.HlsVideoSegmentFormat;
-} {
-    if (mediaSource.TranscodingContainer?.toLowerCase() == 'mp4') {
-        return {
-            hlsSegmentFormat: cast.framework.messages.HlsSegmentFormat.FMP4,
-            hlsVideoSegmentFormat:
-                cast.framework.messages.HlsVideoSegmentFormat.FMP4
-        };
-    }
-
-    return {
-        hlsSegmentFormat: cast.framework.messages.HlsSegmentFormat.TS,
-        hlsVideoSegmentFormat:
-            cast.framework.messages.HlsVideoSegmentFormat.MPEG2_TS
-    };
-}
-
-/**
- * Create the necessary information about an item
- * needed for playback
- * @param item - Item to play
- * @param mediaSource - MediaSourceInfo for the item
- * @param startPosition - Where to seek to (possibly server seeking)
- * @returns object with enough information to start playback
+ * Build StreamInfo for a Jellyfin item and media source.
+ * @param item - Item to play.
+ * @param mediaSource - MediaSourceInfo for the item.
+ * @param startPosition - Requested start position in ticks, or null.
+ * @returns Immutable StreamInfo.
  */
 export function createStreamInfo(
     item: BaseItemDto,
     mediaSource: MediaSourceInfo,
     startPosition: number | null
 ): StreamInfo {
-    let mediaUrl;
-    let contentType;
-
-    // server seeking
-    const startPositionInSeekParam = startPosition
-        ? ticksToSeconds(startPosition)
-        : 0;
-    const seekParam = startPositionInSeekParam
-        ? `#t=${startPositionInSeekParam}`
-        : '';
-
-    let isStatic = false;
-    let streamContainer = mediaSource.Container;
-    let hlsSegmentFormats: ReturnType<typeof getHlsSegmentFormats> | undefined =
-        undefined;
-
-    let playerStartPositionTicks = 0;
-
-    const type = item.MediaType?.toLowerCase();
-
-    if (type == 'video') {
-        contentType = `video/${mediaSource.Container}`;
-
-        if (mediaSource.SupportsDirectPlay && mediaSource.Path) {
-            mediaUrl = mediaSource.Path;
-            isStatic = true;
-            playerStartPositionTicks = startPosition ?? 0;
-        } else if (mediaSource.SupportsDirectStream) {
-            mediaUrl = JellyfinApi.createUrl(
-                `videos/${item.Id}/stream.${mediaSource.Container}?mediaSourceId=${mediaSource.Id}&api_key=${JellyfinApi.accessToken}&static=true${seekParam}`
-            );
-            isStatic = true;
-            playerStartPositionTicks = startPosition ?? 0;
-        } else {
-            // TODO deal with !TranscodingUrl
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            mediaUrl = JellyfinApi.createUrl(mediaSource.TranscodingUrl!);
-
-            if (isHlsStream(mediaSource)) {
-                mediaUrl += seekParam;
-                playerStartPositionTicks = startPosition ?? 0;
-                contentType = 'application/x-mpegURL';
-                streamContainer = 'm3u8';
-                hlsSegmentFormats = getHlsSegmentFormats(mediaSource);
-            } else {
-                contentType = `video/${mediaSource.TranscodingContainer}`;
-                streamContainer = mediaSource.TranscodingContainer;
-
-                if (mediaUrl.toLowerCase().includes('copytimestamps=true')) {
-                    startPosition = 0;
-                }
-            }
-        }
-    } else {
-        contentType = `audio/${mediaSource.Container}`;
-
-        if (mediaSource.SupportsDirectPlay && mediaSource.Path) {
-            mediaUrl = mediaSource.Path;
-            isStatic = true;
-            playerStartPositionTicks = startPosition ?? 0;
-        } else {
-            const isDirectStream = mediaSource.SupportsDirectStream;
-
-            if (isDirectStream) {
-                const outputContainer = (
-                    mediaSource.Container ?? ''
-                ).toLowerCase();
-
-                mediaUrl = JellyfinApi.createUrl(
-                    `Audio/${item.Id}/stream.${outputContainer}?mediaSourceId=${mediaSource.Id}&api_key=${JellyfinApi.accessToken}&static=true${seekParam}`
-                );
-                isStatic = true;
-                playerStartPositionTicks = startPosition ?? 0;
-            } else {
-                streamContainer = mediaSource.TranscodingContainer;
-                contentType = `audio/${mediaSource.TranscodingContainer}`;
-
-                // TODO deal with !TranscodingUrl
-                // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-                mediaUrl = JellyfinApi.createUrl(mediaSource.TranscodingUrl!);
-            }
-        }
-    }
-
-    // TODO: Remove the second half of the expression by supporting changing the mediaElement src dynamically.
-    // It is a pain and will require unbinding all event handlers during the operation
-    const canSeek = (mediaSource.RunTimeTicks ?? 0) > 0;
-
-    const info: StreamInfo = {
-        audioStreamIndex: mediaSource.DefaultAudioStreamIndex ?? null,
-        canClientSeek: isStatic || (canSeek && streamContainer == 'm3u8'),
-        canSeek: canSeek,
-        contentType: contentType,
-        hlsSegmentFormat: hlsSegmentFormats?.hlsSegmentFormat,
-        hlsVideoSegmentFormat: hlsSegmentFormats?.hlsVideoSegmentFormat,
-        isStatic: isStatic,
-        mediaSource: mediaSource,
-        playerStartPositionTicks: playerStartPositionTicks,
-        startPositionTicks: startPosition,
-        streamContainer: streamContainer,
-        subtitleStreamIndex: mediaSource.DefaultSubtitleStreamIndex ?? null,
-        url: mediaUrl
-    };
-
-    const subtitleStreams =
-        mediaSource.MediaStreams?.filter((stream: MediaStream) => {
-            return stream.Type === 'Subtitle';
-        }) ?? [];
-    const subtitleTracks: framework.messages.Track[] = [];
-
-    subtitleStreams.forEach((subtitleStream) => {
-        if (!subtitleStream.DeliveryUrl || subtitleStream.Index == null) {
-            return;
-        }
-
-        const track = new cast.framework.messages.Track(
-            subtitleStream.Index,
-            cast.framework.messages.TrackType.TEXT
-        );
-
-        track.trackContentId = subtitleStream.IsExternalUrl
-            ? subtitleStream.DeliveryUrl
-            : JellyfinApi.createUrl(subtitleStream.DeliveryUrl);
-
-        if (subtitleStream.Language) {
-            track.language = subtitleStream.Language;
-        }
-
-        if (subtitleStream.DisplayTitle) {
-            track.name = subtitleStream.DisplayTitle;
-        }
-
-        track.trackContentType = 'text/vtt';
-        track.subtype = cast.framework.messages.TextTrackType.SUBTITLES;
-        subtitleTracks.push(track);
-    });
-
-    info.tracks = subtitleTracks;
-
-    return info;
+    return buildStreamInfo(
+        item,
+        mediaSource,
+        startPosition,
+        (path) => JellyfinApi.createUrl(path),
+        JellyfinApi.accessToken
+    );
 }
 
 /**
@@ -525,18 +153,10 @@ export function getStreamByIndex(
     return streams.find((s) => s.Type === type && s.Index === index);
 }
 
-// defined for use in the 3 next functions
-const requiredItemFields: ItemFields[] = ['MediaSources', 'Chapters'];
-
 /**
- * Get a random selection of items given one item,
- * this item can be a music artist item, or a music genre item,
- * or something else. If something else it searches for child items
- * of the provided one.
- *
- * It's used only in maincomponents.shuffle.
- * @param item - Parent item of shuffle search
- * @returns items for the queue
+ * Fetch a random selection of playable items scoped by artist, genre, or parent folder.
+ * @param item - Parent item for the shuffle query.
+ * @returns Playable items for the queue.
  */
 export function getShuffleItems(
     item: BaseItemDto
@@ -549,13 +169,13 @@ export function getShuffleItems(
         sortBy: ['Random']
     };
 
-    if (item.Type == 'MusicArtist') {
+    if (item.Type === 'MusicArtist') {
         query = {
             ...query,
             artistIds: item.Id ? [item.Id] : undefined,
             mediaTypes: ['Audio']
         };
-    } else if (item.Type == 'MusicGenre') {
+    } else if (item.Type === 'MusicGenre') {
         query = {
             ...query,
             genres: item.Name ? [item.Name] : undefined,
@@ -572,10 +192,9 @@ export function getShuffleItems(
 }
 
 /**
- * Get an "Instant Mix" given an item, which can be a
- * music artist, genre, album, playlist
- * @param item - Parent item of the search
- * @returns items for the queue
+ * Fetch an Instant Mix queue for a music artist, genre, album, track, or playlist.
+ * @param item - Seed item for the Instant Mix.
+ * @returns Playable items for the queue.
  */
 export async function getInstantMixItems(
     item: BaseItemDto
@@ -589,23 +208,30 @@ export async function getInstantMixItems(
         itemId: item.Id,
         limit: 50
     };
-
     const instantMixApi = getInstantMixApi(JellyfinApi.jellyfinApi);
 
-    if (item.Type == 'MusicArtist') {
+    if (item.Type === 'MusicArtist') {
         return (await instantMixApi.getInstantMixFromArtists(query)).data;
-    } else if (item.Type == 'MusicGenre') {
+    }
+
+    if (item.Type === 'MusicGenre') {
         return (
             await instantMixApi.getInstantMixFromMusicGenreById({
                 ...query,
                 id: item.Id
             })
         ).data;
-    } else if (item.Type == 'MusicAlbum') {
+    }
+
+    if (item.Type === 'MusicAlbum') {
         return (await instantMixApi.getInstantMixFromAlbum(query)).data;
-    } else if (item.Type == 'Audio') {
+    }
+
+    if (item.Type === 'Audio') {
         return (await instantMixApi.getInstantMixFromSong(query)).data;
-    } else if (item.Type == 'Playlist') {
+    }
+
+    if (item.Type === 'Playlist') {
         return (await instantMixApi.getInstantMixFromPlaylist(query)).data;
     }
 
@@ -613,9 +239,9 @@ export async function getInstantMixItems(
 }
 
 /**
- * Get items to be played back
- * @param query - specification on what to search for
- * @returns items to be played back
+ * Query Jellyfin for playable items matching the given request parameters.
+ * @param query - Jellyfin items query.
+ * @returns Playable items query result.
  */
 export async function getItemsForPlayback(
     query: ItemsApiGetItemsRequest
@@ -631,9 +257,9 @@ export async function getItemsForPlayback(
 }
 
 /**
- * Get episodes for a show given by seriesId
- * @param query - query parameters to build on
- * @returns episode items
+ * Fetch episodes for a series.
+ * @param query - Episodes query parameters.
+ * @returns Episodes query result.
  */
 export async function getEpisodesForPlayback(
     query: TvShowsApiGetEpisodesRequest
@@ -646,8 +272,8 @@ export async function getEpisodesForPlayback(
 }
 
 /**
- * Get user object for the current user
- * @returns user object
+ * Fetch the authenticated Jellyfin user profile.
+ * @returns Current UserDto.
  */
 export async function getUser(): Promise<UserDto> {
     const response = await getUserApi(JellyfinApi.jellyfinApi).getCurrentUser();
@@ -656,12 +282,10 @@ export async function getUser(): Promise<UserDto> {
 }
 
 /**
- * Process a list of items for playback
- * by resolving things like folders to playable items.
- * @param items - items to resolve
- * @param smart - If enabled it will try to find the next episode given the current one,
- * if the connected user has enabled that in their settings
- * @returns Promise for search result containing items to play
+ * Resolve containers, playlists, artists, genres, and smart episode continuations to playable items.
+ * @param items - Items requested by the sender.
+ * @param smart - When true, appends remaining episodes in a series if auto-play is enabled.
+ * @returns Resolved playable items list.
  */
 export async function translateRequestedItems(
     items: BaseItemDto[],
@@ -670,16 +294,14 @@ export async function translateRequestedItems(
     const firstItem = items[0];
 
     if (!firstItem) {
-        return {
-            Items: []
-        };
+        return { Items: [] };
     }
 
-    if (firstItem.Type == 'Playlist') {
-        return await getItemsForPlayback({
-            parentId: firstItem.Id
-        });
-    } else if (firstItem.Type == 'MusicArtist') {
+    if (firstItem.Type === 'Playlist') {
+        return await getItemsForPlayback({ parentId: firstItem.Id });
+    }
+
+    if (firstItem.Type === 'MusicArtist') {
         return await getItemsForPlayback({
             artistIds: firstItem.Id ? [firstItem.Id] : undefined,
             filters: ['IsNotFolder'],
@@ -687,7 +309,9 @@ export async function translateRequestedItems(
             recursive: true,
             sortBy: ['SortName']
         });
-    } else if (firstItem.Type == 'MusicGenre') {
+    }
+
+    if (firstItem.Type === 'MusicGenre') {
         return await getItemsForPlayback({
             filters: ['IsNotFolder'],
             genres: firstItem.Name ? [firstItem.Name] : undefined,
@@ -695,7 +319,9 @@ export async function translateRequestedItems(
             recursive: true,
             sortBy: ['SortName']
         });
-    } else if (firstItem.IsFolder) {
+    }
+
+    if (firstItem.IsFolder) {
         return await getItemsForPlayback({
             filters: ['IsNotFolder'],
             mediaTypes: ['Audio', 'Video'],
@@ -703,85 +329,82 @@ export async function translateRequestedItems(
             recursive: true,
             sortBy: ['SortName']
         });
-    } else if (smart && firstItem.Type == 'Episode' && items.length == 1) {
-        const user = await getUser();
-
-        if (!user.Configuration?.EnableNextEpisodeAutoPlay) {
-            return {
-                Items: items
-            };
-        }
-
-        const result = await getItemsForPlayback({
-            ids: firstItem.Id ? [firstItem.Id] : undefined
-        });
-
-        if (!result.Items || result.Items.length < 1) {
-            return result;
-        }
-
-        const episode = result.Items[0];
-
-        if (!episode.SeriesId) {
-            return result;
-        }
-
-        const episodesResult = await getEpisodesForPlayback({
-            isMissing: false,
-            seriesId: episode.SeriesId
-        });
-
-        let foundItem = false;
-
-        episodesResult.Items = episodesResult.Items?.filter(
-            (e: BaseItemDto) => {
-                if (foundItem) {
-                    return true;
-                }
-
-                if (e.Id == episode.Id) {
-                    foundItem = true;
-
-                    return true;
-                }
-
-                return false;
-            }
-        );
-
-        episodesResult.TotalRecordCount = episodesResult.Items?.length ?? 0;
-
-        return episodesResult;
     }
 
+    if (smart && firstItem.Type === 'Episode' && items.length === 1) {
+        return await expandSmartEpisodeQueue(firstItem, items);
+    }
+
+    return { Items: items };
+}
+
+/**
+ * Expand a single requested episode into the remaining unskipped episodes of its series when enabled.
+ * @param firstItem - Requested episode stub.
+ * @param originalItems - Original item list returned when auto-play is off.
+ * @returns Expanded episode queue or the original single-item list.
+ */
+async function expandSmartEpisodeQueue(
+    firstItem: BaseItemDto,
+    originalItems: BaseItemDto[]
+): Promise<BaseItemDtoQueryResult> {
+    const user = await getUser();
+
+    if (!user.Configuration?.EnableNextEpisodeAutoPlay) {
+        return { Items: originalItems };
+    }
+
+    const result = await getItemsForPlayback({
+        ids: firstItem.Id ? [firstItem.Id] : undefined
+    });
+
+    if (!result.Items || result.Items.length < 1) {
+        return result;
+    }
+
+    const episode = result.Items[0];
+
+    if (!episode.SeriesId) {
+        return result;
+    }
+
+    const episodesResult = await getEpisodesForPlayback({
+        isMissing: false,
+        seriesId: episode.SeriesId
+    });
+    const allEpisodes = episodesResult.Items ?? [];
+    const startIndex = allEpisodes.findIndex((e) => e.Id === episode.Id);
+    const remaining =
+        startIndex >= 0 ? allEpisodes.slice(startIndex) : allEpisodes;
+
     return {
-        Items: items
+        ...episodesResult,
+        Items: remaining,
+        TotalRecordCount: remaining.length
     };
 }
 
 /**
- * Parse a date.. Just a wrapper around new Date,
- * but could be useful to deal with weird date strings
- * in the future.
- * @param date - string date to parse
- * @returns date object
+ * Parse an ISO-8601 date string into a Date instance.
+ * @param date - Date string.
+ * @returns Parsed Date.
  */
 export function parseISO8601Date(date: string): Date {
     return new Date(date);
 }
 
 /**
- * Convert ticks to seconds
- * @param ticks - number of ticks to convert
- * @returns number of seconds
+ * Convert Jellyfin ticks to seconds.
+ * @param ticks - Duration or timestamp in ticks.
+ * @returns Equivalent value in seconds.
  */
 export function ticksToSeconds(ticks: number): number {
     return ticks / TicksPerSecond;
 }
 
 /**
- * Send a message over the custom message transport
- * @param message - to send
+ * Broadcast a message to all connected Cast senders on the legacy ConnectSDK namespace.
+ * @param message - Message payload.
  */
 export function broadcastToMessageBus(message: BusMessage): void {
     window.castReceiverContext.sendCustomMessage(
@@ -792,7 +415,7 @@ export function broadcastToMessageBus(message: BusMessage): void {
 }
 
 /**
- * Inform the cast sender that we couldn't connect
+ * Inform connected Cast senders that the receiver could not reach the Jellyfin server.
  */
 export function broadcastConnectionErrorMessage(): void {
     broadcastToMessageBus({ message: '', type: 'connectionerror' });

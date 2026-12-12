@@ -9,6 +9,12 @@ import {
     installLegacyConnectSdkAdapter,
     type LegacyMessagePayload
 } from '../cast/legacyConnectSdkAdapter';
+import { buildMediaInformation } from '../playback/mediaMetadata';
+import {
+    isDirectPlayEligible,
+    resolveTextTrackStyleConfig,
+    selectOptimalMediaSource
+} from '../playback/mediaSourceSelection';
 import {
     computePositionTicks,
     type PlaybackSession
@@ -18,10 +24,7 @@ import {
     evaluateProgressThrottle,
     type ProgressThrottleState
 } from '../playback/progressThrottle';
-import {
-    formatSubtitleColor,
-    resolveSubtitleSwitchAction
-} from '../playback/subtitleSwitch';
+import { resolveSubtitleSwitchAction } from '../playback/subtitleSwitch';
 import {
     getCurrentPositionTicks,
     getReportingParams,
@@ -47,7 +50,13 @@ import { JellyfinApi } from './jellyfinApi';
 import { PlaybackManager } from './playbackManager';
 import { CommandHandler } from './commandHandler';
 import { getMaxBitrateSupport } from './codecSupportHelper';
-import type { BusMessageType, PlayRequest, StreamInfo } from '~/types/global';
+import type {
+    BusMessageType,
+    DataMessage,
+    PlayRequest,
+    StreamChangeParams,
+    StreamInfo
+} from '~/types/global';
 
 export interface ReceiverRuntime {
     readonly context: framework.CastReceiverContext;
@@ -521,7 +530,7 @@ export function seek(state: PlaybackSession, ticks: number): Promise<void> {
 export async function changeStream(
     state: PlaybackSession,
     ticks: number,
-    params: any = undefined // eslint-disable-line @typescript-eslint/no-explicit-any
+    params?: StreamChangeParams
 ): Promise<void> {
     if (
         window.playerManager.getMediaInformation()?.customData?.canClientSeek &&
@@ -537,19 +546,24 @@ export async function changeStream(
         return;
     }
 
-    params = params ?? {};
+    const resolvedParams = params ?? {};
 
     PlaybackManager.updateSession({ isChangingStream: true });
 
     try {
         await PlaybackManager.playItemInternal(state.item, {
-            audioStreamIndex: params.AudioStreamIndex ?? state.audioStreamIndex,
+            audioStreamIndex:
+                resolvedParams.AudioStreamIndex ??
+                state.audioStreamIndex ??
+                undefined,
             items: [],
             liveStreamId: state.liveStreamId ?? undefined,
             mediaSourceId: state.mediaSourceId ?? undefined,
             startPositionTicks: ticks,
             subtitleStreamIndex:
-                params.SubtitleStreamIndex ?? state.subtitleStreamIndex
+                resolvedParams.SubtitleStreamIndex ??
+                state.subtitleStreamIndex ??
+                undefined
         });
     } catch {
         PlaybackManager.updateSession({ isChangingStream: false });
@@ -557,18 +571,18 @@ export async function changeStream(
 }
 
 /**
- * translateItems
- * @param data - data
- * @param options - options
- * @param method - method
- * @returns promise
+ * Resolve requested items and either enqueue or immediately play them.
+ * @param data - Incoming sender DataMessage.
+ * @param options - Parsed PlayRequest options.
+ * @param method - Command name (PlayNow, PlayNext, PlayLast).
+ * @returns Promise resolving when items are queued or dispatched.
  */
 export async function translateItems(
-    data: any, // eslint-disable-line @typescript-eslint/no-explicit-any
+    data: DataMessage,
     options: PlayRequest,
     method: string
 ): Promise<void> {
-    const playNow = method != 'PlayNext' && method != 'PlayLast';
+    const playNow = method !== 'PlayNext' && method !== 'PlayLast';
     const token = playNow ? PlaybackManager.beginLoad() : null;
 
     let result;
@@ -588,29 +602,33 @@ export async function translateItems(
         return;
     }
 
-    if (result.Items) {
-        options.items = result.Items;
-    }
+    const resolvedItems = result.Items ?? options.items;
+    const resolvedOptions: PlayRequest = {
+        ...options,
+        items: resolvedItems
+    };
 
-    if (method == 'PlayNext' || method == 'PlayLast') {
-        for (let i = 0, length = options.items.length; i < length; i++) {
-            PlaybackManager.enqueue(options.items[i]);
+    if (method === 'PlayNext' || method === 'PlayLast') {
+        for (const resolvedItem of resolvedItems) {
+            PlaybackManager.enqueue(resolvedItem);
         }
     } else {
-        await PlaybackManager.playFromOptions(data.options, token?.generation);
+        await PlaybackManager.playFromOptions(
+            resolvedOptions,
+            token?.generation
+        );
     }
 }
 
 /**
- * instantMix
- * @param data - data
- * @param options - options
- * @param item - item
- * @returns promise
+ * Fetch an Instant Mix queue and begin playback if this load generation is still active.
+ * @param _data - Incoming sender DataMessage.
+ * @param options - Parsed PlayRequest options.
+ * @param item - Seed item.
+ * @returns Promise resolving after playback dispatch.
  */
 export async function instantMix(
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    data: any,
+    _data: DataMessage,
     options: PlayRequest,
     item: BaseItemDto
 ): Promise<void> {
@@ -621,20 +639,24 @@ export async function instantMix(
         return;
     }
 
-    options.items = result.Items ?? [];
-    await PlaybackManager.playFromOptions(data.options, token.generation);
+    await PlaybackManager.playFromOptions(
+        {
+            ...options,
+            items: result.Items ?? []
+        },
+        token.generation
+    );
 }
 
 /**
- * shuffle
- * @param data - data
- * @param options - options
- * @param item - item
- * @returns promise
+ * Fetch a shuffled item queue and begin playback if this load generation is still active.
+ * @param _data - Incoming sender DataMessage.
+ * @param options - Parsed PlayRequest options.
+ * @param item - Seed item.
+ * @returns Promise resolving after playback dispatch.
  */
 export async function shuffle(
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    data: any,
+    _data: DataMessage,
     options: PlayRequest,
     item: BaseItemDto
 ): Promise<void> {
@@ -645,8 +667,13 @@ export async function shuffle(
         return;
     }
 
-    options.items = result.Items ?? [];
-    await PlaybackManager.playFromOptions(data.options, token.generation);
+    await PlaybackManager.playFromOptions(
+        {
+            ...options,
+            items: result.Items ?? []
+        },
+        token.generation
+    );
 }
 
 /**
@@ -738,52 +765,29 @@ export function showPlaybackInfoErrorMessage(error: string): void {
 }
 
 /**
- * getOptimalMediaSource
- * @param versions - versions
- * @returns stream
+ * Select the optimal playable media source without mutating the input list.
+ * @param versions - Candidate MediaSourceInfo entries.
+ * @returns Normalized chosen MediaSourceInfo, or null if none can play.
  */
 export function getOptimalMediaSource(
     versions: MediaSourceInfo[]
 ): MediaSourceInfo | null {
-    let optimalVersion = versions.find((v) => {
-        checkDirectPlay(v);
-
-        return v.SupportsDirectPlay;
-    });
-
-    optimalVersion ??= versions.find((v) => {
-        return v.SupportsDirectStream;
-    });
-
-    return (
-        optimalVersion ??
-        versions.find((s) => {
-            return s.SupportsTranscoding;
-        }) ??
-        null
-    );
+    return selectOptimalMediaSource(versions);
 }
 
-// Disable direct play on non-http sources
 /**
- * checkDirectPlay
- * @param mediaSource - mediaSource
+ * Disable direct play on non-HTTP sources or sources requiring custom HTTP headers.
+ * @param mediaSource - Candidate MediaSourceInfo.
  */
 export function checkDirectPlay(mediaSource: MediaSourceInfo): void {
-    if (
-        mediaSource.SupportsDirectPlay &&
-        mediaSource.Protocol == 'Http' &&
-        !mediaSource.RequiredHttpHeaders?.length
-    ) {
-        return;
+    if (!isDirectPlayEligible(mediaSource)) {
+        mediaSource.SupportsDirectPlay = false;
     }
-
-    mediaSource.SupportsDirectPlay = false;
 }
 
 /**
- * setTextTrack
- * @param index - index
+ * Activate or clear the CAF text track and apply sender subtitle styling preferences.
+ * @param index - Subtitle track index, or null to disable captions.
  */
 export function setTextTrack(index: number | null): void {
     try {
@@ -803,56 +807,36 @@ export function setTextTrack(index: number | null): void {
             const subtitleAppearance = window.subtitleAppearance;
 
             if (subtitleAppearance) {
+                const styleConfig = resolveTextTrackStyleConfig(
+                    subtitleAppearance,
+                    cast.framework.messages.TextTrackEdgeType.DROP_SHADOW
+                );
                 const textTrackStyle =
                     new cast.framework.messages.TextTrackStyle();
 
-                if (subtitleAppearance.dropShadow != null) {
-                    // Empty string is DROP_SHADOW
-                    textTrackStyle.edgeType =
-                        subtitleAppearance.dropShadow ||
-                        cast.framework.messages.TextTrackEdgeType.DROP_SHADOW;
-                    textTrackStyle.edgeColor = '#000000FF';
+                if (styleConfig.edgeType) {
+                    textTrackStyle.edgeType = styleConfig.edgeType;
                 }
 
-                if (subtitleAppearance.font) {
-                    textTrackStyle.fontFamily = subtitleAppearance.font;
+                if (styleConfig.edgeColor) {
+                    textTrackStyle.edgeColor = styleConfig.edgeColor;
                 }
 
-                if (subtitleAppearance.textColor) {
-                    const formattedColor = formatSubtitleColor(
-                        subtitleAppearance.textColor
-                    );
-
-                    if (formattedColor) {
-                        textTrackStyle.foregroundColor = formattedColor;
-                    }
+                if (styleConfig.fontFamily) {
+                    textTrackStyle.fontFamily = styleConfig.fontFamily;
                 }
 
-                if (subtitleAppearance.textBackground === 'transparent') {
-                    textTrackStyle.backgroundColor = '#00000000'; // RGBA
+                if (styleConfig.foregroundColor) {
+                    textTrackStyle.foregroundColor =
+                        styleConfig.foregroundColor;
                 }
 
-                switch (subtitleAppearance.textSize) {
-                    case 'smaller':
-                        textTrackStyle.fontScale = 0.6;
-                        break;
-                    case 'small':
-                        textTrackStyle.fontScale = 0.8;
-                        break;
-                    case 'large':
-                        textTrackStyle.fontScale = 1.15;
-                        break;
-                    case 'larger':
-                        textTrackStyle.fontScale = 1.3;
-                        break;
-                    case 'extralarge':
-                        textTrackStyle.fontScale = 1.45;
-                        break;
-                    default:
-                        textTrackStyle.fontScale = 1.0;
-                        break;
+                if (styleConfig.backgroundColor) {
+                    textTrackStyle.backgroundColor =
+                        styleConfig.backgroundColor;
                 }
 
+                textTrackStyle.fontScale = styleConfig.fontScale;
                 textTracksManager.setTextTrackStyle(textTrackStyle);
             }
         }
@@ -862,62 +846,23 @@ export function setTextTrack(index: number | null): void {
 }
 
 /**
- * createMediaInformation
- * @param playSessionId - playSessionId
- * @param item - item
- * @param streamInfo - streamInfo
- * @returns media information
+ * Create a CAF MediaInformation object for a resolved stream and Jellyfin item.
+ * @param playSessionId - Jellyfin PlaySessionId.
+ * @param item - Jellyfin item.
+ * @param streamInfo - Resolved StreamInfo.
+ * @returns Populated CAF MediaInformation.
  */
 export function createMediaInformation(
     playSessionId: string,
     item: BaseItemDto,
     streamInfo: StreamInfo
 ): framework.messages.MediaInformation {
-    const mediaInfo = new cast.framework.messages.MediaInformation();
-
-    mediaInfo.contentId = streamInfo.url;
-    mediaInfo.contentType = streamInfo.contentType;
-    mediaInfo.customData = {
-        audioStreamIndex: streamInfo.audioStreamIndex,
-        canClientSeek: streamInfo.canClientSeek,
-        canSeek: streamInfo.canSeek,
-        itemId: item.Id,
-        liveStreamId: streamInfo.mediaSource?.LiveStreamId ?? null,
-        mediaSourceId: streamInfo.mediaSource?.Id ?? null,
-        playMethod: streamInfo.isStatic ? 'DirectStream' : 'Transcode',
-        playSessionId: playSessionId,
-        runtimeTicks: streamInfo.mediaSource?.RunTimeTicks ?? null,
-        startPositionTicks: streamInfo.startPositionTicks ?? 0,
-        subtitleStreamIndex: streamInfo.subtitleStreamIndex
-    };
-
-    mediaInfo.metadata = getMetadata(item);
-
-    // The player assumes MPEG-TS segments unless told otherwise, so HLS
-    // streams must announce their segment format or fMP4 playlists never
-    // start playing.
-    if (streamInfo.hlsSegmentFormat) {
-        mediaInfo.hlsSegmentFormat = streamInfo.hlsSegmentFormat;
-    }
-
-    if (streamInfo.hlsVideoSegmentFormat) {
-        mediaInfo.hlsVideoSegmentFormat = streamInfo.hlsVideoSegmentFormat;
-    }
-
-    mediaInfo.streamType = cast.framework.messages.StreamType.BUFFERED;
-    mediaInfo.tracks = streamInfo.tracks;
-
-    if (streamInfo.mediaSource?.RunTimeTicks) {
-        mediaInfo.duration = Math.floor(
-            ticksToSeconds(streamInfo.mediaSource.RunTimeTicks)
-        );
-    }
-
-    // If the client actually sets startPosition:
-    // if(streamInfo.startPosition)
-    //     mediaInfo.customData.startPositionTicks = streamInfo.startPosition
-
-    return mediaInfo;
+    return buildMediaInformation(
+        playSessionId,
+        item,
+        streamInfo,
+        getMetadata(item)
+    );
 }
 
 /**
