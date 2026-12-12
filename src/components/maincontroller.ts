@@ -5,6 +5,10 @@ import type {
 } from '@jellyfin/sdk/lib/generated-client';
 import { getSessionApi, getUserLibraryApi } from '@jellyfin/sdk/lib/utils/api';
 import {
+    computePositionTicks,
+    type PlaybackSession
+} from '../playback/playbackSession';
+import {
     getCurrentPositionTicks,
     getReportingParams,
     getMetadata,
@@ -13,8 +17,7 @@ import {
     getInstantMixItems,
     translateRequestedItems,
     broadcastToMessageBus,
-    ticksToSeconds,
-    TicksPerSecond
+    ticksToSeconds
 } from '../helpers';
 import {
     reportPlaybackStart,
@@ -26,7 +29,7 @@ import {
 import { DocumentManager } from './documentManager';
 import { getDeviceProfile } from './deviceprofileBuilder';
 import { JellyfinApi } from './jellyfinApi';
-import { PlaybackManager, type PlaybackState } from './playbackManager';
+import { PlaybackManager } from './playbackManager';
 import { CommandHandler } from './commandHandler';
 import { getMaxBitrateSupport } from './codecSupportHelper';
 import type { BusMessageType, PlayRequest, StreamInfo } from '~/types/global';
@@ -186,10 +189,10 @@ function defaultOnStop(): void {
 async function onMediaFinished(
     mediaFinishedEvent: framework.events.MediaFinishedEvent
 ): Promise<void> {
-    const playbackState = PlaybackManager.playbackState;
+    const session = PlaybackManager.playbackState;
 
-    if (playbackState.isChangingStream) {
-        playbackState.isChangingStream = false;
+    if (session.isChangingStream) {
+        PlaybackManager.updateSession({ isChangingStream: false });
 
         return;
     }
@@ -206,32 +209,47 @@ async function onMediaFinished(
         return;
     }
 
-    await reportPlaybackStopped(playbackState, {
-        ...getReportingParams(playbackState),
-        PositionTicks:
-            (mediaFinishedEvent.currentMediaTime ??
-                getCurrentPositionTicks(playbackState)) * TicksPerSecond
-    });
+    const playerSessionId =
+        window.playerManager.getMediaInformation()?.customData?.playSessionId;
 
-    defaultOnStop();
-}
-
-/**
- * Handle player ENDED events.
- */
-function onPlayerEnded(): void {
-    const playbackState = PlaybackManager.playbackState;
-
-    if (playbackState.isChangingStream) {
+    if (
+        playerSessionId &&
+        session.playSessionId &&
+        playerSessionId !== session.playSessionId
+    ) {
         return;
     }
 
-    PlaybackManager.resetPlaybackScope();
+    const mediaTimeSec =
+        mediaFinishedEvent.currentMediaTime ??
+        window.playerManager.getCurrentTimeSec();
+    const stopParams = {
+        ...getReportingParams(session),
+        PositionTicks: computePositionTicks(session, mediaTimeSec)
+    };
 
-    if (!PlaybackManager.playNextItem()) {
-        PlaybackManager.resetPlaylist();
-        PlaybackManager.onStop();
+    if (session.itemId && session.playSessionId) {
+        await reportPlaybackStopped(session, stopParams);
     }
+
+    if (
+        PlaybackManager.isLoading() ||
+        PlaybackManager.playbackState.playSessionId !== session.playSessionId
+    ) {
+        return;
+    }
+
+    if (mediaFinishedEvent.endedReason === 'END_OF_STREAM') {
+        if (!PlaybackManager.playNextItem()) {
+            PlaybackManager.resetPlaylist();
+            PlaybackManager.resetPlaybackScope();
+            defaultOnStop();
+        }
+
+        return;
+    }
+
+    defaultOnStop();
 }
 
 /**
@@ -399,14 +417,13 @@ export function reportEvent(
  * @param index - index
  */
 export function setSubtitleStreamIndex(
-    state: PlaybackState,
+    state: PlaybackSession,
     index: number
 ): void {
     console.log(`setSubtitleStreamIndex. index: ${index}`);
 
     let positionTicks;
 
-    // FIXME: Possible index error when MediaStreams is undefined.
     const currentSubtitleStream = state.mediaSource?.MediaStreams?.find(
         (m: MediaStream) => {
             return m.Index == state.subtitleStreamIndex && m.Type == 'Subtitle';
@@ -418,22 +435,21 @@ export function setSubtitleStreamIndex(
         : null;
 
     if (index == -1 || index == null) {
-        // Need to change the stream to turn off the subs
         if (currentDeliveryMethod == 'Encode') {
             console.log('setSubtitleStreamIndex video url change required');
             positionTicks = getCurrentPositionTicks(state);
-            changeStream(state, positionTicks, {
+            void changeStream(state, positionTicks, {
                 SubtitleStreamIndex: -1
             });
         } else {
-            state.subtitleStreamIndex = -1;
+            PlaybackManager.updateSession({ subtitleStreamIndex: -1 });
             setTextTrack(null);
         }
 
         return;
     }
 
-    const mediaStreams = state.PlaybackMediaSource?.MediaStreams ?? [];
+    const mediaStreams = state.mediaSource?.MediaStreams ?? [];
 
     const subtitleStream = getStreamByIndex(mediaStreams, 'Subtitle', index);
 
@@ -455,7 +471,6 @@ export function setSubtitleStreamIndex(
     ) {
         let textStreamUrl;
 
-        // Only IsExternalUrl carries an absolute url, see createStreamInfo
         if (subtitleStream.DeliveryUrl) {
             textStreamUrl = subtitleStream.IsExternalUrl
                 ? subtitleStream.DeliveryUrl
@@ -464,13 +479,15 @@ export function setSubtitleStreamIndex(
 
         console.log(`Subtitle url: ${textStreamUrl}`);
         setTextTrack(index);
-        state.subtitleStreamIndex = subtitleStream.Index ?? null;
+        PlaybackManager.updateSession({
+            subtitleStreamIndex: subtitleStream.Index ?? null
+        });
 
         return;
     } else {
         console.log('setSubtitleStreamIndex video url change required');
         positionTicks = getCurrentPositionTicks(state);
-        changeStream(state, positionTicks, {
+        void changeStream(state, positionTicks, {
             SubtitleStreamIndex: index
         });
     }
@@ -483,7 +500,7 @@ export function setSubtitleStreamIndex(
  * @returns promise
  */
 export function setAudioStreamIndex(
-    state: PlaybackState,
+    state: PlaybackSession,
     index: number
 ): Promise<void> {
     const positionTicks = getCurrentPositionTicks(state);
@@ -499,7 +516,7 @@ export function setAudioStreamIndex(
  * @param ticks - ticks
  * @returns promise
  */
-export function seek(state: PlaybackState, ticks: number): Promise<void> {
+export function seek(state: PlaybackSession, ticks: number): Promise<void> {
     return changeStream(state, ticks);
 }
 
@@ -511,7 +528,7 @@ export function seek(state: PlaybackState, ticks: number): Promise<void> {
  * @returns promise
  */
 export async function changeStream(
-    state: PlaybackState,
+    state: PlaybackSession,
     ticks: number,
     params: any = undefined // eslint-disable-line @typescript-eslint/no-explicit-any
 ): Promise<void> {
@@ -520,36 +537,32 @@ export async function changeStream(
         params == null
     ) {
         window.playerManager.seek(ticksToSeconds(ticks));
-        reportPlaybackProgress(state, getReportingParams(state));
+        void reportPlaybackProgress(state, getReportingParams(state));
 
         return Promise.resolve();
     }
 
+    if (!state.item) {
+        return;
+    }
+
     params = params ?? {};
 
-    // TODO Could be useful for garbage collection.
-    //      It needs to predict if the server side transcode needs
-    //      to restart.
-    //      Possibility: Always assume it will. Downside: VTT subs switching doesn't
-    //      need to restart the transcode.
-    //const requiresStoppingTranscoding = false;
-    //
-    //if (requiresStoppingTranscoding) {
-    //    window.playerManager.pause();
-    //    await stopActiveEncodings($scope.playSessionId);
-    //}
+    PlaybackManager.updateSession({ isChangingStream: true });
 
-    state.isChangingStream = true;
-
-    // @ts-expect-error is possible here
-    return await PlaybackManager.playItemInternal(state.item, {
-        audioStreamIndex: params.AudioStreamIndex ?? state.audioStreamIndex,
-        liveStreamId: state.liveStreamId,
-        mediaSourceId: state.mediaSourceId,
-        startPositionTicks: ticks,
-        subtitleStreamIndex:
-            params.SubtitleStreamIndex ?? state.subtitleStreamIndex
-    });
+    try {
+        await PlaybackManager.playItemInternal(state.item, {
+            audioStreamIndex: params.AudioStreamIndex ?? state.audioStreamIndex,
+            items: [],
+            liveStreamId: state.liveStreamId ?? undefined,
+            mediaSourceId: state.mediaSourceId ?? undefined,
+            startPositionTicks: ticks,
+            subtitleStreamIndex:
+                params.SubtitleStreamIndex ?? state.subtitleStreamIndex
+        });
+    } catch {
+        PlaybackManager.updateSession({ isChangingStream: false });
+    }
 }
 
 /**
@@ -565,8 +578,13 @@ export async function translateItems(
     method: string
 ): Promise<void> {
     const playNow = method != 'PlayNext' && method != 'PlayLast';
+    const token = playNow ? PlaybackManager.beginLoad() : null;
 
     const result = await translateRequestedItems(options.items, playNow);
+
+    if (token && !PlaybackManager.isCurrentLoad(token.generation)) {
+        return;
+    }
 
     if (result.Items) {
         options.items = result.Items;
@@ -577,7 +595,7 @@ export async function translateItems(
             PlaybackManager.enqueue(options.items[i]);
         }
     } else {
-        PlaybackManager.playFromOptions(data.options);
+        await PlaybackManager.playFromOptions(data.options, token?.generation);
     }
 }
 
@@ -594,10 +612,15 @@ export async function instantMix(
     options: PlayRequest,
     item: BaseItemDto
 ): Promise<void> {
+    const token = PlaybackManager.beginLoad();
     const result = await getInstantMixItems(item);
 
+    if (!PlaybackManager.isCurrentLoad(token.generation)) {
+        return;
+    }
+
     options.items = result.Items ?? [];
-    PlaybackManager.playFromOptions(data.options);
+    await PlaybackManager.playFromOptions(data.options, token.generation);
 }
 
 /**
@@ -613,32 +636,57 @@ export async function shuffle(
     options: PlayRequest,
     item: BaseItemDto
 ): Promise<void> {
+    const token = PlaybackManager.beginLoad();
     const result = await getShuffleItems(item);
 
+    if (!PlaybackManager.isCurrentLoad(token.generation)) {
+        return;
+    }
+
     options.items = result.Items ?? [];
-    PlaybackManager.playFromOptions(data.options);
+    await PlaybackManager.playFromOptions(data.options, token.generation);
 }
 
 /**
- * onStopPlayerBeforePlaybackDone
- * This function fetches the full information of an item before playing it.
- * Only item.Id needs to be set.
- * @param item - Item to look up
+ * Fetch the full item metadata and start playback for the active load generation.
+ * @param item - Item to look up.
  * @param options - Extra information about how it should be played back.
- * @returns Promise waiting for the item to be loaded for playback
+ * @param generation - Optional single-flight load generation.
+ * @returns Promise resolving when the item has been dispatched for playback.
  */
 export async function onStopPlayerBeforePlaybackDone(
     item: BaseItemDto,
-    options: PlayRequest
+    options: PlayRequest,
+    generation?: number
 ): Promise<void> {
-    if (item.Id) {
+    if (!item.Id) {
+        return;
+    }
+
+    const activeGeneration =
+        generation ?? PlaybackManager.beginLoad().generation;
+
+    try {
         const response = await getUserLibraryApi(
             JellyfinApi.jellyfinApi
         ).getItem({
             itemId: item.Id
         });
 
-        PlaybackManager.playItemInternal(response.data, options);
+        if (!PlaybackManager.isCurrentLoad(activeGeneration)) {
+            return;
+        }
+
+        await PlaybackManager.playItemInternal(
+            response.data,
+            options,
+            activeGeneration
+        );
+    } catch {
+        if (PlaybackManager.isCurrentLoad(activeGeneration)) {
+            PlaybackManager.cancelLoads();
+            showPlaybackInfoErrorMessage('ItemLookupFailed');
+        }
     }
 }
 
@@ -907,10 +955,6 @@ export function startReceiver(
         onMediaFinished
     );
     playerManager.addEventListener(
-        cast.framework.events.EventType.ENDED,
-        onPlayerEnded
-    );
-    playerManager.addEventListener(
         cast.framework.events.EventType.PLAYING,
         onPlayerPlayingStart
     );
@@ -981,10 +1025,6 @@ export function startReceiver(
         playerManager.removeEventListener(
             cast.framework.events.EventType.MEDIA_FINISHED,
             onMediaFinished
-        );
-        playerManager.removeEventListener(
-            cast.framework.events.EventType.ENDED,
-            onPlayerEnded
         );
         playerManager.removeEventListener(
             cast.framework.events.EventType.PLAYING,

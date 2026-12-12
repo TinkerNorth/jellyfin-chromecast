@@ -27,11 +27,13 @@ import type {
     PhotoMediaMetadata,
     TvShowMediaMetadata
 } from 'chromecast-caf-receiver/cast.framework.messages';
-import { JellyfinApi } from './components/jellyfinApi';
 import {
-    PlaybackManager,
-    type PlaybackState
-} from './components/playbackManager';
+    computePositionTicks,
+    TICKS_PER_SECOND,
+    type PlaybackSession
+} from './playback/playbackSession';
+import { JellyfinApi } from './components/jellyfinApi';
+import { PlaybackManager } from './components/playbackManager';
 import type { BusMessage, StreamInfo } from './types/global';
 
 type InstantMixApiRequest =
@@ -40,36 +42,28 @@ type InstantMixApiRequest =
     | InstantMixApiGetInstantMixFromSongRequest
     | InstantMixApiGetInstantMixFromPlaylistRequest;
 
-export const TicksPerSecond = 10000000;
+export const TicksPerSecond = TICKS_PER_SECOND;
 
 /**
- * Get current playback position in ticks, adjusted for server seeking
- * @param state - playback state.
- * @returns position in ticks
+ * Get current playback position in ticks, adjusted for server seeking.
+ * @param state - Playback session state.
+ * @returns Integer position in ticks.
  */
-export function getCurrentPositionTicks(state: PlaybackState): number {
-    let positionTicks =
-        window.playerManager.getCurrentTimeSec() * TicksPerSecond;
-    const mediaInformation = window.playerManager.getMediaInformation();
-
-    if (mediaInformation && !mediaInformation.customData?.canClientSeek) {
-        positionTicks += state.startPositionTicks || 0;
-    }
-
-    return positionTicks;
+export function getCurrentPositionTicks(state: PlaybackSession): number {
+    return computePositionTicks(
+        state,
+        window.playerManager.getCurrentTimeSec()
+    );
 }
 
 /**
- * Get parameters used for playback reporting
- * @param state - playback state.
- * @returns progress information for use with the reporting APIs
+ * Get parameters used for playback reporting.
+ * @param state - Playback session state.
+ * @returns Progress information for Jellyfin reporting APIs.
  */
-export function getReportingParams(state: PlaybackState): PlaybackProgressInfo {
-    /* Math.round() calls:
-     * on 10.7, any floating point will give an API error,
-     * so it's actually really important to make sure that
-     * those fields are always rounded.
-     */
+export function getReportingParams(
+    state: PlaybackSession
+): PlaybackProgressInfo {
     return {
         AudioStreamIndex: state.audioStreamIndex,
         CanSeek: state.canSeek,
@@ -82,7 +76,7 @@ export function getReportingParams(state: PlaybackState): PlaybackProgressInfo {
         MediaSourceId: state.mediaSourceId,
         PlayMethod: state.playMethod,
         PlaySessionId: state.playSessionId,
-        PositionTicks: Math.round(getCurrentPositionTicks(state)),
+        PositionTicks: getCurrentPositionTicks(state),
         RepeatMode: window.repeatMode,
         SubtitleStreamIndex: state.subtitleStreamIndex,
         VolumeLevel: Math.round((window.volume?.level ?? 0) * 100)
@@ -99,7 +93,7 @@ export function getReportingParams(state: PlaybackState): PlaybackProgressInfo {
  * @returns lots of data for the connected client
  */
 export function getSenderReportingData(
-    playbackState: PlaybackState,
+    playbackState: PlaybackSession,
     reportingData: PlaybackProgressInfo
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): any {

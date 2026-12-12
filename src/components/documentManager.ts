@@ -1,5 +1,6 @@
 import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client';
 import { getItemsApi, getUserLibraryApi } from '@jellyfin/sdk/lib/utils/api';
+import { GenerationGate } from '../playback/generationGate';
 import { AppStatus } from '../types/appStatus';
 import { parseISO8601Date, TicksPerSecond, ticksToSeconds } from '../helpers';
 import { JellyfinApi } from './jellyfinApi';
@@ -7,12 +8,18 @@ import { hasVideoSupport } from './codecSupportHelper';
 
 // eslint-disable-next-line @typescript-eslint/no-extraneous-class
 export abstract class DocumentManager {
-    // Duration between each backdrop switch in ms
     private static backdropPeriodMs = 30000;
-    // Timer state - so that we don't start the interval more than necessary
     private static backdropTimer: number | null = null;
+    private static readonly overlayGate = new GenerationGate();
 
     private static status = AppStatus.Unset;
+
+    /**
+     * Cancel any in-flight details or backdrop fetches so stale overlays cannot overwrite playback.
+     */
+    public static cancelPendingOverlays(): void {
+        this.overlayGate.cancel();
+    }
 
     /**
      * Hide the document body on chromecast audio to save resources
@@ -130,16 +137,21 @@ export abstract class DocumentManager {
      * on the details page. This happens when no media is playing,
      * and the connected client is browsing the library.
      * @param item - to show information about
+     * @param existingGeneration - Optional active overlay generation token.
      * @returns for the page to load
      */
-    public static async showItem(item: BaseItemDto): Promise<void> {
-        // no showItem for cc audio
+    public static async showItem(
+        item: BaseItemDto,
+        existingGeneration?: number
+    ): Promise<void> {
         if (!hasVideoSupport()) {
             return;
         }
 
-        // stop cycling backdrops
-        this.clearBackdropInterval();
+        const generation =
+            existingGeneration ?? this.overlayGate.begin().generation;
+
+        this.clearBackdropTimerOnly();
 
         const promises = [
             this.getWaitingBackdropUrl(item),
@@ -149,7 +161,15 @@ export abstract class DocumentManager {
 
         const urls = await Promise.all(promises);
 
+        if (!this.overlayGate.isCurrent(generation)) {
+            return;
+        }
+
         requestAnimationFrame(() => {
+            if (!this.overlayGate.isCurrent(generation)) {
+                return;
+            }
+
             this.setWaitingBackdrop(urls[0], item);
             this.setDetailImage(urls[1]);
             this.setLogo(urls[2]);
@@ -181,7 +201,6 @@ export abstract class DocumentManager {
                 this.setPlayedPercentage(0);
             }
 
-            // Switch visible view!
             this.setAppStatus(AppStatus.Details);
         });
     }
@@ -219,10 +238,11 @@ export abstract class DocumentManager {
      * @returns promise that resolves when the item is shown
      */
     public static async showItemId(itemId: string): Promise<void> {
-        // no showItemId for cc audio
         if (!hasVideoSupport()) {
             return;
         }
+
+        const { generation } = this.overlayGate.begin();
 
         const response = await getUserLibraryApi(
             JellyfinApi.jellyfinApi
@@ -230,7 +250,11 @@ export abstract class DocumentManager {
             itemId
         });
 
-        DocumentManager.showItem(response.data);
+        if (!this.overlayGate.isCurrent(generation)) {
+            return;
+        }
+
+        await DocumentManager.showItem(response.data, generation);
     }
 
     /**
@@ -349,19 +373,27 @@ export abstract class DocumentManager {
 
     /**
      * Set a random backdrop on the waiting container
+     * @param generation - Optional active overlay generation token.
      * @returns promise waiting for the backdrop to be set
      */
-    private static async setRandomUserBackdrop(): Promise<void> {
+    private static async setRandomUserBackdrop(
+        generation?: number
+    ): Promise<void> {
+        const activeGeneration =
+            generation ?? this.overlayGate.begin().generation;
+
         const response = await getItemsApi(JellyfinApi.jellyfinApi).getItems({
             imageTypes: ['Backdrop'],
             includeItemTypes: ['Movie', 'Series'],
             limit: 1,
-            // Although we're limiting to what the user has access to,
-            // not everyone will want to see adult backdrops rotating on their TV.
             maxOfficialRating: 'PG-13',
             recursive: true,
             sortBy: ['Random']
         });
+
+        if (!this.overlayGate.isCurrent(activeGeneration)) {
+            return;
+        }
 
         const result = response.data;
 
@@ -373,15 +405,23 @@ export abstract class DocumentManager {
             src = await DocumentManager.getWaitingBackdropUrl(item);
         }
 
+        if (!this.overlayGate.isCurrent(activeGeneration)) {
+            return;
+        }
+
         requestAnimationFrame(() => {
+            if (!this.overlayGate.isCurrent(activeGeneration)) {
+                return;
+            }
+
             DocumentManager.setWaitingBackdrop(src, item);
         });
     }
 
     /**
-     * Stop the backdrop rotation
+     * Stop the backdrop timer without cancelling an active overlay generation.
      */
-    public static clearBackdropInterval(): void {
+    private static clearBackdropTimerOnly(): void {
         if (this.backdropTimer !== null) {
             clearInterval(this.backdropTimer);
             this.backdropTimer = null;
@@ -389,24 +429,32 @@ export abstract class DocumentManager {
     }
 
     /**
+     * Stop the backdrop rotation and invalidate pending overlay work.
+     */
+    public static clearBackdropInterval(): void {
+        this.clearBackdropTimerOnly();
+        this.overlayGate.cancel();
+    }
+
+    /**
      * Start the backdrop rotation, restart if running, stop if disabled
      * @returns promise for the first backdrop to be set
      */
     public static async startBackdropInterval(): Promise<void> {
-        // no backdrop rotation for cc audio
         if (!hasVideoSupport()) {
             return;
         }
 
-        // avoid running it multiple times
-        this.clearBackdropInterval();
+        this.clearBackdropTimerOnly();
+
+        const { generation } = this.overlayGate.begin();
 
         this.backdropTimer = window.setInterval(
-            () => DocumentManager.setRandomUserBackdrop(),
+            () => void DocumentManager.setRandomUserBackdrop(),
             this.backdropPeriodMs
         );
 
-        await this.setRandomUserBackdrop();
+        await this.setRandomUserBackdrop(generation);
     }
 
     /**

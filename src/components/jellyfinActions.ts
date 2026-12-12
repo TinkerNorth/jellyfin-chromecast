@@ -12,11 +12,15 @@ import {
     getMediaInfoApi,
     getPlaystateApi
 } from '@jellyfin/sdk/lib/utils/api';
+import {
+    createPlaybackSession,
+    type PlaybackSession
+} from '../playback/playbackSession';
 import { getSenderReportingData, broadcastToMessageBus } from '../helpers';
 import { AppStatus } from '../types/appStatus';
 import { JellyfinApi } from './jellyfinApi';
 import { DocumentManager } from './documentManager';
-import { PlaybackManager, type PlaybackState } from './playbackManager';
+import { PlaybackManager } from './playbackManager';
 import type {
     BusMessageType,
     JellyfinMediaInformationCustomData
@@ -62,7 +66,7 @@ export function stopPingInterval(): void {
  * @returns promise to wait for the request
  */
 export async function reportPlaybackStart(
-    state: PlaybackState,
+    state: PlaybackSession,
     reportingParams: PlaybackProgressInfo
 ): Promise<void> {
     // it's just "reporting" that the playback is starting
@@ -93,7 +97,7 @@ export async function reportPlaybackStart(
  * @returns Promise for the http request
  */
 export async function reportPlaybackProgress(
-    state: PlaybackState,
+    state: PlaybackSession,
     reportingParams: PlaybackProgressInfo,
     reportToServer = true,
     broadcastEventName: BusMessageType = 'playbackprogress'
@@ -122,7 +126,7 @@ export async function reportPlaybackProgress(
  * @returns promise for waiting for the request
  */
 export async function reportPlaybackStopped(
-    state: PlaybackState,
+    state: PlaybackSession,
     reportingParams: PlaybackProgressInfo
 ): Promise<void> {
     stopPingInterval();
@@ -165,41 +169,34 @@ export async function pingTranscoder(playSessionId: string): Promise<void> {
 }
 
 /**
- * Update the context about the item we are playing.
- * @param customData - data to set on playback state.
- * @param serverItem - item that is playing
+ * Install a new immutable playback session for the incoming media source.
+ * @param customData - Custom metadata attached to CAF MediaInformation.
+ * @param serverItem - Jellyfin item being loaded.
+ * @param mediaSource - Selected Jellyfin media source.
+ * @param isChangingStream - True when reloading the stream for the same item.
  */
 export function load(
     customData: JellyfinMediaInformationCustomData,
-    serverItem: BaseItemDto
+    serverItem: BaseItemDto,
+    mediaSource: MediaSourceInfo | null = null,
+    isChangingStream = false
 ): void {
-    PlaybackManager.resetPlaybackScope();
+    const nextSession = createPlaybackSession(
+        customData,
+        serverItem,
+        mediaSource ?? {},
+        isChangingStream
+    );
 
-    const state = PlaybackManager.playbackState;
-
-    // These are set up in maincontroller.createMediaInformation
-    state.playSessionId = customData.playSessionId;
-    state.audioStreamIndex = customData.audioStreamIndex;
-    state.subtitleStreamIndex = customData.subtitleStreamIndex;
-    state.startPositionTicks = customData.startPositionTicks;
-    state.canSeek = customData.canSeek;
-    state.itemId = customData.itemId;
-    state.liveStreamId = customData.liveStreamId;
-    state.mediaSourceId = customData.mediaSourceId;
-    state.playMethod = customData.playMethod;
-    state.runtimeTicks = customData.runtimeTicks;
-
-    state.item = serverItem;
-
+    PlaybackManager.setSession(nextSession);
     DocumentManager.setAppStatus(AppStatus.Backdrop);
-    state.mediaType = serverItem?.MediaType;
 }
 
 /**
  * Switch the receiver UI to active playback mode and stop idle backdrops.
  * @param state - Active playback state.
  */
-export function play(state: PlaybackState): void {
+export function play(state: PlaybackSession): void {
     PlaybackManager.markPlaybackActive();
     DocumentManager.clearBackdropInterval();
 

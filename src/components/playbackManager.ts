@@ -1,10 +1,19 @@
 import type {
     BaseItemDto,
     MediaSourceInfo,
-    PlaybackInfoResponse,
-    PlayMethod
+    PlaybackInfoResponse
 } from '@jellyfin/sdk/lib/generated-client';
 import { RepeatMode } from '@jellyfin/sdk/lib/generated-client';
+import {
+    GenerationGate,
+    type GenerationToken
+} from '../playback/generationGate';
+import {
+    createEmptyPlaybackSession,
+    withPlaybackSession,
+    type PlaybackSession,
+    type PlaybackSessionPatch
+} from '../playback/playbackSession';
 import { AppStatus } from '../types/appStatus';
 import {
     broadcastConnectionErrorMessage,
@@ -31,58 +40,52 @@ import {
 } from './maincontroller';
 import type { ItemIndex, PlayRequest } from '~/types/global';
 
-export interface PlaybackState {
-    startPositionTicks: number;
-    mediaType: string | null | undefined;
-    itemId: string | undefined;
-
-    audioStreamIndex: number | null;
-    subtitleStreamIndex: number | null;
-    mediaSource: MediaSourceInfo | null;
-    mediaSourceId: string | null;
-    PlaybackMediaSource: MediaSourceInfo | null;
-
-    playMethod: PlayMethod | undefined;
-    canSeek: boolean;
-    isChangingStream: boolean;
-    playNextItemBool: boolean;
-
-    item: BaseItemDto | null;
-    liveStreamId: string | null;
-    playSessionId: string;
-
-    runtimeTicks: number | null;
-}
+export type PlaybackState = PlaybackSession;
 
 // eslint-disable-next-line @typescript-eslint/no-extraneous-class
 export abstract class PlaybackManager {
-    private static playerManager: framework.PlayerManager;
-    private static activePlaylist: BaseItemDto[];
-    private static activePlaylistIndex: number;
+    private static activePlaylist: readonly BaseItemDto[] = [];
+    private static activePlaylistIndex = -1;
+    private static readonly loadGate = new GenerationGate();
     private static loading = false;
+    private static playerManager: framework.PlayerManager;
+    private static session: PlaybackSession = createEmptyPlaybackSession();
 
-    static playbackState: PlaybackState = {
-        audioStreamIndex: null,
-        canSeek: false,
-        isChangingStream: false,
-        item: null,
-        itemId: '',
-        liveStreamId: '',
-        mediaSource: null,
-        mediaSourceId: '',
-        mediaType: '',
-        PlaybackMediaSource: null,
-        playMethod: undefined,
-        playNextItemBool: true,
-        playSessionId: '',
-        runtimeTicks: 0,
-        startPositionTicks: 0,
-        subtitleStreamIndex: null
-    };
+    static get playbackState(): PlaybackSession {
+        return this.session;
+    }
+
+    static setSession(nextSession: PlaybackSession): void {
+        this.session = nextSession;
+    }
+
+    static updateSession(patch: PlaybackSessionPatch): PlaybackSession {
+        this.session = withPlaybackSession(this.session, patch);
+
+        return this.session;
+    }
+
+    static beginLoad(): GenerationToken {
+        this.loading = true;
+        DocumentManager.clearBackdropInterval();
+
+        return this.loadGate.begin();
+    }
+
+    static isCurrentLoad(generation: number): boolean {
+        return this.loadGate.isCurrent(generation);
+    }
+
+    static cancelLoads(): void {
+        this.loading = false;
+        this.loadGate.cancel();
+    }
 
     static setPlayerManager(playerManager: framework.PlayerManager): void {
         this.playerManager = playerManager;
         this.loading = false;
+        this.loadGate.cancel();
+        this.session = createEmptyPlaybackSession();
         this.resetPlaylist();
     }
 
@@ -94,12 +97,6 @@ export abstract class PlaybackManager {
         this.loading = false;
     }
 
-    /* This is used to check if we can switch to
-     * some other info overlay.
-     *
-     * Returns true when playing or paused.
-     * (before: true only when playing)
-     */
     static isPlaying(): boolean {
         return (
             this.playerManager.getPlayerState() ===
@@ -123,39 +120,42 @@ export abstract class PlaybackManager {
         );
     }
 
-    static async playFromOptions(options: PlayRequest): Promise<void> {
+    static async playFromOptions(
+        options: PlayRequest,
+        existingGeneration?: number
+    ): Promise<void> {
         if (!options.items?.length) {
+            this.loading = false;
+
             return;
         }
 
-        return this.playFromOptionsInternal(options);
+        return this.playFromOptionsInternal(options, existingGeneration);
     }
 
     private static playFromOptionsInternal(
-        options: PlayRequest
+        options: PlayRequest,
+        existingGeneration?: number
     ): Promise<void> {
-        this.activePlaylist = [...options.items];
+        this.activePlaylist = Object.freeze([...options.items]);
         this.activePlaylistIndex = options.startIndex ?? 0;
 
-        return this.playItem(options);
+        return this.playItem(options, existingGeneration);
     }
 
-    // add item to playlist
     static enqueue(item: BaseItemDto): void {
-        this.activePlaylist.push(item);
+        this.activePlaylist = Object.freeze([...this.activePlaylist, item]);
     }
 
     static resetPlaylist(): void {
         this.activePlaylistIndex = -1;
-        this.activePlaylist = [];
+        this.activePlaylist = Object.freeze([]);
     }
 
-    // If there are items in the queue after the current one
     static hasNextItem(): boolean {
         return this.activePlaylistIndex < this.activePlaylist.length - 1;
     }
 
-    // If there are items in the queue before the current one
     static hasPrevItem(): boolean {
         return this.activePlaylistIndex > 0;
     }
@@ -174,8 +174,8 @@ export abstract class PlaybackManager {
     }
 
     static playPreviousItem(): boolean {
-        if (this.activePlaylist && this.activePlaylistIndex > 0) {
-            this.activePlaylistIndex--;
+        if (this.activePlaylist.length > 0 && this.activePlaylistIndex > 0) {
+            this.activePlaylistIndex -= 1;
             void this.playItem({ items: [] });
 
             return true;
@@ -184,30 +184,44 @@ export abstract class PlaybackManager {
         return false;
     }
 
-    private static async playItem(options: PlayRequest): Promise<void> {
+    private static async playItem(
+        options: PlayRequest,
+        existingGeneration?: number
+    ): Promise<void> {
         const item = this.activePlaylist[this.activePlaylistIndex];
 
         if (!item) {
+            this.loading = false;
+
             return;
         }
 
-        this.loading = true;
-        DocumentManager.clearBackdropInterval();
+        const generation = existingGeneration ?? this.beginLoad().generation;
 
-        return await onStopPlayerBeforePlaybackDone(item, options);
+        return await onStopPlayerBeforePlaybackDone(item, options, generation);
     }
 
     static async playItemInternal(
         item: BaseItemDto,
-        options: PlayRequest
+        options: PlayRequest,
+        existingGeneration?: number
     ): Promise<void> {
-        this.loading = true;
-        DocumentManager.clearBackdropInterval();
+        const generation = existingGeneration ?? this.beginLoad().generation;
+
+        if (!this.isCurrentLoad(generation)) {
+            return;
+        }
+
         DocumentManager.setAppStatus(AppStatus.Loading);
 
         const maxBitrate = await getMaxBitrate();
+
+        if (!this.isCurrentLoad(generation)) {
+            return;
+        }
+
         const deviceProfile = getDeviceProfile(maxBitrate);
-        let playbackInfo: PlaybackInfoResponse = {};
+        let playbackInfo: PlaybackInfoResponse;
 
         try {
             playbackInfo = await getPlaybackInfo(
@@ -221,13 +235,25 @@ export abstract class PlaybackManager {
                 options.liveStreamId
             );
         } catch {
-            broadcastConnectionErrorMessage();
+            if (this.isCurrentLoad(generation)) {
+                this.loading = false;
+                this.updateSession({ isChangingStream: false });
+                broadcastConnectionErrorMessage();
+            }
+
+            return;
+        }
+
+        if (!this.isCurrentLoad(generation)) {
+            return;
         }
 
         if (playbackInfo.ErrorCode) {
             this.loading = false;
+            this.updateSession({ isChangingStream: false });
+            showPlaybackInfoErrorMessage(playbackInfo.ErrorCode);
 
-            return showPlaybackInfoErrorMessage(playbackInfo.ErrorCode);
+            return;
         }
 
         const mediaSource = getOptimalMediaSource(
@@ -236,46 +262,64 @@ export abstract class PlaybackManager {
 
         if (!mediaSource) {
             this.loading = false;
+            this.updateSession({ isChangingStream: false });
+            showPlaybackInfoErrorMessage('NoCompatibleStream');
 
-            return showPlaybackInfoErrorMessage('NoCompatibleStream');
+            return;
         }
 
         let itemToPlay = mediaSource;
 
         if (mediaSource.RequiresOpening && playbackInfo.PlaySessionId) {
-            const openLiveStreamResult = await getLiveStream(
-                item,
-                playbackInfo.PlaySessionId,
-                maxBitrate,
-                deviceProfile,
-                options.startPositionTicks ?? null,
-                mediaSource,
-                null,
-                null
-            );
+            try {
+                const openLiveStreamResult = await getLiveStream(
+                    item,
+                    playbackInfo.PlaySessionId,
+                    maxBitrate,
+                    deviceProfile,
+                    options.startPositionTicks ?? null,
+                    mediaSource,
+                    null,
+                    null
+                );
 
-            if (openLiveStreamResult.MediaSource) {
-                checkDirectPlay(openLiveStreamResult.MediaSource);
-                itemToPlay = openLiveStreamResult.MediaSource;
+                if (!this.isCurrentLoad(generation)) {
+                    return;
+                }
+
+                if (openLiveStreamResult.MediaSource) {
+                    checkDirectPlay(openLiveStreamResult.MediaSource);
+                    itemToPlay = openLiveStreamResult.MediaSource;
+                }
+            } catch {
+                if (this.isCurrentLoad(generation)) {
+                    this.loading = false;
+                    this.updateSession({ isChangingStream: false });
+                    broadcastConnectionErrorMessage();
+                }
+
+                return;
             }
         }
 
-        if (playbackInfo.PlaySessionId) {
-            this.playMediaSource(
+        if (playbackInfo.PlaySessionId && this.isCurrentLoad(generation)) {
+            await this.playMediaSource(
                 playbackInfo.PlaySessionId,
                 item,
                 itemToPlay,
-                options
+                options,
+                generation
             );
         }
     }
 
-    private static playMediaSource(
+    private static async playMediaSource(
         playSessionId: string,
         item: BaseItemDto,
         mediaSource: MediaSourceInfo,
-        options: PlayRequest
-    ): void {
+        options: PlayRequest,
+        generation: number
+    ): Promise<void> {
         DocumentManager.setAppStatus(AppStatus.Loading);
 
         const streamInfo = createStreamInfo(
@@ -297,52 +341,42 @@ export abstract class PlaybackManager {
         const startPositionTicks =
             mediaInfo.customData?.startPositionTicks ?? -1;
 
-        // If we should seek at the start, translate it
-        // to seconds and give it to loadRequestData :)
         if (startPositionTicks > 0) {
             loadRequestData.currentTime = ticksToSeconds(startPositionTicks);
         }
 
-        const isChangingStream = this.playbackState.isChangingStream;
-        const previousState: Readonly<PlaybackState> = Object.freeze({
-            ...this.playbackState
-        });
+        const previousSession = this.session;
+        const isChangingStream = previousSession.isChangingStream;
 
         if (
             !isChangingStream &&
-            previousState.itemId &&
-            previousState.playSessionId
+            previousSession.itemId &&
+            previousSession.playSessionId
         ) {
-            const stopParams = getReportingParams(previousState);
+            const stopParams = getReportingParams(previousSession);
 
-            void reportPlaybackStopped(previousState, stopParams);
+            void reportPlaybackStopped(previousSession, stopParams);
         }
 
         if (mediaInfo.customData) {
-            load(mediaInfo.customData, item);
+            load(mediaInfo.customData, item, mediaSource, isChangingStream);
         }
-
-        this.playbackState.isChangingStream = isChangingStream;
-        this.playerManager.load(loadRequestData);
-
-        this.playbackState.PlaybackMediaSource = mediaSource;
-
-        console.log(`setting src to ${streamInfo.url}`);
-        this.playbackState.mediaSource = mediaSource;
 
         DocumentManager.setPlayerBackdrop(item);
 
-        this.playbackState.audioStreamIndex = streamInfo.audioStreamIndex;
-        this.playbackState.subtitleStreamIndex = streamInfo.subtitleStreamIndex;
-
-        // We use false as we do not want to broadcast the new status yet
-        // we will broadcast manually when the media has been loaded, this
-        // is to be sure the duration has been updated in the media element
-        this.playerManager.setMediaInformation(mediaInfo, false);
+        try {
+            await this.playerManager.load(loadRequestData);
+        } catch {
+            if (this.isCurrentLoad(generation)) {
+                this.loading = false;
+                this.updateSession({ isChangingStream: false });
+                showPlaybackInfoErrorMessage('LoadFailed');
+            }
+        }
     }
 
     static stop(): void {
-        this.loading = false;
+        this.cancelLoads();
         this.playerManager.stop();
     }
 
@@ -352,22 +386,18 @@ export abstract class PlaybackManager {
         }
 
         if (this.getNextPlaybackItemInfo()) {
-            this.playbackState.playNextItemBool = true;
+            this.updateSession({ playNextItemBool: true });
         } else {
-            this.playbackState.playNextItemBool = false;
+            this.updateSession({ playNextItemBool: false });
 
             DocumentManager.setAppStatus(AppStatus.Waiting);
 
             stopPingInterval();
 
-            DocumentManager.startBackdropInterval();
+            void DocumentManager.startBackdropInterval();
         }
     }
 
-    /**
-     * Get information about the next item to play from window.playlist
-     * @returns item and index, or null to end playback
-     */
     static getNextPlaybackItemInfo(): ItemIndex | null {
         if (this.activePlaylist.length < 1) {
             return null;
@@ -376,7 +406,6 @@ export abstract class PlaybackManager {
         let newIndex: number;
 
         if (this.activePlaylistIndex < 0) {
-            // negative = play the first item
             newIndex = 0;
         } else {
             switch (window.repeatMode) {
@@ -407,33 +436,10 @@ export abstract class PlaybackManager {
         return null;
     }
 
-    /**
-     * Attempt to clean the receiver state.
-     */
     static resetPlaybackScope(): void {
         DocumentManager.setAppStatus(AppStatus.Waiting);
-
-        this.playbackState.startPositionTicks = 0;
         DocumentManager.setWaitingBackdrop(null, null);
-        this.playbackState.mediaType = '';
-        this.playbackState.itemId = '';
-
-        this.playbackState.audioStreamIndex = null;
-        this.playbackState.subtitleStreamIndex = null;
-        this.playbackState.mediaSource = null;
-        this.playbackState.mediaSourceId = '';
-        this.playbackState.PlaybackMediaSource = null;
-
-        this.playbackState.playMethod = undefined;
-        this.playbackState.canSeek = false;
-        this.playbackState.isChangingStream = false;
-        this.playbackState.playNextItemBool = true;
-
-        this.playbackState.item = null;
-        this.playbackState.liveStreamId = '';
-        this.playbackState.playSessionId = '';
-
-        // Detail content
+        this.session = createEmptyPlaybackSession();
         DocumentManager.setLogo(null);
         DocumentManager.setDetailImage(null);
     }
