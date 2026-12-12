@@ -1,0 +1,26 @@
+# Privacy Policy
+
+The Jellyfin Cast Web Receiver maintained by TinkerNorth is designed to operate with **zero telemetry and zero tracking**.
+
+## What Data Is Handled
+
+When you cast media from a Jellyfin client to a Google Cast device running this receiver:
+
+- **Jellyfin server URL and access token**: Sent directly from your Jellyfin sender app to your Cast device over your local Cast session so the receiver can authenticate with **your** Jellyfin server, fetch media streams, and report playback progress back to your server.
+- **Playback state and metadata**: Held only in memory on the Cast device for the duration of the active Cast session.
+
+## What Data Is NOT Collected
+
+- TinkerNorth does **not** operate any backend service for this receiver.
+- This receiver does **not** collect analytics, crash telemetry, usage metrics, or advertising identifiers.
+- This receiver does **not** transmit your Jellyfin server address, credentials, or viewing history to TinkerNorth or any third party.
+- Credentials are never persisted to cookies, `localStorage`, or external storage by this application.
+
+## Third-Party Runtime Services
+
+- **Static hosting (GitHub Pages)**: When using the hosted receiver at `https://tinkernorth.github.io/jellyfin-chromecast/`, your Cast device downloads the static HTML/JS/CSS bundle from GitHub Pages subject to [GitHub's Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-privacy-statement). You can eliminate even this static fetch by self-hosting `dist/` on your own HTTPS server.
+- **Google Cast Receiver SDK**: The receiver loads Google's official Cast Application Framework Web Receiver runtime (`www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js`), which operates under Google's Cast platform terms and privacy policy.
+
+## Contact
+
+For privacy questions or concerns, contact `security@tinkernorth.com`.

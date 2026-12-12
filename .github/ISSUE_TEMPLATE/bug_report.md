@@ -1,44 +1,38 @@
 ---
 name: Bug report
-about: Create a bug report
+about: Report a reproducible playback, UI, or Cast receiver defect
 title: ''
-labels: bug
+labels:
+    - bug
 assignees: ''
 ---
 
-**Describe the bug**
+## Describe the Bug
 
-<!-- A clear and concise description of what the bug is. -->
+<!-- A clear and concise description of what happened. -->
 
-**To Reproduce**
+## Steps to Reproduce
 
-<!-- Steps to reproduce the behavior: -->
+1. Start casting from ...
+2. Trigger ...
+3. Observe ...
 
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+## Expected Behavior
 
-**Expected behavior**
+<!-- What you expected to happen instead. -->
 
-<!-- A clear and concise description of what you expected to happen. -->
+## Environment
 
-**Logs**
+- **Receiver version / tag**: (e.g., `v2.0.0`, shown in Jellyfin Dashboard → Active Devices)
+- **Cast device**: (e.g., Chromecast Ultra, Chromecast with Google TV 4K, Nest Hub)
+- **Jellyfin server version**: (e.g., 10.10.x / 12.x)
+- **Sender client**: (e.g., Jellyfin Android, Jellyfin Web on Chrome)
+- **Media details**: (container, video codec, audio codec, subtitle format, direct play vs transcode)
 
-<!-- Please paste any log errors. -->
+## Cast Receiver Logs
 
-**Screenshots**
+<!-- If available, capture console logs from chrome://inspect/#devices while casting. -->
 
-<!-- If applicable, add screenshots to help explain your problem. -->
+## Additional Context
 
-**System (please complete the following information):**
-
--   OS: [e.g. Docker, Debian, Windows]
--   Browser: [e.g. Firefox, Chrome, Safari]
--   Jellyfin version: [e.g. 10.0.1]
--   Cast Receiver version: [e.g. Stable, Unstable]
--   Cast client: [e.g Ultra]
-
-**Additional context**
-
-<!-- Add any other context about the problem here. -->
+<!-- Screenshots, FFmpeg logs, or related details. -->
