@@ -37,9 +37,7 @@ const BASE_VM: ReceiverViewModel = {
     loading: null,
     mode: 'waiting',
     playerBackdropUrl: null,
-    showPlayer: false,
     stats: null,
-    upNext: null,
     waiting: { imageUrl: 'https://jf.local/bd.jpg', title: 'Backdrop Movie' }
 };
 
@@ -90,9 +88,7 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
         loading: vm.loading ? { ...vm.loading } : null,
         mode: vm.mode,
         playerBackdropUrl: vm.playerBackdropUrl,
-        showPlayer: vm.showPlayer,
         stats: vm.stats ? { ...vm.stats } : null,
-        upNext: vm.upNext ? { ...vm.upNext } : null,
         waiting: { ...vm.waiting }
     };
 }
@@ -202,8 +198,7 @@ describe('createDomRenderer', () => {
                 title: 'Dune'
             },
             mode: 'loading',
-            playerBackdropUrl: 'https://jf.local/load.jpg',
-            showPlayer: true
+            playerBackdropUrl: 'https://jf.local/load.jpg'
         });
         expect(document.body.className).toBe('loading');
         expect(loadingBackdrop.style.backgroundImage).toBe(
@@ -285,7 +280,6 @@ describe('createDomRenderer', () => {
             },
             mode: 'playback',
             playerBackdropUrl: 'javascript:alert(1)',
-            showPlayer: true,
             stats: BASE_STATS
         });
 
@@ -414,9 +408,7 @@ describe('createDomRenderer', () => {
             },
             mode: 'details',
             playerBackdropUrl: 'https://jf.local/player-bd.jpg',
-            showPlayer: false,
             stats: BASE_STATS,
-            upNext: null,
             waiting: {
                 imageUrl: 'https://jf.local/wait.jpg',
                 title: 'Waiting Title'
@@ -703,9 +695,7 @@ describe('createDomRenderer', () => {
             },
             mode: 'details',
             playerBackdropUrl: 'https://jf.local/player.jpg',
-            showPlayer: false,
             stats: BASE_STATS,
-            upNext: null,
             waiting: { imageUrl: 'https://jf.local/bd.jpg', title: 'Wait' }
         };
 

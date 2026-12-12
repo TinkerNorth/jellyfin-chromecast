@@ -1,6 +1,5 @@
 import {
     buildPlaybackStats,
-    buildUpNextPreview,
     formatDisplayName,
     formatMiscInfo,
     resolveBackdropImageUrl,
@@ -8,7 +7,6 @@ import {
     resolvePlayedIndicator,
     resolveProgressBarState
 } from './formatting';
-import { getNextQueueItem } from './queue';
 import type {
     DetailsViewModel,
     LoadingViewModel,
@@ -96,7 +94,6 @@ export function deriveViewModel(state: ReceiverState): ReceiverViewModel {
         mode = 'waiting';
     }
 
-    const nextQueueEntry = getNextQueueItem(state.queue, state.repeatMode);
     const activeItem = state.session.item ?? state.pendingItem;
 
     return Object.freeze({
@@ -104,12 +101,7 @@ export function deriveViewModel(state: ReceiverState): ReceiverViewModel {
         loading: buildLoadingViewModel(state, serverAddress),
         mode,
         playerBackdropUrl: resolveBackdropImageUrl(activeItem, serverAddress),
-        showPlayer: isPlayerActive || state.phase === 'resolving',
         stats: state.statsVisible ? buildPlaybackStats(state.session) : null,
-        upNext:
-            isPlayerActive && nextQueueEntry
-                ? buildUpNextPreview(nextQueueEntry.item, serverAddress)
-                : null,
         waiting: state.waitingBackdrop
     });
 }

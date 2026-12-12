@@ -387,32 +387,34 @@ describe('createJellyfinClient', () => {
         await client.stopActiveEncodings('');
 
         expect(calls).toHaveLength(15);
-        expect(calls[0].url).toBe('https://jellyfin.example/Users/Me');
-        expect(getRequestHeader(calls[0].init, 'Content-Type')).toBeUndefined();
-        expect(calls[4].url).toContain(
+        expect(calls[0]?.url).toBe('https://jellyfin.example/Users/Me');
+        expect(
+            getRequestHeader(calls[0]?.init, 'Content-Type')
+        ).toBeUndefined();
+        expect(calls[4]?.url).toContain(
             '/Items/alb-1/InstantMix?Fields=MediaSources%2CChapters&Limit=50'
         );
-        expect(getRequestHeader(calls[5].init, 'Content-Type')).toBe(
+        expect(getRequestHeader(calls[5]?.init, 'Content-Type')).toBe(
             'application/json'
         );
 
         // Default keepalive omitted; keepalive=true explicitly forwarded
-        expect(calls[10].url).toBe(
+        expect(calls[10]?.url).toBe(
             'https://jellyfin.example/Sessions/Playing/Stopped'
         );
-        expect(calls[10].init?.keepalive).toBeUndefined();
-        expect(calls[11].url).toBe(
+        expect(calls[10]?.init?.keepalive).toBeUndefined();
+        expect(calls[11]?.url).toBe(
             'https://jellyfin.example/Sessions/Playing/Stopped'
         );
-        expect(calls[11].init?.keepalive).toBe(true);
+        expect(calls[11]?.init?.keepalive).toBe(true);
 
-        expect(calls[13].url).toBe(
+        expect(calls[13]?.url).toBe(
             'https://jellyfin.example/Videos/ActiveEncodings?deviceId=TGl2aW5nIFJvb20%3D&playSessionId=ps-1'
         );
-        expect(calls[13].init?.method).toBe('DELETE');
-        expect(calls[13].init?.keepalive).toBeUndefined();
-        expect(calls[14].url).toBe(calls[13].url);
-        expect(calls[14].init?.keepalive).toBe(true);
+        expect(calls[13]?.init?.method).toBe('DELETE');
+        expect(calls[13]?.init?.keepalive).toBeUndefined();
+        expect(calls[14]?.url).toBe(calls[13]?.url);
+        expect(calls[14]?.init?.keepalive).toBe(true);
 
         for (const call of calls) {
             expect(call.init?.signal).toBe(controller.signal);

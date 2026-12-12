@@ -15,11 +15,11 @@ export async function resolveRequestedItems(
     smart: boolean,
     signal?: AbortSignal
 ): Promise<readonly JellyfinItem[]> {
-    if (items.length === 0) {
+    const [first] = items;
+
+    if (!first) {
         return [];
     }
-
-    const first = items[0];
 
     if (first.Type === 'Playlist') {
         const res = await client.getItems({ parentId: first.Id }, signal);

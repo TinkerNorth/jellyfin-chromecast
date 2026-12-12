@@ -188,14 +188,16 @@ describe('capabilityProbe and deviceProfile', () => {
         });
         const hls = videoHlsProfiles(profile);
 
+        const [fmp4Hls, tsHls] = hls;
+
         expect(hls.map((entry) => entry.Container)).toStrictEqual([
             'mp4',
             'ts'
         ]);
-        expect(hls[0].VideoCodec).toBe('av1,hevc,h264');
-        expect(hls[0].AudioCodec).toBe('aac');
-        expect(hls[1].VideoCodec).toBe('h264');
-        expect(hls[1].AudioCodec).toBe('aac,mp3');
+        expect(fmp4Hls?.VideoCodec).toBe('av1,hevc,h264');
+        expect(fmp4Hls?.AudioCodec).toBe('aac');
+        expect(tsHls?.VideoCodec).toBe('h264');
+        expect(tsHls?.AudioCodec).toBe('aac,mp3');
 
         for (const hlsProfile of hls) {
             expect(hlsProfile.BreakOnNonKeyFrames).toBe(false);
@@ -336,6 +338,10 @@ describe('capabilityProbe and deviceProfile', () => {
                 Width: String(stream.width)
             };
             const actual = values[condition.Property];
+
+            if (actual === undefined) {
+                return false;
+            }
 
             switch (condition.Condition) {
                 case 'Equals':

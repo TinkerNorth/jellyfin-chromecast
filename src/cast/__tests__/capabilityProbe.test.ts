@@ -437,7 +437,7 @@ describe('probeDeviceCapabilities', () => {
         expect(portrait.mp4AudioCodecs).toStrictEqual(['aac', 'mp3', 'eac3']);
         expect(portrait.maxDefaultBitrate).toBe(40_000_000);
         expect(
-            findCodec(portrait.videoCodecs, 'h264')?.profiles[0].maxResolution
+            findCodec(portrait.videoCodecs, 'h264')?.profiles[0]?.maxResolution
         ).toStrictEqual({
             height: 3408,
             width: 1920

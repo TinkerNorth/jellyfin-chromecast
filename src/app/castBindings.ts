@@ -37,8 +37,8 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
 
         unbound = true;
 
-        for (let index = cleanups.length - 1; index >= 0; index -= 1) {
-            cleanups[index]();
+        for (const cleanup of [...cleanups].reverse()) {
+            cleanup();
         }
 
         cleanups.length = 0;
@@ -100,8 +100,8 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
                     return false;
                 }
 
-                const targetIndex =
-                    activeTrackIds.length > 0 ? activeTrackIds[0] : -1;
+                const [firstTrackId] = activeTrackIds;
+                const targetIndex = firstTrackId ?? -1;
                 const mediaStreams =
                     state.session.mediaSource?.MediaStreams ?? [];
                 const currentStream =

@@ -9,8 +9,7 @@ import type {
     CriticVerdict,
     PlaybackStatsSummary,
     PlayedIndicatorState,
-    ProgressBarState,
-    UpNextPreview
+    ProgressBarState
 } from './formatting';
 import type { MediaLoadSpec } from './metadata';
 import type { PlaybackQueue } from './queue';
@@ -316,9 +315,7 @@ export interface ReceiverViewModel {
     readonly loading: LoadingViewModel | null;
     readonly mode: 'details' | 'loading' | 'playback' | 'waiting';
     readonly playerBackdropUrl: string | null;
-    readonly showPlayer: boolean;
     readonly stats: PlaybackStatsSummary | null;
-    readonly upNext: UpNextPreview | null;
     readonly waiting: WaitingBackdropState;
 }
 

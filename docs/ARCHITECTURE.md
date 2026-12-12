@@ -38,7 +38,7 @@ src/
 │   ├── metadata.ts          # Pure MediaMetadata and MediaLoadSpec builders
 │   ├── subtitles.ts         # In-place vs burned-in subtitle switch policy and TextTrackStyle
 │   ├── reporting.ts         # PlaybackSession, server-seek tick math, reporting & throttle windows
-│   ├── formatting.ts        # Display titles, runtimes, artwork URLs, stats HUD, Up-Next preview
+│   ├── formatting.ts        # Display titles, runtimes, artwork URLs, ratings, and stats HUD
 │   ├── viewModel.ts         # Pure ReceiverState -> ReceiverViewModel projection
 │   └── deviceProfile.ts     # Pure DeviceCapabilitiesSnapshot -> Jellyfin DeviceProfile builder
 ├── jellyfin/

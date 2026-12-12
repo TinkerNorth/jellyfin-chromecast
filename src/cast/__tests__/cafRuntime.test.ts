@@ -810,7 +810,7 @@ describe('createCafRuntime', () => {
 
         expect(requests).toHaveLength(metadataCases.length);
 
-        const movieFull = requests[0].media?.metadata;
+        const movieFull = requests[0]?.media?.metadata;
 
         expect(movieFull).toBeInstanceOf(MockMovieMediaMetadata);
         expect(movieFull).toMatchObject({
@@ -820,7 +820,7 @@ describe('createCafRuntime', () => {
             title: 'Full Movie'
         });
 
-        const movieMin = requests[1].media?.metadata;
+        const movieMin = requests[1]?.media?.metadata;
 
         expect(movieMin).toBeInstanceOf(MockMovieMediaMetadata);
         expect(movieMin).toMatchObject({
@@ -830,7 +830,7 @@ describe('createCafRuntime', () => {
             title: 'Minimal Movie'
         });
 
-        const tvFull = requests[2].media?.metadata;
+        const tvFull = requests[2]?.media?.metadata;
 
         expect(tvFull).toBeInstanceOf(MockTvShowMediaMetadata);
         expect(tvFull).toMatchObject({
@@ -842,7 +842,7 @@ describe('createCafRuntime', () => {
             title: 'Full Episode'
         });
 
-        const tvMin = requests[3].media?.metadata;
+        const tvMin = requests[3]?.media?.metadata;
 
         expect(tvMin).toBeInstanceOf(MockTvShowMediaMetadata);
         expect(tvMin).toMatchObject({
@@ -854,7 +854,7 @@ describe('createCafRuntime', () => {
             title: 'Minimal Episode'
         });
 
-        const musicFull = requests[4].media?.metadata;
+        const musicFull = requests[4]?.media?.metadata;
 
         expect(musicFull).toBeInstanceOf(MockMusicTrackMediaMetadata);
         expect(musicFull).toMatchObject({
@@ -866,7 +866,7 @@ describe('createCafRuntime', () => {
             title: 'Full Track'
         });
 
-        const musicMin = requests[5].media?.metadata;
+        const musicMin = requests[5]?.media?.metadata;
 
         expect(musicMin).toBeInstanceOf(MockMusicTrackMediaMetadata);
         expect(musicMin).toMatchObject({
@@ -878,7 +878,7 @@ describe('createCafRuntime', () => {
             title: 'Minimal Track'
         });
 
-        const photoFull = requests[6].media?.metadata;
+        const photoFull = requests[6]?.media?.metadata;
 
         expect(photoFull).toBeInstanceOf(MockPhotoMediaMetadata);
         expect(photoFull).toMatchObject({
@@ -886,7 +886,7 @@ describe('createCafRuntime', () => {
             title: 'Full Photo'
         });
 
-        const photoMin = requests[7].media?.metadata;
+        const photoMin = requests[7]?.media?.metadata;
 
         expect(photoMin).toBeInstanceOf(MockPhotoMediaMetadata);
         expect(photoMin).toMatchObject({
@@ -894,7 +894,7 @@ describe('createCafRuntime', () => {
             title: 'Minimal Photo'
         });
 
-        const genericFull = requests[8].media?.metadata;
+        const genericFull = requests[8]?.media?.metadata;
 
         expect(genericFull).toBeInstanceOf(MockGenericMediaMetadata);
         expect(genericFull).toMatchObject({
@@ -903,7 +903,7 @@ describe('createCafRuntime', () => {
             title: 'Full Generic'
         });
 
-        const genericMin = requests[9].media?.metadata;
+        const genericMin = requests[9]?.media?.metadata;
 
         expect(genericMin).toBeInstanceOf(MockGenericMediaMetadata);
         expect(genericMin).toMatchObject({
@@ -960,15 +960,15 @@ describe('createCafRuntime', () => {
 
         const [fmp4Req, tsLiveReq, plainReq] = env.getLoadedRequests();
 
-        expect(fmp4Req.autoplay).toBe(true);
-        expect(fmp4Req.activeTrackIds).toStrictEqual([3]);
-        expect(fmp4Req.currentTime).toBe(42.5);
-        expect(fmp4Req.media?.streamType).toBe('BUFFERED');
-        expect(fmp4Req.media?.duration).toBe(3600);
-        expect(fmp4Req.media?.hlsSegmentFormat).toBe('fmp4');
-        expect(fmp4Req.media?.hlsVideoSegmentFormat).toBe('fmp4');
-        expect(fmp4Req.media?.tracks).toHaveLength(1);
-        expect(fmp4Req.media?.tracks[0]).toMatchObject({
+        expect(fmp4Req?.autoplay).toBe(true);
+        expect(fmp4Req?.activeTrackIds).toStrictEqual([3]);
+        expect(fmp4Req?.currentTime).toBe(42.5);
+        expect(fmp4Req?.media?.streamType).toBe('BUFFERED');
+        expect(fmp4Req?.media?.duration).toBe(3600);
+        expect(fmp4Req?.media?.hlsSegmentFormat).toBe('fmp4');
+        expect(fmp4Req?.media?.hlsVideoSegmentFormat).toBe('fmp4');
+        expect(fmp4Req?.media?.tracks).toHaveLength(1);
+        expect(fmp4Req?.media?.tracks[0]).toMatchObject({
             language: 'en',
             name: 'English',
             subtype: 'SUBTITLES',
@@ -978,17 +978,17 @@ describe('createCafRuntime', () => {
             type: 'TEXT'
         });
 
-        expect(tsLiveReq.autoplay).toBe(false);
-        expect(tsLiveReq.activeTrackIds).toStrictEqual([]);
-        expect(tsLiveReq.currentTime).toBeUndefined();
-        expect(tsLiveReq.media?.duration).toBeUndefined();
-        expect(tsLiveReq.media?.streamType).toBe('LIVE');
-        expect(tsLiveReq.media?.hlsSegmentFormat).toBe('ts');
-        expect(tsLiveReq.media?.hlsVideoSegmentFormat).toBe('mpeg2_ts');
+        expect(tsLiveReq?.autoplay).toBe(false);
+        expect(tsLiveReq?.activeTrackIds).toStrictEqual([]);
+        expect(tsLiveReq?.currentTime).toBeUndefined();
+        expect(tsLiveReq?.media?.duration).toBeUndefined();
+        expect(tsLiveReq?.media?.streamType).toBe('LIVE');
+        expect(tsLiveReq?.media?.hlsSegmentFormat).toBe('ts');
+        expect(tsLiveReq?.media?.hlsVideoSegmentFormat).toBe('mpeg2_ts');
 
-        expect(plainReq.media?.hlsSegmentFormat).toBeUndefined();
-        expect(plainReq.media?.hlsVideoSegmentFormat).toBeUndefined();
-        expect(plainReq.media?.customData).toMatchObject({
+        expect(plainReq?.media?.hlsSegmentFormat).toBeUndefined();
+        expect(plainReq?.media?.hlsVideoSegmentFormat).toBeUndefined();
+        expect(plainReq?.media?.customData).toMatchObject({
             itemId: 'item-1',
             playSessionId: 'ps-1'
         });

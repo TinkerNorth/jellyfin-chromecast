@@ -60,7 +60,6 @@ export default [
                 'error',
                 { argsIgnorePattern: '^_' }
             ],
-            '@typescript-eslint/prefer-ts-expect-error': 'error',
             '@typescript-eslint/restrict-template-expressions': [
                 'error',
                 { allowBoolean: true, allowNumber: true }

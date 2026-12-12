@@ -319,7 +319,7 @@ describe('resolvePlaybackForItem', () => {
         });
 
         expect(getItem).toHaveBeenCalledTimes(1);
-        expect(recordedRequests[1].StartTimeTicks).toBe(0);
+        expect(recordedRequests[1]?.StartTimeTicks).toBe(0);
         expect(skippedEvent?.type).toBe('PlaybackReady');
     });
 

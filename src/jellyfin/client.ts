@@ -81,13 +81,14 @@ export function resolveDeviceIdentity(
  * @returns Formatted Authorization header string.
  */
 export function buildAuthorizationHeader(auth: JellyfinAuthContext): string {
-    const fields = [
+    const entries: readonly (readonly [string, string])[] = [
         ['Client', 'Chromecast'],
         ['Device', auth.deviceName],
         ['DeviceId', auth.deviceId],
         ['Version', auth.clientVersion],
         ['Token', auth.accessToken]
-    ]
+    ];
+    const fields = entries
         .map(([key, value]) => `${key}="${encodeURIComponent(value)}"`)
         .join(', ');
 

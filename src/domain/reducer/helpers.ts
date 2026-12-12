@@ -32,7 +32,7 @@ export function transition(
  * @param state - Current ReceiverState.
  * @returns Next item MediaType or undefined.
  */
-export function resolveNextMediaType(state: ReceiverState): string | undefined {
+function resolveNextMediaType(state: ReceiverState): string | undefined {
     if (!state.session.playNextItemBool) {
         return undefined;
     }

@@ -618,7 +618,7 @@ describe('reduceReceiver FSM', () => {
                     type: 'SystemVolumeChanged'
                 },
                 250
-            ).effects[0].type
+            ).effects[0]?.type
         ).toBe('ReportProgress');
 
         expect(
@@ -630,7 +630,7 @@ describe('reduceReceiver FSM', () => {
                     type: 'PlayRequested'
                 },
                 300
-            ).effects[0].type
+            ).effects[0]?.type
         ).toBe('ResolvePlayItems');
 
         const shuf = reduceReceiver(
@@ -644,7 +644,7 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(shuf.state.phase).toBe('resolving');
-        expect(shuf.effects[1].type).toBe('ResolveShuffle');
+        expect(shuf.effects[1]?.type).toBe('ResolveShuffle');
 
         const mix = reduceReceiver(
             authState,
@@ -656,7 +656,7 @@ describe('reduceReceiver FSM', () => {
             400
         );
 
-        expect(mix.effects[1].type).toBe('ResolveInstantMix');
+        expect(mix.effects[1]?.type).toBe('ResolveInstantMix');
 
         const emptyResolved = reduceReceiver(
             mix.state,
@@ -705,7 +705,7 @@ describe('reduceReceiver FSM', () => {
             520
         );
 
-        expect(resumed.effects[1].type).toBe('ReportProgress');
+        expect(resumed.effects[1]?.type).toBe('ReportProgress');
 
         const tu1 = reduceReceiver(
             resumed.state,
@@ -713,7 +713,7 @@ describe('reduceReceiver FSM', () => {
             6_000
         );
 
-        expect(tu1.effects[0].type).toBe('ReportProgress');
+        expect(tu1.effects[0]?.type).toBe('ReportProgress');
 
         const tu2 = reduceReceiver(
             tu1.state,
@@ -728,7 +728,7 @@ describe('reduceReceiver FSM', () => {
                 tu2.state,
                 { currentMediaTimeSec: 16, type: 'IdentifyRequested' },
                 6_300
-            ).effects[0].type
+            ).effects[0]?.type
         ).toBe('ReportProgress');
 
         expect(

@@ -280,13 +280,13 @@ describe('connectSdkAdapter', () => {
         );
 
         expect(
-            shuffleValid.kind === 'events' ? shuffleValid.events[1].type : null
+            shuffleValid.kind === 'events' ? shuffleValid.events[1]?.type : null
         ).toBe('ShuffleRequested');
         expect(
             shuffleEmpty.kind === 'events' ? shuffleEmpty.events : []
         ).toHaveLength(1);
         expect(
-            mixValid.kind === 'events' ? mixValid.events[1].type : null
+            mixValid.kind === 'events' ? mixValid.events[1]?.type : null
         ).toBe('InstantMixRequested');
         expect(mixEmpty.kind === 'events' ? mixEmpty.events : []).toHaveLength(
             1
@@ -516,7 +516,7 @@ describe('connectSdkAdapter', () => {
 
             if (res.kind === 'events') {
                 expect(res.events).toHaveLength(1);
-                expect(res.events[0].type).toBe('Authenticate');
+                expect(res.events[0]?.type).toBe('Authenticate');
             }
         }
     });

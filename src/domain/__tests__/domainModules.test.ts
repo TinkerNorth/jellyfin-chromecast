@@ -2,7 +2,6 @@ import { describe, expect, test } from 'vitest';
 import type { JellyfinItem, MediaSourceInfo } from '../../jellyfin/types';
 import {
     buildPlaybackStats,
-    buildUpNextPreview,
     formatDisplayName,
     formatMiscInfo,
     formatRunningTime,
@@ -102,6 +101,7 @@ describe('queue module', () => {
         });
         expect(getNextQueueItem(q, 'RepeatAll')?.index).toBe(0);
         expect(getNextQueueItem(q, 'RepeatOne')?.index).toBe(1);
+        expect(hasPreviousQueueItem(q)).toBe(true);
 
         const back = retreatQueue(q);
 
@@ -139,6 +139,8 @@ describe('queue module', () => {
             0
         );
         expect(getCurrentQueueItem({ currentIndex: 10, items })).toBeNull();
+        expect(hasPreviousQueueItem({ currentIndex: 10, items })).toBe(false);
+        expect(retreatQueue({ currentIndex: 10, items }).item).toBeNull();
     });
 });
 
@@ -1119,36 +1121,6 @@ describe('reporting, formatting, and viewModel modules', () => {
             videoCodec: 'N/A'
         });
 
-        const moviePreview = buildUpNextPreview(MOVIE, SERVER);
-
-        expect(moviePreview).toStrictEqual({
-            artworkUrl:
-                'https://jellyfin.example/Items/m-1/Images/Backdrop/0?tag=bd-1',
-            subtitle: '2016  •  PG-13  •  1h 56m',
-            title: 'Arrival'
-        });
-
-        const episodePreview = buildUpNextPreview(
-            {
-                Id: 'ep-2',
-                ImageTags: { Primary: 'ep-pri' },
-                IndexNumber: 2,
-                Name: 'Next Ep',
-                ParentIndexNumber: 1,
-                SeriesName: 'Dark',
-                Type: 'Episode'
-            },
-            SERVER
-        );
-
-        expect(episodePreview).toStrictEqual({
-            artworkUrl:
-                'https://jellyfin.example/Items/ep-2/Images/Primary/0?tag=ep-pri',
-            subtitle: 'Dark',
-            title: 'S1:E2: Next Ep'
-        });
-        expect(buildUpNextPreview(null, SERVER)).toBeNull();
-
         const initial = createInitialState();
 
         expect(deriveViewModel(initial).mode).toBe('waiting');
@@ -1163,7 +1135,6 @@ describe('reporting, formatting, and viewModel modules', () => {
         });
 
         expect(loadingFromPending.mode).toBe('loading');
-        expect(loadingFromPending.showPlayer).toBe(true);
         expect(loadingFromPending.loading?.title).toBe('Arrival');
 
         const loadingFromSession = deriveViewModel({
@@ -1258,9 +1229,7 @@ describe('reporting, formatting, and viewModel modules', () => {
         });
 
         expect(playingVm.mode).toBe('playback');
-        expect(playingVm.showPlayer).toBe(true);
         expect(playingVm.stats?.playMethod).toBe('DirectPlay');
-        expect(playingVm.upNext?.title).toBe('Up Next');
         expect(playingVm.playerBackdropUrl).toContain('bd-1');
 
         for (const phase of ['loading', 'buffering', 'paused'] as const) {

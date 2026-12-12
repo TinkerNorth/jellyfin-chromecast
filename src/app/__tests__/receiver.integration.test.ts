@@ -170,8 +170,8 @@ describe('createReceiver end-to-end integration', () => {
 
         expect(document.body.className).toBe('playback');
         expect(runtime.loadSpecs).toHaveLength(1);
-        expect(runtime.loadSpecs[0].activeTrackIds).toStrictEqual([]);
-        expect(runtime.loadSpecs[0].hlsSegmentFormat).toBe('FMP4');
+        expect(runtime.loadSpecs[0]?.activeTrackIds).toStrictEqual([]);
+        expect(runtime.loadSpecs[0]?.hlsSegmentFormat).toBe('FMP4');
 
         const authProvider = runtime.getAuthHeaderProvider();
 
@@ -226,7 +226,7 @@ describe('createReceiver end-to-end integration', () => {
 
         expect(document.body.className).toBe('playback');
         expect(runtime.loadSpecs).toHaveLength(2);
-        expect(runtime.loadSpecs[1].customData.itemId).toBe('movie-b');
+        expect(runtime.loadSpecs[1]?.customData.itemId).toBe('movie-b');
         expect(
             recordedCalls.some(
                 (c) =>
@@ -324,7 +324,7 @@ describe('createReceiver end-to-end integration', () => {
         await flushAsync();
 
         expect(runtime.loadSpecs).toHaveLength(1);
-        expect(runtime.loadSpecs[0].customData.itemId).toBe('movie-b');
+        expect(runtime.loadSpecs[0]?.customData.itemId).toBe('movie-b');
         expect(document.body.className).toBe('playback');
     });
 
@@ -457,7 +457,7 @@ describe('createReceiver end-to-end integration', () => {
         await flushAsync();
 
         expect(runtime.loadSpecs).toHaveLength(1);
-        expect(runtime.loadSpecs[0].customData.liveStreamId).toBe('ls-1');
+        expect(runtime.loadSpecs[0]?.customData.liveStreamId).toBe('ls-1');
 
         expect(runtime.triggerSeekInterceptor(90)).toBe(true);
         await flushAsync();

@@ -126,7 +126,7 @@ function readPlaySessionId(
     const customData: unknown = mediaInfo?.customData;
 
     if (isRecord(customData)) {
-        const value = customData.playSessionId;
+        const value = customData['playSessionId'];
 
         if (typeof value === 'string' && value.length > 0) {
             return value;
@@ -449,14 +449,16 @@ export function createCafRuntime(): CastRuntimePort {
             const onError = (event: framework.events.Event): void => {
                 const record: unknown = event;
                 const detailedCode = isRecord(record)
-                    ? (record.detailedErrorCode ?? record.reason)
+                    ? (record['detailedErrorCode'] ?? record['reason'])
                     : undefined;
                 const codeText =
                     typeof detailedCode === 'number' ||
                     typeof detailedCode === 'string'
                         ? `${detailedCode}`
                         : 'PlaybackError';
-                const severity = isRecord(record) ? record.severity : undefined;
+                const severity = isRecord(record)
+                    ? record['severity']
+                    : undefined;
 
                 callbacks.onError({
                     currentMediaTimeSec: playerManager.getCurrentTimeSec(),
@@ -468,12 +470,13 @@ export function createCafRuntime(): CastRuntimePort {
                 const record: unknown = event;
                 const mediaTime =
                     isRecord(record) &&
-                    typeof record.currentMediaTime === 'number'
-                        ? record.currentMediaTime
+                    typeof record['currentMediaTime'] === 'number'
+                        ? record['currentMediaTime']
                         : playerManager.getCurrentTimeSec();
                 const endedReason =
-                    isRecord(record) && typeof record.endedReason === 'string'
-                        ? record.endedReason
+                    isRecord(record) &&
+                    typeof record['endedReason'] === 'string'
+                        ? record['endedReason']
                         : 'STOPPED';
 
                 callbacks.onMediaFinished({
@@ -542,18 +545,18 @@ export function createCafRuntime(): CastRuntimePort {
             const onVolume = (event: framework.system.Event): void => {
                 const record: unknown = event;
                 const volumeData =
-                    isRecord(record) && isRecord(record.data)
-                        ? record.data
+                    isRecord(record) && isRecord(record['data'])
+                        ? record['data']
                         : null;
 
                 if (
                     volumeData &&
-                    typeof volumeData.level === 'number' &&
-                    typeof volumeData.muted === 'boolean'
+                    typeof volumeData['level'] === 'number' &&
+                    typeof volumeData['muted'] === 'boolean'
                 ) {
                     callbacks.onVolumeChanged(
-                        volumeData.level,
-                        volumeData.muted
+                        volumeData['level'],
+                        volumeData['muted']
                     );
                 }
             };

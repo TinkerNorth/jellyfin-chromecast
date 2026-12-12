@@ -98,7 +98,7 @@ function parseSubtitleAppearance(
 function parsePlayOptions(
     options: Readonly<Record<string, unknown>>
 ): PlayOptions {
-    const rawItems = Array.isArray(options.items) ? options.items : [];
+    const rawItems = Array.isArray(options['items']) ? options['items'] : [];
     const items: JellyfinItem[] = rawItems.filter(
         (entry): entry is JellyfinItem => isRecord(entry)
     );
@@ -149,11 +149,11 @@ export function parseLegacyMessage(
         return null;
     }
 
-    const rawOptions = candidate.options;
+    const rawOptions = candidate['options'];
     const options: Readonly<Record<string, unknown>> = isRecord(rawOptions)
         ? Object.freeze({ ...rawOptions })
         : Object.freeze({});
-    const rawReceiverName = candidate.receiverName;
+    const rawReceiverName = candidate['receiverName'];
     const receiverName =
         typeof rawReceiverName === 'string' || rawReceiverName === null
             ? rawReceiverName
@@ -167,7 +167,7 @@ export function parseLegacyMessage(
         receiverName,
         serverAddress: readString(candidate, 'serverAddress'),
         subtitleAppearance: parseSubtitleAppearance(
-            candidate.subtitleAppearance
+            candidate['subtitleAppearance']
         )
     });
 }
@@ -298,7 +298,7 @@ export function translateLegacyMessage(
             break;
         }
         case 'SetSubtitleStreamIndex': {
-            const rawIndex = parsed.options.index;
+            const rawIndex = parsed.options['index'];
             const index =
                 typeof rawIndex === 'number' && Number.isFinite(rawIndex)
                     ? rawIndex
@@ -346,7 +346,7 @@ export function translateLegacyMessage(
             events.push(
                 Object.freeze({
                     currentMediaTimeSec,
-                    repeatMode: parseRepeatMode(parsed.options.RepeatMode),
+                    repeatMode: parseRepeatMode(parsed.options['RepeatMode']),
                     type: 'SetRepeatModeRequested'
                 })
             );

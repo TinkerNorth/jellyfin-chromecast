@@ -59,13 +59,10 @@ export function resolveMetadataPosterUrl(
     item: JellyfinItem,
     serverAddress: string
 ): string | null {
-    if (item.ImageTags?.Primary && item.Id) {
-        return buildImageUrl(
-            serverAddress,
-            item.Id,
-            'Primary',
-            item.ImageTags.Primary
-        );
+    const primaryTag = item.ImageTags?.['Primary'];
+
+    if (primaryTag && item.Id) {
+        return buildImageUrl(serverAddress, item.Id, 'Primary', primaryTag);
     }
 
     if (item.AlbumPrimaryImageTag && item.AlbumId) {

@@ -205,12 +205,13 @@ function buildCodecProfiles(
     }
 
     for (const entry of capabilities.videoCodecs) {
-        if (entry.profiles.length === 0) {
+        const [first] = entry.profiles;
+
+        if (!first) {
             continue;
         }
 
         const profileNames = entry.profiles.map((p) => p.profile).join('|');
-        const first = entry.profiles[0];
         const allUniform = entry.profiles.every((candidate) =>
             hasSameConstraints(first, candidate)
         );

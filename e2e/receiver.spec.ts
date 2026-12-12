@@ -807,7 +807,7 @@ test('scopes CAF auth headers strictly by origin+basePath, uses SVG spinner, and
         expect(checks.sameOriginAuth).toContain('MediaBrowser ');
         expect(checks.prefixBypassAuth).toBeNull();
         expect(checks.foreignAuth).toBeNull();
-        expect(checks.spinnerProp).toContain('.svg');
+        expect(checks.spinnerProp).toContain('image/svg+xml');
 
         await page.evaluate(() => {
             window.__testCast?.emitShutdown();

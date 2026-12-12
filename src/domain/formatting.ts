@@ -26,12 +26,6 @@ export interface PlaybackStatsSummary {
     readonly videoCodec: string;
 }
 
-export interface UpNextPreview {
-    readonly artworkUrl: string | null;
-    readonly subtitle: string;
-    readonly title: string;
-}
-
 /**
  * Resolve the primary poster URL for a Jellyfin item.
  * @param item - Jellyfin item.
@@ -42,13 +36,10 @@ export function resolvePrimaryImageUrl(
     item: JellyfinItem,
     serverAddress: string
 ): string | null {
-    if (item.ImageTags?.Primary && item.Id) {
-        return buildImageUrl(
-            serverAddress,
-            item.Id,
-            'Primary',
-            item.ImageTags.Primary
-        );
+    const primaryTag = item.ImageTags?.['Primary'];
+
+    if (primaryTag && item.Id) {
+        return buildImageUrl(serverAddress, item.Id, 'Primary', primaryTag);
     }
 
     if (item.AlbumPrimaryImageTag && item.AlbumId) {
@@ -117,13 +108,10 @@ export function resolveLogoImageUrl(
     item: JellyfinItem,
     serverAddress: string
 ): string | null {
-    if (item.ImageTags?.Logo && item.Id) {
-        return buildImageUrl(
-            serverAddress,
-            item.Id,
-            'Logo',
-            item.ImageTags.Logo
-        );
+    const logoTag = item.ImageTags?.['Logo'];
+
+    if (logoTag && item.Id) {
+        return buildImageUrl(serverAddress, item.Id, 'Logo', logoTag);
     }
 
     if (item.ParentLogoImageTag && item.ParentLogoItemId) {
@@ -337,28 +325,5 @@ export function buildPlaybackStats(
             ? (subtitleStream.DisplayTitle ?? subtitleStream.Language ?? 'On')
             : 'Off',
         videoCodec: (videoStream?.Codec ?? 'N/A').toUpperCase()
-    });
-}
-
-/**
- * Derive an Up-Next preview card model for the next item in the queue.
- * @param nextItem - Next JellyfinItem in the playback queue, or null.
- * @param serverAddress - Jellyfin server base URL.
- * @returns Frozen UpNextPreview or null.
- */
-export function buildUpNextPreview(
-    nextItem: JellyfinItem | null,
-    serverAddress: string
-): UpNextPreview | null {
-    if (!nextItem) {
-        return null;
-    }
-
-    return Object.freeze({
-        artworkUrl:
-            resolveBackdropImageUrl(nextItem, serverAddress) ??
-            resolvePrimaryImageUrl(nextItem, serverAddress),
-        subtitle: nextItem.SeriesName ?? formatMiscInfo(nextItem),
-        title: formatDisplayName(nextItem)
     });
 }

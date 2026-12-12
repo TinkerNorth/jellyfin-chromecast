@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-12-12
+
+### Changed
+
+- Enabled `noUncheckedIndexedAccess`, `noPropertyAccessFromIndexSignature`, `verbatimModuleSyntax`, and `isolatedModules` in `tsconfig.json` and hardened all indexed lookups and index-signature reads across `src/` with zero suppressions and 100% branch coverage preserved.
+- Enabled Vite inlining for tiny vector assets (`assetsInlineLimit: 1024`), inlining `check.svg` (182 B), `spinner.svg` (307 B), and `rotten.svg` (833 B) directly into the HTML/CSS bundle to eliminate cold-start asset round-trips on Cast devices.
+
+### Removed
+
+- Removed unread `upNext` (`UpNextPreview` / `buildUpNextPreview`) and `showPlayer` view-model fields computed on every `TIME_UPDATE` tick.
+- Removed unnecessary `export` on module-private `resolveNextMediaType`, legacy `crossorigin`/`preload` attributes on `<cast-media-player>`, and the deprecated `@typescript-eslint/prefer-ts-expect-error` rule from `eslint.config.mjs`.
+
 ## [3.1.0] - 2026-12-12
 
 ### Security

@@ -77,11 +77,7 @@ export function enqueueItems(
  * @returns Active JellyfinItem or null.
  */
 export function getCurrentQueueItem(queue: PlaybackQueue): JellyfinItem | null {
-    if (queue.currentIndex < 0 || queue.currentIndex >= queue.items.length) {
-        return null;
-    }
-
-    return queue.items[queue.currentIndex];
+    return queue.items[queue.currentIndex] ?? null;
 }
 
 /**
@@ -110,23 +106,25 @@ export function getNextQueueItem(
         nextIndex = queue.currentIndex + 1;
     }
 
-    if (nextIndex >= queue.items.length) {
+    const item = queue.items[nextIndex];
+
+    if (!item) {
         return null;
     }
 
     return Object.freeze({
         index: nextIndex,
-        item: queue.items[nextIndex]
+        item
     });
 }
 
 /**
  * Check whether retreating to a previous item is possible.
  * @param queue - Playback queue.
- * @returns True when currentIndex is greater than zero.
+ * @returns True when a valid previous item exists in the queue.
  */
 export function hasPreviousQueueItem(queue: PlaybackQueue): boolean {
-    return queue.items.length > 0 && queue.currentIndex > 0;
+    return queue.items[queue.currentIndex - 1] !== undefined;
 }
 
 /**
@@ -160,14 +158,15 @@ export function advanceQueue(
  * @returns Frozen step result with updated queue and previous item.
  */
 export function retreatQueue(queue: PlaybackQueue): QueueStepResult {
-    if (!hasPreviousQueueItem(queue)) {
+    const previousIndex = queue.currentIndex - 1;
+    const item = queue.items[previousIndex];
+
+    if (!item) {
         return Object.freeze({ item: null, queue });
     }
 
-    const previousIndex = queue.currentIndex - 1;
-
     return Object.freeze({
-        item: queue.items[previousIndex],
+        item,
         queue: Object.freeze({
             currentIndex: previousIndex,
             items: queue.items
