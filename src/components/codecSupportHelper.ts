@@ -839,11 +839,11 @@ export function getVideoCodecMinimumBitDepth(
 }
 
 /**
- * Get VPX (VP8, VP9) codecs supported by the active Cast device.
- * @returns An array of the supported WebM codecs.
+ * Get supported video codecs suitable for use in a WebM container, most capable first.
+ * @returns An array of the supported WebM video codecs.
  */
 export function getSupportedWebMVideoCodecs(): VideoCodec[] {
-    const possibleCodecs = [VideoCodec.VP8, VideoCodec.VP9, VideoCodec.AV1];
+    const possibleCodecs = [VideoCodec.AV1, VideoCodec.VP9, VideoCodec.VP8];
 
     const supportedCodecs = possibleCodecs.filter((codec) => {
         return getCastContext().canDisplayType(
@@ -856,11 +856,11 @@ export function getSupportedWebMVideoCodecs(): VideoCodec[] {
 }
 
 /**
- * Get supported video codecs suitable for use in an MP4 container.
+ * Get supported video codecs suitable for use in an MP4 container, most capable first.
  * @returns An array of the supported MP4 video codecs.
  */
 export function getSupportedMP4VideoCodecs(): VideoCodec[] {
-    const possibleCodecs = [VideoCodec.H264, VideoCodec.H265, VideoCodec.AV1];
+    const possibleCodecs = [VideoCodec.AV1, VideoCodec.H265, VideoCodec.H264];
 
     const supportedCodecs = possibleCodecs.filter((codec) => {
         return getCastContext().canDisplayType(

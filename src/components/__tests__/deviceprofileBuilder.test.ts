@@ -20,6 +20,7 @@ interface DeviceOptions {
     eac3?: boolean;
     hdr?: boolean;
     hevc?: boolean;
+    vp9?: boolean;
 }
 
 const mockCastContext = (options: DeviceOptions): void => {
@@ -61,11 +62,19 @@ const mockCastContext = (options: DeviceOptions): void => {
         }
 
         if (mimeType === 'video/webm') {
-            return (
-                codec.startsWith('vp08') ||
-                codec.startsWith('vp09') ||
-                codec.startsWith('av01')
-            );
+            if (codec === 'vp8' || codec.startsWith('vp08')) {
+                return true;
+            }
+
+            if (codec.startsWith('vp09')) {
+                return options.vp9 ?? true;
+            }
+
+            if (codec.startsWith('av01')) {
+                return options.av1 ?? false;
+            }
+
+            return false;
         }
 
         return false;
@@ -188,6 +197,32 @@ describe('HLS transcoding profiles', () => {
             expect(hlsProfile.BreakOnNonKeyFrames).toBe(false);
         }
     });
+
+    test('announces fMP4 HLS video codecs most capable first when AV1 and HEVC are supported', () => {
+        const fmp4Profile = videoHlsProfiles(profile).find(
+            (p) => p.Container === 'mp4'
+        );
+
+        expect(fmp4Profile?.VideoCodec).toBe('av1,hevc,h264');
+    });
+
+    test('announces HEVC ahead of H.264 in fMP4 HLS when AV1 is unsupported', async () => {
+        const hevcDevice = await buildProfile({ hevc: true });
+        const fmp4Profile = videoHlsProfiles(hevcDevice).find(
+            (p) => p.Container === 'mp4'
+        );
+
+        expect(fmp4Profile?.VideoCodec).toBe('hevc,h264');
+    });
+
+    test('announces only H.264 in fMP4 HLS on H.264-only devices', async () => {
+        const h264Device = await buildProfile({});
+        const fmp4Profile = videoHlsProfiles(h264Device).find(
+            (p) => p.Container === 'mp4'
+        );
+
+        expect(fmp4Profile?.VideoCodec).toBe('h264');
+    });
 });
 
 describe('Dolby passthrough', () => {
@@ -275,6 +310,41 @@ describe('direct play profiles', () => {
                 'opus'
             );
         }
+    });
+
+    test('announces MP4 direct play video codecs most capable first', async () => {
+        const allCodecs = await buildProfile({ av1: true, hevc: true });
+        const hevcOnly = await buildProfile({ hevc: true });
+        const h264Only = await buildProfile({});
+
+        const mp4VideoCodecs = (p: DeviceProfile): string | undefined =>
+            (p.DirectPlayProfiles ?? []).find(
+                (entry) =>
+                    entry.Type === 'Video' &&
+                    (entry.Container ?? '').split(',').includes('mp4')
+            )?.VideoCodec ?? undefined;
+
+        expect(mp4VideoCodecs(allCodecs)).toBe('av1,hevc,h264');
+        expect(mp4VideoCodecs(hevcOnly)).toBe('hevc,h264');
+        expect(mp4VideoCodecs(h264Only)).toBe('h264');
+    });
+
+    test('orders WebM direct play video codecs most capable first', async () => {
+        const allCodecs = await buildProfile({ av1: true, hevc: true });
+        const noAv1 = await buildProfile({ hevc: true });
+        const vp8Only = await buildProfile({ vp9: false });
+
+        const webmVideoCodecs = (p: DeviceProfile): string[] =>
+            (p.DirectPlayProfiles ?? [])
+                .filter(
+                    (entry) =>
+                        entry.Type === 'Video' && entry.Container === 'webm'
+                )
+                .map((entry) => entry.VideoCodec ?? '');
+
+        expect(webmVideoCodecs(allCodecs)).toEqual(['av1', 'vp9', 'vp8']);
+        expect(webmVideoCodecs(noAv1)).toEqual(['vp9', 'vp8']);
+        expect(webmVideoCodecs(vp8Only)).toEqual(['vp8']);
     });
 });
 
