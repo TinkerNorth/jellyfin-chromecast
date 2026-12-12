@@ -65,7 +65,7 @@ npm run test:e2e
 
 step "OSV dependency vulnerability scan"
 if command -v osv-scanner >/dev/null 2>&1; then
-  sh scripts/osv-scan.sh .
+  bash scripts/osv-scan.sh -- .
 elif [ "$allow_missing" -eq 1 ]; then
   echo "WARNING: osv-scanner is not installed; skipping OSV scan (--allow-missing)."
 else
@@ -75,7 +75,7 @@ fi
 
 step "Gitleaks secret scan"
 if command -v gitleaks >/dev/null 2>&1; then
-  gitleaks detect --no-git --source . --config .gitleaks.toml
+  gitleaks git --config=.gitleaks.toml --redact --exit-code=1 .
 elif [ "$allow_missing" -eq 1 ]; then
   echo "WARNING: gitleaks is not installed; skipping secret scan (--allow-missing)."
 else

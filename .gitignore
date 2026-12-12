@@ -2,6 +2,10 @@
 .idea
 tags
 
+# python
+__pycache__/
+*.pyc
+
 # npm/yarn
 node_modules
 dist

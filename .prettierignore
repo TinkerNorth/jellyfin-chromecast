@@ -7,4 +7,5 @@ package-lock.json
 LICENSE.md
 scripts/*.py
 scripts/*.sh
+__pycache__/
 .githooks/

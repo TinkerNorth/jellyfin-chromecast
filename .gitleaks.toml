@@ -1,0 +1,32 @@
+# gitleaks configuration for jellyfin-chromecast.
+#
+# Default rule set is inherited from gitleaks 8.x. The allowlist below
+# suppresses reviewed non-secret fixtures and license text so any real
+# finding stands out immediately.
+#
+# Reference: https://github.com/gitleaks/gitleaks#configuration
+
+title = "jellyfin-chromecast gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allowlist for reviewed non-secret fixtures in jellyfin-chromecast."
+paths = [
+    '''LICENSE\.md''',
+    '''package-lock\.json''',
+]
+
+regexes = [
+    # Synthetic token literals used in unit and Playwright E2E fixtures.
+    '''token-[0-9a-z-]+''',
+    '''e2e-token''',
+]
+
+# Historical upstream Jellyfin commits from 2020-2021 containing synthetic
+# hex apiKey fixtures in the since-deleted src/__tests__/credentialManager.test.ts.
+commits = [
+    "c28f5685f4c147de2307100dc561e29d103c9a38",
+    "e6d7942d3738ca35edea896b7ebb26a812effca5",
+]
