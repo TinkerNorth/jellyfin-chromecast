@@ -95,3 +95,34 @@ describe('creating image urls', () => {
         expect(result).toEqual(correct);
     });
 });
+
+describe('receiver identity handling', () => {
+    beforeAll(() => {
+        setupMockCastSenders();
+    });
+
+    test('falls back to Google Cast and sender id when receiverName is null', () => {
+        JellyfinApi.setServerInfo('token', 'https://jellyfin.local', null);
+
+        expect(JellyfinApi.deviceName).toBe('Google Cast');
+        expect(JellyfinApi.deviceId).toBe('thisIsSenderId');
+    });
+
+    test('falls back to Google Cast and sender id when receiverName is whitespace', () => {
+        JellyfinApi.setServerInfo('token', 'https://jellyfin.local', '   ');
+
+        expect(JellyfinApi.deviceName).toBe('Google Cast');
+        expect(JellyfinApi.deviceId).toBe('thisIsSenderId');
+    });
+
+    test('encodes UTF-8 receiver names cleanly into a base64 deviceId', () => {
+        JellyfinApi.setServerInfo(
+            'token',
+            'https://jellyfin.local',
+            '  Salon 🎬  '
+        );
+
+        expect(JellyfinApi.deviceName).toBe('Salon 🎬');
+        expect(JellyfinApi.deviceId).toBeTruthy();
+    });
+});

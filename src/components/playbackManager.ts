@@ -27,6 +27,7 @@ import {
     getLiveStream,
     load,
     reportPlaybackStopped,
+    stopActiveEncodings,
     stopPingInterval
 } from './jellyfinActions';
 import {
@@ -244,7 +245,8 @@ export abstract class PlaybackManager {
                 options.mediaSourceId ?? null,
                 options.audioStreamIndex ?? null,
                 options.subtitleStreamIndex ?? null,
-                options.liveStreamId
+                options.liveStreamId,
+                options.forceTranscode ?? false
             );
         } catch {
             if (this.isCurrentLoad(generation)) {
@@ -368,10 +370,26 @@ export abstract class PlaybackManager {
             const stopParams = getReportingParams(previousSession);
 
             void reportPlaybackStopped(previousSession, stopParams);
+
+            if (previousSession.playMethod === 'Transcode') {
+                void stopActiveEncodings(previousSession.playSessionId);
+            }
+        } else if (
+            isChangingStream &&
+            previousSession.playMethod === 'Transcode' &&
+            previousSession.playSessionId
+        ) {
+            void stopActiveEncodings(previousSession.playSessionId);
         }
 
         if (mediaInfo.customData) {
-            load(mediaInfo.customData, item, mediaSource, isChangingStream);
+            load(
+                mediaInfo.customData,
+                item,
+                mediaSource,
+                isChangingStream,
+                options.forceTranscode ?? false
+            );
         }
 
         DocumentManager.setPlayerBackdrop(item);
@@ -388,7 +406,17 @@ export abstract class PlaybackManager {
     }
 
     static stop(): void {
+        const activeSession = this.session;
+
         this.cancelLoads();
+
+        if (
+            activeSession.playMethod === 'Transcode' &&
+            activeSession.playSessionId
+        ) {
+            void stopActiveEncodings(activeSession.playSessionId);
+        }
+
         this.playerManager.stop();
     }
 

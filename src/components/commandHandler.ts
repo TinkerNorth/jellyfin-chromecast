@@ -1,4 +1,8 @@
-import { getReportingParams, TicksPerSecond } from '../helpers';
+import {
+    broadcastToMessageBus,
+    getReportingParams,
+    TicksPerSecond
+} from '../helpers';
 import type {
     DataMessage,
     DisplayRequest,
@@ -43,7 +47,7 @@ export abstract class CommandHandler {
         Shuffle: CommandHandler.shuffleHandler,
         Stop: CommandHandler.StopHandler,
         ToggleMute: CommandHandler.ToggleMuteHandler,
-        Unmute: CommandHandler.MuteHandler,
+        Unmute: CommandHandler.UnmuteHandler,
         Unpause: CommandHandler.UnpauseHandler,
         VolumeDown: CommandHandler.VolumeDownHandler,
         VolumeUp: CommandHandler.VolumeUpHandler
@@ -147,12 +151,11 @@ export abstract class CommandHandler {
                 void DocumentManager.startBackdropInterval();
             }
         } else {
-            // When a client connects send back the initial device state (volume etc) via a playbackstop message
-            reportPlaybackProgress(
+            void reportPlaybackProgress(
                 PlaybackManager.playbackState,
                 getReportingParams(PlaybackManager.playbackState),
-                true,
-                'playbackstop'
+                false,
+                'playstatechange'
             );
         }
     }
@@ -196,17 +199,26 @@ export abstract class CommandHandler {
 
     static SetRepeatModeHandler(data: DataMessage): void {
         window.repeatMode = (data.options as SetRepeatModeRequest).RepeatMode;
-        window.reportEventType = 'repeatmodechange';
+
+        const playbackState = PlaybackManager.playbackState;
+
+        void reportPlaybackProgress(
+            playbackState,
+            getReportingParams(playbackState),
+            Boolean(playbackState.itemId),
+            'repeatmodechange'
+        );
     }
 
     static UnpauseHandler(): void {
         this.playerManager.play();
     }
 
-    // We should avoid using a defaulthandler that has a purpose other than informing the dev/user
-    // Currently all unhandled commands will be treated as play commands.
     static defaultHandler(data: DataMessage): void {
-        translateItems(data, data.options as PlayRequest, 'play');
+        broadcastToMessageBus({
+            message: `Unsupported command: ${data.command}`,
+            type: 'error'
+        });
     }
 
     static processMessage(data: DataMessage, command: string): void {

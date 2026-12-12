@@ -173,18 +173,21 @@ export async function pingTranscoder(playSessionId: string): Promise<void> {
  * @param serverItem - Jellyfin item being loaded.
  * @param mediaSource - Selected Jellyfin media source.
  * @param isChangingStream - True when reloading the stream for the same item.
+ * @param hasFallenBackToTranscode - True when playback already fell back to forced transcoding.
  */
 export function load(
     customData: JellyfinMediaInformationCustomData,
     serverItem: BaseItemDto,
     mediaSource: MediaSourceInfo | null = null,
-    isChangingStream = false
+    isChangingStream = false,
+    hasFallenBackToTranscode = false
 ): void {
     const nextSession = createPlaybackSession(
         customData,
         serverItem,
         mediaSource ?? {},
-        isChangingStream
+        isChangingStream,
+        hasFallenBackToTranscode
     );
 
     PlaybackManager.setSession(nextSession);
@@ -213,6 +216,7 @@ export function play(): void {
  * @param audioStreamIndex - audioStreamIndex
  * @param subtitleStreamIndex - subtitleStreamIndex
  * @param liveStreamId - liveStreamId
+ * @param forceTranscode - Disable direct play and direct stream to force server transcoding.
  * @returns promise
  */
 export async function getPlaybackInfo(
@@ -223,7 +227,8 @@ export async function getPlaybackInfo(
     mediaSourceId: string | null,
     audioStreamIndex: number | null,
     subtitleStreamIndex: number | null,
-    liveStreamId: string | null = null
+    liveStreamId: string | null = null,
+    forceTranscode = false
 ): Promise<PlaybackInfoResponse> {
     if (!item.Id) {
         console.error('getPlaybackInfo: Item ID not provided');
@@ -236,6 +241,11 @@ export async function getPlaybackInfo(
         MaxStreamingBitrate: maxBitrate,
         StartTimeTicks: startPosition ?? 0
     };
+
+    if (forceTranscode) {
+        query.EnableDirectPlay = false;
+        query.EnableDirectStream = false;
+    }
 
     if (audioStreamIndex != null) {
         query.AudioStreamIndex = audioStreamIndex;
@@ -367,8 +377,16 @@ export async function detectBitrate(numBytes = 500000): Promise<number> {
 export async function stopActiveEncodings(
     playSessionId: string
 ): Promise<void> {
-    await getHlsSegmentApi(JellyfinApi.jellyfinApi).stopEncodingProcess({
-        deviceId: JellyfinApi.deviceId,
-        playSessionId: playSessionId
-    });
+    if (!playSessionId || !JellyfinApi.jellyfinApi) {
+        return;
+    }
+
+    try {
+        await getHlsSegmentApi(JellyfinApi.jellyfinApi).stopEncodingProcess({
+            deviceId: JellyfinApi.deviceId,
+            playSessionId: playSessionId
+        });
+    } catch {
+        return;
+    }
 }

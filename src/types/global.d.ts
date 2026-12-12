@@ -44,13 +44,14 @@ export interface ItemIndex {
 
 // From commandHandler
 export interface PlayRequest {
-    startIndex?: number;
-    items: BaseItemDto[];
-    startPositionTicks?: number;
-    mediaSourceId?: string;
     audioStreamIndex?: number;
-    subtitleStreamIndex?: number;
+    forceTranscode?: boolean;
+    items: BaseItemDto[];
     liveStreamId?: string;
+    mediaSourceId?: string;
+    startIndex?: number;
+    startPositionTicks?: number;
+    subtitleStreamIndex?: number;
 }
 
 export interface DisplayRequest {
@@ -113,7 +114,6 @@ declare global {
         playerManager: PlayerManager;
         castReceiverContext: CastReceiverContext;
         repeatMode: RepeatMode;
-        reportEventType: 'repeatmodechange';
         subtitleAppearance: SubtitleAppearance;
         MaxBitrate: number | undefined;
         senderId: string | undefined;

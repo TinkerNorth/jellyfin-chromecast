@@ -812,7 +812,7 @@ export function ticksToSeconds(ticks: number): number {
 export function broadcastToMessageBus(message: BusMessage): void {
     window.castReceiverContext.sendCustomMessage(
         'urn:x-cast:com.connectsdk',
-        window.senderId,
+        undefined,
         message
     );
 }

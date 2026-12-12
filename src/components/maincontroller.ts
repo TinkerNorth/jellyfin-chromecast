@@ -9,6 +9,11 @@ import {
     type PlaybackSession
 } from '../playback/playbackSession';
 import {
+    createProgressThrottleState,
+    evaluateProgressThrottle,
+    type ProgressThrottleState
+} from '../playback/progressThrottle';
+import {
     getCurrentPositionTicks,
     getReportingParams,
     getMetadata,
@@ -23,6 +28,7 @@ import {
     reportPlaybackStart,
     reportPlaybackProgress,
     reportPlaybackStopped,
+    stopActiveEncodings,
     play,
     detectBitrate
 } from './jellyfinActions';
@@ -42,77 +48,102 @@ export interface ReceiverRuntime {
 
 const CUSTOM_MESSAGE_NAMESPACE = 'urn:x-cast:com.connectsdk';
 
-let broadcastToServer = new Date();
+let progressThrottleState: ProgressThrottleState =
+    createProgressThrottleState();
 
-let hasReportedCapabilities = false;
+let capabilitiesServerKey: string | null = null;
+let pendingBitrateDetection: Promise<number> | null = null;
 
 /**
- * onMediaElementTimeUpdate
+ * Report throttled playback progress to senders and Jellyfin server.
  */
 export function onMediaElementTimeUpdate(): void {
-    if (PlaybackManager.playbackState.isChangingStream) {
-        return;
-    }
-
-    const now = new Date();
-
-    const elapsed = now.valueOf() - broadcastToServer.valueOf();
     const playbackState = PlaybackManager.playbackState;
 
-    if (elapsed > 5000) {
-        // TODO use status as input
-        reportPlaybackProgress(
-            playbackState,
-            getReportingParams(playbackState)
-        );
-        broadcastToServer = now;
-    } else if (elapsed > 1500) {
-        // TODO use status as input
-        reportPlaybackProgress(
+    if (playbackState.isChangingStream || !playbackState.itemId) {
+        return;
+    }
+
+    const decision = evaluateProgressThrottle(
+        progressThrottleState,
+        Date.now()
+    );
+
+    progressThrottleState = decision.nextState;
+
+    if (decision.reportToSender) {
+        void reportPlaybackProgress(
             playbackState,
             getReportingParams(playbackState),
-            false
+            decision.reportToServer
         );
     }
 }
 
 /**
- * onMediaElementPause
+ * Report pause state changes once per pause transition.
  */
 export function onMediaElementPause(): void {
-    if (PlaybackManager.playbackState.isChangingStream) {
+    const playbackState = PlaybackManager.playbackState;
+
+    if (playbackState.isChangingStream || !playbackState.itemId) {
         return;
     }
 
-    reportEvent('playstatechange', true);
+    void reportEvent('playstatechange', true);
 }
 
 /**
- * onMediaElementPlaying
+ * Handle player PLAYING events, reporting playback start once per session.
  */
 export function onMediaElementPlaying(): void {
-    if (PlaybackManager.playbackState.isChangingStream) {
+    const playbackState = PlaybackManager.playbackState;
+
+    play();
+
+    if (playbackState.isChangingStream) {
         return;
     }
 
-    reportEvent('playstatechange', true);
+    if (!playbackState.itemId) {
+        return;
+    }
+
+    const params = getReportingParams(playbackState);
+
+    if (!playbackState.hasReportedStart) {
+        const startedSession = PlaybackManager.updateSession({
+            hasReportedStart: true
+        });
+
+        void reportPlaybackStart(startedSession, params);
+    } else {
+        void reportPlaybackProgress(
+            playbackState,
+            params,
+            true,
+            'playstatechange'
+        );
+    }
 }
 
 /**
- * onMediaElementVolumeChange
- * @param event - event
+ * Forward system volume changes when authenticated with a Jellyfin server.
+ * @param event - CAF system volume event.
  */
 function onMediaElementVolumeChange(event: framework.system.Event): void {
     window.volume = (event as framework.system.SystemVolumeChangedEvent).data;
-    console.log(`Received volume update: ${window.volume.level}`);
 
-    if (JellyfinApi.serverAddress !== null) {
-        reportEvent('volumechange', true);
+    if (JellyfinApi.serverAddress && JellyfinApi.jellyfinApi) {
+        void reportEvent(
+            'volumechange',
+            Boolean(PlaybackManager.playbackState.itemId)
+        );
     }
 }
 
 /**
- * enableTimeUpdateListener
+ * Register player progress, volume, pause, and playing listeners.
  */
 export function enableTimeUpdateListener(): void {
     window.playerManager.addEventListener(
@@ -134,7 +165,7 @@ export function enableTimeUpdateListener(): void {
 }
 
 /**
- * disableTimeUpdateListener
+ * Unregister player progress, volume, pause, and playing listeners.
  */
 export function disableTimeUpdateListener(): void {
     window.playerManager.removeEventListener(
@@ -159,10 +190,7 @@ export function disableTimeUpdateListener(): void {
  * Handle player PLAY events.
  */
 function onPlayerPlay(): void {
-    const playbackState = PlaybackManager.playbackState;
-
     play();
-    reportPlaybackProgress(playbackState, getReportingParams(playbackState));
 }
 
 /**
@@ -173,12 +201,57 @@ function onPlayerActivity(): void {
 }
 
 /**
- * Handle player PAUSE events.
+ * Handle CAF player errors with one-shot transcode fallback for direct streams.
+ * @param errorEvent - CAF ErrorEvent payload.
  */
-function onPlayerPause(): void {
-    const playbackState = PlaybackManager.playbackState;
+async function onPlayerError(
+    errorEvent: framework.events.ErrorEvent
+): Promise<void> {
+    if (
+        errorEvent.severity === cast.framework.events.ErrorSeverity.RECOVERABLE
+    ) {
+        return;
+    }
 
-    reportPlaybackProgress(playbackState, getReportingParams(playbackState));
+    const session = PlaybackManager.playbackState;
+
+    if (
+        session.item &&
+        !session.hasFallenBackToTranscode &&
+        session.playMethod !== 'Transcode'
+    ) {
+        const positionTicks = getCurrentPositionTicks(session);
+
+        PlaybackManager.updateSession({
+            hasFallenBackToTranscode: true,
+            isChangingStream: true
+        });
+
+        await PlaybackManager.playItemInternal(session.item, {
+            audioStreamIndex: session.audioStreamIndex ?? undefined,
+            forceTranscode: true,
+            items: [],
+            liveStreamId: session.liveStreamId ?? undefined,
+            mediaSourceId: session.mediaSourceId ?? undefined,
+            startPositionTicks: positionTicks,
+            subtitleStreamIndex: session.subtitleStreamIndex ?? undefined
+        });
+
+        return;
+    }
+
+    if (session.playMethod === 'Transcode' && session.playSessionId) {
+        await stopActiveEncodings(session.playSessionId);
+    }
+
+    PlaybackManager.cancelLoads();
+    PlaybackManager.updateSession({ isChangingStream: false });
+    showPlaybackInfoErrorMessage(
+        String(
+            errorEvent.detailedErrorCode ?? errorEvent.reason ?? 'PlaybackError'
+        )
+    );
+    PlaybackManager.syncUi();
 }
 
 /**
@@ -260,17 +333,6 @@ async function onMediaFinished(
 }
 
 /**
- * Handle player PLAYING events for playback start reporting.
- */
-function onPlayerPlayingStart(): void {
-    play();
-    reportPlaybackStart(
-        PlaybackManager.playbackState,
-        getReportingParams(PlaybackManager.playbackState)
-    );
-}
-
-/**
  * Handle player PLAYER_LOAD_COMPLETE events to activate subtitle tracks.
  */
 function onPlayerLoadComplete(): void {
@@ -318,19 +380,23 @@ function onSystemReady(): void {
  * @returns Promise
  */
 export async function reportDeviceCapabilities(): Promise<void> {
+    const serverKey = `${JellyfinApi.serverAddress ?? ''}|${JellyfinApi.accessToken ?? ''}`;
     const maxBitrate = await getMaxBitrate();
     const deviceProfile = getDeviceProfile(maxBitrate);
 
-    hasReportedCapabilities = true;
-
-    await getSessionApi(JellyfinApi.jellyfinApi).postFullCapabilities({
-        clientCapabilitiesDto: {
-            DeviceProfile: deviceProfile,
-            PlayableMediaTypes: ['Audio', 'Video'],
-            SupportsMediaControl: true,
-            SupportsPersistentIdentifier: false
-        }
-    });
+    try {
+        await getSessionApi(JellyfinApi.jellyfinApi).postFullCapabilities({
+            clientCapabilitiesDto: {
+                DeviceProfile: deviceProfile,
+                PlayableMediaTypes: ['Audio', 'Video'],
+                SupportsMediaControl: true,
+                SupportsPersistentIdentifier: false
+            }
+        });
+        capabilitiesServerKey = serverKey;
+    } catch {
+        capabilitiesServerKey = null;
+    }
 }
 
 /**
@@ -369,33 +435,14 @@ export function processMessage(data: any): void {
         window.MaxBitrate = data.maxBitrate;
     }
 
-    // Report device capabilities
-    if (!hasReportedCapabilities) {
-        reportDeviceCapabilities();
+    const serverKey = `${data.serverAddress}|${data.accessToken}`;
+
+    if (capabilitiesServerKey !== serverKey) {
+        capabilitiesServerKey = serverKey;
+        void reportDeviceCapabilities();
     }
 
     CommandHandler.processMessage(data, data.command);
-
-    if (window.reportEventType) {
-        const playbackState = PlaybackManager.playbackState;
-
-        const report = (): void => {
-            reportPlaybackProgress(
-                playbackState,
-                getReportingParams(playbackState)
-            );
-        };
-
-        reportPlaybackProgress(
-            playbackState,
-            getReportingParams(playbackState),
-            true,
-            window.reportEventType
-        );
-
-        setTimeout(report, 100);
-        setTimeout(report, 500);
-    }
 }
 
 /**
@@ -704,38 +751,34 @@ let detectedBitrate = 0;
  * @returns promise
  */
 export async function getMaxBitrate(): Promise<number> {
-    console.log('getMaxBitrate');
-
     if (window.MaxBitrate) {
-        console.log(`bitrate is set to ${window.MaxBitrate}`);
-
         return window.MaxBitrate;
     }
 
-    if (detectedBitrate && new Date().getTime() - lastBitrateDetect < 600000) {
-        console.log(
-            `returning previous detected bitrate of ${detectedBitrate}`
-        );
-
-        return detectedBitrate;
-    }
-
-    console.log('detecting bitrate');
-
-    const bitrate = await detectBitrate();
-
-    try {
-        console.log(`Max bitrate auto detected to ${bitrate}`);
-        lastBitrateDetect = new Date().getTime();
-        detectedBitrate = bitrate;
-
+    if (detectedBitrate && Date.now() - lastBitrateDetect < 600000) {
         return Math.min(detectedBitrate, getMaxBitrateSupport());
-    } catch {
-        // The client can set this number
-        console.log('Error detecting bitrate, will return device maximum.');
-
-        return getMaxBitrateSupport();
     }
+
+    if (pendingBitrateDetection) {
+        return pendingBitrateDetection;
+    }
+
+    pendingBitrateDetection = (async (): Promise<number> => {
+        try {
+            const bitrate = await detectBitrate();
+
+            lastBitrateDetect = Date.now();
+            detectedBitrate = bitrate;
+
+            return Math.min(detectedBitrate, getMaxBitrateSupport());
+        } catch {
+            return getMaxBitrateSupport();
+        } finally {
+            pendingBitrateDetection = null;
+        }
+    })();
+
+    return pendingBitrateDetection;
 }
 
 /**
@@ -934,8 +977,9 @@ export function startReceiver(
 ): ReceiverRuntime {
     const playerManager = context.getPlayerManager();
 
-    broadcastToServer = new Date();
-    hasReportedCapabilities = false;
+    progressThrottleState = createProgressThrottleState(Date.now());
+    capabilitiesServerKey = null;
+    pendingBitrateDetection = null;
     lastBitrateDetect = 0;
     detectedBitrate = 0;
 
@@ -962,16 +1006,12 @@ export function startReceiver(
         onPlayerPlay
     );
     playerManager.addEventListener(
-        cast.framework.events.EventType.PAUSE,
-        onPlayerPause
-    );
-    playerManager.addEventListener(
         cast.framework.events.EventType.MEDIA_FINISHED,
         onMediaFinished
     );
     playerManager.addEventListener(
-        cast.framework.events.EventType.PLAYING,
-        onPlayerPlayingStart
+        cast.framework.events.EventType.ERROR,
+        onPlayerError
     );
     playerManager.addEventListener(
         cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,
@@ -1042,16 +1082,12 @@ export function startReceiver(
             onPlayerPlay
         );
         playerManager.removeEventListener(
-            cast.framework.events.EventType.PAUSE,
-            onPlayerPause
-        );
-        playerManager.removeEventListener(
             cast.framework.events.EventType.MEDIA_FINISHED,
             onMediaFinished
         );
         playerManager.removeEventListener(
-            cast.framework.events.EventType.PLAYING,
-            onPlayerPlayingStart
+            cast.framework.events.EventType.ERROR,
+            onPlayerError
         );
         playerManager.removeEventListener(
             cast.framework.events.EventType.PLAYER_LOAD_COMPLETE,

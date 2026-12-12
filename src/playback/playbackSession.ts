@@ -11,6 +11,7 @@ export interface PlaybackSession {
     readonly audioStreamIndex: number | null;
     readonly canClientSeek: boolean;
     readonly canSeek: boolean;
+    readonly hasFallenBackToTranscode: boolean;
     readonly hasReportedStart: boolean;
     readonly isChangingStream: boolean;
     readonly item: BaseItemDto | null;
@@ -38,6 +39,7 @@ export function createEmptyPlaybackSession(): PlaybackSession {
         audioStreamIndex: null,
         canClientSeek: false,
         canSeek: false,
+        hasFallenBackToTranscode: false,
         hasReportedStart: false,
         isChangingStream: false,
         item: null,
@@ -61,18 +63,21 @@ export function createEmptyPlaybackSession(): PlaybackSession {
  * @param item - Jellyfin item being played.
  * @param mediaSource - Selected Jellyfin MediaSourceInfo.
  * @param isChangingStream - Whether this session replaces a stream for the same item.
+ * @param hasFallenBackToTranscode - True when playback already fell back to forced transcoding.
  * @returns Frozen PlaybackSession.
  */
 export function createPlaybackSession(
     customData: JellyfinMediaInformationCustomData,
     item: BaseItemDto,
     mediaSource: MediaSourceInfo,
-    isChangingStream = false
+    isChangingStream = false,
+    hasFallenBackToTranscode = false
 ): PlaybackSession {
     return Object.freeze({
         audioStreamIndex: customData.audioStreamIndex,
         canClientSeek: customData.canClientSeek,
         canSeek: customData.canSeek,
+        hasFallenBackToTranscode,
         hasReportedStart: false,
         isChangingStream,
         item,

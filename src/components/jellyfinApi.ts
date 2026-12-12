@@ -21,28 +21,35 @@ export abstract class JellyfinApi {
     // Jellyfin API
     public static jellyfinApi: Api;
 
+    private static encodeDeviceId(name: string): string {
+        const bytes = new TextEncoder().encode(name);
+        let binary = '';
+
+        for (const byte of bytes) {
+            binary += String.fromCharCode(byte);
+        }
+
+        return btoa(binary);
+    }
+
     public static setServerInfo(
         accessToken?: string,
         serverAddress?: string,
-        receiverName = ''
+        receiverName?: string | null
     ): void {
         const regenApi =
             this.accessToken !== accessToken ||
             this.serverAddress !== serverAddress;
 
-        console.debug(
-            `JellyfinApi.setServerInfo: token:${accessToken}, server:${serverAddress}, name:${receiverName}`
-        );
         this.accessToken = accessToken;
         this.serverAddress = serverAddress;
 
-        if (receiverName) {
-            // remove special characters from the receiver name
-            receiverName = receiverName.replace(/[^\w\s]/gi, '');
+        const trimmedName =
+            typeof receiverName === 'string' ? receiverName.trim() : '';
 
-            this.deviceName = receiverName;
-            // deviceId just needs to be unique-ish
-            this.deviceId = btoa(receiverName);
+        if (trimmedName) {
+            this.deviceName = trimmedName;
+            this.deviceId = this.encodeDeviceId(trimmedName);
         } else {
             const senders =
                 cast.framework.CastReceiverContext.getInstance().getSenders();
