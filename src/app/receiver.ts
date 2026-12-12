@@ -192,6 +192,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                     void (async (): Promise<void> => {
                         try {
                             const bitrate = await bitrateResolver.resolve({
+                                allowRefresh: state.session.itemId === null,
                                 client,
                                 maxBitrateOverride: state.maxBitrateOverride
                             });
@@ -344,6 +345,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                     void (async (): Promise<void> => {
                         const resolvedEvent = await resolvePlaybackForItem({
+                            allowBitrateRefresh: state.session.itemId === null,
                             bitrateResolver,
                             capabilities,
                             client,

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.2] - 2026-12-12
+
+### Fixed
+
+- Prevented mid-stream `Playback/BitrateTest` re-probing when switching movies after the 10-minute cache TTL expires during active playback — reusing the idle-measured bitrate prevents active-stream congestion from artificially under-measuring bandwidth and downscaling 4K streams on subsequent switches.
+- Scoped the bitrate cache per Jellyfin server address and guarded in-flight probes against cross-server cache overwrites.
+
+### Changed
+
+- Short-circuited `detectBitrate` once sustained throughput on a 1 MB+ probe meets the device's hardware bitrate ceiling (cutting fast-LAN cold-start probe downloads from 25.5 MB / 6 requests down to 1.5 MB / 2 requests).
+- Parallelized `getItem` and bitrate resolution inside `resolvePlaybackForItem` to reduce cold-start latency.
+
 ## [3.1.1] - 2026-12-12
 
 ### Changed

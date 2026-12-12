@@ -13,6 +13,7 @@ import type { JellyfinItem, PlaybackInfoRequest } from '../jellyfin/types';
 export const BITRATE_CACHE_TTL_MS = 600_000;
 
 export interface BitrateResolveParams {
+    readonly allowRefresh?: boolean;
     readonly client: JellyfinClient | null;
     readonly maxBitrateOverride: number | null;
     readonly signal?: AbortSignal;
@@ -23,6 +24,7 @@ export interface BitrateResolver {
 }
 
 export interface PlaybackResolutionParams {
+    readonly allowBitrateRefresh?: boolean;
     readonly bitrateResolver: BitrateResolver;
     readonly capabilities: DeviceCapabilitiesSnapshot;
     readonly client: JellyfinClient;
@@ -107,11 +109,14 @@ export function createBitrateResolver(
 ): BitrateResolver {
     let cachedBitrate = 0;
     let cachedBitrateAtMs = 0;
+    let cachedServerAddress = '';
     let pendingProbe: Promise<number> | null = null;
+    let pendingServerAddress = '';
+    let probeGeneration = 0;
 
     /**
-     * Resolve effective streaming bitrate honoring sender override, cache, and shared probe.
-     * @param params - Client, optional override, and optional caller AbortSignal.
+     * Resolve effective streaming bitrate honoring sender override, idle-only refresh, server-scoped cache, and shared probe.
+     * @param params - Client, optional override, refresh policy, and optional caller AbortSignal.
      * @returns Effective bitrate ceiling in bits per second.
      */
     async function resolve(params: BitrateResolveParams): Promise<number> {
@@ -126,33 +131,52 @@ export function createBitrateResolver(
             return params.maxBitrateOverride;
         }
 
-        if (
-            cachedBitrate > 0 &&
-            nowMs() - cachedBitrateAtMs < BITRATE_CACHE_TTL_MS
-        ) {
-            return Math.min(cachedBitrate, maxDefaultBitrate);
-        }
-
         const { client } = params;
 
         if (!client) {
             return maxDefaultBitrate;
         }
 
-        pendingProbe ??= (async (): Promise<number> => {
-            try {
-                const measured = await client.detectBitrate();
+        const serverAddress = client.auth.serverAddress;
+        const allowRefresh = params.allowRefresh ?? true;
 
-                cachedBitrate = measured;
-                cachedBitrateAtMs = nowMs();
+        if (cachedBitrate > 0 && cachedServerAddress === serverAddress) {
+            const cacheFresh =
+                nowMs() - cachedBitrateAtMs < BITRATE_CACHE_TTL_MS;
 
-                return Math.min(measured, maxDefaultBitrate);
-            } catch {
-                return maxDefaultBitrate;
-            } finally {
-                pendingProbe = null;
+            if (!allowRefresh || cacheFresh) {
+                return Math.min(cachedBitrate, maxDefaultBitrate);
             }
-        })();
+        }
+
+        if (pendingProbe === null || pendingServerAddress !== serverAddress) {
+            const currentGeneration = probeGeneration + 1;
+
+            probeGeneration = currentGeneration;
+            pendingServerAddress = serverAddress;
+            pendingProbe = (async (): Promise<number> => {
+                try {
+                    const measured = await client.detectBitrate(
+                        undefined,
+                        maxDefaultBitrate
+                    );
+
+                    if (probeGeneration === currentGeneration) {
+                        cachedBitrate = measured;
+                        cachedBitrateAtMs = nowMs();
+                        cachedServerAddress = serverAddress;
+                    }
+
+                    return Math.min(measured, maxDefaultBitrate);
+                } catch {
+                    return maxDefaultBitrate;
+                } finally {
+                    if (probeGeneration === currentGeneration) {
+                        pendingProbe = null;
+                    }
+                }
+            })();
+        }
 
         return raceWithAbort(pendingProbe, params.signal);
     }
@@ -176,19 +200,19 @@ export async function resolvePlaybackForItem(
         params.signal.aborted || !params.isCurrentGeneration();
 
     try {
-        const fullItem = params.skipItemLookup
-            ? params.item
-            : await params.client.getItem(params.item.Id, params.signal);
-
-        if (isStale()) {
-            return null;
-        }
-
-        const maxBitrate = await params.bitrateResolver.resolve({
+        const itemPromise = params.skipItemLookup
+            ? Promise.resolve(params.item)
+            : params.client.getItem(params.item.Id, params.signal);
+        const bitratePromise = params.bitrateResolver.resolve({
+            allowRefresh: params.allowBitrateRefresh,
             client: params.client,
             maxBitrateOverride: params.maxBitrateOverride,
             signal: params.signal
         });
+        const [fullItem, maxBitrate] = await Promise.all([
+            itemPromise,
+            bitratePromise
+        ]);
 
         if (isStale()) {
             return null;

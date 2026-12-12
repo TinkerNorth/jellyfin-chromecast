@@ -147,9 +147,10 @@ describe('createBitrateResolver', () => {
         let now = 5_000;
         let resolveProbe: ((bitrate: number) => void) | undefined;
         const detectBitrate = vi.fn(
-            (signal?: AbortSignal) =>
+            (signal?: AbortSignal, ceiling?: number) =>
                 new Promise<number>((resolve) => {
                     expect(signal).toBeUndefined();
+                    expect(ceiling).toBe(40_000_000);
                     resolveProbe = resolve;
                 })
         );
@@ -229,6 +230,86 @@ describe('createBitrateResolver', () => {
             })
         ).toBe(16_000_000);
         expect(detectBitrate).toHaveBeenCalledTimes(2);
+    });
+
+    test('never re-probes over an active stream after TTL expiry, invalidates on server switch, and ignores stale cross-server probes', async () => {
+        let now = 1_000;
+        let serverABitrate = 38_000_000;
+        const detectA = vi.fn(() => Promise.resolve(serverABitrate));
+        const clientA = createMockClient({ detectBitrate: detectA });
+        const resolver = createBitrateResolver(40_000_000, () => now);
+
+        // Cold idle probe measures full 38 Mbps
+        expect(
+            await resolver.resolve({
+                allowRefresh: true,
+                client: clientA,
+                maxBitrateOverride: null
+            })
+        ).toBe(38_000_000);
+        expect(detectA).toHaveBeenCalledTimes(1);
+
+        // 51 minutes later (well past 10m TTL) while movie is actively playing: reuse idle 38 Mbps, do NOT re-probe!
+        now += BITRATE_CACHE_TTL_MS * 5;
+        serverABitrate = 10_000_000;
+        expect(
+            await resolver.resolve({
+                allowRefresh: false,
+                client: clientA,
+                maxBitrateOverride: null
+            })
+        ).toBe(38_000_000);
+        expect(detectA).toHaveBeenCalledTimes(1);
+
+        // Switching to a different Jellyfin server invalidates server A's cache and probes server B
+        let resolveSlowB: ((v: number) => void) | undefined;
+        const clientB = createJellyfinClient(
+            { ...AUTH, serverAddress: 'https://jf-b.example' },
+            () => Promise.resolve(new Response('{}', { status: 200 }))
+        );
+        const mockClientB: JellyfinClient = {
+            ...clientB,
+            detectBitrate: vi.fn(
+                () =>
+                    new Promise<number>((resolve) => {
+                        resolveSlowB = resolve;
+                    })
+            )
+        };
+        const clientC = createJellyfinClient(
+            { ...AUTH, serverAddress: 'https://jf-c.example' },
+            () => Promise.resolve(new Response('{}', { status: 200 }))
+        );
+        const mockClientC: JellyfinClient = {
+            ...clientC,
+            detectBitrate: vi.fn(() => Promise.resolve(24_000_000))
+        };
+
+        const slowBPromise = resolver.resolve({
+            allowRefresh: false,
+            client: mockClientB,
+            maxBitrateOverride: null
+        });
+        const fastCResult = await resolver.resolve({
+            allowRefresh: true,
+            client: mockClientC,
+            maxBitrateOverride: null
+        });
+
+        expect(fastCResult).toBe(24_000_000);
+
+        // Late completion from server B must NOT overwrite server C's cache
+        resolveSlowB?.(9_000_000);
+        await expect(slowBPromise).resolves.toBe(9_000_000);
+
+        expect(
+            await resolver.resolve({
+                allowRefresh: true,
+                client: mockClientC,
+                maxBitrateOverride: null
+            })
+        ).toBe(24_000_000);
+        expect(mockClientC.detectBitrate).toHaveBeenCalledTimes(1);
     });
 });
 

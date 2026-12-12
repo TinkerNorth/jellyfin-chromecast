@@ -1328,4 +1328,94 @@ describe('createReceiver end-to-end integration', () => {
         expect(serverProgressPosts).toHaveLength(1);
         expect(busProgressMsgs).toHaveLength(2);
     });
+
+    test('preserves idle-measured 4K bitrate when switching movies after 50+ minutes of active playback without mid-stream BitrateTest', async () => {
+        let probeCalls = 0;
+        const recordedBitrates: number[] = [];
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.includes('/Playback/BitrateTest')) {
+                const size = Number(new URL(url).searchParams.get('size'));
+
+                probeCalls += 1;
+                now += 100;
+
+                return Promise.resolve(new Response(new ArrayBuffer(size)));
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                const rawBody =
+                    typeof init?.body === 'string' ? init.body : '{}';
+                const parsed = JSON.parse(rawBody) as {
+                    MaxStreamingBitrate?: number;
+                };
+
+                if (parsed.MaxStreamingBitrate !== undefined) {
+                    recordedBitrates.push(parsed.MaxStreamingBitrate);
+                }
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: url.includes('movie-a') ? 'src-a' : 'src-b',
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true,
+                                SupportsDirectStream: true
+                            }
+                        ],
+                        PlaySessionId: url.includes('movie-a') ? 'ps-a' : 'ps-b'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        runtime.autoEmitOnLoad = true;
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '3.1.2',
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        // Start Movie A from idle (no sender maxBitrate override) -> probes 500k + 1M (short-circuits at 20M/40M hardware ceiling)
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const probesAfterIdleStart = probeCalls;
+
+        expect(probesAfterIdleStart).toBe(2);
+        expect(recordedBitrates[0]).toBeGreaterThanOrEqual(20_000_000);
+
+        // Simulate 51 minutes of continuous playback (well past 10m cache TTL), then switch directly to Movie B
+        now += 51 * 60 * 1_000;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            options: { items: [MOVIE_B] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        // Must NOT re-probe over active stream, and must keep the full idle-measured bitrate
+        expect(probeCalls).toBe(probesAfterIdleStart);
+        expect(recordedBitrates[1]).toBe(recordedBitrates[0]);
+    });
 });

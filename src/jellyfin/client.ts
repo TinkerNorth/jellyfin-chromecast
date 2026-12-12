@@ -32,6 +32,7 @@ const INSTANT_MIX_TYPES = new Set([
 const DEFAULT_REQUIRED_FIELDS = ['MediaSources', 'Chapters'] as const;
 const BITRATE_TEST_LIMIT_BYTES = 10_000_000;
 const BITRATE_TEST_INITIAL_BYTES = 500_000;
+const BITRATE_TEST_MIN_CEILING_BYTES = 1_000_000;
 const BITRATE_TEST_TIMEOUT_MS = 5_000;
 
 /**
@@ -261,7 +262,10 @@ export class JellyfinHttpError extends Error {
 
 export interface JellyfinClient {
     readonly auth: JellyfinAuthContext;
-    readonly detectBitrate: (signal?: AbortSignal) => Promise<number>;
+    readonly detectBitrate: (
+        signal?: AbortSignal,
+        maxBitrateCeiling?: number
+    ) => Promise<number>;
     readonly getCurrentUser: (signal?: AbortSignal) => Promise<JellyfinUser>;
     readonly getEpisodes: (
         seriesId: string,
@@ -444,32 +448,42 @@ export function createJellyfinClient(
     }
 
     /**
-     * Adaptively double bitrate probe size until transfer exceeds 2s or hits 10 MB.
+     * Adaptively double bitrate probe size until transfer exceeds 2s, meets the hardware ceiling on >=1 MB, or hits 10 MB.
      * @param signal - Optional AbortSignal.
+     * @param maxBitrateCeiling - Optional hardware bitrate ceiling to short-circuit fast LAN probes.
      * @param byteSize - Current probe size in bytes.
      * @returns Safe sustained streaming bitrate (80% of measured throughput).
      */
     async function detectBitrate(
         signal?: AbortSignal,
+        maxBitrateCeiling?: number,
         byteSize = BITRATE_TEST_INITIAL_BYTES
     ): Promise<number> {
         const clampedBytes = Math.min(byteSize, BITRATE_TEST_LIMIT_BYTES);
         const bitrate = await measureDownloadSpeed(clampedBytes, signal);
+        const safeBitrate = Math.round(bitrate * 0.8);
+        const reachedHardwareCeiling =
+            maxBitrateCeiling !== undefined &&
+            clampedBytes >= BITRATE_TEST_MIN_CEILING_BYTES &&
+            safeBitrate >= maxBitrateCeiling;
 
         if (
+            reachedHardwareCeiling ||
             bitrate * (2 / 8) < clampedBytes ||
             clampedBytes >= BITRATE_TEST_LIMIT_BYTES
         ) {
-            return Math.round(bitrate * 0.8);
+            return safeBitrate;
         }
 
-        return detectBitrate(signal, clampedBytes * 2);
+        return detectBitrate(signal, maxBitrateCeiling, clampedBytes * 2);
     }
 
     return Object.freeze({
         auth,
-        detectBitrate: (signal?: AbortSignal): Promise<number> =>
-            detectBitrate(signal),
+        detectBitrate: (
+            signal?: AbortSignal,
+            maxBitrateCeiling?: number
+        ): Promise<number> => detectBitrate(signal, maxBitrateCeiling),
         getCurrentUser: (signal?: AbortSignal): Promise<JellyfinUser> =>
             requestJson<JellyfinUser>('GET', 'Users/Me', undefined, signal),
         getEpisodes: (

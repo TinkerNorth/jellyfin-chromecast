@@ -550,6 +550,43 @@ describe('createJellyfinClient', () => {
             500_000, 1_000_000, 2_000_000, 4_000_000, 8_000_000, 10_000_000
         ]);
         expect(fastBitrate).toBe(Math.round((10_000_000 / 0.1) * 8 * 0.8));
+
+        // Fast LAN with hardware ceiling stops at 1 MB (never wastes 22 MB on 2M/4M/8M/10M)
+        let lanClock = 9_000;
+        const lanSizes: number[] = [];
+        const lanFetch = vi.fn((url: string) => {
+            const size = Number(new URL(url).searchParams.get('size'));
+
+            lanSizes.push(size);
+            lanClock += 100;
+
+            return Promise.resolve(new Response(new ArrayBuffer(size)));
+        });
+        const lanClient = createJellyfinClient(AUTH, lanFetch, () => lanClock);
+        const lanBitrate = await lanClient.detectBitrate(undefined, 40_000_000);
+
+        expect(lanSizes).toStrictEqual([500_000, 1_000_000]);
+        expect(lanBitrate).toBe(Math.round((1_000_000 / 0.1) * 8 * 0.8));
+
+        // Moderate WAN below hardware ceiling continues past 1 MB until slow threshold
+        let wanClock = 12_000;
+        const wanSizes: number[] = [];
+        const wanFetch = vi.fn((url: string) => {
+            const size = Number(new URL(url).searchParams.get('size'));
+
+            wanSizes.push(size);
+            // ~16 Mbps (2 MB/s -> 500k in 250ms, 1M in 500ms, 2M in 1000ms, 4M in 2000ms -> 80% = 12.8 Mbps < 40 Mbps)
+            wanClock += (size / 2_000_000) * 1_000 + 10;
+
+            return Promise.resolve(new Response(new ArrayBuffer(size)));
+        });
+        const wanClient = createJellyfinClient(AUTH, wanFetch, () => wanClock);
+        const wanBitrate = await wanClient.detectBitrate(undefined, 40_000_000);
+
+        expect(wanSizes).toStrictEqual([
+            500_000, 1_000_000, 2_000_000, 4_000_000
+        ]);
+        expect(wanBitrate).toBeLessThan(40_000_000);
     });
 
     test('aborts bitrate probes on pre-aborted signal, in-flight external abort, and 5s timeout', async () => {
