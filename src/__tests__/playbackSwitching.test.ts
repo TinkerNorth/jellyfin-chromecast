@@ -194,7 +194,7 @@ describe('movie switching and stop lifecycle', () => {
 
         await flushAsync();
 
-        expect(document.body.className).toBe(AppStatus.PlayingWithControls);
+        expect(document.body.className).toBe(AppStatus.Playback);
         expect(harness.playerManager.loadCalls).toHaveLength(1);
         expect(harness.playerManager.stopCalls).toHaveLength(0);
 
@@ -215,7 +215,7 @@ describe('movie switching and stop lifecycle', () => {
 
         expect(harness.playerManager.stopCalls).toHaveLength(0);
         expect(harness.playerManager.loadCalls).toHaveLength(2);
-        expect(document.body.className).toBe(AppStatus.PlayingWithControls);
+        expect(document.body.className).toBe(AppStatus.Playback);
 
         const stoppedCalls = mockApiState.reportPlaybackStopped.mock.calls.map(
             (call) =>
@@ -250,7 +250,7 @@ describe('movie switching and stop lifecycle', () => {
         await harness.playerManager.emit('PLAY');
         await harness.playerManager.emit('PLAYING');
 
-        expect(document.body.className).toBe(AppStatus.PlayingWithControls);
+        expect(document.body.className).toBe(AppStatus.Playback);
 
         const slowStopReport = createDeferred<{
             data: Record<string, never>;
@@ -292,7 +292,7 @@ describe('movie switching and stop lifecycle', () => {
         slowStopReport.resolve({ data: {} });
         await flushAsync();
 
-        expect(document.body.className).toBe(AppStatus.PlayingWithControls);
+        expect(document.body.className).toBe(AppStatus.Playback);
     });
 
     test('PLAY and PLAYING unconditionally exit Waiting and Details without re-entrant play()', async () => {
@@ -315,12 +315,12 @@ describe('movie switching and stop lifecycle', () => {
         DocumentManager.setAppStatus(AppStatus.Waiting);
         await harness.playerManager.emit('PLAY');
 
-        expect(document.body.className).toBe(AppStatus.PlayingWithControls);
+        expect(document.body.className).toBe(AppStatus.Playback);
 
         DocumentManager.setAppStatus(AppStatus.Details);
         await harness.playerManager.emit('PLAYING');
 
-        expect(document.body.className).toBe(AppStatus.PlayingWithControls);
+        expect(document.body.className).toBe(AppStatus.Playback);
 
         await new Promise((resolve) => setTimeout(resolve, 40));
 
@@ -344,7 +344,7 @@ describe('movie switching and stop lifecycle', () => {
 
         await flushAsync();
 
-        expect(document.body.className).toBe(AppStatus.PlayingWithControls);
+        expect(document.body.className).toBe(AppStatus.Playback);
 
         harness.context.receiveCustomMessage(
             'urn:x-cast:com.connectsdk',

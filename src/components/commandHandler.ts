@@ -8,7 +8,6 @@ import type {
     SetRepeatModeRequest,
     SupportedCommands
 } from '../types/global';
-import { AppStatus } from '../types/appStatus';
 import {
     translateItems,
     shuffle,
@@ -136,11 +135,17 @@ export abstract class CommandHandler {
 
     static IdentifyHandler(): void {
         if (!PlaybackManager.isPlaying()) {
-            if (!PlaybackManager.isBuffering()) {
-                DocumentManager.setAppStatus(AppStatus.Waiting);
+            if (
+                !PlaybackManager.isBuffering() &&
+                !PlaybackManager.isLoading()
+            ) {
+                DocumentManager.setOverlayIntent(
+                    'waiting',
+                    this.playerManager.getPlayerState(),
+                    PlaybackManager.isLoading()
+                );
+                void DocumentManager.startBackdropInterval();
             }
-
-            DocumentManager.startBackdropInterval();
         } else {
             // When a client connects send back the initial device state (volume etc) via a playbackstop message
             reportPlaybackProgress(

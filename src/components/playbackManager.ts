@@ -14,7 +14,6 @@ import {
     type PlaybackSession,
     type PlaybackSessionPatch
 } from '../playback/playbackSession';
-import { AppStatus } from '../types/appStatus';
 import {
     broadcastConnectionErrorMessage,
     createStreamInfo,
@@ -68,8 +67,20 @@ export abstract class PlaybackManager {
     static beginLoad(): GenerationToken {
         this.loading = true;
         DocumentManager.clearBackdropInterval();
+        this.syncUi();
 
         return this.loadGate.begin();
+    }
+
+    static syncUi(): void {
+        if (!this.playerManager) {
+            return;
+        }
+
+        DocumentManager.syncViewState(
+            this.playerManager.getPlayerState(),
+            this.loading
+        );
     }
 
     static isCurrentLoad(generation: number): boolean {
@@ -95,6 +106,7 @@ export abstract class PlaybackManager {
 
     static markPlaybackActive(): void {
         this.loading = false;
+        this.syncUi();
     }
 
     static isPlaying(): boolean {
@@ -212,7 +224,7 @@ export abstract class PlaybackManager {
             return;
         }
 
-        DocumentManager.setAppStatus(AppStatus.Loading);
+        this.syncUi();
 
         const maxBitrate = await getMaxBitrate();
 
@@ -320,7 +332,7 @@ export abstract class PlaybackManager {
         options: PlayRequest,
         generation: number
     ): Promise<void> {
-        DocumentManager.setAppStatus(AppStatus.Loading);
+        this.syncUi();
 
         const streamInfo = createStreamInfo(
             item,
@@ -390,7 +402,11 @@ export abstract class PlaybackManager {
         } else {
             this.updateSession({ playNextItemBool: false });
 
-            DocumentManager.setAppStatus(AppStatus.Waiting);
+            DocumentManager.setOverlayIntent(
+                'waiting',
+                this.playerManager.getPlayerState(),
+                this.loading
+            );
 
             stopPingInterval();
 
@@ -437,9 +453,15 @@ export abstract class PlaybackManager {
     }
 
     static resetPlaybackScope(): void {
-        DocumentManager.setAppStatus(AppStatus.Waiting);
-        DocumentManager.setWaitingBackdrop(null, null);
         this.session = createEmptyPlaybackSession();
+        DocumentManager.setOverlayIntent(
+            'waiting',
+            this.playerManager
+                ? this.playerManager.getPlayerState()
+                : cast.framework.messages.PlayerState.IDLE,
+            this.loading
+        );
+        DocumentManager.setWaitingBackdrop(null, null);
         DocumentManager.setLogo(null);
         DocumentManager.setDetailImage(null);
     }

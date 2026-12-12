@@ -161,8 +161,15 @@ export function disableTimeUpdateListener(): void {
 function onPlayerPlay(): void {
     const playbackState = PlaybackManager.playbackState;
 
-    play(playbackState);
+    play();
     reportPlaybackProgress(playbackState, getReportingParams(playbackState));
+}
+
+/**
+ * Handle player BUFFERING and PLAYER_LOADING events to keep player visible.
+ */
+function onPlayerActivity(): void {
+    PlaybackManager.syncUi();
 }
 
 /**
@@ -256,7 +263,7 @@ async function onMediaFinished(
  * Handle player PLAYING events for playback start reporting.
  */
 function onPlayerPlayingStart(): void {
-    play(PlaybackManager.playbackState);
+    play();
     reportPlaybackStart(
         PlaybackManager.playbackState,
         getReportingParams(PlaybackManager.playbackState)
@@ -943,6 +950,14 @@ export function startReceiver(
     window.addEventListener('beforeunload', onBeforeUnload);
 
     playerManager.addEventListener(
+        cast.framework.events.EventType.BUFFERING,
+        onPlayerActivity
+    );
+    playerManager.addEventListener(
+        cast.framework.events.EventType.PLAYER_LOADING,
+        onPlayerActivity
+    );
+    playerManager.addEventListener(
         cast.framework.events.EventType.PLAY,
         onPlayerPlay
     );
@@ -1014,6 +1029,14 @@ export function startReceiver(
         disableTimeUpdateListener();
         window.removeEventListener('beforeunload', onBeforeUnload);
 
+        playerManager.removeEventListener(
+            cast.framework.events.EventType.BUFFERING,
+            onPlayerActivity
+        );
+        playerManager.removeEventListener(
+            cast.framework.events.EventType.PLAYER_LOADING,
+            onPlayerActivity
+        );
         playerManager.removeEventListener(
             cast.framework.events.EventType.PLAY,
             onPlayerPlay

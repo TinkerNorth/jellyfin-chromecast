@@ -2,17 +2,33 @@ import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client';
 import { getItemsApi, getUserLibraryApi } from '@jellyfin/sdk/lib/utils/api';
 import { GenerationGate } from '../playback/generationGate';
 import { AppStatus } from '../types/appStatus';
+import {
+    deriveViewState,
+    type OverlayIntent,
+    type ReceiverViewState
+} from '../ui/viewState';
 import { parseISO8601Date, TicksPerSecond, ticksToSeconds } from '../helpers';
 import { JellyfinApi } from './jellyfinApi';
 import { hasVideoSupport } from './codecSupportHelper';
+
+const MISC_INFO_SEPARATOR = '\u00A0\u00A0\u00A0\u00A0';
 
 // eslint-disable-next-line @typescript-eslint/no-extraneous-class
 export abstract class DocumentManager {
     private static backdropPeriodMs = 30000;
     private static backdropTimer: number | null = null;
     private static readonly overlayGate = new GenerationGate();
+    private static overlayIntent: OverlayIntent = 'waiting';
+    private static status: AppStatus = AppStatus.Waiting;
 
-    private static status = AppStatus.Unset;
+    /**
+     * Hide the document body on audio-only Cast devices to save resources.
+     */
+    public static initialize(): void {
+        if (!hasVideoSupport()) {
+            document.body.style.display = 'none';
+        }
+    }
 
     /**
      * Cancel any in-flight details or backdrop fetches so stale overlays cannot overwrite playback.
@@ -22,59 +38,130 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Hide the document body on chromecast audio to save resources
+     * Project player and loading state into the active DOM view state.
+     * @param playerState - Current CAF PlayerState.
+     * @param isLoading - Whether a media load request is in flight.
+     * @returns Derived immutable ReceiverViewState.
      */
-    public static initialize(): void {
-        if (!hasVideoSupport()) {
-            document.body.style.display = 'none';
+    public static syncViewState(
+        playerState: framework.messages.PlayerState,
+        isLoading: boolean
+    ): ReceiverViewState {
+        const viewState = deriveViewState({
+            isLoading,
+            overlayIntent: this.overlayIntent,
+            playerState
+        });
+
+        if (viewState.mode === 'playback') {
+            this.clearBackdropInterval();
         }
+
+        const nextStatus =
+            viewState.mode === 'playback'
+                ? AppStatus.Playback
+                : viewState.mode === 'details'
+                  ? AppStatus.Details
+                  : AppStatus.Waiting;
+
+        this.applyStatus(nextStatus);
+
+        return viewState;
     }
 
     /**
-     * Set the background image for a html element, without preload.
-     * You should do the preloading first with preloadImage.
-     * @param element - HTML Element
-     * @param src - URL to the image or null to remove the active one
+     * Update the idle overlay intent and apply it if currently idle.
+     * @param intent - Desired overlay when player is idle.
+     * @param playerState - Current CAF PlayerState.
+     * @param isLoading - Whether a load is currently in flight.
+     * @returns Derived immutable ReceiverViewState.
+     */
+    public static setOverlayIntent(
+        intent: OverlayIntent,
+        playerState: framework.messages.PlayerState,
+        isLoading: boolean
+    ): ReceiverViewState {
+        this.overlayIntent = intent;
+
+        return this.syncViewState(playerState, isLoading);
+    }
+
+    /**
+     * Set the active view status directly, updating overlay intent accordingly.
+     * @param status - Target AppStatus.
+     */
+    public static setAppStatus(status: AppStatus): void {
+        if (status === AppStatus.Waiting) {
+            this.overlayIntent = 'waiting';
+        } else if (status === AppStatus.Details) {
+            this.overlayIntent = 'details';
+        } else {
+            this.clearBackdropInterval();
+        }
+
+        this.applyStatus(status);
+    }
+
+    /**
+     * Get the current status of the receiver UI.
+     * @returns Active AppStatus.
+     */
+    public static getAppStatus(): AppStatus {
+        return this.status;
+    }
+
+    /**
+     * Apply the CSS state class to document.body.
+     * @param status - Target AppStatus.
+     */
+    private static applyStatus(status: AppStatus): void {
+        this.status = status;
+        document.body.className = status;
+    }
+
+    /**
+     * Set the background image for an HTML element.
+     * @param element - Target element.
+     * @param src - Image URL or null to clear.
      */
     private static setBackgroundImage(
         element: HTMLElement,
         src: string | null
     ): void {
         if (src) {
-            element.style.backgroundImage = `url(${src})`;
+            element.style.backgroundImage = `url("${src}")`;
         } else {
             element.style.backgroundImage = '';
         }
     }
 
     /**
-     * Preload an image
-     * @param src - URL to the image or null
-     * @returns wait for the preload and return the url to use. Might be nulled after loading error.
+     * Preload an image URL, resolving to null if loading fails.
+     * @param src - Image URL or null.
+     * @returns Promise resolving to the URL on load, or null on failure.
      */
     private static preloadImage(src: string | null): Promise<string | null> {
-        if (src) {
-            return new Promise((resolve, reject) => {
-                const preload = new Image();
-
-                preload.src = src;
-                preload.addEventListener('load', () => {
-                    resolve(src);
-                });
-                preload.addEventListener('error', () => {
-                    // might also resolve and return null here, to have the caller take away the background.
-                    reject();
-                });
-            });
-        } else {
+        if (!src) {
             return Promise.resolve(null);
         }
+
+        return new Promise((resolve) => {
+            const preload = new Image();
+
+            preload.addEventListener('load', () => {
+                resolve(src);
+            });
+            preload.addEventListener('error', () => {
+                resolve(null);
+            });
+            preload.src = src;
+        });
     }
 
     /**
-     * Get url for primary image for a given item
-     * @param item - to look up
-     * @returns url to image after preload
+     * Resolve and preload the primary poster image for an item.
+     * @param item - Jellyfin item.
+     * @returns Preloaded URL or null.
      */
     private static getPrimaryImageUrl(
         item: BaseItemDto
@@ -96,8 +183,8 @@ export abstract class DocumentManager {
         }
 
         if (
-            item?.UserData?.PlayedPercentage &&
-            item?.UserData?.PlayedPercentage < 100 &&
+            item.UserData?.PlayedPercentage &&
+            item.UserData.PlayedPercentage < 100 &&
             !item.IsFolder &&
             src != null
         ) {
@@ -108,9 +195,9 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Get url for logo image for a given item
-     * @param item - to look up
-     * @returns url to logo image after preload
+     * Resolve and preload the logo image for an item.
+     * @param item - Jellyfin item.
+     * @returns Preloaded URL or null.
      */
     private static getLogoUrl(item: BaseItemDto): Promise<string | null> {
         let src: string | null = null;
@@ -133,12 +220,10 @@ export abstract class DocumentManager {
     }
 
     /**
-     * This fucntion takes an item and shows details about it
-     * on the details page. This happens when no media is playing,
-     * and the connected client is browsing the library.
-     * @param item - to show information about
+     * Render details for a browsed library item when the receiver is idle.
+     * @param item - Jellyfin item to display.
      * @param existingGeneration - Optional active overlay generation token.
-     * @returns for the page to load
+     * @returns Promise resolving after images preload and rendering is scheduled.
      */
     public static async showItem(
         item: BaseItemDto,
@@ -153,13 +238,11 @@ export abstract class DocumentManager {
 
         this.clearBackdropTimerOnly();
 
-        const promises = [
+        const urls = await Promise.all([
             this.getWaitingBackdropUrl(item),
             this.getPrimaryImageUrl(item),
             this.getLogoUrl(item)
-        ];
-
-        const urls = await Promise.all(promises);
+        ]);
 
         if (!this.overlayGate.isCurrent(generation)) {
             return;
@@ -175,39 +258,44 @@ export abstract class DocumentManager {
             this.setLogo(urls[2]);
 
             this.setOverview(item.Overview ?? null);
-            this.setGenres(item?.Genres?.join(' / ') ?? null);
+            this.setGenres(item.Genres?.join(' / ') ?? null);
             this.setDisplayName(item);
             this.setMiscInfo(item);
-
             this.setRating(item);
 
-            if (item?.UserData?.Played) {
+            if (item.UserData?.Played) {
                 this.setPlayedIndicator(true);
-            } else if (item?.UserData?.UnplayedItemCount) {
-                this.setPlayedIndicator(item?.UserData?.UnplayedItemCount);
+            } else if (item.UserData?.UnplayedItemCount) {
+                this.setPlayedIndicator(item.UserData.UnplayedItemCount);
             } else {
                 this.setPlayedIndicator(false);
             }
 
+            const playedPercentage = item.UserData?.PlayedPercentage ?? 0;
+
             if (
-                item?.UserData?.PlayedPercentage &&
-                item?.UserData?.PlayedPercentage < 100 &&
+                playedPercentage > 0 &&
+                playedPercentage < 100 &&
                 !item.IsFolder
             ) {
-                this.setHasPlayedPercentage(false);
-                this.setPlayedPercentage(item.UserData.PlayedPercentage);
+                this.setHasPlayedPercentage(true);
+                this.setPlayedPercentage(playedPercentage);
             } else {
                 this.setHasPlayedPercentage(false);
                 this.setPlayedPercentage(0);
             }
 
-            this.setAppStatus(AppStatus.Details);
+            const playerState =
+                window.playerManager?.getPlayerState() ??
+                cast.framework.messages.PlayerState.IDLE;
+
+            this.setOverlayIntent('details', playerState, false);
         });
     }
 
     /**
-     * Set value of played indicator
-     * @param value - True = played, false = not visible, number = number of unplayed items
+     * Set value of played indicator.
+     * @param value - True if played, false to hide, or number of unplayed items.
      */
     private static setPlayedIndicator(value: boolean | number): void {
         const playedIndicatorOk = this.getElementById('played-indicator-ok');
@@ -216,26 +304,22 @@ export abstract class DocumentManager {
         );
 
         if (value === true) {
-            // All items played
             this.setVisibility(playedIndicatorValue, false);
             this.setVisibility(playedIndicatorOk, true);
         } else if (value === false) {
-            // No indicator
             this.setVisibility(playedIndicatorValue, false);
             this.setVisibility(playedIndicatorOk, false);
         } else {
-            // number
-            playedIndicatorValue.innerHTML = value.toString();
+            playedIndicatorValue.textContent = value.toString();
             this.setVisibility(playedIndicatorValue, true);
             this.setVisibility(playedIndicatorOk, false);
         }
     }
 
     /**
-     * Show item, but from just the id number, not an actual item.
-     * Looks up the item and then calls showItem
-     * @param itemId - id of item to look up
-     * @returns promise that resolves when the item is shown
+     * Look up an item by ID and render its details page.
+     * @param itemId - Jellyfin item identifier.
+     * @returns Promise resolving after rendering is scheduled.
      */
     public static async showItemId(itemId: string): Promise<void> {
         if (!hasVideoSupport()) {
@@ -258,15 +342,15 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Update item rating elements
-     * @param item - to look up
+     * Update community and critic rating indicators.
+     * @param item - Jellyfin item.
      */
     private static setRating(item: BaseItemDto): void {
         const starRating = this.getElementById('star-rating');
         const starRatingValue = this.getElementById('star-rating-value');
 
         if (item.CommunityRating != null) {
-            starRatingValue.innerHTML = item.CommunityRating.toFixed(1);
+            starRatingValue.textContent = item.CommunityRating.toFixed(1);
             this.setVisibility(starRating, true);
             this.setVisibility(starRatingValue, true);
         } else {
@@ -282,10 +366,10 @@ export abstract class DocumentManager {
 
             criticRating.classList.add(verdict);
             criticRating.classList.remove(
-                verdict == 'fresh' ? 'rotten' : 'fresh'
+                verdict === 'fresh' ? 'rotten' : 'fresh'
             );
 
-            criticRatingValue.innerHTML = item.CriticRating.toString();
+            criticRatingValue.textContent = item.CriticRating.toString();
 
             this.setVisibility(criticRating, true);
             this.setVisibility(criticRatingValue, true);
@@ -296,39 +380,17 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Set the status of the app, and switch the visible view
-     * to the corresponding one.
-     * @param status - to set
-     */
-    public static setAppStatus(status: AppStatus): void {
-        this.status = status;
-        document.body.className = status;
-    }
-
-    /**
-     * Get the status of the app
-     * @returns app status
-     */
-    public static getAppStatus(): AppStatus {
-        return this.status;
-    }
-
-    // BACKDROP LOGIC
-
-    /**
-     * Get url to the backdrop image, and return a preload promise.
-     * @param item - Item to use for waiting backdrop, null to remove it.
-     * @returns promise for the preload to complete
+     * Resolve and preload the backdrop image for an item.
+     * @param item - Item to resolve backdrop for, or null.
+     * @returns Preloaded backdrop URL or null.
      */
     public static getWaitingBackdropUrl(
         item: BaseItemDto | null
     ): Promise<string | null> {
-        // no backdrop as a fallback
         let src: string | null = null;
 
         if (item != null) {
             if (item.BackdropImageTags?.length && item.Id) {
-                // get first backdrop of image if applicable
                 src = JellyfinApi.createImageUrl(
                     item.Id,
                     'Backdrop',
@@ -338,7 +400,6 @@ export abstract class DocumentManager {
                 item.ParentBackdropItemId &&
                 item.ParentBackdropImageTags?.length
             ) {
-                // otherwise get first backdrop from parent
                 src = JellyfinApi.createImageUrl(
                     item.ParentBackdropItemId,
                     'Backdrop',
@@ -351,30 +412,29 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Backdrops are set on the waiting container.
-     * They are switched around every 30 seconds by default
-     * (governed by startBackdropInterval)
-     * @param src - Url to image
-     * @param item - Item to use for waiting backdrop, null to remove it.
+     * Apply the waiting backdrop image and description label.
+     * @param src - Backdrop image URL or null.
+     * @param item - Item associated with the backdrop, or null.
      */
-    public static async setWaitingBackdrop(
+    public static setWaitingBackdrop(
         src: string | null,
         item: BaseItemDto | null
-    ): Promise<void> {
-        let element: HTMLElement = this.querySelector(
+    ): void {
+        const backdropElement = this.querySelector(
             '#waiting-container-backdrop'
         );
 
-        this.setBackgroundImage(element, src);
+        this.setBackgroundImage(backdropElement, src);
 
-        element = this.getElementById('waiting-description');
-        element.innerHTML = item?.Name ?? '';
+        const descriptionElement = this.getElementById('waiting-description');
+
+        descriptionElement.textContent = item?.Name ?? '';
     }
 
     /**
-     * Set a random backdrop on the waiting container
+     * Fetch and display a random PG-13 or lower backdrop on the waiting screen.
      * @param generation - Optional active overlay generation token.
-     * @returns promise waiting for the backdrop to be set
+     * @returns Promise resolving after backdrop scheduling completes.
      */
     private static async setRandomUserBackdrop(
         generation?: number
@@ -382,44 +442,50 @@ export abstract class DocumentManager {
         const activeGeneration =
             generation ?? this.overlayGate.begin().generation;
 
-        const response = await getItemsApi(JellyfinApi.jellyfinApi).getItems({
-            imageTypes: ['Backdrop'],
-            includeItemTypes: ['Movie', 'Series'],
-            limit: 1,
-            maxOfficialRating: 'PG-13',
-            recursive: true,
-            sortBy: ['Random']
-        });
+        try {
+            const response = await getItemsApi(
+                JellyfinApi.jellyfinApi
+            ).getItems({
+                imageTypes: ['Backdrop'],
+                includeItemTypes: ['Movie', 'Series'],
+                limit: 1,
+                maxOfficialRating: 'PG-13',
+                recursive: true,
+                sortBy: ['Random']
+            });
 
-        if (!this.overlayGate.isCurrent(activeGeneration)) {
-            return;
-        }
-
-        const result = response.data;
-
-        let src: string | null = null;
-        let item: BaseItemDto | null = null;
-
-        if (result.Items?.[0]) {
-            item = result.Items[0];
-            src = await DocumentManager.getWaitingBackdropUrl(item);
-        }
-
-        if (!this.overlayGate.isCurrent(activeGeneration)) {
-            return;
-        }
-
-        requestAnimationFrame(() => {
             if (!this.overlayGate.isCurrent(activeGeneration)) {
                 return;
             }
 
-            DocumentManager.setWaitingBackdrop(src, item);
-        });
+            const result = response.data;
+
+            let src: string | null = null;
+            let item: BaseItemDto | null = null;
+
+            if (result.Items?.[0]) {
+                item = result.Items[0];
+                src = await DocumentManager.getWaitingBackdropUrl(item);
+            }
+
+            if (!this.overlayGate.isCurrent(activeGeneration)) {
+                return;
+            }
+
+            requestAnimationFrame(() => {
+                if (!this.overlayGate.isCurrent(activeGeneration)) {
+                    return;
+                }
+
+                DocumentManager.setWaitingBackdrop(src, item);
+            });
+        } catch {
+            return;
+        }
     }
 
     /**
-     * Stop the backdrop timer without cancelling an active overlay generation.
+     * Stop the backdrop rotation timer without invalidating an active overlay generation.
      */
     private static clearBackdropTimerOnly(): void {
         if (this.backdropTimer !== null) {
@@ -429,7 +495,7 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Stop the backdrop rotation and invalidate pending overlay work.
+     * Stop the backdrop rotation and cancel pending overlay work.
      */
     public static clearBackdropInterval(): void {
         this.clearBackdropTimerOnly();
@@ -437,8 +503,8 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Start the backdrop rotation, restart if running, stop if disabled
-     * @returns promise for the first backdrop to be set
+     * Start rotating random library backdrops while idle.
+     * @returns Promise resolving after the first backdrop fetch settles.
      */
     public static async startBackdropInterval(): Promise<void> {
         if (!hasVideoSupport()) {
@@ -458,12 +524,10 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Set background behind the media player,
-     * this is shown while the media is loading.
-     * @param item - to get backdrop from
+     * Set the CAF media player's loading backdrop custom property.
+     * @param item - Jellyfin item being loaded.
      */
     public static setPlayerBackdrop(item: BaseItemDto): void {
-        // no backdrop rotation for cc audio
         if (!hasVideoSupport()) {
             return;
         }
@@ -496,48 +560,42 @@ export abstract class DocumentManager {
             window.mediaElement?.style.removeProperty('--background-image');
         }
     }
-    /* /BACKDROP LOGIC */
 
     /**
-     * Set the URL to the item logo, or null to remove it
-     * @param src - Source url or null
+     * Set the item logo image.
+     * @param src - Logo URL or null.
      */
     public static setLogo(src: string | null): void {
-        const element: HTMLElement = this.querySelector('.detailLogo');
+        const element = this.querySelector('.detailLogo');
 
         this.setBackgroundImage(element, src);
     }
 
     /**
-     * Set the URL to the item banner image (I think?),
-     * or null to remove it
-     * @param src - Source url or null
+     * Set the item detail poster image.
+     * @param src - Poster URL or null.
      */
     public static setDetailImage(src: string | null): void {
-        const element: HTMLElement = this.querySelector('.detailImage');
+        const element = this.querySelector('.detailImage');
 
         this.setBackgroundImage(element, src);
     }
 
     /**
-     * Set the human readable name for an item
-     *
-     * This combines the old statement setDisplayName(getDisplayName(item))
-     * into setDisplayName(item).
-     * @param item - source for the displayed name
+     * Format and set the item display title.
+     * @param item - Jellyfin item.
      */
     private static setDisplayName(item: BaseItemDto): void {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        const name: string = item.EpisodeTitle ?? item.Name!;
+        const name = item.EpisodeTitle ?? item.Name ?? '';
 
-        let displayName: string = name;
+        let displayName = name;
 
-        if (item.Type == 'TvChannel') {
+        if (item.Type === 'TvChannel') {
             if (item.Number) {
                 displayName = `${item.Number} ${name}`;
             }
         } else if (
-            item.Type == 'Episode' &&
+            item.Type === 'Episode' &&
             item.IndexNumber != null &&
             item.ParentIndexNumber != null
         ) {
@@ -552,33 +610,32 @@ export abstract class DocumentManager {
 
         const element = this.querySelector('.displayName');
 
-        element.innerHTML = displayName || '';
+        element.textContent = displayName;
     }
 
     /**
-     * Set the html of the genres container
-     * @param name - String/html for genres box, null to empty
+     * Set the genres line text.
+     * @param name - Genres string or null.
      */
     private static setGenres(name: string | null): void {
         const element = this.querySelector('.genres');
 
-        element.innerHTML = name ?? '';
+        element.textContent = name ?? '';
     }
 
     /**
-     * Set the html of the overview container
-     * @param name - string or html to insert
+     * Set the overview summary text.
+     * @param name - Overview string or null.
      */
     private static setOverview(name: string | null): void {
         const element = this.querySelector('.overview');
 
-        element.innerHTML = name ?? '';
+        element.textContent = name ?? '';
     }
 
     /**
-     * Set the progress of the progress bar in the
-     * item details page. (Not the same as the playback ui)
-     * @param value - Percentage to set
+     * Set the details page progress bar value.
+     * @param value - Completion percentage (0-100).
      */
     private static setPlayedPercentage(value = 0): void {
         const element = this.querySelector(
@@ -589,25 +646,19 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Set the visibility of the item progress bar in the
-     * item details page
-     * @param value - If true, show progress on details page
+     * Toggle visibility of the details page progress bar.
+     * @param value - True to display the progress bar.
      */
     private static setHasPlayedPercentage(value: boolean): void {
         const element = this.querySelector('.detailImageProgressContainer');
 
-        if (value) {
-            element.classList.remove('d-none');
-        } else {
-            element.classList.add('d-none');
-        }
+        this.setVisibility(element, value);
     }
 
     /**
-     * Get a human readable representation of the current position
-     * in ticks
-     * @param ticks - tick position
-     * @returns human readable position
+     * Format a duration in Jellyfin ticks as h:mm:ss or m:ss.
+     * @param ticks - Duration in Jellyfin ticks.
+     * @returns Human-readable duration string.
      */
     private static formatRunningTime(ticks: number): string {
         const ticksPerMinute = TicksPerSecond * 60;
@@ -615,17 +666,16 @@ export abstract class DocumentManager {
 
         const parts: string[] = [];
 
-        const hours: number = Math.floor(ticks / ticksPerHour);
+        const hours = Math.floor(ticks / ticksPerHour);
 
         if (hours) {
             parts.push(hours.toString());
         }
 
-        ticks -= hours * ticksPerHour;
+        let remaining = ticks - hours * ticksPerHour;
+        const minutes = Math.floor(remaining / ticksPerMinute);
 
-        const minutes: number = Math.floor(ticks / ticksPerMinute);
-
-        ticks -= minutes * ticksPerMinute;
+        remaining -= minutes * ticksPerMinute;
 
         if (minutes < 10 && hours) {
             parts.push(`0${minutes.toString()}`);
@@ -633,7 +683,7 @@ export abstract class DocumentManager {
             parts.push(minutes.toString());
         }
 
-        const seconds: number = Math.floor(ticksToSeconds(ticks));
+        const seconds = Math.floor(ticksToSeconds(remaining));
 
         if (seconds < 10) {
             parts.push(`0${seconds.toString()}`);
@@ -645,54 +695,42 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Set information about mostly episodes or series
-     * on the item details page
-     * @param item - to look up
+     * Render year, runtime, rating, and 3D metadata on the details page.
+     * @param item - Jellyfin item.
      */
     private static setMiscInfo(item: BaseItemDto): void {
         const info: string[] = [];
 
-        if (item.Type == 'Episode') {
-            if (item.PremiereDate) {
-                try {
-                    info.push(
-                        parseISO8601Date(item.PremiereDate).toLocaleDateString()
-                    );
-                } catch {
-                    console.log(`Error parsing date: ${item.PremiereDate}`);
-                }
+        if (item.Type === 'Episode' && item.PremiereDate) {
+            const parsed = parseISO8601Date(item.PremiereDate);
+
+            if (!Number.isNaN(parsed.getTime())) {
+                info.push(parsed.toLocaleDateString());
             }
         }
 
         if (item.StartDate) {
-            try {
-                info.push(
-                    parseISO8601Date(item.StartDate).toLocaleDateString()
-                );
-            } catch {
-                console.log(`Error parsing date: ${item.PremiereDate}`);
+            const parsed = parseISO8601Date(item.StartDate);
+
+            if (!Number.isNaN(parsed.getTime())) {
+                info.push(parsed.toLocaleDateString());
             }
         }
 
-        if (item.ProductionYear && item.Type == 'Series') {
-            if (item.Status == 'Continuing') {
+        if (item.ProductionYear && item.Type === 'Series') {
+            if (item.Status === 'Continuing') {
                 info.push(`${item.ProductionYear}-Present`);
-            } else if (item.ProductionYear) {
-                let text: string = item.ProductionYear.toString();
+            } else {
+                let text = item.ProductionYear.toString();
 
                 if (item.EndDate) {
-                    try {
-                        const endYear = parseISO8601Date(
-                            item.EndDate
-                        ).getFullYear();
+                    const parsedEnd = parseISO8601Date(item.EndDate);
 
-                        if (endYear != item.ProductionYear) {
-                            text += `-${parseISO8601Date(
-                                item.EndDate
-                            ).getFullYear()}`;
-                        }
-                    } catch {
-                        console.log(`Error parsing date: ${item.EndDate}`);
+                    if (
+                        !Number.isNaN(parsedEnd.getTime()) &&
+                        parsedEnd.getFullYear() !== item.ProductionYear
+                    ) {
+                        text += `-${parsedEnd.getFullYear()}`;
                     }
                 }
 
@@ -700,30 +738,24 @@ export abstract class DocumentManager {
             }
         }
 
-        if (item.Type != 'Series' && item.Type != 'Episode') {
+        if (item.Type !== 'Series' && item.Type !== 'Episode') {
             if (item.ProductionYear) {
                 info.push(item.ProductionYear.toString());
             } else if (item.PremiereDate) {
-                try {
-                    info.push(
-                        parseISO8601Date(item.PremiereDate)
-                            .getFullYear()
-                            .toString()
-                    );
-                } catch {
-                    console.log(`Error parsing date: ${item.PremiereDate}`);
+                const parsed = parseISO8601Date(item.PremiereDate);
+
+                if (!Number.isNaN(parsed.getTime())) {
+                    info.push(parsed.getFullYear().toString());
                 }
             }
         }
 
-        let minutes;
-
-        if (item.RunTimeTicks && item.Type != 'Series') {
-            if (item.Type == 'Audio') {
+        if (item.RunTimeTicks && item.Type !== 'Series') {
+            if (item.Type === 'Audio') {
                 info.push(this.formatRunningTime(item.RunTimeTicks));
             } else {
-                minutes = item.RunTimeTicks / 600000000;
-                minutes = minutes || 1;
+                const minutes = item.RunTimeTicks / 600000000 || 1;
+
                 info.push(`${Math.round(minutes)}min`);
             }
         }
@@ -742,14 +774,13 @@ export abstract class DocumentManager {
 
         const element = this.getElementById('miscInfo');
 
-        element.innerHTML = info.join('&nbsp;&nbsp;&nbsp;&nbsp;');
+        element.textContent = info.join(MISC_INFO_SEPARATOR);
     }
 
-    // Generic / Helper functions
     /**
-     * Set the visibility of an element
-     * @param element - Element to set visibility on
-     * @param visible - True if the element should be visible.
+     * Toggle the d-none visibility class on an element.
+     * @param element - Target element.
+     * @param visible - True to remove d-none, false to add d-none.
      */
     private static setVisibility(element: HTMLElement, visible: boolean): void {
         if (visible) {
@@ -760,9 +791,9 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Get a HTMLElement from id or throw an error
-     * @param id - ID to look up
-     * @returns HTML Element
+     * Resolve an HTML element by ID or throw a ReferenceError.
+     * @param id - Element ID.
+     * @returns Matching HTML element.
      */
     private static getElementById(id: string): HTMLElement {
         const element = document.getElementById(id);
@@ -775,15 +806,15 @@ export abstract class DocumentManager {
     }
 
     /**
-     * Get a HTMLElement by class
-     * @param cls - Class to look up
-     * @returns HTML Element
+     * Resolve an HTML element by selector or throw a ReferenceError.
+     * @param selector - CSS selector.
+     * @returns Matching HTML element.
      */
-    private static querySelector(cls: string): HTMLElement {
-        const element: HTMLElement | null = document.querySelector(cls);
+    private static querySelector(selector: string): HTMLElement {
+        const element = document.querySelector<HTMLElement>(selector);
 
         if (!element) {
-            throw new ReferenceError(`Cannot find element ${cls} by class`);
+            throw new ReferenceError(`Cannot find element ${selector}`);
         }
 
         return element;

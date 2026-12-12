@@ -252,12 +252,12 @@ describe('session concurrency, cancellation, and end-of-stream reporting', () =>
 
         await flushAsync();
 
-        expect(document.body.className).toBe(AppStatus.PlayingWithControls);
+        expect(document.body.className).toBe(AppStatus.Playback);
 
         slowDetailsItem.resolve({ data: ITEM_A });
         await flushAsync();
 
-        expect(document.body.className).toBe(AppStatus.PlayingWithControls);
+        expect(document.body.className).toBe(AppStatus.Playback);
     });
 
     test('END_OF_STREAM reports exact integer stop ticks before advancing to the next playlist item', async () => {

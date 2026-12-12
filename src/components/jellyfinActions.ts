@@ -17,7 +17,6 @@ import {
     type PlaybackSession
 } from '../playback/playbackSession';
 import { getSenderReportingData, broadcastToMessageBus } from '../helpers';
-import { AppStatus } from '../types/appStatus';
 import { JellyfinApi } from './jellyfinApi';
 import { DocumentManager } from './documentManager';
 import { PlaybackManager } from './playbackManager';
@@ -189,22 +188,19 @@ export function load(
     );
 
     PlaybackManager.setSession(nextSession);
-    DocumentManager.setAppStatus(AppStatus.Backdrop);
+    PlaybackManager.syncUi();
 }
 
 /**
  * Switch the receiver UI to active playback mode and stop idle backdrops.
- * @param state - Active playback state.
  */
-export function play(state: PlaybackSession): void {
+export function play(): void {
     PlaybackManager.markPlaybackActive();
     DocumentManager.clearBackdropInterval();
-
-    if (state.mediaType === 'Audio') {
-        DocumentManager.setAppStatus(AppStatus.Audio);
-    } else {
-        DocumentManager.setAppStatus(AppStatus.PlayingWithControls);
-    }
+    DocumentManager.syncViewState(
+        cast.framework.messages.PlayerState.PLAYING,
+        false
+    );
 }
 
 /**
