@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import check_version_consistency as checker
 
@@ -102,16 +104,35 @@ class CheckVersionConsistencyTest(unittest.TestCase):
 
     def test_cli_print_notes_requires_tag(self) -> None:
         changelog, pkg = self._write_fixture()
-        exit_code = checker.main(
-            [
-                "--changelog",
-                str(changelog),
-                "--package-json",
-                str(pkg),
-                "--print-notes",
-            ]
-        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            exit_code = checker.main(
+                [
+                    "--changelog",
+                    str(changelog),
+                    "--package-json",
+                    str(pkg),
+                    "--print-notes",
+                ]
+            )
         self.assertEqual(exit_code, 2)
+
+    def test_cli_resolves_tag_from_github_env(self) -> None:
+        changelog, pkg = self._write_fixture()
+        env = {
+            "GITHUB_REF_TYPE": "tag",
+            "GITHUB_REF_NAME": "v2.0.0",
+            "GITHUB_REF": "refs/tags/v2.0.0",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            exit_code = checker.main(
+                [
+                    "--changelog",
+                    str(changelog),
+                    "--package-json",
+                    str(pkg),
+                ]
+            )
+        self.assertEqual(exit_code, 0)
 
 
 if __name__ == "__main__":

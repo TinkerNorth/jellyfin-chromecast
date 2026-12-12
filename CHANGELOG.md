@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-12
+
+### Fixed
+
+- Isolated `test_cli_print_notes_requires_tag` in `scripts/check_version_consistency_test.py` from ambient GitHub Actions `GITHUB_REF_*` tag environment variables so tag-triggered `Version consistency` runs pass cleanly.
+
+### Changed
+
+- Replaced the shellcheck suppression in `.github/workflows/release.yml` with a Bash array for prerelease flags.
+
+### Removed
+
+- Removed unused `hasNextQueueItem` helper from `src/domain/queue.ts`.
+
 ## [3.0.0] - 2026-12-12
 
 ### Added

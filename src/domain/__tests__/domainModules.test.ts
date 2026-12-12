@@ -33,7 +33,6 @@ import {
     enqueueItems,
     getCurrentQueueItem,
     getNextQueueItem,
-    hasNextQueueItem,
     hasPreviousQueueItem,
     retreatQueue
 } from '../queue';
@@ -81,7 +80,6 @@ describe('queue module', () => {
 
         expect(getCurrentQueueItem(empty)).toBeNull();
         expect(getNextQueueItem(empty, 'RepeatNone')).toBeNull();
-        expect(hasNextQueueItem(empty, 'RepeatNone')).toBe(false);
         expect(hasPreviousQueueItem(empty)).toBe(false);
         expect(retreatQueue(empty).item).toBeNull();
         expect(createQueue([])).toBe(empty);

@@ -120,19 +120,6 @@ export function getNextQueueItem(
 }
 
 /**
- * Check whether advancing the queue would select an item.
- * @param queue - Playback queue.
- * @param repeatMode - Active Jellyfin RepeatMode.
- * @returns True when a next item exists.
- */
-export function hasNextQueueItem(
-    queue: PlaybackQueue,
-    repeatMode: RepeatMode
-): boolean {
-    return getNextQueueItem(queue, repeatMode) !== null;
-}
-
-/**
  * Check whether retreating to a previous item is possible.
  * @param queue - Playback queue.
  * @returns True when currentIndex is greater than zero.
