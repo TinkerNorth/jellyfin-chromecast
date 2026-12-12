@@ -17,7 +17,12 @@ export default [
     importPlugin.flatConfigs.errors,
     importPlugin.flatConfigs.warnings,
     {
-        ignores: ['dist/*']
+        ignores: [
+            'dist/*',
+            'coverage/*',
+            'test-results/*',
+            'playwright-report/*'
+        ]
     },
     {
         settings: {
