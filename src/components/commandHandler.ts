@@ -90,7 +90,7 @@ export abstract class CommandHandler {
 
     static nextTrackHandler(): void {
         if (PlaybackManager.hasNextItem()) {
-            PlaybackManager.playNextItem(true);
+            PlaybackManager.playNextItem();
         }
     }
 
@@ -170,7 +170,8 @@ export abstract class CommandHandler {
     }
 
     static StopHandler(): void {
-        this.playerManager.stop();
+        PlaybackManager.resetPlaylist();
+        PlaybackManager.stop();
     }
 
     static PlayPauseHandler(): void {

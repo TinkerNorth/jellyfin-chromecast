@@ -198,6 +198,14 @@ async function onMediaFinished(
         return;
     }
 
+    if (
+        PlaybackManager.isLoading() ||
+        PlaybackManager.isPlaying() ||
+        PlaybackManager.isBuffering()
+    ) {
+        return;
+    }
+
     await reportPlaybackStopped(playbackState, {
         ...getReportingParams(playbackState),
         PositionTicks:
@@ -230,6 +238,7 @@ function onPlayerEnded(): void {
  * Handle player PLAYING events for playback start reporting.
  */
 function onPlayerPlayingStart(): void {
+    play(PlaybackManager.playbackState);
     reportPlaybackStart(
         PlaybackManager.playbackState,
         getReportingParams(PlaybackManager.playbackState)
@@ -898,10 +907,6 @@ export function startReceiver(
         onMediaFinished
     );
     playerManager.addEventListener(
-        cast.framework.events.EventType.ABORT,
-        defaultOnStop
-    );
-    playerManager.addEventListener(
         cast.framework.events.EventType.ENDED,
         onPlayerEnded
     );
@@ -976,10 +981,6 @@ export function startReceiver(
         playerManager.removeEventListener(
             cast.framework.events.EventType.MEDIA_FINISHED,
             onMediaFinished
-        );
-        playerManager.removeEventListener(
-            cast.framework.events.EventType.ABORT,
-            defaultOnStop
         );
         playerManager.removeEventListener(
             cast.framework.events.EventType.ENDED,

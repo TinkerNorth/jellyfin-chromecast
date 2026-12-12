@@ -196,29 +196,17 @@ export function load(
 }
 
 /**
- * Tell the media manager to play and switch back into the correct view for Audio at least
- * It's really weird and I don't get the 20ms delay.
- *
- * I also don't get doing nothing based on the currently visible app status
- *
- * TODO: rename these
- * @param state - playback state.
+ * Switch the receiver UI to active playback mode and stop idle backdrops.
+ * @param state - Active playback state.
  */
 export function play(state: PlaybackState): void {
-    if (
-        DocumentManager.getAppStatus() == AppStatus.Backdrop ||
-        DocumentManager.getAppStatus() == AppStatus.PlayingWithControls ||
-        DocumentManager.getAppStatus() == AppStatus.Audio
-    ) {
-        setTimeout(() => {
-            window.playerManager.play();
+    PlaybackManager.markPlaybackActive();
+    DocumentManager.clearBackdropInterval();
 
-            if (state.mediaType == 'Audio') {
-                DocumentManager.setAppStatus(AppStatus.Audio);
-            } else {
-                DocumentManager.setAppStatus(AppStatus.PlayingWithControls);
-            }
-        }, 20);
+    if (state.mediaType === 'Audio') {
+        DocumentManager.setAppStatus(AppStatus.Audio);
+    } else {
+        DocumentManager.setAppStatus(AppStatus.PlayingWithControls);
     }
 }
 

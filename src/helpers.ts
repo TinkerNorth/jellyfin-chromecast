@@ -701,6 +701,12 @@ export async function translateRequestedItems(
 ): Promise<BaseItemDtoQueryResult> {
     const firstItem = items[0];
 
+    if (!firstItem) {
+        return {
+            Items: []
+        };
+    }
+
     if (firstItem.Type == 'Playlist') {
         return await getItemsForPlayback({
             parentId: firstItem.Id

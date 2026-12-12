@@ -9,6 +9,7 @@ import { AppStatus } from '../types/appStatus';
 import {
     broadcastConnectionErrorMessage,
     createStreamInfo,
+    getReportingParams,
     ticksToSeconds
 } from '../helpers';
 import { DocumentManager } from './documentManager';
@@ -17,6 +18,7 @@ import {
     getPlaybackInfo,
     getLiveStream,
     load,
+    reportPlaybackStopped,
     stopPingInterval
 } from './jellyfinActions';
 import {
@@ -57,6 +59,7 @@ export abstract class PlaybackManager {
     private static playerManager: framework.PlayerManager;
     private static activePlaylist: BaseItemDto[];
     private static activePlaylistIndex: number;
+    private static loading = false;
 
     static playbackState: PlaybackState = {
         audioStreamIndex: null,
@@ -78,9 +81,17 @@ export abstract class PlaybackManager {
     };
 
     static setPlayerManager(playerManager: framework.PlayerManager): void {
-        // Parameters
         this.playerManager = playerManager;
+        this.loading = false;
         this.resetPlaylist();
+    }
+
+    static isLoading(): boolean {
+        return this.loading;
+    }
+
+    static markPlaybackActive(): void {
+        this.loading = false;
     }
 
     /* This is used to check if we can switch to
@@ -113,10 +124,8 @@ export abstract class PlaybackManager {
     }
 
     static async playFromOptions(options: PlayRequest): Promise<void> {
-        const firstItem = options.items[0];
-
-        if (options.startPositionTicks || firstItem.MediaType !== 'Video') {
-            return this.playFromOptionsInternal(options);
+        if (!options.items?.length) {
+            return;
         }
 
         return this.playFromOptionsInternal(options);
@@ -125,17 +134,10 @@ export abstract class PlaybackManager {
     private static playFromOptionsInternal(
         options: PlayRequest
     ): Promise<void> {
-        const stopPlayer =
-            this.activePlaylist && this.activePlaylist.length > 0;
-
-        this.activePlaylist = options.items;
+        this.activePlaylist = [...options.items];
         this.activePlaylistIndex = options.startIndex ?? 0;
 
-        console.log('Loaded new playlist:', this.activePlaylist);
-
-        // When starting playback initially, don't use
-        // the next item facility.
-        return this.playItem(options, stopPlayer);
+        return this.playItem(options);
     }
 
     // add item to playlist
@@ -158,12 +160,12 @@ export abstract class PlaybackManager {
         return this.activePlaylistIndex > 0;
     }
 
-    static playNextItem(stopPlayer = false): boolean {
+    static playNextItem(): boolean {
         const nextItemInfo = this.getNextPlaybackItemInfo();
 
         if (nextItemInfo) {
             this.activePlaylistIndex = nextItemInfo.index;
-            this.playItem({ items: [] }, stopPlayer);
+            void this.playItem({ items: [] });
 
             return true;
         }
@@ -174,7 +176,7 @@ export abstract class PlaybackManager {
     static playPreviousItem(): boolean {
         if (this.activePlaylist && this.activePlaylistIndex > 0) {
             this.activePlaylistIndex--;
-            this.playItem({ items: [] }, true);
+            void this.playItem({ items: [] });
 
             return true;
         }
@@ -182,27 +184,25 @@ export abstract class PlaybackManager {
         return false;
     }
 
-    // play item from playlist
-    private static async playItem(
-        options: PlayRequest,
-        stopPlayer = false
-    ): Promise<void> {
-        if (stopPlayer) {
-            this.stop();
-        }
-
+    private static async playItem(options: PlayRequest): Promise<void> {
         const item = this.activePlaylist[this.activePlaylistIndex];
 
-        console.log(`Playing index ${this.activePlaylistIndex}`, item);
+        if (!item) {
+            return;
+        }
+
+        this.loading = true;
+        DocumentManager.clearBackdropInterval();
 
         return await onStopPlayerBeforePlaybackDone(item, options);
     }
 
-    // Would set private, but some refactorings need to happen first.
     static async playItemInternal(
         item: BaseItemDto,
         options: PlayRequest
     ): Promise<void> {
+        this.loading = true;
+        DocumentManager.clearBackdropInterval();
         DocumentManager.setAppStatus(AppStatus.Loading);
 
         const maxBitrate = await getMaxBitrate();
@@ -225,6 +225,8 @@ export abstract class PlaybackManager {
         }
 
         if (playbackInfo.ErrorCode) {
+            this.loading = false;
+
             return showPlaybackInfoErrorMessage(playbackInfo.ErrorCode);
         }
 
@@ -233,6 +235,8 @@ export abstract class PlaybackManager {
         );
 
         if (!mediaSource) {
+            this.loading = false;
+
             return showPlaybackInfoErrorMessage('NoCompatibleStream');
         }
 
@@ -300,6 +304,19 @@ export abstract class PlaybackManager {
         }
 
         const isChangingStream = this.playbackState.isChangingStream;
+        const previousState: Readonly<PlaybackState> = Object.freeze({
+            ...this.playbackState
+        });
+
+        if (
+            !isChangingStream &&
+            previousState.itemId &&
+            previousState.playSessionId
+        ) {
+            const stopParams = getReportingParams(previousState);
+
+            void reportPlaybackStopped(previousState, stopParams);
+        }
 
         if (mediaInfo.customData) {
             load(mediaInfo.customData, item);
@@ -324,19 +341,16 @@ export abstract class PlaybackManager {
         this.playerManager.setMediaInformation(mediaInfo, false);
     }
 
-    /**
-     * stop playback, as requested by the client
-     */
     static stop(): void {
+        this.loading = false;
         this.playerManager.stop();
-        // onStop will be called when playback comes to a halt.
     }
 
-    /**
-     * Called when media stops playing.
-     * TODO avoid doing this between tracks in a playlist
-     */
     static onStop(): void {
+        if (this.loading || this.isPlaying() || this.isBuffering()) {
+            return;
+        }
+
         if (this.getNextPlaybackItemInfo()) {
             this.playbackState.playNextItemBool = true;
         } else {
