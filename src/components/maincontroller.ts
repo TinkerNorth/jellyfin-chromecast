@@ -3,6 +3,12 @@ import type {
     MediaSourceInfo
 } from '@jellyfin/sdk/lib/generated-client';
 import { getSessionApi, getUserLibraryApi } from '@jellyfin/sdk/lib/utils/api';
+import { installCafInterceptors } from '../cast/cafInterceptors';
+import {
+    handleLegacyMessage,
+    installLegacyConnectSdkAdapter,
+    type LegacyMessagePayload
+} from '../cast/legacyConnectSdkAdapter';
 import {
     computePositionTicks,
     type PlaybackSession
@@ -48,8 +54,6 @@ export interface ReceiverRuntime {
     readonly dispose: () => void;
     readonly playerManager: framework.PlayerManager;
 }
-
-const CUSTOM_MESSAGE_NAMESPACE = 'urn:x-cast:com.connectsdk';
 
 let progressThrottleState: ProgressThrottleState =
     createProgressThrottleState();
@@ -346,25 +350,6 @@ function onPlayerLoadComplete(): void {
 }
 
 /**
- * Handle incoming custom ConnectSDK namespace messages.
- * @param evt - Custom Cast message event.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function onCustomMessage(evt: any): void {
-    let data = evt.data;
-
-    if (typeof data === 'string') {
-        data = JSON.parse(data);
-    }
-
-    data.options = data.options ?? {};
-    data.options.senderId = evt.senderId;
-    window.senderId = evt.senderId;
-
-    processMessage(data);
-}
-
-/**
  * Handle window beforeunload cleanup.
  */
 function onBeforeUnload(): void {
@@ -403,49 +388,24 @@ export async function reportDeviceCapabilities(): Promise<void> {
 }
 
 /**
- * processMessage
- * @param data - data
+ * Trigger capability reporting once per server/token combination.
+ * @param serverKey - Concatenated serverAddress and accessToken key.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function processMessage(data: any): void {
-    if (!data.command || !data.serverAddress || !data.accessToken) {
-        console.log('Invalid message sent from sender. Sending error response');
-
-        broadcastToMessageBus({
-            message:
-                'Missing one or more required params - command,options,userId,accessToken,serverAddress',
-            type: 'error'
-        });
-
-        return;
-    }
-
-    data.options = data.options ?? {};
-
-    // Items will have properties - Id, Name, Type, MediaType, IsFolder
-
-    JellyfinApi.setServerInfo(
-        data.accessToken,
-        data.serverAddress,
-        data.receiverName
-    );
-
-    if (data.subtitleAppearance) {
-        window.subtitleAppearance = data.subtitleAppearance;
-    }
-
-    if (data.maxBitrate) {
-        window.MaxBitrate = data.maxBitrate;
-    }
-
-    const serverKey = `${data.serverAddress}|${data.accessToken}`;
-
+function ensureCapabilitiesReported(serverKey: string): void {
     if (capabilitiesServerKey !== serverKey) {
         capabilitiesServerKey = serverKey;
         void reportDeviceCapabilities();
     }
+}
 
-    CommandHandler.processMessage(data, data.command);
+/**
+ * Process a parsed legacy ConnectSDK message.
+ * @param data - Legacy message payload.
+ */
+export function processMessage(data: LegacyMessagePayload): void {
+    handleLegacyMessage(data, {
+        onServerAuthenticated: ensureCapabilitiesReported
+    });
 }
 
 /**
@@ -611,7 +571,18 @@ export async function translateItems(
     const playNow = method != 'PlayNext' && method != 'PlayLast';
     const token = playNow ? PlaybackManager.beginLoad() : null;
 
-    const result = await translateRequestedItems(options.items, playNow);
+    let result;
+
+    try {
+        result = await translateRequestedItems(options.items, playNow);
+    } catch {
+        if (token && PlaybackManager.isCurrentLoad(token.generation)) {
+            PlaybackManager.cancelLoads();
+            PlaybackManager.syncUi();
+        }
+
+        return;
+    }
 
     if (token && !PlaybackManager.isCurrentLoad(token.generation)) {
         return;
@@ -1000,7 +971,33 @@ export function startReceiver(
         onPlayerLoadComplete
     );
 
-    context.addCustomMessageListener(CUSTOM_MESSAGE_NAMESPACE, onCustomMessage);
+    const disposeLegacyAdapter = installLegacyConnectSdkAdapter(context, {
+        onServerAuthenticated: ensureCapabilitiesReported
+    });
+    const disposeInterceptors = installCafInterceptors(playerManager, {
+        getSession: (): PlaybackSession => PlaybackManager.playbackState,
+        onPlayNext: (): boolean => PlaybackManager.playNextItem(),
+        onPlayPrevious: (): boolean => PlaybackManager.playPreviousItem(),
+        onServerSeek: (session, positionTicks): Promise<void> =>
+            changeStream(session, positionTicks),
+        onStopRequested: (): void => {
+            const activeSession = PlaybackManager.playbackState;
+
+            PlaybackManager.resetPlaylist();
+            PlaybackManager.cancelLoads();
+
+            if (
+                activeSession.playMethod === 'Transcode' &&
+                activeSession.playSessionId
+            ) {
+                void stopActiveEncodings(activeSession.playSessionId);
+            }
+        },
+        onSubtitleSelected: (session, index): void => {
+            setSubtitleStreamIndex(session, index);
+        }
+    });
+
     context.addEventListener(
         cast.framework.system.EventType.READY,
         onSystemReady
@@ -1043,7 +1040,11 @@ export function startReceiver(
     options.useShakaForHls = true;
     options.playbackConfig = new cast.framework.PlaybackConfig();
     options.playbackConfig.autoResumeDuration = 5;
-    options.supportedCommands = cast.framework.messages.Command.ALL_BASIC_MEDIA;
+    options.supportedCommands =
+        cast.framework.messages.Command.ALL_BASIC_MEDIA |
+        cast.framework.messages.Command.EDIT_TRACKS |
+        cast.framework.messages.Command.QUEUE_NEXT |
+        cast.framework.messages.Command.QUEUE_PREV;
 
     context.start(options);
 
@@ -1083,10 +1084,8 @@ export function startReceiver(
             );
         }
 
-        context.removeCustomMessageListener(
-            CUSTOM_MESSAGE_NAMESPACE,
-            onCustomMessage
-        );
+        disposeInterceptors();
+        disposeLegacyAdapter();
         context.removeEventListener(
             cast.framework.system.EventType.READY,
             onSystemReady

@@ -9,6 +9,18 @@ import {
     type GenerationToken
 } from '../playback/generationGate';
 import {
+    advanceQueue,
+    createEmptyQueue,
+    createQueue,
+    enqueueItems,
+    getCurrentQueueItem,
+    getNextQueueItem,
+    hasNextQueueItem,
+    hasPreviousQueueItem,
+    retreatQueue,
+    type PlaybackQueue
+} from '../playback/playbackQueue';
+import {
     createEmptyPlaybackSession,
     withPlaybackSession,
     type PlaybackSession,
@@ -44,12 +56,15 @@ export type PlaybackState = PlaybackSession;
 
 // eslint-disable-next-line @typescript-eslint/no-extraneous-class
 export abstract class PlaybackManager {
-    private static activePlaylist: readonly BaseItemDto[] = [];
-    private static activePlaylistIndex = -1;
     private static readonly loadGate = new GenerationGate();
     private static loading = false;
     private static playerManager: framework.PlayerManager;
+    private static queue: PlaybackQueue = createEmptyQueue();
     private static session: PlaybackSession = createEmptyPlaybackSession();
+
+    static get playbackQueue(): PlaybackQueue {
+        return this.queue;
+    }
 
     static get playbackState(): PlaybackSession {
         return this.session;
@@ -150,34 +165,38 @@ export abstract class PlaybackManager {
         options: PlayRequest,
         existingGeneration?: number
     ): Promise<void> {
-        this.activePlaylist = Object.freeze([...options.items]);
-        this.activePlaylistIndex = options.startIndex ?? 0;
+        this.queue = createQueue(options.items, options.startIndex ?? 0);
 
         return this.playItem(options, existingGeneration);
     }
 
     static enqueue(item: BaseItemDto): void {
-        this.activePlaylist = Object.freeze([...this.activePlaylist, item]);
+        this.queue = enqueueItems(this.queue, [item]);
     }
 
     static resetPlaylist(): void {
-        this.activePlaylistIndex = -1;
-        this.activePlaylist = Object.freeze([]);
+        this.queue = createEmptyQueue();
     }
 
     static hasNextItem(): boolean {
-        return this.activePlaylistIndex < this.activePlaylist.length - 1;
+        return hasNextQueueItem(
+            this.queue,
+            window.repeatMode ?? RepeatMode.RepeatNone
+        );
     }
 
     static hasPrevItem(): boolean {
-        return this.activePlaylistIndex > 0;
+        return hasPreviousQueueItem(this.queue);
     }
 
     static playNextItem(): boolean {
-        const nextItemInfo = this.getNextPlaybackItemInfo();
+        const step = advanceQueue(
+            this.queue,
+            window.repeatMode ?? RepeatMode.RepeatNone
+        );
 
-        if (nextItemInfo) {
-            this.activePlaylistIndex = nextItemInfo.index;
+        if (step.item) {
+            this.queue = step.queue;
             void this.playItem({ items: [] });
 
             return true;
@@ -187,8 +206,10 @@ export abstract class PlaybackManager {
     }
 
     static playPreviousItem(): boolean {
-        if (this.activePlaylist.length > 0 && this.activePlaylistIndex > 0) {
-            this.activePlaylistIndex -= 1;
+        const step = retreatQueue(this.queue);
+
+        if (step.item) {
+            this.queue = step.queue;
             void this.playItem({ items: [] });
 
             return true;
@@ -201,7 +222,7 @@ export abstract class PlaybackManager {
         options: PlayRequest,
         existingGeneration?: number
     ): Promise<void> {
-        const item = this.activePlaylist[this.activePlaylistIndex];
+        const item = getCurrentQueueItem(this.queue);
 
         if (!item) {
             this.loading = false;
@@ -445,41 +466,10 @@ export abstract class PlaybackManager {
     }
 
     static getNextPlaybackItemInfo(): ItemIndex | null {
-        if (this.activePlaylist.length < 1) {
-            return null;
-        }
-
-        let newIndex: number;
-
-        if (this.activePlaylistIndex < 0) {
-            newIndex = 0;
-        } else {
-            switch (window.repeatMode) {
-                case RepeatMode.RepeatOne:
-                    newIndex = this.activePlaylistIndex;
-                    break;
-                case RepeatMode.RepeatAll:
-                    newIndex = this.activePlaylistIndex + 1;
-
-                    if (newIndex >= this.activePlaylist.length) {
-                        newIndex = 0;
-                    }
-
-                    break;
-                default:
-                    newIndex = this.activePlaylistIndex + 1;
-                    break;
-            }
-        }
-
-        if (newIndex < this.activePlaylist.length) {
-            return {
-                index: newIndex,
-                item: this.activePlaylist[newIndex]
-            };
-        }
-
-        return null;
+        return getNextQueueItem(
+            this.queue,
+            window.repeatMode ?? RepeatMode.RepeatNone
+        );
     }
 
     static resetPlaybackScope(): void {
