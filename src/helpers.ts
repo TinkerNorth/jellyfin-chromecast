@@ -394,6 +394,7 @@ export function createStreamInfo(
         if (mediaSource.SupportsDirectPlay && mediaSource.Path) {
             mediaUrl = mediaSource.Path;
             isStatic = true;
+            playerStartPositionTicks = startPosition ?? 0;
         } else if (mediaSource.SupportsDirectStream) {
             mediaUrl = JellyfinApi.createUrl(
                 `videos/${item.Id}/stream.${mediaSource.Container}?mediaSourceId=${mediaSource.Id}&api_key=${JellyfinApi.accessToken}&static=true${seekParam}`
@@ -439,6 +440,7 @@ export function createStreamInfo(
                     `Audio/${item.Id}/stream.${outputContainer}?mediaSourceId=${mediaSource.Id}&api_key=${JellyfinApi.accessToken}&static=true${seekParam}`
                 );
                 isStatic = true;
+                playerStartPositionTicks = startPosition ?? 0;
             } else {
                 streamContainer = mediaSource.TranscodingContainer;
                 contentType = `audio/${mediaSource.TranscodingContainer}`;
@@ -477,40 +479,18 @@ export function createStreamInfo(
     const subtitleTracks: framework.messages.Track[] = [];
 
     subtitleStreams.forEach((subtitleStream) => {
-        if (subtitleStream.DeliveryUrl === undefined) {
-            /* The CAF v3 player only supports vtt currently,
-             * SRT subs can be "transcoded" to vtt by jellyfin.
-             * The server will do that in accordance with the device profiles and
-             * give us a DeliveryUrl if that is the case.
-             * Support for more could be added with a custom implementation
-             */
+        if (!subtitleStream.DeliveryUrl || subtitleStream.Index == null) {
             return;
         }
 
-        // Index 0 is a valid selection: the server lists external subtitles
-        // ahead of the embedded streams, so an external file routinely lands
-        // there.
-        if (info.subtitleStreamIndex === null) {
-            return;
-        }
-
-        // The track is looked up by stream index when it gets activated, so
-        // it has to be identified by its own index rather than the selected
-        // one, which would give every track the same id.
         const track = new cast.framework.messages.Track(
-            subtitleStream.Index ?? info.subtitleStreamIndex,
+            subtitleStream.Index,
             cast.framework.messages.TrackType.TEXT
         );
 
-        // IsExternalUrl flags the subtitle lives somewhere else entirely,
-        // already has an absolute DeliveryUrl.
-        // IsExternal only flags that the subtitle comes from outside the media file,
-        // the server still delivers it relative to itself.
-        if (subtitleStream.DeliveryUrl) {
-            track.trackContentId = subtitleStream.IsExternalUrl
-                ? subtitleStream.DeliveryUrl
-                : JellyfinApi.createUrl(subtitleStream.DeliveryUrl);
-        }
+        track.trackContentId = subtitleStream.IsExternalUrl
+            ? subtitleStream.DeliveryUrl
+            : JellyfinApi.createUrl(subtitleStream.DeliveryUrl);
 
         if (subtitleStream.Language) {
             track.language = subtitleStream.Language;
@@ -520,11 +500,9 @@ export function createStreamInfo(
             track.name = subtitleStream.DisplayTitle;
         }
 
-        // TODO this should not be hardcoded but we only support VTT currently
         track.trackContentType = 'text/vtt';
         track.subtype = cast.framework.messages.TextTrackType.SUBTITLES;
         subtitleTracks.push(track);
-        console.log(`Subtitle url: ${info.subtitleStreamUrl}`);
     });
 
     info.tracks = subtitleTracks;
@@ -533,22 +511,18 @@ export function createStreamInfo(
 }
 
 /**
- * Get stream by its index while making a type assertion
- * @param streams - array streams to consider
- * @param type - type of stream
- * @param index - index of stream
- * @returns first matching stream
+ * Find a media stream matching type and index.
+ * @param streams - Array of streams to search.
+ * @param type - MediaStream type (e.g. Subtitle, Audio).
+ * @param index - Stream index.
+ * @returns Matching MediaStream or undefined.
  */
 export function getStreamByIndex(
     streams: MediaStream[],
     type: string,
     index: number
-): MediaStream {
-    return (
-        streams.find((s) => {
-            return s.Type == type && s.Index == index;
-        }) ?? {}
-    );
+): MediaStream | undefined {
+    return streams.find((s) => s.Type === type && s.Index === index);
 }
 
 // defined for use in the 3 next functions

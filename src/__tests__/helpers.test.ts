@@ -123,9 +123,12 @@ describe('subtitle tracks', () => {
         );
     });
 
-    test('are left out when no subtitle is selected', () => {
-        expect(
-            createStreamInfo(item, mediaSource(), null).tracks
-        ).toStrictEqual([]);
+    test('are still registered when no subtitle is initially selected so they can be toggled mid-playback', () => {
+        const info = createStreamInfo(item, mediaSource(), null);
+
+        expect(info.subtitleStreamIndex).toBeNull();
+        expect(info.tracks?.map((track) => track.trackId)).toStrictEqual([
+            0, 1, 4
+        ]);
     });
 });

@@ -352,11 +352,13 @@ export abstract class PlaybackManager {
         loadRequestData.media = mediaInfo;
         loadRequestData.autoplay = true;
 
-        const startPositionTicks =
-            mediaInfo.customData?.startPositionTicks ?? -1;
+        const playerStartPositionTicks =
+            streamInfo.playerStartPositionTicks ?? 0;
 
-        if (startPositionTicks > 0) {
-            loadRequestData.currentTime = ticksToSeconds(startPositionTicks);
+        if (streamInfo.canClientSeek && playerStartPositionTicks > 0) {
+            loadRequestData.currentTime = ticksToSeconds(
+                playerStartPositionTicks
+            );
         }
 
         const previousSession = this.session;

@@ -104,7 +104,6 @@ interface StreamInfo {
     startPositionTicks: number | null;
     streamContainer?: string | null;
     subtitleStreamIndex: number | null;
-    subtitleStreamUrl?: string;
     url: string;
 }
 

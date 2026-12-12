@@ -1,6 +1,5 @@
 import type {
     BaseItemDto,
-    MediaStream,
     MediaSourceInfo
 } from '@jellyfin/sdk/lib/generated-client';
 import { getSessionApi, getUserLibraryApi } from '@jellyfin/sdk/lib/utils/api';
@@ -13,6 +12,10 @@ import {
     evaluateProgressThrottle,
     type ProgressThrottleState
 } from '../playback/progressThrottle';
+import {
+    formatSubtitleColor,
+    resolveSubtitleSwitchAction
+} from '../playback/subtitleSwitch';
 import {
     getCurrentPositionTicks,
     getReportingParams,
@@ -466,84 +469,58 @@ export function reportEvent(
 }
 
 /**
- * setSubtitleStreamIndex
- * @param state - playback state.
- * @param index - index
+ * Apply a subtitle stream selection, toggling VTT tracks in place or reloading for burned-in subs.
+ * @param state - Active playback session.
+ * @param index - Target subtitle stream index, or -1 to disable.
  */
 export function setSubtitleStreamIndex(
     state: PlaybackSession,
-    index: number
+    index: number | null
 ): void {
-    console.log(`setSubtitleStreamIndex. index: ${index}`);
+    const mediaStreams = state.mediaSource?.MediaStreams ?? [];
+    const currentSubtitleStream =
+        state.subtitleStreamIndex != null
+            ? getStreamByIndex(
+                  mediaStreams,
+                  'Subtitle',
+                  state.subtitleStreamIndex
+              )
+            : undefined;
+    const targetSubtitleStream =
+        index != null && index !== -1
+            ? getStreamByIndex(mediaStreams, 'Subtitle', index)
+            : undefined;
 
-    let positionTicks;
-
-    const currentSubtitleStream = state.mediaSource?.MediaStreams?.find(
-        (m: MediaStream) => {
-            return m.Index == state.subtitleStreamIndex && m.Type == 'Subtitle';
-        }
+    const action = resolveSubtitleSwitchAction(
+        currentSubtitleStream,
+        index,
+        targetSubtitleStream
     );
 
-    const currentDeliveryMethod = currentSubtitleStream
-        ? currentSubtitleStream.DeliveryMethod
-        : null;
-
-    if (index == -1 || index == null) {
-        if (currentDeliveryMethod == 'Encode') {
-            console.log('setSubtitleStreamIndex video url change required');
-            positionTicks = getCurrentPositionTicks(state);
-            void changeStream(state, positionTicks, {
-                SubtitleStreamIndex: -1
-            });
-        } else {
+    switch (action.kind) {
+        case 'noop':
+            return;
+        case 'disable-text-track':
             PlaybackManager.updateSession({ subtitleStreamIndex: -1 });
             setTextTrack(null);
+
+            return;
+        case 'activate-text-track':
+            setTextTrack(action.trackIndex);
+            PlaybackManager.updateSession({
+                subtitleStreamIndex: action.trackIndex
+            });
+
+            return;
+        case 'reload-stream': {
+            const positionTicks = getCurrentPositionTicks(state);
+
+            void changeStream(state, positionTicks, {
+                SubtitleStreamIndex: action.subtitleStreamIndex
+            });
+
+            return;
         }
-
-        return;
-    }
-
-    const mediaStreams = state.mediaSource?.MediaStreams ?? [];
-
-    const subtitleStream = getStreamByIndex(mediaStreams, 'Subtitle', index);
-
-    if (!subtitleStream) {
-        console.log(
-            'setSubtitleStreamIndex error condition - subtitle stream not found.'
-        );
-
-        return;
-    }
-
-    console.log(
-        `setSubtitleStreamIndex DeliveryMethod:${subtitleStream.DeliveryMethod}`
-    );
-
-    if (
-        subtitleStream.DeliveryMethod == 'External' ||
-        currentDeliveryMethod == 'Encode'
-    ) {
-        let textStreamUrl;
-
-        if (subtitleStream.DeliveryUrl) {
-            textStreamUrl = subtitleStream.IsExternalUrl
-                ? subtitleStream.DeliveryUrl
-                : JellyfinApi.createUrl(subtitleStream.DeliveryUrl);
-        }
-
-        console.log(`Subtitle url: ${textStreamUrl}`);
-        setTextTrack(index);
-        PlaybackManager.updateSession({
-            subtitleStreamIndex: subtitleStream.Index ?? null
-        });
-
-        return;
-    } else {
-        console.log('setSubtitleStreamIndex video url change required');
-        positionTicks = getCurrentPositionTicks(state);
-        void changeStream(state, positionTicks, {
-            SubtitleStreamIndex: index
-        });
     }
 }
 
@@ -871,8 +848,13 @@ export function setTextTrack(index: number | null): void {
                 }
 
                 if (subtitleAppearance.textColor) {
-                    // Append the transparency, hardcoded to 100%
-                    textTrackStyle.foregroundColor = `${subtitleAppearance.textColor}FF`;
+                    const formattedColor = formatSubtitleColor(
+                        subtitleAppearance.textColor
+                    );
+
+                    if (formattedColor) {
+                        textTrackStyle.foregroundColor = formattedColor;
+                    }
                 }
 
                 if (subtitleAppearance.textBackground === 'transparent') {
