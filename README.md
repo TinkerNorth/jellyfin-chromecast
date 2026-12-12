@@ -6,22 +6,17 @@
 [![Release](https://img.shields.io/github/v/release/TinkerNorth/jellyfin-chromecast)](https://github.com/TinkerNorth/jellyfin-chromecast/releases)
 [![License: GPL-2.0-or-later](https://img.shields.io/github/license/TinkerNorth/jellyfin-chromecast)](LICENSE.md)
 
-A hardened, modern Google Cast Web Receiver (CAF v3) for [Jellyfin](https://jellyfin.org), maintained by [TinkerNorth](https://github.com/TinkerNorth) and forked from [`jellyfin/jellyfin-chromecast`](https://github.com/jellyfin/jellyfin-chromecast) under the GPL-2.0-or-later license.
+A zero-dependency, clean-architecture Google Cast Web Receiver (CAF v3) for [Jellyfin](https://jellyfin.org), maintained by [TinkerNorth](https://github.com/TinkerNorth) and forked from [`jellyfin/jellyfin-chromecast`](https://github.com/jellyfin/jellyfin-chromecast) under the GPL-2.0-or-later license.
 
-## Why This Fork Exists
+## Highlights
 
-Casting media from Jellyfin phones and browsers to Chromecast devices historically suffered from playback state races: switching directly from one movie to another could leave the screen stuck on the idle backdrop while audio played behind it, orphaned FFmpeg transcode processes piled up on the server, subtitle toggles could stall playback for tens of seconds, and codec profiles advertised older codecs before hardware-accelerated ones.
-
-This repository addresses those root causes architecturally while remaining 100% wire-compatible with official Jellyfin Web, Android, and third-party Cast senders:
-
-- **Single-flight playback lifecycle** — `GenerationGate` cancels superseded item fetches and ignores stale `INTERRUPTED` `MEDIA_FINISHED` callbacks when switching media rapidly.
-- **Deterministic UI state** — Pure view-state derivation (`src/ui/viewState.ts`) guarantees `<cast-media-player>` stays visible whenever media is loading, buffering, playing, or paused.
-- **Immutable domain modules** — Playback session state, queue management, media source selection, stream building, metadata generation, subtitle switching, and UI formatting live in small, pure, unit-tested TypeScript modules under `src/playback/` and `src/ui/`.
-- **Clean server resource hygiene** — Active transcoding sessions are explicitly stopped on stop, track switch, stream reload, and fatal errors, and playback start/pause reporting is deduplicated.
-- **Fast startup without eager subtitle stalls** — `loadRequestData.activeTrackIds` starts empty when subtitles are off so CAF/Shaka does not trigger full-file server subtitle extraction before video begins.
-- **Most-capable-first codec profiles** — Announces `av1,hevc,h264` for MP4/fMP4 HLS and `av1,vp9,vp8` for WebM so Jellyfin selects modern hardware decoders first.
-- **Native CAF v3 + legacy ConnectSDK support** — Supports native Cast `SEEK`, `EDIT_TRACKS_INFO`, `STOP`, and `QUEUE_UPDATE` interceptors alongside the `urn:x-cast:com.connectsdk` sender protocol.
-- **Production release & supply-chain rigor** — Enforced Prettier, zero-warning ESLint, strict TypeScript, Stylelint, V8 coverage gates, Playwright real-Chromium E2E tests, CodeQL, OSV-Scanner, Gitleaks, SHA-pinned GitHub Actions, CycloneDX SBOMs, and tag-driven GitHub Pages deployments.
+- **Zero runtime npm dependencies (~18 kB gzipped)** — Custom `fetch`-based Jellyfin client with `MediaBrowser` `Authorization` headers and native `AbortSignal` cancellation; no `@jellyfin/sdk` or `axios` overhead.
+- **Explicit immutable FSM core** — Pure `(state, event) → { state, effects }` transitions under `src/domain/`, strict dependency injection, zero `window.*` globals, zero static singletons, and zero circular imports.
+- **Reliable movie switching & TV UX** — Aborts superseded HTTP loads mid-flight, ignores stale `INTERRUPTED` events, displays a branded loading/transcode overlay while resolving, and keeps `<cast-media-player>` visible through playback.
+- **Clean server resource hygiene** — Explicitly stops superseded FFmpeg transcode sessions on switch, stop, stream reload, and fatal errors; deduplicates playback start and pause reports.
+- **Fast startup & smart device profiles** — Keeps `activeTrackIds` empty when subtitles are off (preventing eager server-side MKV subtitle extraction stalls), orders video codecs most-capable first (`av1,hevc,h264` and `av1,vp9,vp8`), and applies realistic per-device bitrate ceilings while honoring explicit sender overrides.
+- **Native CAF v3 + legacy ConnectSDK compatibility** — Wire-compatible with official Jellyfin Web and Android senders (`urn:x-cast:com.connectsdk`) plus native Cast `SEEK`, `EDIT_TRACKS_INFO`, `STOP`, and `QUEUE_UPDATE` interceptors and optional on-screen playback diagnostics (`ToggleStats`).
+- **Zero-suppression, supply-chain-hardened engineering** — ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, enforced zero-suppression checks, Vitest V8 coverage gates (≥90% lines/statements/functions), Playwright real-Chromium E2E, CodeQL, OSV-Scanner, Gitleaks, SHA-pinned workflows, CycloneDX SBOMs, and automated tag releases.
 
 ## Using the Receiver with Jellyfin
 
@@ -66,13 +61,13 @@ npm run check
 npm run test:e2e
 ```
 
-To run the full local CI suite mirroring GitHub Actions (formatting, ESLint, TypeScript, Stylelint, action-pin check, allowlist check, version consistency, Python script tests, Vitest coverage thresholds, Vite build, Playwright E2E, OSV-Scanner, and Gitleaks):
+Run the full local CI suite mirroring GitHub Actions:
 
 ```sh
 sh scripts/ci-local.sh --allow-missing
 ```
 
-For a fast iteration check during development (skips Playwright E2E and external security scanners):
+Run fast iteration checks (skips Playwright E2E and external security scanners):
 
 ```sh
 sh scripts/ci-local.sh --quick
@@ -88,11 +83,11 @@ npm start
 
 Releases are cut strictly from semantic version tags (`vX.Y.Z`) matching an entry in [`CHANGELOG.md`](CHANGELOG.md). Pushing a release tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which:
 
-1. Runs the full TinkerNorth security gate suite (`_security.yml`).
+1. Runs the shared TinkerNorth security gates (`_security.yml`).
 2. Verifies tag and `CHANGELOG.md` consistency.
-3. Stamps `package.json` with the tag version, runs `npm run check` and Playwright Chromium E2E tests, and builds `dist/`.
+3. Stamps `package.json` with the tag version, verifies zero suppressions, runs `npm run check` and Playwright Chromium E2E tests, and builds `dist/`.
 4. Packages `jellyfin-chromecast-<version>.zip`, a CycloneDX SBOM (`jellyfin-chromecast-<version>.cdx.json`), and `SHA256SUMS.txt`.
-5. Deploys `dist/` to GitHub Pages and atomically publishes the GitHub Release.
+5. Deploys `dist/` to GitHub Pages (`https://jellyfin-cast.tinkernorth.com/`) and atomically publishes the GitHub Release.
 
 ## Documentation
 

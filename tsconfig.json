@@ -1,19 +1,26 @@
 {
     "compilerOptions": {
-        "target": "ES2015",
+        "target": "ES2022",
         "module": "ESNext",
         "moduleResolution": "bundler",
-        "lib": ["dom", "ES2015"],
+        "lib": ["DOM", "DOM.Iterable", "ES2022"],
         "skipLibCheck": true,
         "resolveJsonModule": true,
         "allowSyntheticDefaultImports": true,
-        "allowJs": true,
         "sourceMap": true,
-        "outDir": "./dist/",
+        "noEmit": true,
         "strict": true,
-        "paths": {
-            "~/*": ["./src/*"]
-        },
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
+        "noImplicitReturns": true,
+        "noFallthroughCasesInSwitch": true,
         "types": ["@types/chromecast-caf-receiver", "vite/client"]
-    }
+    },
+    "include": [
+        "src",
+        "e2e",
+        "vite.config.ts",
+        "vitest.config.ts",
+        "playwright.config.ts"
+    ]
 }

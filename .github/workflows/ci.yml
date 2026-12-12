@@ -44,6 +44,9 @@ jobs:
       - name: Run helper script tests
         run: python3 -m unittest discover -s scripts -p '*_test.py' -v
 
+      - name: Check zero lint and type suppressions
+        run: python3 scripts/check_no_suppressions.py
+
       - name: Run format, lint, typecheck, coverage, and build
         run: npm run check
 

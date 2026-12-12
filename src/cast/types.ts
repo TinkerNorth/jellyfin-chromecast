@@ -1,0 +1,83 @@
+import type { MediaLoadSpec } from '../domain/metadata';
+import type { BusMessage } from '../domain/state';
+import type { TextTrackStyleSpec } from '../domain/subtitles';
+import type {
+    CanDisplayTypeFn,
+    RawDeviceCapabilities
+} from './capabilityProbe';
+
+export interface CastPlayerEventCallbacks {
+    readonly onBuffering: () => void;
+    readonly onError: (payload: {
+        readonly currentMediaTimeSec: number;
+        readonly detailedErrorCode?: string;
+        readonly recoverable: boolean;
+    }) => void;
+    readonly onLoadComplete: () => void;
+    readonly onMediaFinished: (payload: {
+        readonly currentMediaTimeSec: number;
+        readonly endedReason: string;
+        readonly playSessionId?: string | null;
+    }) => void;
+    readonly onPaused: (currentMediaTimeSec: number) => void;
+    readonly onPlaying: (currentMediaTimeSec: number) => void;
+    readonly onTimeUpdate: (currentMediaTimeSec: number) => void;
+}
+
+export interface CastInterceptorHandlers {
+    readonly onEditTracksInfo: (activeTrackIds: readonly number[]) => boolean;
+    readonly onQueueJump: (jump: number) => boolean;
+    readonly onSeek: (currentTimeSec: number) => boolean;
+    readonly onStop: () => void;
+}
+
+export interface CastSystemEventCallbacks {
+    readonly onReady: () => void;
+    readonly onVolumeChanged: (level: number, muted: boolean) => void;
+}
+
+export interface CastCustomMessageEvent {
+    readonly data: unknown;
+    readonly senderId?: string;
+}
+
+export interface CastAuthHeaderProvider {
+    readonly getAuthorizationHeader: (requestUrl: string) => string | null;
+}
+
+export interface CastRuntimePort {
+    readonly addCustomMessageListener: (
+        namespace: string,
+        listener: (event: CastCustomMessageEvent) => void
+    ) => () => void;
+    readonly applyTextTrack: (
+        trackIndex: number | null,
+        style: TextTrackStyleSpec
+    ) => void;
+    readonly canDisplayType: CanDisplayTypeFn;
+    readonly getCurrentTimeSec: () => number;
+    readonly getPrimarySenderId: () => string | null;
+    readonly getRawDeviceCapabilities: () => RawDeviceCapabilities;
+    readonly installInterceptors: (
+        handlers: CastInterceptorHandlers
+    ) => () => void;
+    readonly loadMedia: (spec: MediaLoadSpec) => Promise<void>;
+    readonly pause: () => void;
+    readonly play: () => void;
+    readonly seek: (positionSec: number) => void;
+    readonly sendCustomMessage: (
+        namespace: string,
+        message: BusMessage
+    ) => void;
+    readonly setAuthHeaderProvider: (
+        provider: CastAuthHeaderProvider | null
+    ) => void;
+    readonly start: () => void;
+    readonly stop: () => void;
+    readonly subscribePlayerEvents: (
+        callbacks: CastPlayerEventCallbacks
+    ) => () => void;
+    readonly subscribeSystemEvents: (
+        callbacks: CastSystemEventCallbacks
+    ) => () => void;
+}

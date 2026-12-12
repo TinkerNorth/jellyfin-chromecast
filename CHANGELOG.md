@@ -7,15 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-12
+
+### Added
+
+- Clean-slate finite-state-machine architecture under `src/domain/` (`state.ts`, `reducer.ts`, `queue.ts`, `mediaSource.ts`, `metadata.ts`, `subtitles.ts`, `reporting.ts`, `formatting.ts`, `viewModel.ts`, `deviceProfile.ts`) with strict one-way dependencies and zero circular imports.
+- Zero-dependency `fetch`-based Jellyfin client (`src/jellyfin/client.ts`) with `MediaBrowser` `Authorization` headers, native `AbortSignal` cancellation for superseded media loads, UTF-8 safe base64 device IDs, and bounded adaptive bitrate probing.
+- Declarative Cast capability probe (`src/cast/capabilityProbe.ts`) with realistic per-device default bitrate ceilings (40 Mbps for 4K, 20 Mbps for 1080p, 1 Mbps for audio-only) while preserving explicit sender `maxBitrate` overrides.
+- Header-authenticated CAF `PlaybackConfig` (`manifestRequestHandler`, `segmentRequestHandler`, `captionsRequestHandler`) attaching `Authorization` headers only to requests targeting the authenticated Jellyfin server origin.
+- Branded loading/transcode overlay (`#loading-overlay`) displaying backdrop artwork, title, metadata, and spinner during item resolution before the first video frame arrives.
+- Optional on-screen playback diagnostics HUD (`ToggleStats` / `#stats-overlay`) and Up-Next queue preview view models.
+- Automated zero-suppression gate (`scripts/check_no_suppressions.py`) and `import-x/no-cycle` enforcement across CI, local CI, and git pre-commit hooks.
+
+### Changed
+
+- Removed `@jellyfin/sdk` and its transitive `axios` dependency — production runtime now has **zero** npm dependencies, cutting the compiled bundle from ~220 kB (54 kB gzip) across 336 modules down to ~62 kB (18 kB gzip) across 23 modules.
+- Eliminated all `abstract class` static singletons, `window.*` runtime globals, circular imports, dead CSS rules (`.error-container`, `.metascore*`), and all lint/type suppressions across `src/`, `e2e/`, and build configs.
+- Replaced deprecated CAF `ControlsSlot.SLOT_1..SLOT_4` with `SLOT_SECONDARY_1`, `SLOT_PRIMARY_1`, `SLOT_PRIMARY_2`, and `SLOT_SECONDARY_2`.
+- Removed external Google Fonts `@import` from `src/index.html` and switched the CAF SDK script URL to explicit `https://`, eliminating all third-party font requests on Cast launch.
+- Upgraded toolchain to ESLint 10 (`strictTypeChecked` + `eslint-plugin-import-x`), Stylelint 18, Prettier 3.10, Vite 8.4, Vitest 5.1.2, `@types/chromecast-caf-receiver` 7.0.1, and `ES2022` TypeScript target, with raised V8 coverage thresholds (90% statements/lines/functions, 82% branches).
+
+### Removed
+
+- Legacy upstream `src/components/`, `src/helpers.ts`, `src/app.ts`, `src/types/global.d.ts`, and `src/css/jellyfin.css`.
+
 ## [2.0.0] - 2026-12-12
 
 ### Added
 
 - Single-flight load generation gate (`GenerationGate`) to cancel superseded item loads cleanly during rapid media switching.
-- Immutable playback state, playback queue, progress throttling, media source selection, stream building, media metadata, subtitle switching, and UI item formatting modules under `src/playback/` and `src/ui/`.
-- Pure UI state derivation (`src/ui/viewState.ts`) guaranteeing the active `<cast-media-player>` stays visible whenever playback is loading, buffering, playing, or paused.
+- Immutable playback state, playback queue, progress throttling, media source selection, stream building, media metadata, subtitle switching, and UI item formatting modules.
+- Pure UI state derivation guaranteeing `<cast-media-player>` stays visible whenever playback is loading, buffering, playing, or paused.
 - CAF v3 native message interceptors (`SEEK`, `EDIT_TRACKS_INFO`, `STOP`, `QUEUE_UPDATE`) alongside the isolated legacy `urn:x-cast:com.connectsdk` adapter.
-- Comprehensive Vitest unit test suite (21 test files, 126 tests) with enforced V8 coverage thresholds, plus Playwright real-Chromium end-to-end verification.
+- Comprehensive Vitest unit test suite with enforced V8 coverage thresholds, plus Playwright real-Chromium end-to-end verification.
 - Tag-based release pipeline (`.github/workflows/release.yml`) producing version-stamped GitHub Pages deployments, zip archives, SHA-256 checksums, and CycloneDX SBOMs.
 - Supply-chain and security automation: pinned GitHub Actions SHAs, CodeQL static analysis, OSV-Scanner, Gitleaks full-history secret scanning, Dependabot, and local CI parity (`scripts/ci-local.sh`).
 
@@ -23,12 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Reordered MP4/fMP4 HLS and WebM video codec announcements most-capable first (`av1,hevc,h264` and `av1,vp9,vp8`) so Jellyfin prefers modern hardware codecs during transcoding and direct play.
 - Switched subtitle switching and media source selection to immutable, pure flows without mutating Jellyfin SDK DTOs in place.
-- Migrated all event listeners, timers, and CAF interceptors into an explicit disposable `ReceiverRuntime` lifecycle.
+- Migrated all event listeners, timers, and CAF interceptors into an explicit disposable runtime lifecycle.
 
 ### Fixed
 
 - Fixed black-screen audio-only playback regression when switching directly from one playing movie to another by removing premature `stop()` calls before load, ignoring stale `INTERRUPTED` `MEDIA_FINISHED` events, and preventing idle screensaver overlays from hiding the player during active loads.
-- Fixed null `receiverName` crash in `JellyfinApi.setServerInfo()` triggered by Android Jellyfin senders sending `receiverName: null`.
+- Fixed null `receiverName` crash triggered by Android Jellyfin senders sending `receiverName: null`.
 - Prevented CAF/Shaka from eagerly fetching embedded MKV external subtitle tracks when subtitles are disabled (`loadRequestData.activeTrackIds = []`), avoiding server-side FFmpeg subtitle extraction stalls before video playback begins.
 - Stopped orphaned server-side FFmpeg transcode sessions cleanly on stop, movie switch, subtitle/audio reload, and fatal playback errors.
 - Eliminated duplicate `reportPlaybackStart`, duplicate `PAUSE` reports, leaked timers/listeners, and double-seeking on server-seeked progressive transcodes.

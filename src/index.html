@@ -1,22 +1,30 @@
 <!doctype html>
-<html>
+<html lang="en">
     <head>
         <meta charset="utf-8" />
         <title>Jellyfin</title>
-        <style>
-            @import url('https://fonts.googleapis.com/css?family=Figtree');
-        </style>
-        <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
-        <script type="module" src="./app.ts"></script>
+        <link rel="icon" href="./favicon.ico" />
+        <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+        <script type="module" src="./main.ts"></script>
     </head>
-    <body>
+    <body class="waiting">
         <div id="waiting-container-backdrop"></div>
         <div id="waiting-container">
             <div class="waitingContent">
-                <img class="logo" src="img/logo.svg" />
+                <img class="logo" src="img/logo.svg" alt="Jellyfin" />
                 Ready to cast
             </div>
             <div id="waiting-description" class="waitingDescription"></div>
+        </div>
+        <div id="loading-overlay">
+            <div id="loading-backdrop"></div>
+            <div class="loadingContent">
+                <div class="loadingSpinner"></div>
+                <div class="loadingMeta">
+                    <div id="loading-title" class="loadingTitle"></div>
+                    <div id="loading-subtitle" class="loadingSubtitle"></div>
+                </div>
+            </div>
         </div>
         <cast-media-player
             id="video-player"
@@ -25,33 +33,41 @@
         ></cast-media-player>
         <div class="detailContent">
             <div class="detailImage">
-                <div id="played-indicator-ok" class="playedIndicator">
-                    <img src="./img/check.svg" />
+                <div id="played-indicator-ok" class="playedIndicator d-none">
+                    <img src="./img/check.svg" alt="Played" />
                 </div>
                 <div
                     id="played-indicator-value"
                     class="playedIndicator d-none"
                 ></div>
-
-                <div class="detailImageProgressContainer">
+                <div class="detailImageProgressContainer d-none">
                     <progress class="itemProgressBar" max="100"></progress>
                 </div>
             </div>
-
             <div class="detailInfo">
                 <p class="displayNameContainer">
                     <span class="displayName"></span><span id="miscInfo"></span>
                 </p>
                 <div class="detailRating">
-                    <div id="star-rating" class="starRating"></div>
-                    <div id="star-rating-value" class="starRatingValue"></div>
-                    <div id="critic-rating" class="rottentomatoesicon"></div>
-                    <div id="critic-rating-value" class="criticRating"></div>
+                    <div id="star-rating" class="starRating d-none"></div>
+                    <div
+                        id="star-rating-value"
+                        class="starRatingValue d-none"
+                    ></div>
+                    <div
+                        id="critic-rating"
+                        class="rottentomatoesicon d-none"
+                    ></div>
+                    <div
+                        id="critic-rating-value"
+                        class="criticRating d-none"
+                    ></div>
                 </div>
                 <p class="genres"></p>
                 <p class="overview"></p>
             </div>
         </div>
         <div class="detailLogo"></div>
+        <div id="stats-overlay" class="statsOverlay d-none"></div>
     </body>
 </html>

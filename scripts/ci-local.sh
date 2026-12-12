@@ -30,6 +30,9 @@ sh scripts/check-action-pins.sh
 step "Security allowlist expiry check"
 python3 scripts/security-allowlist.py check
 
+step "Zero lint and type suppressions check"
+python3 scripts/check_no_suppressions.py
+
 step "Version and CHANGELOG consistency check"
 python3 scripts/check_version_consistency.py
 

@@ -1,0 +1,251 @@
+export type RepeatMode = 'RepeatAll' | 'RepeatNone' | 'RepeatOne';
+
+export type PlayMethod = 'DirectPlay' | 'DirectStream' | 'Transcode';
+
+export type VideoRangeType =
+    | 'DOVI'
+    | 'DOVIWithHDR10'
+    | 'DOVIWithHLG'
+    | 'DOVIWithSDR'
+    | 'HDR10'
+    | 'HDR10Plus'
+    | 'HLG'
+    | 'SDR';
+
+export type SubtitleDeliveryMethod =
+    'Drop' | 'Embed' | 'Encode' | 'External' | 'Hls';
+
+export type ProfileConditionType =
+    'Equals' | 'EqualsAny' | 'GreaterThanEqual' | 'LessThanEqual' | 'NotEquals';
+
+export type ProfileConditionValue =
+    | 'AudioBitDepth'
+    | 'AudioChannels'
+    | 'AudioSampleRate'
+    | 'Height'
+    | 'IsAnamorphic'
+    | 'IsSecondaryAudio'
+    | 'VideoBitDepth'
+    | 'VideoLevel'
+    | 'VideoProfile'
+    | 'VideoRangeType'
+    | 'Width';
+
+export interface ProfileCondition {
+    readonly Condition: ProfileConditionType;
+    readonly IsRequired: boolean;
+    readonly Property: ProfileConditionValue;
+    readonly Value: string;
+}
+
+export interface DirectPlayProfile {
+    readonly AudioCodec?: string;
+    readonly Container: string;
+    readonly Type: 'Audio' | 'Video';
+    readonly VideoCodec?: string;
+}
+
+export interface TranscodingProfile {
+    readonly AudioCodec: string;
+    readonly BreakOnNonKeyFrames?: boolean;
+    readonly Container: string;
+    readonly Context: 'Streaming';
+    readonly MinSegments?: number;
+    readonly Protocol: 'hls' | 'http';
+    readonly Type: 'Audio' | 'Video';
+    readonly VideoCodec?: string;
+}
+
+export interface CodecProfile {
+    readonly ApplyConditions?: readonly ProfileCondition[];
+    readonly Codec?: string;
+    readonly Conditions: readonly ProfileCondition[];
+    readonly Type: 'Audio' | 'Video' | 'VideoAudio';
+}
+
+export interface SubtitleProfile {
+    readonly Format: string;
+    readonly Method: SubtitleDeliveryMethod;
+}
+
+export interface DeviceProfile {
+    readonly CodecProfiles: readonly CodecProfile[];
+    readonly ContainerProfiles: readonly never[];
+    readonly DirectPlayProfiles: readonly DirectPlayProfile[];
+    readonly MaxStaticBitrate: number;
+    readonly MaxStreamingBitrate: number;
+    readonly MusicStreamingTranscodingBitrate: number;
+    readonly SubtitleProfiles: readonly SubtitleProfile[];
+    readonly TranscodingProfiles: readonly TranscodingProfile[];
+}
+
+export interface ClientCapabilitiesPayload {
+    readonly DeviceProfile: DeviceProfile;
+    readonly PlayableMediaTypes: readonly ('Audio' | 'Video')[];
+    readonly SupportsMediaControl: boolean;
+    readonly SupportsPersistentIdentifier: boolean;
+}
+
+export interface MediaStream {
+    readonly Codec?: string | null;
+    readonly DeliveryMethod?: SubtitleDeliveryMethod | null;
+    readonly DeliveryUrl?: string | null;
+    readonly DisplayTitle?: string | null;
+    readonly Height?: number | null;
+    readonly Index?: number | null;
+    readonly IsExternalUrl?: boolean | null;
+    readonly Language?: string | null;
+    readonly Type?: string | null;
+    readonly Width?: number | null;
+}
+
+export interface MediaSourceInfo {
+    readonly Bitrate?: number | null;
+    readonly Container?: string | null;
+    readonly DefaultAudioStreamIndex?: number | null;
+    readonly DefaultSubtitleStreamIndex?: number | null;
+    readonly Id?: string | null;
+    readonly IsInfiniteStream?: boolean | null;
+    readonly LiveStreamId?: string | null;
+    readonly MediaStreams?: readonly MediaStream[] | null;
+    readonly OpenToken?: string | null;
+    readonly Protocol?: string | null;
+    readonly RequiredHttpHeaders?: Readonly<Record<string, string>> | null;
+    readonly RequiresOpening?: boolean | null;
+    readonly RunTimeTicks?: number | null;
+    readonly SupportsDirectPlay?: boolean | null;
+    readonly SupportsDirectStream?: boolean | null;
+    readonly SupportsTranscoding?: boolean | null;
+    readonly TranscodingContainer?: string | null;
+    readonly TranscodingSubProtocol?: string | null;
+    readonly TranscodingUrl?: string | null;
+    readonly VideoType?: string | null;
+}
+
+export interface ChapterInfo {
+    readonly Name?: string | null;
+    readonly StartPositionTicks?: number | null;
+}
+
+export interface UserItemData {
+    readonly PlaybackPositionTicks?: number | null;
+    readonly Played?: boolean | null;
+    readonly PlayedPercentage?: number | null;
+    readonly UnplayedItemCount?: number | null;
+}
+
+export interface JellyfinItem {
+    readonly Album?: string | null;
+    readonly AlbumArtist?: string | null;
+    readonly AlbumId?: string | null;
+    readonly AlbumPrimaryImageTag?: string | null;
+    readonly Artists?: readonly string[] | null;
+    readonly BackdropImageTags?: readonly string[] | null;
+    readonly Chapters?: readonly ChapterInfo[] | null;
+    readonly CommunityRating?: number | null;
+    readonly CriticRating?: number | null;
+    readonly EndDate?: string | null;
+    readonly Genres?: readonly string[] | null;
+    readonly Id?: string;
+    readonly ImageTags?: Readonly<Record<string, string>> | null;
+    readonly IndexNumber?: number | null;
+    readonly IndexNumberEnd?: number | null;
+    readonly IsFolder?: boolean | null;
+    readonly MediaSources?: readonly MediaSourceInfo[] | null;
+    readonly MediaType?: string | null;
+    readonly Name?: string | null;
+    readonly OfficialRating?: string | null;
+    readonly Overview?: string | null;
+    readonly ParentBackdropImageTags?: readonly string[] | null;
+    readonly ParentBackdropItemId?: string | null;
+    readonly ParentIndexNumber?: number | null;
+    readonly ParentLogoImageTag?: string | null;
+    readonly ParentLogoItemId?: string | null;
+    readonly PremiereDate?: string | null;
+    readonly ProductionYear?: number | null;
+    readonly RunTimeTicks?: number | null;
+    readonly SeriesId?: string | null;
+    readonly SeriesName?: string | null;
+    readonly SeriesPrimaryImageTag?: string | null;
+    readonly Status?: string | null;
+    readonly Type?: string | null;
+    readonly UserData?: UserItemData | null;
+}
+
+export interface JellyfinItemsResult {
+    readonly Items?: readonly JellyfinItem[] | null;
+    readonly TotalRecordCount?: number;
+}
+
+export interface JellyfinUser {
+    readonly Configuration?: {
+        readonly EnableNextEpisodeAutoPlay?: boolean | null;
+    } | null;
+    readonly Id?: string;
+}
+
+export interface PlaybackInfoRequest {
+    readonly AudioStreamIndex?: number;
+    readonly DeviceProfile: DeviceProfile;
+    readonly EnableDirectPlay?: boolean;
+    readonly EnableDirectStream?: boolean;
+    readonly LiveStreamId?: string;
+    readonly MaxStreamingBitrate: number;
+    readonly MediaSourceId?: string;
+    readonly StartTimeTicks: number;
+    readonly SubtitleStreamIndex?: number;
+}
+
+export interface PlaybackInfoResponse {
+    readonly ErrorCode?: string | null;
+    readonly MediaSources?: readonly MediaSourceInfo[] | null;
+    readonly PlaySessionId?: string | null;
+}
+
+export interface OpenLiveStreamRequest {
+    readonly AudioStreamIndex: number | null;
+    readonly DeviceProfile: DeviceProfile;
+    readonly ItemId?: string;
+    readonly MaxStreamingBitrate: number;
+    readonly OpenToken?: string | null;
+    readonly PlaySessionId: string;
+    readonly StartTimeTicks: number;
+    readonly SubtitleStreamIndex: number | null;
+}
+
+export interface LiveStreamResponse {
+    readonly MediaSource?: MediaSourceInfo | null;
+}
+
+export interface PlaybackProgressPayload {
+    readonly AudioStreamIndex: number | null;
+    readonly CanSeek: boolean;
+    readonly IsMuted: boolean;
+    readonly IsPaused: boolean;
+    readonly ItemId: string | null;
+    readonly LiveStreamId: string | null;
+    readonly MediaSourceId: string | null;
+    readonly PlayMethod: PlayMethod | null;
+    readonly PlaySessionId: string | null;
+    readonly PositionTicks: number;
+    readonly RepeatMode: RepeatMode;
+    readonly SubtitleStreamIndex: number | null;
+    readonly VolumeLevel: number;
+}
+
+export interface ItemsQuery {
+    readonly artistIds?: readonly string[];
+    readonly excludeLocationTypes?: readonly string[];
+    readonly fields?: readonly string[];
+    readonly filters?: readonly string[];
+    readonly genres?: readonly string[];
+    readonly ids?: readonly string[];
+    readonly imageTypes?: readonly string[];
+    readonly includeItemTypes?: readonly string[];
+    readonly limit?: number;
+    readonly maxOfficialRating?: string;
+    readonly mediaTypes?: readonly string[];
+    readonly parentId?: string;
+    readonly recursive?: boolean;
+    readonly sortBy?: readonly string[];
+}

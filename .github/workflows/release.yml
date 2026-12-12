@@ -112,6 +112,9 @@ jobs:
             fs.writeFileSync("package.json", `${JSON.stringify(pkg, null, 4)}\n`);
           '
 
+      - name: Check zero lint and type suppressions
+        run: python3 scripts/check_no_suppressions.py
+
       - name: Run full check (format, lint, typecheck, coverage, build)
         run: npm run check
 

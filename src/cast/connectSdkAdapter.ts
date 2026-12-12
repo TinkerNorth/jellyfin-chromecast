@@ -1,0 +1,376 @@
+import type { PlayOptions, ReceiverEvent } from '../domain/state';
+import type { SubtitleAppearance } from '../domain/subtitles';
+import {
+    resolveDeviceIdentity,
+    type JellyfinAuthContext
+} from '../jellyfin/client';
+import type { JellyfinItem, RepeatMode } from '../jellyfin/types';
+import { secondsToTicks } from '../domain/mediaSource';
+
+export const LEGACY_CONNECTSDK_NAMESPACE = 'urn:x-cast:com.connectsdk';
+
+export interface ParsedLegacyMessage {
+    readonly accessToken?: string;
+    readonly command?: string;
+    readonly maxBitrate?: number;
+    readonly options: Readonly<Record<string, unknown>>;
+    readonly receiverName?: string | null;
+    readonly serverAddress?: string;
+    readonly subtitleAppearance?: SubtitleAppearance;
+}
+
+const SENDER_MANAGED_COMMANDS = new Set([
+    'Mute',
+    'SetVolume',
+    'ToggleMute',
+    'Unmute',
+    'VolumeDown',
+    'VolumeUp'
+]);
+
+/**
+ * Check whether an unknown value is a non-null plain object record.
+ * @param value - Candidate value.
+ * @returns Type guard for Record<string, unknown>.
+ */
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Safely read a string field from an unknown record.
+ * @param record - Object record.
+ * @param key - Property name.
+ * @returns String value or undefined.
+ */
+function readString(
+    record: Readonly<Record<string, unknown>>,
+    key: string
+): string | undefined {
+    const value = record[key];
+
+    return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * Safely read a finite number field from an unknown record.
+ * @param record - Object record.
+ * @param key - Property name.
+ * @returns Finite number or undefined.
+ */
+function readNumber(
+    record: Readonly<Record<string, unknown>>,
+    key: string
+): number | undefined {
+    const value = record[key];
+
+    return typeof value === 'number' && Number.isFinite(value)
+        ? value
+        : undefined;
+}
+
+/**
+ * Parse a SubtitleAppearance object from an untrusted payload value.
+ * @param value - Candidate subtitleAppearance field.
+ * @returns Frozen SubtitleAppearance or undefined.
+ */
+function parseSubtitleAppearance(
+    value: unknown
+): SubtitleAppearance | undefined {
+    if (!isRecord(value)) {
+        return undefined;
+    }
+
+    return Object.freeze({
+        dropShadow: readString(value, 'dropShadow'),
+        fontSize: readString(value, 'fontSize'),
+        textBackground: readString(value, 'textBackground'),
+        textColor: readString(value, 'textColor'),
+        verticalPosition: readNumber(value, 'verticalPosition')
+    });
+}
+
+/**
+ * Extract PlayOptions safely from an untrusted ConnectSDK options record.
+ * @param options - Options record from sender message.
+ * @returns Frozen PlayOptions.
+ */
+function parsePlayOptions(
+    options: Readonly<Record<string, unknown>>
+): PlayOptions {
+    const rawItems = Array.isArray(options.items) ? options.items : [];
+    const items: JellyfinItem[] = rawItems.filter(
+        (entry): entry is JellyfinItem => isRecord(entry)
+    );
+
+    return Object.freeze({
+        audioStreamIndex: readNumber(options, 'audioStreamIndex'),
+        items: Object.freeze(items),
+        liveStreamId: readString(options, 'liveStreamId'),
+        mediaSourceId: readString(options, 'mediaSourceId'),
+        startIndex: readNumber(options, 'startIndex'),
+        startPositionTicks: readNumber(options, 'startPositionTicks'),
+        subtitleStreamIndex: readNumber(options, 'subtitleStreamIndex')
+    });
+}
+
+/**
+ * Parse a RepeatMode string, defaulting to RepeatNone for unrecognized values.
+ * @param value - Candidate RepeatMode value.
+ * @returns Valid RepeatMode.
+ */
+function parseRepeatMode(value: unknown): RepeatMode {
+    if (value === 'RepeatAll' || value === 'RepeatOne') {
+        return value;
+    }
+
+    return 'RepeatNone';
+}
+
+/**
+ * Parse and validate an incoming legacy ConnectSDK payload (object or JSON string).
+ * @param rawData - Incoming CAF custom message data.
+ * @returns Frozen ParsedLegacyMessage or null if invalid.
+ */
+export function parseLegacyMessage(
+    rawData: unknown
+): ParsedLegacyMessage | null {
+    let candidate: unknown = rawData;
+
+    if (typeof candidate === 'string') {
+        try {
+            candidate = JSON.parse(candidate);
+        } catch {
+            return null;
+        }
+    }
+
+    if (!isRecord(candidate)) {
+        return null;
+    }
+
+    const rawOptions = candidate.options;
+    const options: Readonly<Record<string, unknown>> = isRecord(rawOptions)
+        ? Object.freeze({ ...rawOptions })
+        : Object.freeze({});
+    const rawReceiverName = candidate.receiverName;
+    const receiverName =
+        typeof rawReceiverName === 'string' || rawReceiverName === null
+            ? rawReceiverName
+            : undefined;
+
+    return Object.freeze({
+        accessToken: readString(candidate, 'accessToken'),
+        command: readString(candidate, 'command'),
+        maxBitrate: readNumber(candidate, 'maxBitrate'),
+        options,
+        receiverName,
+        serverAddress: readString(candidate, 'serverAddress'),
+        subtitleAppearance: parseSubtitleAppearance(
+            candidate.subtitleAppearance
+        )
+    });
+}
+
+/**
+ * Translate a validated legacy ConnectSDK message into typed domain ReceiverEvents.
+ * @param parsed - Parsed legacy message.
+ * @param fallbackDeviceId - Fallback device identifier when receiverName is absent.
+ * @param clientVersion - Receiver semantic version string.
+ * @param currentMediaTimeSec - Current player time in seconds.
+ * @returns Validation error message or ordered ReceiverEvent list.
+ */
+export function translateLegacyMessage(
+    parsed: ParsedLegacyMessage,
+    fallbackDeviceId: string,
+    clientVersion: string,
+    currentMediaTimeSec: number
+):
+    | Readonly<{ error: string; kind: 'error' }>
+    | Readonly<{ events: readonly ReceiverEvent[]; kind: 'events' }> {
+    if (!parsed.command || !parsed.serverAddress || !parsed.accessToken) {
+        return Object.freeze({
+            error: 'Missing one or more required params - command,options,userId,accessToken,serverAddress',
+            kind: 'error'
+        });
+    }
+
+    const identity = resolveDeviceIdentity(
+        parsed.receiverName,
+        fallbackDeviceId
+    );
+    const auth: JellyfinAuthContext = Object.freeze({
+        accessToken: parsed.accessToken,
+        clientVersion,
+        deviceId: identity.deviceId,
+        deviceName: identity.deviceName,
+        serverAddress: parsed.serverAddress
+    });
+
+    const events: ReceiverEvent[] = [
+        Object.freeze({
+            auth,
+            maxBitrate: parsed.maxBitrate,
+            subtitleAppearance: parsed.subtitleAppearance,
+            type: 'Authenticate'
+        })
+    ];
+
+    if (SENDER_MANAGED_COMMANDS.has(parsed.command)) {
+        return Object.freeze({ events: Object.freeze(events), kind: 'events' });
+    }
+
+    switch (parsed.command) {
+        case 'PlayNow':
+        case 'PlayNext':
+        case 'PlayLast':
+            events.push(
+                Object.freeze({
+                    mode: parsed.command,
+                    options: parsePlayOptions(parsed.options),
+                    type: 'PlayRequested'
+                })
+            );
+            break;
+        case 'Shuffle': {
+            const options = parsePlayOptions(parsed.options);
+
+            if (options.items[0]) {
+                events.push(
+                    Object.freeze({
+                        item: options.items[0],
+                        options,
+                        type: 'ShuffleRequested'
+                    })
+                );
+            }
+
+            break;
+        }
+        case 'InstantMix': {
+            const options = parsePlayOptions(parsed.options);
+
+            if (options.items[0]) {
+                events.push(
+                    Object.freeze({
+                        item: options.items[0],
+                        options,
+                        type: 'InstantMixRequested'
+                    })
+                );
+            }
+
+            break;
+        }
+        case 'DisplayContent': {
+            const itemId = readString(parsed.options, 'ItemId');
+
+            if (itemId) {
+                events.push(
+                    Object.freeze({
+                        itemId,
+                        type: 'DisplayContentRequested'
+                    })
+                );
+            }
+
+            break;
+        }
+        case 'NextTrack':
+            events.push(Object.freeze({ type: 'NextTrackRequested' }));
+            break;
+        case 'PreviousTrack':
+            events.push(Object.freeze({ type: 'PreviousTrackRequested' }));
+            break;
+        case 'SetAudioStreamIndex': {
+            const index = readNumber(parsed.options, 'index');
+
+            if (index !== undefined) {
+                events.push(
+                    Object.freeze({
+                        currentMediaTimeSec,
+                        index,
+                        type: 'SetAudioStreamIndexRequested'
+                    })
+                );
+            }
+
+            break;
+        }
+        case 'SetSubtitleStreamIndex': {
+            const rawIndex = parsed.options.index;
+            const index =
+                typeof rawIndex === 'number' && Number.isFinite(rawIndex)
+                    ? rawIndex
+                    : null;
+
+            events.push(
+                Object.freeze({
+                    currentMediaTimeSec,
+                    index,
+                    type: 'SetSubtitleStreamIndexRequested'
+                })
+            );
+            break;
+        }
+        case 'Seek': {
+            const position = readNumber(parsed.options, 'position') ?? 0;
+
+            events.push(
+                Object.freeze({
+                    currentMediaTimeSec,
+                    positionTicks: secondsToTicks(position),
+                    type: 'SeekRequested'
+                })
+            );
+            break;
+        }
+        case 'Stop':
+            events.push(
+                Object.freeze({
+                    fromNativeCaf: false,
+                    type: 'StopRequested'
+                })
+            );
+            break;
+        case 'PlayPause':
+            events.push(Object.freeze({ type: 'PlayPauseRequested' }));
+            break;
+        case 'Pause':
+            events.push(Object.freeze({ type: 'PauseRequested' }));
+            break;
+        case 'Unpause':
+            events.push(Object.freeze({ type: 'UnpauseRequested' }));
+            break;
+        case 'SetRepeatMode':
+            events.push(
+                Object.freeze({
+                    currentMediaTimeSec,
+                    repeatMode: parseRepeatMode(parsed.options.RepeatMode),
+                    type: 'SetRepeatModeRequested'
+                })
+            );
+            break;
+        case 'Identify':
+            events.push(
+                Object.freeze({
+                    currentMediaTimeSec,
+                    type: 'IdentifyRequested'
+                })
+            );
+            break;
+        case 'ToggleStats':
+            events.push(Object.freeze({ type: 'ToggleStatsRequested' }));
+            break;
+        default:
+            events.push(
+                Object.freeze({
+                    command: parsed.command,
+                    type: 'UnsupportedCommand'
+                })
+            );
+            break;
+    }
+
+    return Object.freeze({ events: Object.freeze(events), kind: 'events' });
+}

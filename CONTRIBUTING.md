@@ -1,11 +1,11 @@
 # Contributing to Jellyfin Cast Web Receiver
 
-Thank you for your interest in contributing. This repository follows TinkerNorth engineering standards: small pure modules, immutable data flow, empirical testing, strict static analysis, and transparent supply-chain practices.
+Thank you for your interest in contributing. This repository follows TinkerNorth / Parchment engineering standards: small pure modules, immutable data flow, strict dependency injection, zero suppressions, empirical testing, and transparent supply-chain practices.
 
 ## Prerequisites
 
 - **Node.js 24+** (matching `.nvmrc`)
-- **Python 3.12+** (for repository consistency and security helper scripts)
+- **Python 3.12+** (for repository consistency, suppression, and security helper scripts)
 - **Playwright Chromium** (installed via `npx playwright install chromium` for E2E tests)
 - Optional local security scanners: `osv-scanner` and `gitleaks`
 
@@ -18,19 +18,20 @@ npm ci
 npm run hooks:install
 ```
 
-Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ESLint, TypeScript, Stylelint, action-pin lint, allowlist expiry checks, and `CHANGELOG.md` validation on every commit.
+Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ESLint, TypeScript, Stylelint, action-pin lint, allowlist expiry checks, zero-suppression checks, and `CHANGELOG.md` validation on every commit.
 
 ## Coding Standards
 
-- **Immutability by default**: Keep domain state (`PlaybackSession`, `PlaybackQueue`, view state, stream info) immutable and frozen (`Object.freeze`). Never mutate Jellyfin SDK DTOs in place.
-- **Small, single-responsibility modules**: Place pure decision and formatting logic in `src/playback/` or `src/ui/`, and keep side-effectful CAF/DOM/network coordination thin in `src/cast/` and `src/components/`.
-- **Tests instead of comments**: Express invariants and edge cases through clear, descriptive unit and integration tests rather than inline commentary. Keep JSDoc annotations accurate on exported and declared functions as enforced by ESLint.
+- **Immutability by default**: Keep domain state (`ReceiverState`, `PlaybackSession`, `PlaybackQueue`, view models, stream info) immutable and frozen (`Object.freeze`). Never mutate incoming Jellyfin DTOs.
+- **Strict one-way layering & zero circular imports**: Keep pure logic in `src/domain/`, HTTP transport in `src/jellyfin/`, CAF adapters in `src/cast/`, DOM projection in `src/ui/`, and DI orchestration in `src/app/`. Circular imports are rejected by `import-x/no-cycle`.
+- **Zero globals, zero static singletons, zero suppressions**: Inject dependencies through constructors/factories instead of reading `window.*` globals. Do not add `eslint-disable`, `stylelint-disable`, `@ts-expect-error`, `@ts-ignore`, `@ts-nocheck`, or `as any` — enforced by `scripts/check_no_suppressions.py`.
+- **Tests instead of comments**: Express invariants and edge cases through clear unit, integration, and E2E tests rather than inline commentary. Keep JSDoc annotations accurate on declared functions as enforced by ESLint.
 - **Strict static checks**:
     - Formatting is enforced via Prettier (`npm run format` / `npm run format:check`).
-    - ESLint runs with `--max-warnings=0` and disallows explicit `any`.
-    - TypeScript compiles cleanly with `strict: true` (`npm run lint:ts`).
-    - CSS is validated with Stylelint (`npm run lint:css`).
-- **Coverage thresholds**: All pull requests must satisfy the Vitest V8 coverage thresholds configured in `vitest.config.ts`.
+    - ESLint runs `strictTypeChecked` with `--max-warnings=0`.
+    - TypeScript compiles cleanly with `strict: true` and `ES2022` target (`npm run lint:ts`).
+    - CSS is validated with Stylelint 18 (`npm run lint:css`).
+- **Coverage thresholds**: All pull requests must satisfy the Vitest V8 coverage thresholds in `vitest.config.ts` (≥90% lines/statements/functions, ≥82% branches).
 
 ## Verification Commands
 
@@ -54,7 +55,7 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
 
 ## Testing on Chromecast Hardware
 
-1. Build the receiver (`npm run build`) and serve `dist/` over HTTPS (or deploy to a test branch/host).
+1. Build the receiver (`npm run build`) and serve `dist/` over HTTPS.
 2. Register your receiver URL in the [Google Cast SDK Developer Console](https://cast.google.com/publish/) and register your Chromecast's serial number as a test device (or publish the receiver).
 3. Add your Cast Receiver Application ID to your Jellyfin server's `CastReceiverApplications` list and select it under **User Settings → Playback → Google Cast version**.
 4. Open `chrome://inspect/#devices` in Chrome on the same network while casting to inspect live console logs, network requests, and DOM state on the Chromecast.

@@ -6,8 +6,8 @@ Security fixes are provided for the latest tagged release on `master`.
 
 | Version               | Supported |
 | --------------------- | --------- |
-| Latest `v2.x` release | Yes       |
-| `< 2.0.0`             | No        |
+| Latest `v3.x` release | Yes       |
+| `< 3.0.0`             | No        |
 
 ## Reporting a Vulnerability
 
@@ -33,11 +33,14 @@ Include as much detail as possible:
 
 ## Security Controls
 
-This repository enforces automated supply-chain and static security checks on every pull request, push to `master`, weekly schedule, and release tag:
+This repository enforces automated supply-chain, static, and runtime security practices on every pull request, push to `master`, weekly schedule, and release tag:
 
+- **Zero runtime npm dependencies**: Production code uses native browser `fetch()` with `Authorization: MediaBrowser` headers scoped strictly to the authenticated Jellyfin server origin.
+- **No external asset requests**: Zero Google Fonts or third-party trackers; only the official Google Cast CAF v3 Web Receiver SDK is loaded over explicit `https://`.
 - **Action SHA pinning**: All GitHub Actions references are pinned to 40-character commit SHAs and validated by `scripts/check-action-pins.sh`.
+- **Zero lint/type suppressions**: `scripts/check_no_suppressions.py` enforces zero `eslint-disable`, `stylelint-disable`, `@ts-expect-error`, `@ts-ignore`, `@ts-nocheck`, or `as any` escape hatches.
 - **Static analysis**: GitHub CodeQL (`javascript-typescript`, `security-extended` and `security-and-quality` query suites).
-- **Dependency scanning**: OSV-Scanner against `package-lock.json` plus GitHub Dependency Review blocking high-severity introductions on PRs, and weekly Dependabot updates.
+- **Dependency scanning**: OSV-Scanner against `package-lock.json`, GitHub Dependency Review blocking high-severity PR introductions, and weekly Dependabot updates.
 - **Expiring allowlist policy**: Temporary CVE exceptions in `.security/allowlist.yaml` must specify an owner, justification, and expiration date (max 90 days) enforced in CI.
 - **Secret scanning**: Gitleaks scans the full git history on every CI run and release.
 - **Release integrity**: Every tagged release publishes `SHA256SUMS.txt` and a CycloneDX SBOM (`*.cdx.json`) alongside the built receiver archive.

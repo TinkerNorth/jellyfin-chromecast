@@ -23,6 +23,11 @@ if [ -f scripts/security-allowlist.py ]; then
   python3 scripts/security-allowlist.py check
 fi
 
+if [ -f scripts/check_no_suppressions.py ]; then
+  echo "[pre-commit] Checking zero lint/type suppressions..."
+  python3 scripts/check_no_suppressions.py
+fi
+
 if [ -f scripts/check_version_consistency.py ]; then
   echo "[pre-commit] Checking CHANGELOG.md and version consistency..."
   python3 scripts/check_version_consistency.py
