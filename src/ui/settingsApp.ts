@@ -9,9 +9,17 @@ import {
 import { buildServerUrl, type FetchFn } from '../jellyfin/client';
 import type { DisplayPreferencesDto } from '../jellyfin/types';
 
+export const TINKERNORTH_CAST_APP_ID = 'B6A716E6';
+export const TINKERNORTH_CAST_APP_NAME = 'TinkerNorth';
+
 export type AuthMode = 'password' | 'token';
 
 export type StatusTone = 'error' | 'info' | 'success';
+
+export interface CastReceiverAppEntry {
+    readonly Id: string;
+    readonly Name: string;
+}
 
 export interface SettingsAppDependencies {
     readonly clientVersion: string;
@@ -32,6 +40,7 @@ export interface SettingsAppHandle {
 
 interface ConnectedSession {
     readonly accessToken: string;
+    readonly isAdmin: boolean;
     readonly serverUrl: string;
     readonly usedPasswordAuth: boolean;
     readonly userId: string;
@@ -215,6 +224,71 @@ export function parseDisplayPreferencesDto(
 }
 
 /**
+ * Extract valid CastReceiverApplications entries from a Jellyfin ServerConfiguration record.
+ * @param config - Raw Jellyfin ServerConfiguration JSON record.
+ * @returns Frozen array of CastReceiverAppEntry entries.
+ */
+export function parseCastReceiverApplications(
+    config: Readonly<Record<string, unknown>>
+): readonly CastReceiverAppEntry[] {
+    const rawList = config['CastReceiverApplications'];
+
+    if (!Array.isArray(rawList)) {
+        return Object.freeze([]);
+    }
+
+    const entries: CastReceiverAppEntry[] = [];
+
+    for (const item of rawList) {
+        if (!isRecord(item)) {
+            continue;
+        }
+
+        const id = typeof item['Id'] === 'string' ? item['Id'].trim() : '';
+        const name =
+            typeof item['Name'] === 'string' ? item['Name'].trim() : '';
+
+        if (id && name) {
+            entries.push(Object.freeze({ Id: id, Name: name }));
+        }
+    }
+
+    return Object.freeze(entries);
+}
+
+/**
+ * Produce an updated ServerConfiguration record with TinkerNorth installed first or removed.
+ * @param config - Existing Jellyfin ServerConfiguration JSON record.
+ * @param action - 'install' to place TinkerNorth first, or 'remove' to strip it.
+ * @returns Frozen updated ServerConfiguration record preserving all other server fields.
+ */
+export function buildUpdatedServerConfig(
+    config: Readonly<Record<string, unknown>>,
+    action: 'install' | 'remove'
+): Readonly<Record<string, unknown>> {
+    const existing = parseCastReceiverApplications(config);
+    const withoutTinkerNorth = existing.filter(
+        (entry) =>
+            entry.Id.toUpperCase() !== TINKERNORTH_CAST_APP_ID.toUpperCase()
+    );
+    const nextApps: readonly CastReceiverAppEntry[] =
+        action === 'install'
+            ? Object.freeze([
+                  Object.freeze({
+                      Id: TINKERNORTH_CAST_APP_ID,
+                      Name: TINKERNORTH_CAST_APP_NAME
+                  }),
+                  ...withoutTinkerNorth
+              ])
+            : Object.freeze(withoutTinkerNorth);
+
+    return Object.freeze({
+        ...config,
+        CastReceiverApplications: nextApps
+    });
+}
+
+/**
  * Merge serialized ReceiverPreferences onto an existing DisplayPreferencesDto without dropping unrelated keys.
  * @param existing - Previously loaded DisplayPreferencesDto, if any.
  * @param prefs - ReceiverPreferences to serialize and persist.
@@ -344,6 +418,11 @@ export function mountSettingsApp(
             '#pref-enable-surround-sound',
             HTMLInputElement
         ),
+        installReceiverButton: requireTypedElement(
+            doc,
+            '#install-receiver-button',
+            HTMLButtonElement
+        ),
         maxBitrateSelect: requireTypedElement(
             doc,
             '#pref-max-bitrate',
@@ -357,12 +436,20 @@ export function mountSettingsApp(
             HTMLFormElement
         ),
         preferencesSection: requireElement(doc, '#preferences-section'),
+        removeReceiverButton: requireTypedElement(
+            doc,
+            '#remove-receiver-button',
+            HTMLButtonElement
+        ),
         resetDefaultsButton: requireTypedElement(
             doc,
             '#reset-defaults-button',
             HTMLButtonElement
         ),
         saveButton: requireTypedElement(doc, '#save-button', HTMLButtonElement),
+        serverSetupList: requireElement(doc, '#server-setup-list'),
+        serverSetupSection: requireElement(doc, '#server-setup-section'),
+        serverSetupStatus: requireElement(doc, '#server-setup-status'),
         serverUrl: requireTypedElement(doc, '#server-url', HTMLInputElement),
         showCodecBadges: requireTypedElement(
             doc,
@@ -389,6 +476,7 @@ export function mountSettingsApp(
     let disposed = false;
     let session: ConnectedSession | null = null;
     let loadedDto: DisplayPreferencesDto | null = null;
+    let loadedServerConfig: Readonly<Record<string, unknown>> | null = null;
     let activeAbort: AbortController | null = null;
 
     const isDisposed = (): boolean => disposed;
@@ -417,6 +505,51 @@ export function mountSettingsApp(
         elements.saveButton.disabled = nextBusy;
         elements.disconnectButton.disabled = nextBusy;
         elements.resetDefaultsButton.disabled = nextBusy;
+        elements.installReceiverButton.disabled = nextBusy;
+        elements.removeReceiverButton.disabled = nextBusy;
+    };
+
+    const renderServerSetup = (
+        config: Readonly<Record<string, unknown>> | null
+    ): void => {
+        if (!config) {
+            elements.serverSetupSection.classList.add('d-none');
+            elements.serverSetupStatus.textContent = '';
+            elements.serverSetupList.textContent = '';
+
+            return;
+        }
+
+        const apps = parseCastReceiverApplications(config);
+        const matchIndex = apps.findIndex(
+            (entry) =>
+                entry.Id.toUpperCase() === TINKERNORTH_CAST_APP_ID.toUpperCase()
+        );
+        const isInstalled = matchIndex >= 0;
+        const isDefault = matchIndex === 0;
+
+        if (!isInstalled) {
+            elements.serverSetupStatus.textContent = `TinkerNorth (${TINKERNORTH_CAST_APP_ID}) is not registered on this server yet.`;
+            elements.installReceiverButton.textContent = `Install Receiver (${TINKERNORTH_CAST_APP_ID})`;
+            elements.installReceiverButton.classList.remove('d-none');
+            elements.removeReceiverButton.classList.add('d-none');
+        } else if (!isDefault) {
+            elements.serverSetupStatus.textContent = `TinkerNorth (${TINKERNORTH_CAST_APP_ID}) is registered, but another receiver is listed first.`;
+            elements.installReceiverButton.textContent =
+                'Move TinkerNorth to First (Default)';
+            elements.installReceiverButton.classList.remove('d-none');
+            elements.removeReceiverButton.classList.remove('d-none');
+        } else {
+            elements.serverSetupStatus.textContent = `TinkerNorth (${TINKERNORTH_CAST_APP_ID}) is installed and set as the default receiver.`;
+            elements.installReceiverButton.classList.add('d-none');
+            elements.removeReceiverButton.classList.remove('d-none');
+        }
+
+        elements.serverSetupList.textContent =
+            apps.length > 0
+                ? `Registered Cast receivers: ${apps.map((entry) => `${entry.Name} (${entry.Id})`).join(', ')}`
+                : 'No Cast receivers are currently registered on this server.';
+        elements.serverSetupSection.classList.remove('d-none');
     };
 
     const setAuthMode = (nextMode: AuthMode): void => {
@@ -570,6 +703,11 @@ export function mountSettingsApp(
         }
 
         const userRecord = isRecord(payload['User']) ? payload['User'] : null;
+        const policyRecord =
+            userRecord && isRecord(userRecord['Policy'])
+                ? userRecord['Policy']
+                : null;
+        const isAdmin = policyRecord?.['IsAdministrator'] === true;
         const accessToken =
             typeof payload['AccessToken'] === 'string'
                 ? payload['AccessToken']
@@ -591,6 +729,7 @@ export function mountSettingsApp(
 
         return Object.freeze({
             accessToken,
+            isAdmin,
             serverUrl,
             usedPasswordAuth: true,
             userId,
@@ -626,6 +765,11 @@ export function mountSettingsApp(
         }
 
         const payload: unknown = await response.json();
+        const policyRecord =
+            isRecord(payload) && isRecord(payload['Policy'])
+                ? payload['Policy']
+                : null;
+        const isAdmin = policyRecord?.['IsAdministrator'] === true;
         const userId =
             isRecord(payload) && typeof payload['Id'] === 'string'
                 ? payload['Id']
@@ -643,11 +787,47 @@ export function mountSettingsApp(
 
         return Object.freeze({
             accessToken,
+            isAdmin,
             serverUrl,
             usedPasswordAuth: false,
             userId,
             userName
         });
+    };
+
+    const fetchServerConfigIfAdmin = async (
+        activeSession: ConnectedSession,
+        signal: AbortSignal
+    ): Promise<Readonly<Record<string, unknown>> | null> => {
+        if (!activeSession.isAdmin) {
+            return null;
+        }
+
+        try {
+            const response = await fetchFn(
+                buildServerUrl(activeSession.serverUrl, 'System/Configuration'),
+                {
+                    headers: {
+                        Authorization: buildSettingsAuthHeader(
+                            clientVersion,
+                            activeSession.accessToken
+                        )
+                    },
+                    method: 'GET',
+                    signal
+                }
+            );
+
+            if (!response.ok) {
+                return null;
+            }
+
+            const payload: unknown = await response.json();
+
+            return isRecord(payload) ? payload : null;
+        } catch {
+            return null;
+        }
     };
 
     const fetchDisplayPreferences = async (
@@ -733,7 +913,10 @@ export function mountSettingsApp(
                     authMode === 'password'
                         ? await authenticateWithPassword(normalizedUrl, signal)
                         : await authenticateWithToken(normalizedUrl, signal);
-                const dto = await fetchDisplayPreferences(nextSession, signal);
+                const [dto, serverConfig] = await Promise.all([
+                    fetchDisplayPreferences(nextSession, signal),
+                    fetchServerConfigIfAdmin(nextSession, signal)
+                ]);
 
                 if (isDisposed() || signal.aborted) {
                     return;
@@ -741,6 +924,8 @@ export function mountSettingsApp(
 
                 session = nextSession;
                 loadedDto = dto;
+                loadedServerConfig = serverConfig;
+                renderServerSetup(serverConfig);
                 applyPreferencesToForm(
                     parseReceiverPreferences(dto.CustomPrefs)
                 );
@@ -818,6 +1003,8 @@ export function mountSettingsApp(
 
                     session = null;
                     loadedDto = null;
+                    loadedServerConfig = null;
+                    renderServerSetup(null);
                     elements.password.value = '';
                     elements.connectionSummary.textContent = '';
                     elements.preferencesSection.classList.add('d-none');
@@ -843,6 +1030,85 @@ export function mountSettingsApp(
         })();
     };
 
+    const handleServerReceiverAction = (action: 'install' | 'remove'): void => {
+        if (busy || !session || !loadedServerConfig) {
+            return;
+        }
+
+        const activeSession = session;
+        const updatedConfig = buildUpdatedServerConfig(
+            loadedServerConfig,
+            action
+        );
+
+        activeAbort?.abort();
+        activeAbort = new AbortController();
+
+        const { signal } = activeAbort;
+
+        setBusy(true);
+        showStatus(
+            'info',
+            action === 'install'
+                ? 'Registering TinkerNorth Cast receiver on Jellyfin…'
+                : 'Removing TinkerNorth Cast receiver from Jellyfin…'
+        );
+
+        void (async (): Promise<void> => {
+            try {
+                const response = await fetchFn(
+                    buildServerUrl(
+                        activeSession.serverUrl,
+                        'System/Configuration'
+                    ),
+                    {
+                        body: JSON.stringify(updatedConfig),
+                        headers: {
+                            Authorization: buildSettingsAuthHeader(
+                                clientVersion,
+                                activeSession.accessToken
+                            ),
+                            'Content-Type': 'application/json'
+                        },
+                        method: 'POST',
+                        signal
+                    }
+                );
+
+                if (!response.ok) {
+                    throw createHttpError(response.status);
+                }
+
+                if (isDisposed()) {
+                    return;
+                }
+
+                loadedServerConfig = updatedConfig;
+                renderServerSetup(updatedConfig);
+                showStatus(
+                    'success',
+                    action === 'install'
+                        ? `Registered ${TINKERNORTH_CAST_APP_NAME} (${TINKERNORTH_CAST_APP_ID}) on Jellyfin. Refresh your Jellyfin app and select ${TINKERNORTH_CAST_APP_NAME} under Playback -> Google Cast version.`
+                        : `Removed ${TINKERNORTH_CAST_APP_NAME} (${TINKERNORTH_CAST_APP_ID}) from Jellyfin.`
+                );
+            } catch (error) {
+                reportAsyncError(error);
+            } finally {
+                if (!isDisposed()) {
+                    setBusy(false);
+                }
+            }
+        })();
+    };
+
+    const onInstallReceiverClick = (): void => {
+        handleServerReceiverAction('install');
+    };
+
+    const onRemoveReceiverClick = (): void => {
+        handleServerReceiverAction('remove');
+    };
+
     const handleDisconnectClick = (): void => {
         if (busy || !session) {
             return;
@@ -862,6 +1128,8 @@ export function mountSettingsApp(
 
                 session = null;
                 loadedDto = null;
+                loadedServerConfig = null;
+                renderServerSetup(null);
                 elements.password.value = '';
                 elements.apiToken.value = '';
                 elements.connectionSummary.textContent = '';
@@ -903,6 +1171,14 @@ export function mountSettingsApp(
     elements.connectionForm.addEventListener('submit', handleConnectSubmit);
     elements.preferencesForm.addEventListener('submit', handleSaveSubmit);
     elements.disconnectButton.addEventListener('click', handleDisconnectClick);
+    elements.installReceiverButton.addEventListener(
+        'click',
+        onInstallReceiverClick
+    );
+    elements.removeReceiverButton.addEventListener(
+        'click',
+        onRemoveReceiverClick
+    );
     elements.resetDefaultsButton.addEventListener(
         'click',
         handleResetDefaultsClick
@@ -919,6 +1195,7 @@ export function mountSettingsApp(
             activeAbort = null;
             session = null;
             loadedDto = null;
+            loadedServerConfig = null;
             elements.authModePassword.removeEventListener(
                 'click',
                 onPasswordModeClick
@@ -938,6 +1215,14 @@ export function mountSettingsApp(
             elements.disconnectButton.removeEventListener(
                 'click',
                 handleDisconnectClick
+            );
+            elements.installReceiverButton.removeEventListener(
+                'click',
+                onInstallReceiverClick
+            );
+            elements.removeReceiverButton.removeEventListener(
+                'click',
+                onRemoveReceiverClick
             );
             elements.resetDefaultsButton.removeEventListener(
                 'click',

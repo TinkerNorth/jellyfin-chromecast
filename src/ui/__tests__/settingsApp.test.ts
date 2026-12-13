@@ -11,10 +11,14 @@ import {
 import type { FetchFn } from '../../jellyfin/client';
 import {
     buildSettingsAuthHeader,
+    buildUpdatedServerConfig,
     mergeDisplayPreferencesDto,
     mountSettingsApp,
     normalizeServerUrl,
-    parseDisplayPreferencesDto
+    parseCastReceiverApplications,
+    parseDisplayPreferencesDto,
+    TINKERNORTH_CAST_APP_ID,
+    TINKERNORTH_CAST_APP_NAME
 } from '../settingsApp';
 
 const SETTINGS_HTML = readFileSync(
@@ -1091,5 +1095,295 @@ describe('mountSettingsApp', () => {
         app5.dispose();
         lateDisconnectLogout.resolve(new Response(null, { status: 204 }));
         await flushAsync();
+    });
+
+    test('parseCastReceiverApplications and buildUpdatedServerConfig normalize, install first, deduplicate, and remove cleanly', () => {
+        expect(parseCastReceiverApplications({})).toStrictEqual([]);
+        expect(
+            parseCastReceiverApplications({
+                CastReceiverApplications: [
+                    null,
+                    42,
+                    { Id: '', Name: 'MissingId' },
+                    { Id: 'F007D354', Name: '  ' },
+                    { Id: 123, Name: 456 },
+                    { Id: ' F007D354 ', Name: ' Stable ' }
+                ]
+            })
+        ).toStrictEqual([{ Id: 'F007D354', Name: 'Stable' }]);
+
+        const baseConfig = {
+            CastReceiverApplications: [
+                { Id: 'F007D354', Name: 'Stable' },
+                { Id: 'b6a716e6', Name: 'Old TN' },
+                { Id: '6F511C87', Name: 'Unstable' }
+            ],
+            ServerName: 'Homelab'
+        };
+
+        const installed = buildUpdatedServerConfig(baseConfig, 'install');
+
+        expect(installed).toStrictEqual({
+            CastReceiverApplications: [
+                {
+                    Id: TINKERNORTH_CAST_APP_ID,
+                    Name: TINKERNORTH_CAST_APP_NAME
+                },
+                { Id: 'F007D354', Name: 'Stable' },
+                { Id: '6F511C87', Name: 'Unstable' }
+            ],
+            ServerName: 'Homelab'
+        });
+
+        const removed = buildUpdatedServerConfig(installed, 'remove');
+
+        expect(removed).toStrictEqual({
+            CastReceiverApplications: [
+                { Id: 'F007D354', Name: 'Stable' },
+                { Id: '6F511C87', Name: 'Unstable' }
+            ],
+            ServerName: 'Homelab'
+        });
+    });
+
+    test('admin server setup installs, promotes to default, removes, handles errors/disposal, and hides gracefully on failure', async () => {
+        // 1. Admin connects with password when server has no Cast receivers -> install -> remove -> POST error -> dispose mid-request
+        let serverConfigBody: Record<string, unknown> = {
+            CastReceiverApplications: [],
+            ServerName: 'Homelab'
+        };
+        let failPostConfig = false;
+        let deferPost: ReturnType<typeof createDeferredResponse> | null = null;
+        const postedConfigs: Record<string, unknown>[] = [];
+
+        const fetchFn = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/AuthenticateByName')) {
+                return Promise.resolve(
+                    jsonResponse({
+                        AccessToken: 'adm-tok',
+                        User: {
+                            Id: 'admin-1',
+                            Name: 'Admin',
+                            Policy: { IsAdministrator: true }
+                        }
+                    })
+                );
+            }
+
+            if (url.includes('/DisplayPreferences/usersettings')) {
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }
+
+            if (
+                url.endsWith('/System/Configuration') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(jsonResponse(serverConfigBody));
+            }
+
+            if (
+                url.endsWith('/System/Configuration') &&
+                init?.method === 'POST'
+            ) {
+                if (deferPost) {
+                    return deferPost.promise;
+                }
+
+                if (failPostConfig) {
+                    return Promise.resolve(
+                        new Response('denied', { status: 403 })
+                    );
+                }
+
+                const parsed = JSON.parse(
+                    typeof init.body === 'string' ? init.body : '{}'
+                ) as Record<string, unknown>;
+
+                postedConfigs.push(parsed);
+                serverConfigBody = parsed;
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 204 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.0.2',
+            doc: document,
+            fetchFn
+        });
+
+        // Clicking install/remove before connecting is a no-op
+        getTypedEl('#install-receiver-button', HTMLButtonElement).click();
+        getTypedEl('#remove-receiver-button', HTMLButtonElement).click();
+        expect(postedConfigs).toHaveLength(0);
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#username', HTMLInputElement).value = 'admin';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(
+            getEl('#server-setup-section').classList.contains('d-none')
+        ).toBe(false);
+        expect(getEl('#server-setup-status').textContent).toContain(
+            'is not registered on this server yet'
+        );
+        expect(getEl('#server-setup-list').textContent).toContain(
+            'No Cast receivers are currently registered'
+        );
+        expect(
+            getEl('#remove-receiver-button').classList.contains('d-none')
+        ).toBe(true);
+
+        // One-click install
+        getTypedEl('#install-receiver-button', HTMLButtonElement).click();
+        await flushAsync();
+
+        expect(postedConfigs).toHaveLength(1);
+        expect(getEl('#server-setup-status').textContent).toContain(
+            'installed and set as the default receiver'
+        );
+        expect(getEl('#server-setup-list').textContent).toContain(
+            'TinkerNorth (B6A716E6)'
+        );
+        expect(
+            getEl('#install-receiver-button').classList.contains('d-none')
+        ).toBe(true);
+        expect(
+            getEl('#remove-receiver-button').classList.contains('d-none')
+        ).toBe(false);
+
+        // Remove receiver
+        getTypedEl('#remove-receiver-button', HTMLButtonElement).click();
+        await flushAsync();
+
+        expect(postedConfigs).toHaveLength(2);
+        expect(getEl('#server-setup-status').textContent).toContain(
+            'not registered on this server yet'
+        );
+
+        // Error on POST surfaces banner without breaking UI
+        failPostConfig = true;
+        getTypedEl('#install-receiver-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+        failPostConfig = false;
+
+        // Dispose while POST is in flight ignores late 204 cleanly
+        deferPost = createDeferredResponse();
+        getTypedEl('#install-receiver-button', HTMLButtonElement).click();
+        app.dispose();
+        deferPost.resolve(new Response(null, { status: 204 }));
+        await flushAsync();
+
+        // 2. Admin token connect where TinkerNorth is installed second -> shows "Move TinkerNorth to First"
+        mountSettingsDom();
+
+        const app2 = mountSettingsApp({
+            clientVersion: '4.0.2',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url) => {
+                if (url.endsWith('/Users/Me')) {
+                    return Promise.resolve(
+                        jsonResponse({
+                            Id: 'admin-2',
+                            Name: 'AdminToken',
+                            Policy: { IsAdministrator: true }
+                        })
+                    );
+                }
+
+                if (url.includes('/DisplayPreferences/usersettings')) {
+                    return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+                }
+
+                return Promise.resolve(
+                    jsonResponse({
+                        CastReceiverApplications: [
+                            { Id: 'F007D354', Name: 'Stable' },
+                            { Id: 'B6A716E6', Name: 'TinkerNorth' }
+                        ]
+                    })
+                );
+            })
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-adm';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(getEl('#server-setup-status').textContent).toContain(
+            'another receiver is listed first'
+        );
+        expect(getEl('#install-receiver-button').textContent).toBe(
+            'Move TinkerNorth to First (Default)'
+        );
+        expect(
+            getEl('#remove-receiver-button').classList.contains('d-none')
+        ).toBe(false);
+        app2.dispose();
+
+        // 3. Admin config GET non-ok, non-record JSON, or network throw keeps server-setup-section cleanly hidden
+        for (const mode of ['http-500', 'non-record', 'throw'] as const) {
+            mountSettingsDom();
+
+            const appFail = mountSettingsApp({
+                clientVersion: '4.0.2',
+                doc: document,
+                fetchFn: vi.fn<FetchFn>((url) => {
+                    if (url.endsWith('/Users/Me')) {
+                        return Promise.resolve(
+                            jsonResponse({
+                                Id: 'admin-3',
+                                Name: 'AdminFail',
+                                Policy: { IsAdministrator: true }
+                            })
+                        );
+                    }
+
+                    if (url.includes('/DisplayPreferences/usersettings')) {
+                        return Promise.resolve(
+                            jsonResponse({ CustomPrefs: {} })
+                        );
+                    }
+
+                    if (mode === 'http-500') {
+                        return Promise.resolve(
+                            new Response('err', { status: 500 })
+                        );
+                    }
+
+                    if (mode === 'non-record') {
+                        return Promise.resolve(jsonResponse('not-an-object'));
+                    }
+
+                    return Promise.reject(new Error('offline'));
+                })
+            });
+
+            getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+            getTypedEl('#server-url', HTMLInputElement).value =
+                'https://jf.local';
+            getTypedEl('#api-token', HTMLInputElement).value = 'tok-fail';
+            getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+                new Event('submit', { cancelable: true })
+            );
+            await flushAsync();
+
+            expect(
+                getEl('#server-setup-section').classList.contains('d-none')
+            ).toBe(true);
+            appFail.dispose();
+        }
     });
 });

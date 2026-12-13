@@ -5,30 +5,80 @@
 [![CodeQL](https://github.com/TinkerNorth/jellyfin-chromecast/actions/workflows/codeql.yml/badge.svg)](https://github.com/TinkerNorth/jellyfin-chromecast/actions/workflows/codeql.yml)
 [![Release](https://img.shields.io/github/v/release/TinkerNorth/jellyfin-chromecast)](https://github.com/TinkerNorth/jellyfin-chromecast/releases)
 [![License: GPL-2.0-or-later](https://img.shields.io/github/license/TinkerNorth/jellyfin-chromecast)](LICENSE.md)
+[![Sponsor](https://img.shields.io/badge/Sponsor-TinkerNorth-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/TinkerNorth)
 
-A zero-dependency, clean-architecture Google Cast Web Receiver (CAF v3) for [Jellyfin](https://jellyfin.org), maintained by [TinkerNorth](https://github.com/TinkerNorth) and forked from [`jellyfin/jellyfin-chromecast`](https://github.com/jellyfin/jellyfin-chromecast) under the GPL-2.0-or-later license.
+A ground-up, zero-dependency Google Cast Web Receiver (CAF v3) for [Jellyfin](https://jellyfin.org), maintained by [TinkerNorth](https://tinkernorth.com/) and forked from [`jellyfin/jellyfin-chromecast`](https://github.com/jellyfin/jellyfin-chromecast) under the GPL-2.0-or-later license.
 
-## Highlights
+Built to replace the black-screen movie-switching bug, subtitle burn-in transcodes, stereo-only surround fallback, and orphaned server FFmpeg sessions with a deterministic immutable finite-state machine, client-side PGS/ASS subtitles, 5.1/7.1 surround passthrough, and 100% V8 test coverage.
 
-- **Zero runtime npm dependencies (~32 kB gzipped)** — Custom `fetch`-based Jellyfin client with strict origin-scoped `MediaBrowser` `Authorization` headers, `keepalive` shutdown reporting, and native `AbortSignal` cancellation; no `@jellyfin/sdk` or `axios` overhead.
-- **Surround, HDR & Client-Side Subtitle Engine** — Advertises 5.1/7.1 surround passthrough (`eac3`, `ac3`, `opus`, `flac`, `alac`, `dts`) over fMP4 HLS & MP4, explicitly probes HDR10 / HLG / Dolby Vision / Atmos, and renders Blu-ray **PGS (`.sup`)** and styled **ASS/SSA** subtitles directly on a synchronized `<canvas>` overlay — eliminating 4K HDR burn-in transcodes and startup subtitle stalls.
-- **Smart Player Intelligence & Surgical Recovery** — Shaka buffer/retry tuning, dynamic `autoResumeDuration`, 15-second buffering stall watchdog, multi-step surgical recovery (`retry → stereo → SDR → H.264 → transcode → error toast`), Media Segments Intro/Recap auto-skip, background next-episode prefetching with a gapless **Up Next** countdown card, Trickplay sprite seek previews, and native CAF v3 `QueueManager` sync.
-- **Modern TV UX, Music Mode & Ambient Idle Screen** — Glassmorphic codec badges (`4K`, `Dolby Vision`, `HEVC`, `5.1 E-AC-3`), 6-line live telemetry HUD (`ToggleStats`), branded loading overlay, dedicated **Music Now Playing** view with blurred cover art and 3-line synchronized karaoke lyrics, and a dual-layer Ken Burns ambient idle screen with live clock and `"Continue Watching"` backdrop rotation.
-- **Per-User Receiver Settings Companion (`/settings.html`)** — Zero-fork per-user preferences persisted directly in Jellyfin `DisplayPreferences` (`client=tinkernorth-cast`) and managed via the hosted companion page at [`https://jellyfin-cast.tinkernorth.com/settings.html`](https://jellyfin-cast.tinkernorth.com/settings.html) or the additive `urn:x-cast:com.tinkernorth.jellyfin` namespace.
-- **Explicit immutable FSM core & server hygiene** — Pure `(state, event) → { state, effects }` transitions under `src/domain/`, memoized DOM diffing, strict dependency injection, zero `window.*` globals, zero circular imports, reliable movie-to-movie switching, and `keepalive: true` FFmpeg transcode teardown on switch, stop, error, and Cast `SHUTDOWN`.
-- **Zero-suppression, 100%-covered engineering** — ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, repo-wide zero-suppression checks (source, tests, scripts, and workflows), **100% Vitest V8 coverage gates** (statements, branches, functions, and lines across all 34 runtime modules), 6 Playwright real-Chromium E2E suites, CodeQL, OSV-Scanner, Gitleaks, SHA-pinned workflows, CycloneDX SBOMs, and automated tag releases.
+Read the full engineering deep dive: **[Rebuilding the Jellyfin Chromecast Receiver from Scratch](https://tinkernorth.com/rebuilding-jellyfin-chromecast/)**
 
-## Using the Receiver with Jellyfin
+## Screenshots
 
-### Option 1: Use the Hosted TinkerNorth Receiver
+| Video Playback OSD (4K HDR, Canvas ASS, Stats, Up Next, Intro Skip) | Music Now Playing (FLAC 24-bit / 96 kHz + Synced Lyrics)     |
+| ------------------------------------------------------------------- | ------------------------------------------------------------ |
+| ![Video Playback OSD](docs/screenshots/playback-osd.png)            | ![Music Now Playing](docs/screenshots/music-now-playing.png) |
+
+| Ambient Idle Screen (Clock + Continue Watching)           | Hosted Setup & Per-User Settings Companion (`/settings.html`)  |
+| --------------------------------------------------------- | -------------------------------------------------------------- |
+| ![Ambient Idle Screen](docs/screenshots/ambient-idle.png) | ![Settings Companion](docs/screenshots/settings-companion.png) |
+
+## Official Stable vs. TinkerNorth v4
+
+| Capability                               | Official Stable (`F007D354`)               | TinkerNorth v4 (`B6A716E6`)                                                              |
+| ---------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| Movie-to-movie switching                 | Frequent black screen with audio only      | Fixed via single-flight generation gate + explicit FSM                                   |
+| Orphaned server FFmpeg teardown          | Often left running after switch/disconnect | `keepalive` teardown on switch, stop, error, and `SHUTDOWN`                              |
+| Surround sound (5.1 / 7.1)               | Often falls back to stereo AAC             | Prioritizes E-AC-3 / AC-3 / Opus / FLAC / ALAC / DTS over fMP4 HLS                       |
+| Blu-ray PGS (`.sup`) & ASS/SSA subtitles | Forces full video transcode burn-in        | Zero-dependency `<canvas>` subtitle renderer loaded on demand                            |
+| Playback error recovery                  | Fails hard or stalls indefinitely          | 15s stall watchdog + surgical downgrade (`retry -> stereo -> SDR -> H.264 -> transcode`) |
+| Binge-watching & Media Segments          | None                                       | Intro/Recap auto-skip + pre-fetched gapless Up Next countdown                            |
+| Music casting                            | Basic audio screen                         | Dedicated Music Now Playing view + synced 3-line LRC lyrics                              |
+| Per-user receiver preferences            | None                                       | Persisted in Jellyfin `DisplayPreferences` via `/settings.html`                          |
+| Runtime npm dependencies                 | `@jellyfin/sdk` + `axios` (~220 kB)        | **0** runtime dependencies (~32 kB gzipped)                                              |
+| Test coverage & CI gates                 | Minimal                                    | 100% Vitest V8 coverage across 34 modules + 6 Chromium E2E suites                        |
+
+## Quick Setup (Hosted TinkerNorth Receiver)
+
+All existing official Jellyfin apps (Web, Android, iOS, Swiftfin, Findroid) work out of the box with no sender app forks required.
 
 | Setting                      | Value                                                 |
 | ---------------------------- | ----------------------------------------------------- |
 | Cast Receiver Application ID | `B6A716E6`                                            |
+| Receiver Name                | `TinkerNorth`                                         |
 | Receiver URL                 | `https://jellyfin-cast.tinkernorth.com/`              |
-| Settings Companion URL       | `https://jellyfin-cast.tinkernorth.com/settings.html` |
+| Setup & Settings Companion   | `https://jellyfin-cast.tinkernorth.com/settings.html` |
 
-On Jellyfin 10.9+ / 12.x, add a custom Cast Receiver entry in your Jellyfin server's `config/system.xml` (or via the Jellyfin API under `CastReceiverApplications`):
+### Method 1: 1-Click Server Setup (Recommended for HTTPS Servers)
+
+1. Open **[`https://jellyfin-cast.tinkernorth.com/settings.html`](https://jellyfin-cast.tinkernorth.com/settings.html)** in your browser.
+2. Enter your Jellyfin server URL (must use `https://` due to browser mixed-content rules) and sign in with a **Jellyfin Administrator** account.
+3. Click **Install Receiver (B6A716E6)** in the **Server Cast Receiver Setup** card. This registers TinkerNorth first in your server's `CastReceiverApplications` list immediately with no XML editing and no server restart.
+4. Optionally adjust your personal playback defaults (Intro/Recap auto-skip, HDR/Surround toggles, bitrate cap, codec badges) and click **Save to Jellyfin** (password logins are signed out automatically).
+5. On your phone or web browser, go to **User Settings -> Playback -> Google Cast version** and select **TinkerNorth** (or refresh if it is now the first default).
+
+> **Privacy note:** `/settings.html` is a static client-side page with zero analytics or tracking. All API calls go directly from your browser to your Jellyfin server.
+
+### Method 2: Zero-Restart Console One-Liner (Works on HTTP and HTTPS)
+
+If your Jellyfin server is only reachable over plain `http://` on your LAN, open your Jellyfin Web dashboard as an administrator, press `F12` to open the browser Console, and run:
+
+```js
+ApiClient.getServerConfiguration().then((cfg) => {
+    const others = (cfg.CastReceiverApplications || []).filter(
+        (app) => app.Id.toUpperCase() !== 'B6A716E6'
+    );
+    cfg.CastReceiverApplications = [
+        { Id: 'B6A716E6', Name: 'TinkerNorth' },
+        ...others
+    ];
+    return ApiClient.updateServerConfiguration(cfg);
+});
+```
+
+### Method 3: Manual `config/system.xml`
+
+Add the entry to `<CastReceiverApplications>` in your Jellyfin server's `config/system.xml` and restart Jellyfin:
 
 ```xml
 <CastReceiverApplications>
@@ -43,13 +93,24 @@ On Jellyfin 10.9+ / 12.x, add a custom Cast Receiver entry in your Jellyfin serv
 </CastReceiverApplications>
 ```
 
-Then select **TinkerNorth** in each client under **User Settings → Playback → Google Cast version**.
+### Per-User Settings for Non-Admin Users
 
-### Option 2: Self-Host Your Own Receiver
+Any user on your Jellyfin server can visit [`https://jellyfin-cast.tinkernorth.com/settings.html`](https://jellyfin-cast.tinkernorth.com/settings.html) at any time to customize their own Cast preferences (auto-skip intros/recaps, HDR/Dolby Vision, surround sound, client-side ASS/PGS subtitles, maximum bitrate cap, codec badges, telemetry HUD, and 24-hour ambient clock). Non-admin accounts only see their personal preferences, stored directly inside Jellyfin under `DisplayPreferences/usersettings?client=tinkernorth-cast`.
 
-1. Build the static receiver bundle with `npm ci && npm run build` (or download a versioned release archive from [GitHub Releases](https://github.com/TinkerNorth/jellyfin-chromecast/releases)).
-2. Host the `dist/` directory over HTTPS (valid TLS certificate required by Google Cast devices).
-3. Register a Custom Receiver in the [Google Cast SDK Developer Console](https://cast.google.com/publish/) pointing to your HTTPS URL, and add the generated Application ID to your Jellyfin server configuration.
+### Self-Hosting Your Own Receiver
+
+1. Build the static bundle with `npm ci && npm run build` (or download a versioned release zip with SHA-256 checksums and CycloneDX SBOM from [GitHub Releases](https://github.com/TinkerNorth/jellyfin-chromecast/releases)).
+2. Serve `dist/` over HTTPS (Google Cast requires a valid TLS certificate).
+3. Register a Custom Receiver in the [Google Cast SDK Developer Console](https://cast.google.com/publish/) pointing to your HTTPS URL, and add your generated Application ID to Jellyfin's `CastReceiverApplications`.
+
+## Highlights
+
+- **Zero runtime npm dependencies (~32 kB gzipped):** Custom `fetch`-based Jellyfin client with strict origin+base-path `MediaBrowser` `Authorization` headers, `keepalive` shutdown reporting, and native `AbortSignal` cancellation.
+- **Surround, HDR & Client-Side Subtitle Engine:** Probes CAF `EventType.READY` EDID flags (`IS_HDR_SUPPORTED`, `IS_DV_SUPPORTED`, `IS_DOLBY_ATMOS_SUPPORTED`, `HI_RES_AUDIO_SUPPORTED`), prioritizes 5.1/7.1 `eac3`/`ac3` over `aac`, and renders Blu-ray PGS (`.sup`) and styled ASS/SSA tracks directly on a `<canvas>` overlay on demand.
+- **Smart Player Intelligence & Surgical Recovery:** Tuned Shaka MSE buffers (`bufferingGoal: 20`, `bufferBehind: 10`) sized cleanly for 1 GB RAM Chromecast Ultra devices, 15-second buffering stall watchdog, multi-step downgrade recovery, Media Segments Intro/Recap auto-skip, background next-episode prefetching with Up Next countdown, Trickplay sprite seek previews, and native CAF `QueueManager` sync.
+- **Modern TV UX, Music Mode & Ambient Idle Screen:** Glassmorphic codec badges, 6-line live telemetry HUD (`ToggleStats`), branded loading overlay, dedicated Music Now Playing view with blurred cover art and 3-line synchronized lyrics, and dual-layer Ken Burns Continue Watching ambient idle screen.
+- **Explicit Immutable FSM Core:** Pure `(state, event) -> { state, effects }` transitions under `src/domain/`, memoized DOM diffing, strict dependency injection, zero `window.*` globals, and zero circular imports.
+- **Zero-Suppression Engineering:** ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, automated zero-suppression checks across source/tests/scripts/workflows, 100% V8 coverage across all 34 runtime modules, 6 Playwright Chromium E2E suites, CodeQL, OSV-Scanner, Gitleaks, and SHA-pinned GitHub Actions.
 
 ## Development
 
@@ -92,6 +153,7 @@ Releases are cut strictly from semantic version tags (`vX.Y.Z`) matching an entr
 
 ## Documentation
 
+- [Engineering Writeup (tinkernorth.com)](https://tinkernorth.com/rebuilding-jellyfin-chromecast/)
 - [Architecture Overview](docs/ARCHITECTURE.md)
 - [Changelog](CHANGELOG.md)
 - [Contributing Guide](CONTRIBUTING.md)
@@ -100,3 +162,12 @@ Releases are cut strictly from semantic version tags (`vX.Y.Z`) matching an entr
 - [Third-Party Attributions](THIRD_PARTY.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
 - [License (GPL-2.0-or-later)](LICENSE.md)
+
+## Support TinkerNorth
+
+This receiver is free, open-source, and self-funded with zero ads, zero paywalls, and zero tracking. If it rescued your Chromecast setup and you want to support ongoing maintenance and other TinkerNorth open-source projects:
+
+- **[GitHub Sponsors](https://github.com/sponsors/TinkerNorth)** (recommended)
+- **[Ko-fi](https://ko-fi.com/tinkernorth)**
+- **[Buy Me a Coffee](https://buymeacoffee.com/tinkernorth)**
+- **[All TinkerNorth support options](https://tinkernorth.com/donate/)**
