@@ -1,5 +1,9 @@
 import { buildImageUrl } from '../jellyfin/client';
-import type { JellyfinItem, MediaStream, PlayMethod } from '../jellyfin/types';
+import type { JellyfinItem, PlayMethod } from '../jellyfin/types';
+import {
+    resolveDeliveredStream,
+    type PlaybackTelemetryInput
+} from './deliveredStream';
 import {
     resolveActiveLyricsWindow,
     type ActiveLyricsWindow,
@@ -10,7 +14,10 @@ import {
     TICKS_PER_SECOND,
     ticksToSeconds
 } from './mediaSource';
+import type { EffectiveOutputCapabilities } from './metadata';
 import { computePositionTicks, type PlaybackSession } from './reporting';
+
+export type { PlaybackTelemetryInput } from './deliveredStream';
 
 export type PlayedIndicatorState =
     | Readonly<{ count: number; kind: 'count' }>
@@ -36,17 +43,8 @@ export interface PlaybackStatsSummary {
     readonly resolution: string;
     readonly stalls: string;
     readonly subtitle: string;
+    readonly tvOutput: string;
     readonly videoCodec: string;
-}
-
-export interface PlaybackTelemetryInput {
-    readonly decodedFrames: number | null;
-    readonly droppedFrames: number | null;
-    readonly estimatedBandwidthBps: number | null;
-    readonly height: number | null;
-    readonly stallsDetected: number | null;
-    readonly streamBandwidthBps: number | null;
-    readonly width: number | null;
 }
 
 export interface MusicProjection {
@@ -93,6 +91,26 @@ const PLAY_METHOD_LABELS: Readonly<Record<PlayMethod, string>> = Object.freeze({
     DirectStream: 'Direct Stream',
     Transcode: 'Transcode'
 });
+
+const TRANSCODE_REASON_LABELS: Readonly<Record<string, string>> = Object.freeze(
+    {
+        audiobitratenotsupported: 'Audio bitrate',
+        audiochannelsnotsupported: 'Audio channels',
+        audiocodecnotsupported: 'Audio codec',
+        containerbitrateexceedslimit: 'Bitrate limit',
+        containernotsupported: 'Container',
+        directplayerror: 'Fallback',
+        subtitlecodecnotsupported: 'Subtitles',
+        videobitdepthnotsupported: 'Bit depth',
+        videobitratenotsupported: 'Video bitrate',
+        videocodecnotsupported: 'Video codec',
+        videolevelnotsupported: 'Video level',
+        videoprofilenotsupported: 'Video profile',
+        videorangenotsupported: 'HDR range',
+        videorangetypenotsupported: 'HDR range',
+        videoresolutionnotsupported: 'Resolution'
+    }
+);
 
 /**
  * Resolve the primary poster URL for a Jellyfin item.
@@ -349,41 +367,6 @@ export function resolveCriticVerdict(
 }
 
 /**
- * Classify a video MediaStream dynamic range into a concise TV display label.
- * @param videoStream - Active video MediaStream.
- * @returns Dynamic range label ('Dolby Vision', 'HDR10+', 'HDR10', 'HLG', or 'SDR').
- */
-function resolveHdrRangeLabel(videoStream: MediaStream): string {
-    const rangeType = videoStream.VideoRangeType;
-
-    if (rangeType) {
-        if (rangeType.startsWith('DOVI')) {
-            return 'Dolby Vision';
-        }
-
-        if (rangeType === 'HDR10Plus') {
-            return 'HDR10+';
-        }
-
-        if (rangeType === 'HDR10') {
-            return 'HDR10';
-        }
-
-        if (rangeType === 'HLG') {
-            return 'HLG';
-        }
-
-        return 'SDR';
-    }
-
-    if (videoStream.VideoRange?.toUpperCase() === 'HDR') {
-        return 'HDR10';
-    }
-
-    return 'SDR';
-}
-
-/**
  * Format a codec string using a friendly lookup table with uppercase fallback.
  * @param codec - Raw Jellyfin codec identifier.
  * @param table - Friendly codec label lookup map.
@@ -400,6 +383,125 @@ function formatCodecLabel(
     }
 
     return table[trimmed.toLowerCase()] ?? trimmed.toUpperCase();
+}
+
+/**
+ * Format a source-to-delivered transition when values differ, or the single value when unchanged.
+ * @param source - Original source label, if any.
+ * @param delivered - Delivered stream label, if any.
+ * @returns Transition label ('A → B'), single label, or null when both are absent.
+ */
+function formatTransition(
+    source: string | null,
+    delivered: string | null
+): string | null {
+    if (source && delivered && source !== delivered) {
+        return `${source} → ${delivered}`;
+    }
+
+    return delivered ?? source;
+}
+
+/**
+ * Format an audio channel + codec badge token (channels first, e.g. '7.1 TrueHD').
+ * @param channels - Audio channel count.
+ * @param codec - Audio codec identifier.
+ * @returns Combined audio label or null when absent.
+ */
+function formatAudioBadgeToken(
+    channels: number | null,
+    codec: string | null
+): string | null {
+    const parts = [
+        formatChannelLayout(channels),
+        formatCodecLabel(codec, AUDIO_CODEC_LABELS)
+    ].filter((part): part is string => part !== null);
+
+    return parts.length > 0 ? parts.join(' ') : null;
+}
+
+/**
+ * Format an audio codec + channel stats label (codec first, e.g. 'TrueHD 7.1' or 'AAC').
+ * @param codec - Audio codec identifier.
+ * @param channels - Audio channel count.
+ * @returns Combined audio stats label or null when absent.
+ */
+function formatAudioStatsToken(
+    codec: string | null,
+    channels: number | null
+): string | null {
+    const parts = [
+        formatCodecLabel(codec, AUDIO_CODEC_LABELS),
+        formatChannelLayout(channels)
+    ].filter((part): part is string => part !== null);
+
+    return parts.length > 0 ? parts.join(' ') : null;
+}
+
+/**
+ * Format pixel dimensions as 'W×H' when both width and height are positive.
+ * @param width - Pixel width.
+ * @param height - Pixel height.
+ * @returns Dimensions string or null.
+ */
+function formatDimensions(
+    width: number | null,
+    height: number | null
+): string | null {
+    return width && height ? `${width}×${height}` : null;
+}
+
+/**
+ * Map a Jellyfin TranscodeReason identifier into a concise human-readable TV label.
+ * @param reason - Raw Jellyfin TranscodeReason token.
+ * @returns Concise display label.
+ */
+function formatTranscodeReason(reason: string): string {
+    return TRANSCODE_REASON_LABELS[reason.toLowerCase()] ?? reason;
+}
+
+/**
+ * Format the Layer 3 Cast/TV output summary combining decoded telemetry and negotiated HDMI/audio modes.
+ * @param outputCapabilities - Effective Cast/HDMI output capabilities negotiated for this session.
+ * @param telemetry - Optional live CAF/Shaka playback telemetry sample.
+ * @returns Concise TV output summary string, or 'N/A' when unavailable.
+ */
+function formatTvOutput(
+    outputCapabilities?: EffectiveOutputCapabilities,
+    telemetry?: PlaybackTelemetryInput | null
+): string {
+    const parts: string[] = [];
+    const decodedDims = formatDimensions(
+        telemetry?.width ?? null,
+        telemetry?.height ?? null
+    );
+
+    if (decodedDims) {
+        parts.push(decodedDims);
+    }
+
+    if (outputCapabilities) {
+        if (!outputCapabilities.displaySupported) {
+            parts.push('Audio Only');
+        } else if (
+            outputCapabilities.dvSupported &&
+            outputCapabilities.hdrSupported
+        ) {
+            parts.push('Dolby Vision / HDR');
+        } else if (outputCapabilities.dvSupported) {
+            parts.push('Dolby Vision');
+        } else if (outputCapabilities.hdrSupported) {
+            parts.push('HDR');
+        } else {
+            parts.push('SDR');
+        }
+
+        parts.push(
+            outputCapabilities.surroundSupported ? 'Surround' : 'Stereo 2.0'
+        );
+    }
+
+    return parts.length > 0 ? parts.join(' • ') : 'N/A';
 }
 
 /**
@@ -498,7 +600,7 @@ export function formatDurationMmSs(seconds: number): string {
 }
 
 /**
- * Derive an on-screen diagnostic summary of the active playback stream and live telemetry.
+ * Derive an on-screen diagnostic summary comparing source, delivered stream, and TV output telemetry.
  * @param session - Active PlaybackSession.
  * @param telemetry - Optional live CAF/Shaka playback telemetry sample.
  * @returns Frozen PlaybackStatsSummary or null when idle.
@@ -507,29 +609,37 @@ export function buildPlaybackStats(
     session: PlaybackSession,
     telemetry?: PlaybackTelemetryInput | null
 ): PlaybackStatsSummary | null {
-    if (!session.itemId || !session.mediaSource) {
+    const delivered = resolveDeliveredStream(session, telemetry);
+
+    if (!delivered || !session.mediaSource) {
         return null;
     }
 
     const streams = session.mediaSource.MediaStreams ?? [];
-    const videoStream = streams.find((s) => s.Type === 'Video');
-    const audioStream =
-        session.audioStreamIndex != null
-            ? getStreamByIndex(streams, 'Audio', session.audioStreamIndex)
-            : streams.find((s) => s.Type === 'Audio');
     const subtitleStream =
         session.subtitleStreamIndex != null && session.subtitleStreamIndex >= 0
             ? getStreamByIndex(streams, 'Subtitle', session.subtitleStreamIndex)
             : undefined;
-    const resolution =
-        telemetry?.width && telemetry.height
-            ? `${telemetry.width}×${telemetry.height}`
-            : videoStream?.Width && videoStream.Height
-              ? `${videoStream.Width}×${videoStream.Height}`
+    const sourceDims = formatDimensions(
+        delivered.sourceWidth,
+        delivered.sourceHeight
+    );
+    const deliveredDims = formatDimensions(delivered.width, delivered.height);
+    const resolution = formatTransition(sourceDims, deliveredDims) ?? 'N/A';
+
+    const sourceMbps = delivered.sourceBitrateBps
+        ? (delivered.sourceBitrateBps / 1_000_000).toFixed(1)
+        : null;
+    const deliveredMbps = delivered.totalBitrateBps
+        ? (delivered.totalBitrateBps / 1_000_000).toFixed(1)
+        : null;
+    const bitrateMbps =
+        sourceMbps && deliveredMbps && sourceMbps !== deliveredMbps
+            ? `${sourceMbps} → ${deliveredMbps} Mbps`
+            : deliveredMbps
+              ? `${deliveredMbps} Mbps`
               : 'N/A';
-    const bitrateMbps = session.mediaSource.Bitrate
-        ? `${(session.mediaSource.Bitrate / 1_000_000).toFixed(1)} Mbps`
-        : 'N/A';
+
     const liveBps =
         telemetry?.estimatedBandwidthBps && telemetry.estimatedBandwidthBps > 0
             ? telemetry.estimatedBandwidthBps
@@ -546,85 +656,137 @@ export function buildPlaybackStats(
                 : String(telemetry.droppedFrames)
             : 'N/A';
 
+    const sourceVideoLabel = formatCodecLabel(
+        delivered.sourceVideoCodec,
+        VIDEO_CODEC_LABELS
+    );
+    const deliveredVideoLabel = formatCodecLabel(
+        delivered.videoCodec,
+        VIDEO_CODEC_LABELS
+    );
+    const isVideoCopy =
+        session.playMethod === 'Transcode' &&
+        !delivered.isVideoTranscoded &&
+        delivered.hasTranscodingQuery &&
+        deliveredVideoLabel !== null;
+    const videoCodec = isVideoCopy
+        ? `${deliveredVideoLabel} (Copy)`
+        : (formatTransition(sourceVideoLabel, deliveredVideoLabel) ?? 'N/A');
+
+    const hdrRange = delivered.isToneMapped
+        ? `${delivered.sourceHdrLabel} → SDR (Tone-mapped)`
+        : delivered.sourceHdrLabel !== delivered.hdrLabel
+          ? `${delivered.sourceHdrLabel} → ${delivered.hdrLabel}`
+          : delivered.hdrLabel;
+
+    const audioCodec =
+        formatTransition(
+            formatAudioStatsToken(
+                delivered.sourceAudioCodec,
+                delivered.sourceAudioChannels
+            ),
+            formatAudioStatsToken(delivered.audioCodec, delivered.audioChannels)
+        ) ?? 'N/A';
+
+    const container =
+        formatTransition(
+            delivered.sourceContainer?.toUpperCase() ?? null,
+            delivered.container?.toUpperCase() ?? null
+        ) ?? 'N/A';
+
+    const uniqueReasons = [
+        ...new Set(delivered.transcodeReasons.map(formatTranscodeReason))
+    ];
+    const basePlayMethod = session.playMethod ?? 'Unknown';
+    const playMethod =
+        session.playMethod === 'Transcode' && uniqueReasons.length > 0
+            ? `${basePlayMethod} (${uniqueReasons.join(', ')})`
+            : basePlayMethod;
+
+    const subtitleLabel = subtitleStream
+        ? (subtitleStream.DisplayTitle ?? subtitleStream.Language ?? 'On')
+        : 'Off';
+    const subtitle =
+        subtitleStream?.DeliveryMethod === 'Encode'
+            ? `${subtitleLabel} (Burn-in)`
+            : subtitleLabel;
+
     return Object.freeze({
-        audioCodec: (audioStream?.Codec ?? 'N/A').toUpperCase(),
+        audioCodec,
         bitrateMbps,
-        container: (
-            session.mediaSource.TranscodingContainer ??
-            session.mediaSource.Container ??
-            'N/A'
-        ).toUpperCase(),
+        container,
         droppedFrames,
-        hdrRange: videoStream ? resolveHdrRangeLabel(videoStream) : 'N/A',
+        hdrRange,
         liveBitrateMbps,
-        playMethod: session.playMethod ?? 'Unknown',
+        playMethod,
         playSessionId: session.playSessionId ?? 'N/A',
         resolution,
         stalls:
             telemetry?.stallsDetected != null
                 ? String(telemetry.stallsDetected)
                 : 'N/A',
-        subtitle: subtitleStream
-            ? (subtitleStream.DisplayTitle ?? subtitleStream.Language ?? 'On')
-            : 'Off',
-        videoCodec: (videoStream?.Codec ?? 'N/A').toUpperCase()
+        subtitle,
+        tvOutput: formatTvOutput(session.outputCapabilities, telemetry),
+        videoCodec
     });
 }
 
 /**
  * Build a concise frozen list of media codec, HDR, resolution, audio, and play-method badges.
+ * Displays source-to-delivered transitions (e.g. 'HDR10 → SDR', '7.1 TrueHD → 2.0 AAC') when transcoding changes a trait.
  * @param session - Active PlaybackSession.
+ * @param telemetry - Optional live CAF/Shaka playback telemetry sample.
  * @returns Frozen array of badge strings.
  */
-export function buildMediaBadges(session: PlaybackSession): readonly string[] {
-    if (!session.itemId || !session.mediaSource) {
+export function buildMediaBadges(
+    session: PlaybackSession,
+    telemetry?: PlaybackTelemetryInput | null
+): readonly string[] {
+    const delivered = resolveDeliveredStream(session, telemetry);
+
+    if (!delivered) {
         return Object.freeze([]);
     }
 
-    const streams = session.mediaSource.MediaStreams ?? [];
-    const videoStream = streams.find((s) => s.Type === 'Video');
-    const audioStream =
-        session.audioStreamIndex != null
-            ? getStreamByIndex(streams, 'Audio', session.audioStreamIndex)
-            : streams.find((s) => s.Type === 'Audio');
     const badges: string[] = [];
-    const resTier = formatResolutionTier(
-        videoStream?.Width,
-        videoStream?.Height
+    const resBadge = formatTransition(
+        formatResolutionTier(delivered.sourceWidth, delivered.sourceHeight),
+        formatResolutionTier(delivered.width, delivered.height)
     );
 
-    if (resTier) {
-        badges.push(resTier);
+    if (resBadge) {
+        badges.push(resBadge);
     }
 
-    if (videoStream) {
-        const hdrLabel = resolveHdrRangeLabel(videoStream);
-
-        if (hdrLabel !== 'SDR') {
-            badges.push(hdrLabel);
-        }
-
-        const videoCodec = formatCodecLabel(
-            videoStream.Codec,
-            VIDEO_CODEC_LABELS
+    if (delivered.isToneMapped) {
+        badges.push(`${delivered.sourceHdrLabel} → SDR`);
+    } else if (delivered.isHdrDelivered) {
+        badges.push(
+            delivered.sourceHdrLabel !== delivered.hdrLabel
+                ? `${delivered.sourceHdrLabel} → ${delivered.hdrLabel}`
+                : delivered.hdrLabel
         );
-
-        if (videoCodec) {
-            badges.push(videoCodec);
-        }
     }
 
-    if (audioStream) {
-        const channels = formatChannelLayout(audioStream.Channels);
-        const audioCodec = formatCodecLabel(
-            audioStream.Codec,
-            AUDIO_CODEC_LABELS
-        );
-        const audioBadge = [channels, audioCodec].filter(Boolean).join(' ');
+    const videoBadge = formatTransition(
+        formatCodecLabel(delivered.sourceVideoCodec, VIDEO_CODEC_LABELS),
+        formatCodecLabel(delivered.videoCodec, VIDEO_CODEC_LABELS)
+    );
 
-        if (audioBadge) {
-            badges.push(audioBadge);
-        }
+    if (videoBadge) {
+        badges.push(videoBadge);
+    }
+
+    const audioBadge = formatTransition(
+        formatAudioBadgeToken(
+            delivered.sourceAudioChannels,
+            delivered.sourceAudioCodec
+        ),
+        formatAudioBadgeToken(delivered.audioChannels, delivered.audioCodec)
+    );
+
+    if (audioBadge) {
+        badges.push(audioBadge);
     }
 
     if (session.playMethod) {
@@ -654,29 +816,49 @@ export function buildMusicViewModel(
         return null;
     }
 
+    const delivered = resolveDeliveredStream(session);
     const streams = session.mediaSource?.MediaStreams ?? [];
     const audioStream =
         session.audioStreamIndex != null
             ? getStreamByIndex(streams, 'Audio', session.audioStreamIndex)
             : streams.find((s) => s.Type === 'Audio');
-    const codecLabel =
+    const sourceCodecLabel =
         formatCodecLabel(audioStream?.Codec, AUDIO_CODEC_LABELS) ??
         formatCodecLabel(session.mediaSource?.Container, AUDIO_CODEC_LABELS);
-    const techParts: string[] = [];
+    const sourceTechParts: string[] = [];
 
     if (audioStream?.BitDepth && audioStream.BitDepth > 0) {
-        techParts.push(`${audioStream.BitDepth}-bit`);
+        sourceTechParts.push(`${audioStream.BitDepth}-bit`);
     }
 
     if (audioStream?.SampleRate && audioStream.SampleRate > 0) {
         const khz = Number((audioStream.SampleRate / 1000).toFixed(1));
 
-        techParts.push(`${khz} kHz`);
+        sourceTechParts.push(`${khz} kHz`);
     }
 
-    const audioBadge = [codecLabel, techParts.join(' / ')]
+    const sourceBadge = [sourceCodecLabel, sourceTechParts.join(' / ')]
         .filter(Boolean)
         .join(' · ');
+    let audioBadge = sourceBadge;
+
+    if (delivered?.isAudioTranscoded) {
+        const targetCodecLabel = formatCodecLabel(
+            delivered.audioCodec,
+            AUDIO_CODEC_LABELS
+        );
+        const kbpsLabel =
+            delivered.audioBitrateBps && delivered.audioBitrateBps > 0
+                ? `${Math.round(delivered.audioBitrateBps / 1000)} kbps`
+                : '';
+        const targetBadge = [targetCodecLabel, kbpsLabel]
+            .filter(Boolean)
+            .join(' · ');
+
+        audioBadge =
+            formatTransition(sourceBadge || null, targetBadge || null) ?? '';
+    }
+
     const artworkUrl =
         item.AlbumId && item.AlbumPrimaryImageTag
             ? buildImageUrl(

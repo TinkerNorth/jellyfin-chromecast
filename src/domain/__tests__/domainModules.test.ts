@@ -1030,7 +1030,7 @@ describe('reporting, formatting, and viewModel modules', () => {
         expect(stats).toStrictEqual({
             audioCodec: 'AAC',
             bitrateMbps: '15.0 Mbps',
-            container: 'MP4',
+            container: 'MKV → MP4',
             droppedFrames: 'N/A',
             hdrRange: 'SDR',
             liveBitrateMbps: 'N/A',
@@ -1039,6 +1039,7 @@ describe('reporting, formatting, and viewModel modules', () => {
             resolution: '3840×2160',
             stalls: 'N/A',
             subtitle: 'English',
+            tvOutput: 'N/A',
             videoCodec: 'HEVC'
         });
 
@@ -1055,15 +1056,16 @@ describe('reporting, formatting, and viewModel modules', () => {
         expect(buildPlaybackStats(session, telemetry)).toStrictEqual({
             audioCodec: 'AAC',
             bitrateMbps: '15.0 Mbps',
-            container: 'MP4',
+            container: 'MKV → MP4',
             droppedFrames: '3 / 2400',
             hdrRange: 'SDR',
             liveBitrateMbps: '42.5 Mbps',
             playMethod: 'Transcode',
             playSessionId: 'ps-1',
-            resolution: '1920×1080',
+            resolution: '3840×2160 → 1920×1080',
             stalls: '1',
             subtitle: 'English',
+            tvOutput: '1920×1080',
             videoCodec: 'HEVC'
         });
 
@@ -1262,7 +1264,7 @@ describe('reporting, formatting, and viewModel modules', () => {
         );
 
         expect(buildPlaybackStats(fallbackStatsSession)).toStrictEqual({
-            audioCodec: 'OPUS',
+            audioCodec: 'Opus',
             bitrateMbps: 'N/A',
             container: 'WEBM',
             droppedFrames: 'N/A',
@@ -1273,6 +1275,7 @@ describe('reporting, formatting, and viewModel modules', () => {
             resolution: 'N/A',
             stalls: 'N/A',
             subtitle: 'eng',
+            tvOutput: 'N/A',
             videoCodec: 'N/A'
         });
 
@@ -1303,6 +1306,7 @@ describe('reporting, formatting, and viewModel modules', () => {
             resolution: 'N/A',
             stalls: 'N/A',
             subtitle: 'Off',
+            tvOutput: 'N/A',
             videoCodec: 'N/A'
         });
 

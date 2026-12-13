@@ -1,3 +1,4 @@
+import { resolveDeliveredStream } from '../deliveredStream';
 import { getStreamByIndex, ticksToSeconds } from '../mediaSource';
 import {
     advanceQueue,
@@ -26,6 +27,7 @@ import {
     buildReloadOptions,
     commitPlaybackLoad,
     createClearedPlaybackFields,
+    MEDIA_BADGES_DURATION_MS,
     type ReduceResult,
     transition
 } from './helpers';
@@ -51,26 +53,16 @@ function buildRecoveryContext(
     isSurroundActive: boolean;
     isTranscoding: boolean;
 }> {
-    const streams = session.mediaSource?.MediaStreams ?? [];
-    const videoStream = streams.find((s) => s.Type === 'Video');
-    const audioStream =
-        session.audioStreamIndex != null
-            ? getStreamByIndex(streams, 'Audio', session.audioStreamIndex)
-            : streams.find((s) => s.Type === 'Audio');
-    const rangeType = videoStream?.VideoRangeType;
-    const isHdrActive =
-        (rangeType != null && rangeType !== 'SDR') ||
-        videoStream?.VideoRange?.toUpperCase() === 'HDR';
-    const videoCodec = videoStream?.Codec?.toLowerCase();
+    const delivered = resolveDeliveredStream(session);
+    const videoCodec = delivered?.videoCodec?.toLowerCase();
     const isHevcOrAv1Active =
         videoCodec === 'hevc' || videoCodec === 'h265' || videoCodec === 'av1';
-    const isSurroundActive = (audioStream?.Channels ?? 0) > 2;
 
     return {
         detailedErrorCode,
-        isHdrActive,
+        isHdrActive: delivered?.isHdrDelivered ?? false,
         isHevcOrAv1Active,
-        isSurroundActive,
+        isSurroundActive: (delivered?.audioChannels ?? 0) > 2,
         isTranscoding: session.playMethod === 'Transcode'
     };
 }
@@ -389,13 +381,16 @@ export function handlePlayerBuffering(state: ReceiverState): ReduceResult {
 
 /**
  * Transition to playing, emitting ReportStart (and transcoder ping) once or playstatechange on resume.
+ * Refreshes the transient media badge timer on initial playback start so badges remain visible after slow transcode spin-up.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlayerPlaying event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handlePlayerPlaying(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'PlayerPlaying' }>
+    event: Extract<ReceiverEvent, { type: 'PlayerPlaying' }>,
+    nowMs: number
 ): ReduceResult {
     const effects: ReceiverEffect[] = [{ type: 'StopBackdropRotation' }];
     const clearedSession = patchPlaybackSession(state.session, {
@@ -418,6 +413,9 @@ export function handlePlayerPlaying(
     const nextStateBase: ReceiverState = {
         ...state,
         currentMediaTimeSec: event.currentMediaTimeSec,
+        mediaBadgesVisibleUntilMs: clearedSession.hasReportedStart
+            ? state.mediaBadgesVisibleUntilMs
+            : nowMs + MEDIA_BADGES_DURATION_MS,
         pendingItem: null,
         phase: 'playing',
         session: clearedSession.hasReportedStart

@@ -139,7 +139,7 @@ export function reduceReceiver(
         case 'PlayerBuffering':
             return handlePlayerBuffering(state);
         case 'PlayerPlaying':
-            return handlePlayerPlaying(state, event);
+            return handlePlayerPlaying(state, event, nowMs);
         case 'PlayerPaused':
             return handlePlayerPaused(state, event);
         case 'PlayerTimeUpdate':

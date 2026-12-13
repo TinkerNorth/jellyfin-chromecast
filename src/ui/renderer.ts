@@ -290,6 +290,7 @@ function formatStatsOverlay(stats: PlaybackStatsSummary): string {
         `Video: ${stats.videoCodec} • ${stats.hdrRange} • ${stats.resolution}`,
         `Audio: ${stats.audioCodec} • ${stats.container}`,
         `Bitrate: ${stats.bitrateMbps} (Live: ${stats.liveBitrateMbps})`,
+        `TV Output: ${stats.tvOutput}`,
         `Frames: Dropped ${stats.droppedFrames} • Stalls ${stats.stalls}`,
         `Subtitle: ${stats.subtitle}`
     ].join('\n');

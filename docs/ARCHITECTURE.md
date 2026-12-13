@@ -40,11 +40,12 @@ src/
 │   ├── reducer.ts           # Exhaustive top-level (state, event, nowMs) -> { state, effects } dispatcher
 │   ├── reducer/             # Cohesive pure transition handlers (helpers, session, playback, playerEvents)
 │   ├── queue.ts             # Immutable playback queue + RepeatMode transitions
+│   ├── deliveredStream.ts   # Pure TranscodingUrl parser & delivered vs source stream resolver
 │   ├── mediaSource.ts       # Non-mutating source selection, stream URLs, and external VTT track specs
 │   ├── metadata.ts          # Pure MediaMetadata and MediaLoadSpec builders
 │   ├── subtitles.ts         # In-place VTT / client PGS+ASS vs burned-in subtitle switch policy & TextTrackStyle
 │   ├── reporting.ts         # PlaybackSession, server-seek tick math, reporting & throttle windows
-│   ├── formatting.ts        # Display titles, codec badges, runtimes, artwork URLs, ratings, and 6-line stats HUD
+│   ├── formatting.ts        # Display titles, Source → Stream codec badges, artwork URLs, ratings, and 7-line stats HUD
 │   ├── viewModel.ts         # Pure ReceiverState -> ReceiverViewModel projection
 │   ├── deviceProfile.ts     # Pure DeviceCapabilitiesSnapshot + CapabilityOverrides -> Jellyfin DeviceProfile
 │   ├── preferences.ts       # DisplayPreferences parser/serializer for per-user receiver preferences
@@ -87,6 +88,6 @@ src/
 
 ## Verification Pyramid
 
-1. **Pure & adapter unit tests (`src/domain/__tests__/`, `src/subtitles/__tests__/`, `src/jellyfin/__tests__/`, `src/cast/__tests__/`, `src/ui/__tests__/`, `src/app/__tests__/`)**: Fast, deterministic tests exercising every state transition, binary PGS/ASS parser path, CAF binding, codec table, profile rule, companion settings flow, and recovery step with enforced Vitest V8 coverage thresholds (**100% statements, 100% branches, 100% functions, and 100% lines** across all 34 runtime modules including `cafRuntime.ts`).
+1. **Pure & adapter unit tests (`src/domain/__tests__/`, `src/subtitles/__tests__/`, `src/jellyfin/__tests__/`, `src/cast/__tests__/`, `src/ui/__tests__/`, `src/app/__tests__/`)**: Fast, deterministic tests exercising every state transition, binary PGS/ASS parser path, CAF binding, codec table, profile rule, companion settings flow, and recovery step with enforced Vitest V8 coverage thresholds (**100% statements, 100% branches, 100% functions, and 100% lines** across all 35 runtime modules including `cafRuntime.ts`).
 2. **DI integration tests (`src/app/__tests__/receiver.integration.test.ts`)**: Exercise the full receiver runtime using the strongly typed `FakeCastRuntime` (`src/test/fakeCastRuntime.ts`), Happy DOM, and mock `fetch`, proving real `AbortSignal` cancellation, movie switching, live streams, client PGS/ASS subtitle rendering, Media Segments auto-skip, gapless prefetch handoffs, Music Now Playing + karaoke lyrics, stall watchdog + surgical recovery, `keepalive` shutdown cleanup, and leak-free `dispose()`.
 3. **Real-Chromium E2E tests (`e2e/receiver.spec.ts`)**: Serve the compiled multi-page `dist/` bundle (`dist/index.html` and `dist/settings.html`) to headless Chromium via Playwright with a mock Jellyfin HTTP server and CAF runtime stub, verifying zero external network requests, strict origin+base-path `MediaBrowser` auth headers, `elementFromPoint` player visibility, surround/subtitle capabilities, codec badges, Intro auto-skip, `<canvas>` ASS subtitle rendering, Trickplay preview, gapless Up-Next prefetch, Music Now Playing + synchronized lyrics, TinkerNorth namespace telemetry, `SHUTDOWN` transcode cleanup, and full `/settings.html` login/load/save/logout persistence.

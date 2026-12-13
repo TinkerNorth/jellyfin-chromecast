@@ -89,6 +89,7 @@ export interface ClientCapabilitiesPayload {
 
 export interface MediaStream {
     readonly BitDepth?: number | null;
+    readonly BitRate?: number | null;
     readonly Channels?: number | null;
     readonly Codec?: string | null;
     readonly DeliveryMethod?: SubtitleDeliveryMethod | null;

@@ -2406,4 +2406,129 @@ describe('createReceiver end-to-end integration', () => {
 
         expect(hevcHdr).toBe(true);
     });
+
+    test('samples live telemetry on PlayerPlaying, PlayerPaused, and ToggleStatsRequested while deduplicating unchanged samples', async () => {
+        const grinchTranscode: PlaybackInfoResponse = {
+            MediaSources: [
+                {
+                    Bitrate: 65_426_973,
+                    Container: 'mkv',
+                    DefaultAudioStreamIndex: 1,
+                    Id: 'src-grinch',
+                    MediaStreams: [
+                        {
+                            BitRate: 60_524_721,
+                            Codec: 'hevc',
+                            Height: 2160,
+                            Index: 0,
+                            Type: 'Video',
+                            VideoRangeType: 'HDR10',
+                            Width: 3840
+                        },
+                        {
+                            BitRate: 4_288_624,
+                            Channels: 8,
+                            Codec: 'truehd',
+                            Index: 1,
+                            Type: 'Audio'
+                        }
+                    ],
+                    RunTimeTicks: 51_491_200_000,
+                    SupportsDirectPlay: false,
+                    SupportsDirectStream: false,
+                    SupportsTranscoding: true,
+                    TranscodingContainer: 'mp4',
+                    TranscodingSubProtocol: 'hls',
+                    TranscodingUrl:
+                        '/videos/movie-a/main.m3u8?VideoCodec=hevc,h264&AudioCodec=aac,opus,flac&VideoBitrate=35711376&AudioBitrate=4288624&MaxWidth=3840&MaxHeight=2160&SegmentContainer=mp4&hevc-rangetype=SDR&aac-audiochannels=2&TranscodeReasons=AudioCodecNotSupported,ContainerBitrateExceedsLimit'
+                }
+            ],
+            PlaySessionId: 'ps-grinch-live'
+        };
+        const fetchFn = vi.fn((url: string) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(jsonOk(grinchTranscode));
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        runtime.telemetry = {
+            decodedFrames: 1200,
+            droppedFrames: 0,
+            estimatedBandwidthBps: 35_900_000,
+            height: 2160,
+            stallsDetected: 0,
+            streamBandwidthBps: 35_967_376,
+            width: 3840
+        };
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.0.3',
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-stats',
+            command: 'PlayNow',
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+
+        await flushAsync();
+
+        const badges = Array.from(
+            document.querySelectorAll('#media-badges .mediaBadge')
+        ).map((el) => el.textContent);
+
+        expect(badges).toStrictEqual([
+            '4K',
+            'HDR10 → SDR',
+            'HEVC',
+            '7.1 TrueHD → 2.0 AAC',
+            'Transcode'
+        ]);
+        expect(receiver.getState().telemetry).toStrictEqual(runtime.telemetry);
+
+        runtime.emitPaused(45);
+        runtime.telemetry = {
+            ...runtime.telemetry,
+            decodedFrames: 1500
+        };
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'ToggleStats'
+        });
+
+        const statsText =
+            document.getElementById('stats-overlay')?.textContent ?? '';
+
+        expect(statsText).toContain(
+            'Play Method: Transcode (Audio codec, Bitrate limit)'
+        );
+        expect(statsText).toContain(
+            'Video: HEVC • HDR10 → SDR (Tone-mapped) • 3840×2160'
+        );
+        expect(statsText).toContain('Audio: TrueHD 7.1 → AAC 2.0 • MKV → MP4');
+        expect(statsText).toContain(
+            'Bitrate: 65.4 → 36.0 Mbps (Live: 35.9 Mbps)'
+        );
+        expect(statsText).toContain('TV Output: 3840×2160 • SDR • Stereo 2.0');
+        expect(statsText).toContain('Frames: Dropped 0 / 1500 • Stalls 0');
+
+        runtime.telemetry = null;
+        runtime.emitTimeUpdate(46);
+        expect(receiver.getState().telemetry).toBeNull();
+
+        runtime.emitTimeUpdate(47);
+        expect(receiver.getState().telemetry).toBeNull();
+    });
 });

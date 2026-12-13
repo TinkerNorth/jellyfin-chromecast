@@ -25,8 +25,6 @@ Read the full engineering deep dive: **[Rebuilding the Jellyfin Chromecast Recei
 
 _Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Spring (Blender Foundation, CC BY-SA 4.0), Charade (1963, Public Domain), and B.B. King live portrait (Wikimedia Commons, CC BY-SA 3.0)._
 
-_Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Spring (Blender Foundation, CC BY-SA 4.0), Charade (1963, Public Domain), and B.B. King live portrait (Wikimedia Commons, CC BY-SA 3.0)._
-
 ## Official Stable vs. TinkerNorth v4
 
 | Capability                               | Official Stable (`F007D354`)               | TinkerNorth v4 (`B6A716E6`)                                                              |
@@ -40,7 +38,7 @@ _Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Sprin
 | Music casting                            | Basic audio screen                         | Dedicated Music Now Playing view + synced 3-line LRC lyrics                              |
 | Per-user receiver preferences            | None                                       | Persisted in Jellyfin `DisplayPreferences` via `/settings.html`                          |
 | Runtime npm dependencies                 | `@jellyfin/sdk` + `axios` (~220 kB)        | **0** runtime dependencies (~32 kB gzipped)                                              |
-| Test coverage & CI gates                 | Minimal                                    | 100% Vitest V8 coverage across 34 modules + 6 Chromium E2E suites                        |
+| Test coverage & CI gates                 | Minimal                                    | 100% Vitest V8 coverage across 35 modules + 7 Chromium E2E suites                        |
 
 ## Quick Setup (Hosted TinkerNorth Receiver)
 
@@ -112,9 +110,9 @@ Any user on your Jellyfin server can visit [`https://jellyfin-cast.tinkernorth.c
 - **Zero runtime npm dependencies (~32 kB gzipped):** Custom `fetch`-based Jellyfin client with strict origin+base-path `MediaBrowser` `Authorization` headers, `keepalive` shutdown reporting, and native `AbortSignal` cancellation.
 - **Surround, HDR & Client-Side Subtitle Engine:** Probes CAF `EventType.READY` EDID flags (`IS_HDR_SUPPORTED`, `IS_DV_SUPPORTED`, `IS_DOLBY_ATMOS_SUPPORTED`, `HI_RES_AUDIO_SUPPORTED`), prioritizes 5.1/7.1 `eac3`/`ac3` over `aac`, and renders Blu-ray PGS (`.sup`) and styled ASS/SSA tracks directly on a `<canvas>` overlay on demand.
 - **Smart Player Intelligence & Surgical Recovery:** Tuned Shaka MSE buffers (`bufferingGoal: 20`, `bufferBehind: 10`) sized cleanly for 1 GB RAM Chromecast Ultra devices, 15-second buffering stall watchdog, multi-step downgrade recovery, Media Segments Intro/Recap auto-skip, background next-episode prefetching with Up Next countdown, Trickplay sprite seek previews, and native CAF `QueueManager` sync.
-- **Modern TV UX, Music Mode & Ambient Idle Screen:** Glassmorphic codec badges, 6-line live telemetry HUD (`ToggleStats`), branded loading overlay, dedicated Music Now Playing view with blurred cover art and 3-line synchronized lyrics, and dual-layer Ken Burns Continue Watching ambient idle screen.
+- **Modern TV UX, Music Mode & Ambient Idle Screen:** Glassmorphic `Source → Stream` codec badges, 7-line live telemetry HUD (`ToggleStats` showing Source, Stream, and TV Output), branded loading overlay, dedicated Music Now Playing view with blurred cover art and 3-line synchronized lyrics, and dual-layer Ken Burns Continue Watching ambient idle screen.
 - **Explicit Immutable FSM Core:** Pure `(state, event) -> { state, effects }` transitions under `src/domain/`, memoized DOM diffing, strict dependency injection, zero `window.*` globals, and zero circular imports.
-- **Zero-Suppression Engineering:** ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, automated zero-suppression checks across source/tests/scripts/workflows, 100% V8 coverage across all 34 runtime modules, 6 Playwright Chromium E2E suites, CodeQL, OSV-Scanner, Gitleaks, and SHA-pinned GitHub Actions.
+- **Zero-Suppression Engineering:** ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, automated zero-suppression checks across source/tests/scripts/workflows, 100% V8 coverage across all 35 runtime modules, 7 Playwright Chromium E2E suites, CodeQL, OSV-Scanner, Gitleaks, and SHA-pinned GitHub Actions.
 
 ## Development
 

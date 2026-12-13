@@ -469,13 +469,15 @@ function probeVideoRanges(
             break;
         }
         case 'av1': {
-            if (canDisplayType(mimeType, `${tenBitCodec}.110.09.16.09.0`)) {
-                ranges.add('HDR10');
-                ranges.add('HDR10Plus');
-            }
+            if (hdrSupported) {
+                if (canDisplayType(mimeType, `${tenBitCodec}.110.09.16.09.0`)) {
+                    ranges.add('HDR10');
+                    ranges.add('HDR10Plus');
+                }
 
-            if (canDisplayType(mimeType, `${tenBitCodec}.110.09.18.09.0`)) {
-                ranges.add('HLG');
+                if (canDisplayType(mimeType, `${tenBitCodec}.110.09.18.09.0`)) {
+                    ranges.add('HLG');
+                }
             }
 
             if (allowDolbyVision) {
@@ -492,7 +494,10 @@ function probeVideoRanges(
             break;
         }
         case 'vp9': {
-            if (canDisplayType(mimeType, `${tenBitCodec}.01.09.16.09.01`)) {
+            if (
+                hdrSupported &&
+                canDisplayType(mimeType, `${tenBitCodec}.01.09.16.09.01`)
+            ) {
                 ranges.add('HDR10');
             }
 

@@ -140,7 +140,7 @@ function filterProbedVideoCodecs(
  * @param overrides - Active user/recovery capability overrides.
  * @returns Frozen effective DeviceCapabilitiesSnapshot.
  */
-function applyCapabilityOverrides(
+export function applyCapabilityOverrides(
     capabilities: DeviceCapabilitiesSnapshot,
     overrides: CapabilityOverrides
 ): DeviceCapabilitiesSnapshot {

@@ -22,12 +22,20 @@ export interface MediaMetadataSpec {
     readonly title: string;
 }
 
+export interface EffectiveOutputCapabilities {
+    readonly displaySupported: boolean;
+    readonly dvSupported: boolean;
+    readonly hdrSupported: boolean;
+    readonly surroundSupported: boolean;
+}
+
 export interface MediaCustomData {
     readonly audioStreamIndex: number | null;
     readonly canClientSeek: boolean;
     readonly itemId: string;
     readonly liveStreamId: string | null;
     readonly mediaSourceId: string;
+    readonly outputCapabilities?: EffectiveOutputCapabilities;
     readonly playMethod: PlayMethod;
     readonly playSessionId: string;
     readonly runtimeTicks: number;
@@ -151,13 +159,15 @@ export function buildMediaMetadataSpec(
  * @param item - Jellyfin item being loaded.
  * @param streamInfo - Built StreamInfo.
  * @param serverAddress - Jellyfin server base URL.
+ * @param outputCapabilities - Optional effective Cast/HDMI output capabilities negotiated for this session.
  * @returns Frozen MediaLoadSpec ready for the CAF player adapter.
  */
 export function buildMediaLoadSpec(
     playSessionId: string,
     item: JellyfinItem,
     streamInfo: StreamInfo,
-    serverAddress: string
+    serverAddress: string,
+    outputCapabilities?: EffectiveOutputCapabilities
 ): MediaLoadSpec {
     const runtimeTicks =
         streamInfo.mediaSource.RunTimeTicks ?? item.RunTimeTicks ?? 0;
@@ -176,6 +186,9 @@ export function buildMediaLoadSpec(
         itemId: item.Id ?? '',
         liveStreamId: streamInfo.mediaSource.LiveStreamId ?? null,
         mediaSourceId: streamInfo.mediaSource.Id ?? '',
+        ...(outputCapabilities
+            ? { outputCapabilities: Object.freeze({ ...outputCapabilities }) }
+            : {}),
         playMethod: streamInfo.playMethod,
         playSessionId,
         runtimeTicks,
