@@ -98,7 +98,10 @@ describe('createBitrateResolver', () => {
         let measuredBitrate = 18_000_000;
         const detectBitrate = vi.fn(() => Promise.resolve(measuredBitrate));
         const client = createMockClient({ detectBitrate });
-        const resolver = createBitrateResolver(40_000_000, () => now);
+        const resolver = createBitrateResolver(
+            () => 40_000_000,
+            () => now
+        );
 
         expect(
             await resolver.resolve({
@@ -156,7 +159,10 @@ describe('createBitrateResolver', () => {
                 })
         );
         const client = createMockClient({ detectBitrate });
-        const resolver = createBitrateResolver(40_000_000, () => now);
+        const resolver = createBitrateResolver(
+            () => 40_000_000,
+            () => now
+        );
 
         const abortA = new AbortController();
         const abortB = new AbortController();
@@ -201,7 +207,10 @@ describe('createBitrateResolver', () => {
                 : Promise.resolve(16_000_000)
         );
         const client = createMockClient({ detectBitrate });
-        const resolver = createBitrateResolver(30_000_000, () => now);
+        const resolver = createBitrateResolver(
+            () => 30_000_000,
+            () => now
+        );
 
         const preAborted = new AbortController();
 
@@ -238,7 +247,10 @@ describe('createBitrateResolver', () => {
         let serverABitrate = 38_000_000;
         const detectA = vi.fn(() => Promise.resolve(serverABitrate));
         const clientA = createMockClient({ detectBitrate: detectA });
-        const resolver = createBitrateResolver(40_000_000, () => now);
+        const resolver = createBitrateResolver(
+            () => 40_000_000,
+            () => now
+        );
 
         // Cold idle probe measures full 38 Mbps
         expect(
@@ -316,7 +328,10 @@ describe('createBitrateResolver', () => {
 
 describe('resolvePlaybackForItem', () => {
     test('returns null when item has no Id and supports both getItem lookup and skipItemLookup with all PlayOptions', async () => {
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
         const recordedRequests: PlaybackInfoRequest[] = [];
         const getItem = vi.fn(() =>
             Promise.resolve({ ...MOVIE, Id: undefined })
@@ -406,7 +421,10 @@ describe('resolvePlaybackForItem', () => {
     });
 
     test('handles PlaybackInfo ErrorCode, empty MediaSources, missing PlaySessionId, and network ConnectionFailed', async () => {
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
         const abort = new AbortController();
 
         const errorCodeClient = createMockClient({
@@ -519,7 +537,10 @@ describe('resolvePlaybackForItem', () => {
     });
 
     test('forwards audioStreamIndex and subtitleStreamIndex to openLiveStream and handles both returned and omitted MediaSource', async () => {
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
         const liveRequests: OpenLiveStreamRequest[] = [];
         let liveResponse: LiveStreamResponse = {
             MediaSource: {
@@ -621,7 +642,10 @@ describe('resolvePlaybackForItem', () => {
     });
 
     test('returns null cleanly when aborted or superseded at every async hop', async () => {
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
 
         let isCurrent = true;
         const abortAfterGetItem = new AbortController();
@@ -800,7 +824,10 @@ describe('resolvePlaybackForItem', () => {
                     codecs.startsWith('ac-3')),
             { displaySupported: true, dvSupported: true, hdrSupported: true }
         );
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
         const recordedRequests: PlaybackInfoRequest[] = [];
         const client = createMockClient({
             getPlaybackInfo: vi.fn((_id: string, req: PlaybackInfoRequest) => {

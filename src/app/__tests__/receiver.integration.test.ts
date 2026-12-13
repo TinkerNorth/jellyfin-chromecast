@@ -2225,4 +2225,185 @@ describe('createReceiver end-to-end integration', () => {
         runtime.emitTimeUpdate(12);
         expect(receiver.getState().telemetry).toBeNull();
     });
+
+    test('refreshes HDMI capabilities on CAF READY and waits for in-flight DisplayPreferences before first PlaybackInfo', async () => {
+        runtime.rawCaps = {
+            displaySupported: false,
+            dolbyAtmosSupported: false,
+            dvSupported: false,
+            hdrSupported: false,
+            hiResAudioSupported: false
+        };
+
+        let resolvePrefs: ((response: Response) => void) | undefined;
+        const playbackRequests: {
+            readonly DeviceProfile?: {
+                readonly CodecProfiles?: readonly {
+                    readonly Codec?: string;
+                    readonly Conditions?: readonly {
+                        readonly Property?: string;
+                        readonly Value?: string;
+                    }[];
+                    readonly Type?: string;
+                }[];
+                readonly TranscodingProfiles?: readonly {
+                    readonly AudioCodec?: string;
+                    readonly Container?: string;
+                    readonly Protocol?: string;
+                    readonly Type?: string;
+                }[];
+            };
+            readonly MaxStreamingBitrate?: number;
+        }[] = [];
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.includes('/DisplayPreferences/')) {
+                return new Promise<Response>((resolve) => {
+                    resolvePrefs = resolve;
+                });
+            }
+
+            if (url.includes('/Playback/BitrateTest')) {
+                return Promise.resolve(new Response(new Uint8Array(1_000_000)));
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                playbackRequests.push(
+                    JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as (typeof playbackRequests)[number]
+                );
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-a',
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-ready'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        const renderer = createDomRenderer(document, false);
+
+        expect(document.body.style.display).toBe('none');
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.0.1',
+            fetchFn,
+            nowMs: () => now,
+            renderer
+        });
+        receiver.start();
+
+        // Simulate CAF READY exposing full 4K HDR + surround EDID capabilities
+        runtime.rawCaps = {
+            displaySupported: true,
+            dolbyAtmosSupported: true,
+            dvSupported: true,
+            hdrSupported: true,
+            hiResAudioSupported: true
+        };
+        runtime.canDisplayType = (
+            mimeType: string,
+            codec?: string,
+            width?: number,
+            height?: number
+        ): boolean => {
+            const codecName = codec ?? '';
+
+            if ((width ?? 0) > 3840 || (height ?? 0) > 2160) {
+                return false;
+            }
+
+            if (mimeType === 'audio/mp4') {
+                return codecName === 'ec-3' || codecName === 'ac-3';
+            }
+
+            return (
+                mimeType === 'video/mp4' &&
+                (codecName.startsWith('hev1') ||
+                    codecName.startsWith('avc1') ||
+                    codecName.startsWith('dvhe.08'))
+            );
+        };
+        runtime.emitReady();
+        expect(document.body.style.display).toBe('');
+
+        // First PlayNow waits for in-flight DisplayPreferences before requesting PlaybackInfo
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-ready',
+            command: 'PlayNow',
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(playbackRequests).toHaveLength(0);
+
+        // Aborting first PlayNow with Stop while preferences are still in flight never calls PlaybackInfo
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            command: 'Stop'
+        });
+        await flushAsync();
+        expect(playbackRequests).toHaveLength(0);
+
+        // Start a fresh PlayNow while preferences are still pending, then resolve preferences with custom cap
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-ready',
+            command: 'PlayNow',
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(playbackRequests).toHaveLength(0);
+
+        resolvePrefs?.(
+            jsonOk({
+                CustomPrefs: {
+                    maxBitrateCap: '15000000'
+                }
+            })
+        );
+        await flushAsync();
+
+        const [firstRequest] = playbackRequests;
+
+        expect(playbackRequests).toHaveLength(1);
+        expect(firstRequest?.MaxStreamingBitrate).toBe(15_000_000);
+
+        const hlsFmp4 = firstRequest?.DeviceProfile?.TranscodingProfiles?.find(
+            (p) =>
+                p.Type === 'Video' &&
+                p.Protocol === 'hls' &&
+                p.Container === 'mp4'
+        );
+
+        expect(hlsFmp4?.AudioCodec).toBe('eac3,ac3,aac');
+
+        const hevcHdr = firstRequest?.DeviceProfile?.CodecProfiles?.some(
+            (cp) =>
+                cp.Type === 'Video' &&
+                cp.Codec === 'hevc' &&
+                cp.Conditions?.some(
+                    (c) =>
+                        c.Property === 'VideoRangeType' &&
+                        c.Value?.includes('HDR10')
+                )
+        );
+
+        expect(hevcHdr).toBe(true);
+    });
 });

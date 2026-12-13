@@ -9,6 +9,7 @@ export interface DomRenderer {
         signal?: AbortSignal
     ) => Promise<string | null>;
     readonly render: (viewModel: ReceiverViewModel) => void;
+    readonly setDisplaySupported: (supported: boolean) => void;
 }
 
 interface RenderCache {
@@ -352,13 +353,15 @@ function preloadImageWithAbort(
 /**
  * Create a pure DOM projection renderer bound to a Document instance.
  * @param doc - Browser or test Document.
- * @param displaySupported - Whether the Cast device has video display output.
+ * @param initialDisplaySupported - Initial video display capability flag (updated on CAF READY).
  * @returns Frozen DomRenderer handle.
  */
 export function createDomRenderer(
     doc: Document,
-    displaySupported: boolean
+    initialDisplaySupported: boolean
 ): DomRenderer {
+    let displaySupported = initialDisplaySupported;
+
     if (!displaySupported) {
         doc.body.style.display = 'none';
     }
@@ -983,6 +986,10 @@ export function createDomRenderer(
                 setText('statsText', elements.statsOverlay, '');
                 setVisibility('statsVisible', elements.statsOverlay, false);
             }
+        },
+        setDisplaySupported: (supported: boolean): void => {
+            displaySupported = supported;
+            doc.body.style.display = supported ? '' : 'none';
         }
     });
 }

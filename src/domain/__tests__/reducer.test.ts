@@ -1848,6 +1848,111 @@ describe('reduceReceiver FSM', () => {
 
         expect(patchedStatsOn.state.statsVisible).toBe(true);
 
+        // Authenticated PreferencesLoaded and UpdatePreferencesRequested re-report capabilities only when profile overrides change
+        const authed = reduceReceiver(
+            patchedStatsOn.state,
+            { auth: AUTH, type: 'Authenticate' },
+            1_610
+        ).state;
+        const prefsUiOnly = reduceReceiver(
+            authed,
+            {
+                preferences: {
+                    ...authed.preferences,
+                    showCodecBadges: false
+                },
+                type: 'PreferencesLoaded'
+            },
+            1_620
+        );
+
+        expect(prefsUiOnly.effects).toStrictEqual([]);
+
+        const prefsBitrateChanged = reduceReceiver(
+            prefsUiOnly.state,
+            {
+                preferences: {
+                    ...prefsUiOnly.state.preferences,
+                    maxBitrateCap: 15_000_000
+                },
+                type: 'PreferencesLoaded'
+            },
+            1_630
+        );
+
+        expect(prefsBitrateChanged.effects).toStrictEqual([
+            {
+                serverKey: `${AUTH.serverAddress}|${AUTH.accessToken}`,
+                type: 'ReportCapabilities'
+            }
+        ]);
+
+        const patchHdrChanged = reduceReceiver(
+            prefsBitrateChanged.state,
+            {
+                patch: { enableHdr: false },
+                type: 'UpdatePreferencesRequested'
+            },
+            1_640
+        );
+
+        expect(patchHdrChanged.effects).toStrictEqual([
+            {
+                message: {
+                    preferences: patchHdrChanged.state.preferences,
+                    type: 'preferenceschange'
+                },
+                type: 'BroadcastBus'
+            },
+            {
+                serverKey: `${AUTH.serverAddress}|${AUTH.accessToken}`,
+                type: 'ReportCapabilities'
+            }
+        ]);
+
+        const patchSurroundChanged = reduceReceiver(
+            patchHdrChanged.state,
+            {
+                patch: { enableSurroundSound: false },
+                type: 'UpdatePreferencesRequested'
+            },
+            1_650
+        );
+
+        expect(
+            patchSurroundChanged.effects.some(
+                (e) => e.type === 'ReportCapabilities'
+            )
+        ).toBe(true);
+
+        const patchClientSubsChanged = reduceReceiver(
+            patchSurroundChanged.state,
+            {
+                patch: { enableClientSubtitles: false },
+                type: 'UpdatePreferencesRequested'
+            },
+            1_660
+        );
+
+        expect(
+            patchClientSubsChanged.effects.some(
+                (e) => e.type === 'ReportCapabilities'
+            )
+        ).toBe(true);
+
+        const patchClockOnly = reduceReceiver(
+            patchClientSubsChanged.state,
+            {
+                patch: { ambientClock24h: false },
+                type: 'UpdatePreferencesRequested'
+            },
+            1_670
+        );
+
+        expect(
+            patchClockOnly.effects.some((e) => e.type === 'ReportCapabilities')
+        ).toBe(false);
+
         const telemetrySample = {
             decodedFrames: 1200,
             droppedFrames: 1,

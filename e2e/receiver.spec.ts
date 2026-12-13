@@ -1385,8 +1385,7 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
                 ? hlsFmp4Profile['AudioCodec']
                 : '';
 
-        expect(hlsAudioCodec).toContain('eac3');
-        expect(hlsAudioCodec).toContain('ac3');
+        expect(hlsAudioCodec.startsWith('eac3,ac3,aac')).toBe(true);
         expect(
             subtitleProfiles.some(
                 (profile) =>

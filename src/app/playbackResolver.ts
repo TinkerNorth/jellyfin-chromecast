@@ -71,7 +71,7 @@ export function isAbortError(error: unknown): boolean {
  * @param signal - Optional caller-specific AbortSignal.
  * @returns Resolved value of the shared promise unless aborted first.
  */
-async function raceWithAbort<T>(
+export async function raceWithAbort<T>(
     promise: Promise<T>,
     signal?: AbortSignal
 ): Promise<T> {
@@ -101,12 +101,12 @@ async function raceWithAbort<T>(
 /**
  * Create a device-level adaptive bitrate resolver with 600s caching and probe deduplication.
  * Individual playback AbortSignals never abort the shared bitrate probe.
- * @param maxDefaultBitrate - Hardware capability bitrate ceiling in bits per second.
+ * @param getMaxDefaultBitrate - Accessor returning the current hardware capability bitrate ceiling in bits per second.
  * @param nowMs - Clock function returning current epoch milliseconds.
  * @returns Immutable BitrateResolver handle.
  */
 export function createBitrateResolver(
-    maxDefaultBitrate: number,
+    getMaxDefaultBitrate: () => number,
     nowMs: () => number
 ): BitrateResolver {
     let cachedBitrate = 0;
@@ -133,6 +133,7 @@ export function createBitrateResolver(
             return params.maxBitrateOverride;
         }
 
+        const maxDefaultBitrate = getMaxDefaultBitrate();
         const { client } = params;
 
         if (!client) {

@@ -17,10 +17,11 @@ const RESUME_BACKDROP_LIMIT = 5;
 
 export interface OverlayResolverDependencies {
     readonly dispatch: (event: ReceiverEvent) => void;
-    readonly displaySupported: boolean;
     readonly getClient: () => JellyfinClient | null;
     readonly getClock24h: () => boolean;
+    readonly getDisplaySupported: () => boolean;
     readonly isDisposed: () => boolean;
+    readonly isIdle: () => boolean;
     readonly nowMs: () => number;
     readonly preloadImage: DomRenderer['preloadImage'];
 }
@@ -68,10 +69,14 @@ export function createOverlayResolver(
     }
 
     /**
-     * Emit a ClockTick event with the formatted wall-clock time for the active 12h/24h preference.
+     * Emit a ClockTick event with the formatted wall-clock time while idle on display-capable devices.
      */
     function emitClockTick(): void {
-        if (!deps.displaySupported || deps.isDisposed()) {
+        if (
+            !deps.getDisplaySupported() ||
+            deps.isDisposed() ||
+            !deps.isIdle()
+        ) {
             return;
         }
 
@@ -85,7 +90,7 @@ export function createOverlayResolver(
      * Start the 30-second ambient wall-clock ticker and emit an immediate ClockTick.
      */
     function startClock(): void {
-        if (!deps.displaySupported || deps.isDisposed()) {
+        if (!deps.getDisplaySupported() || deps.isDisposed()) {
             return;
         }
 
@@ -128,7 +133,7 @@ export function createOverlayResolver(
      * Fetch a Continue Watching backdrop (falling back to a random PG-13 library item), preload it, and dispatch WaitingBackdropLoaded.
      */
     async function fetchWaitingBackdrop(): Promise<void> {
-        if (!deps.displaySupported || deps.isDisposed()) {
+        if (!deps.getDisplaySupported() || deps.isDisposed()) {
             return;
         }
 
@@ -233,7 +238,11 @@ export function createOverlayResolver(
      * Start rotating waiting backdrops every 30s and fetch one immediately.
      */
     function startWaitingBackdropRotation(): void {
-        if (!deps.displaySupported || deps.isDisposed() || !deps.getClient()) {
+        if (
+            !deps.getDisplaySupported() ||
+            deps.isDisposed() ||
+            !deps.getClient()
+        ) {
             return;
         }
 
@@ -249,7 +258,7 @@ export function createOverlayResolver(
      * @param itemId - Jellyfin item identifier.
      */
     async function resolveDetails(itemId: string): Promise<void> {
-        if (!deps.displaySupported || deps.isDisposed()) {
+        if (!deps.getDisplaySupported() || deps.isDisposed()) {
             return;
         }
 

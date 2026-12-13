@@ -1111,6 +1111,22 @@ describe('createDomRenderer', () => {
             true
         );
 
+        audioRenderer.setDisplaySupported(true);
+        expect(document.body.style.display).toBe('');
+        audioRenderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            playerBackdropUrl: 'https://jf.local/x.jpg',
+            stats: BASE_STATS
+        });
+        expect(document.body.className).toBe('playback');
+        expect(getElement('#stats-overlay').classList.contains('d-none')).toBe(
+            false
+        );
+
+        audioRenderer.setDisplaySupported(false);
+        expect(document.body.style.display).toBe('none');
+
         getElement('#stats-overlay').remove();
         expect(() => createDomRenderer(document, true)).toThrow(
             new ReferenceError('Missing required DOM element: #stats-overlay')

@@ -157,7 +157,8 @@ function readFiniteNumber(value: unknown): number | null {
 function buildShakaConfig(): Readonly<Record<string, unknown>> {
     return {
         streaming: {
-            bufferingGoal: 30,
+            bufferBehind: 10,
+            bufferingGoal: 20,
             rebufferingGoal: 2,
             retryParameters: {
                 backoffFactor: 2,

@@ -85,12 +85,12 @@ async function ignoreErrors(task: Promise<void>): Promise<void> {
  */
 export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     const nowMs = deps.nowMs ?? ((): number => Date.now());
-    const capabilities: DeviceCapabilitiesSnapshot = probeDeviceCapabilities(
+    let capabilities: DeviceCapabilitiesSnapshot = probeDeviceCapabilities(
         deps.castRuntime.canDisplayType,
         deps.castRuntime.getRawDeviceCapabilities()
     );
     const bitrateResolver = createBitrateResolver(
-        capabilities.maxDefaultBitrate,
+        (): number => capabilities.maxDefaultBitrate,
         nowMs
     );
     const subtitleRenderer =
@@ -126,24 +126,36 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         return state.maxBitrateOverride ?? state.preferences.maxBitrateCap;
     }
 
+    /**
+     * Re-probe CAF device capabilities after EventType.READY once HDMI EDID has settled.
+     */
+    function refreshCapabilities(): void {
+        capabilities = probeDeviceCapabilities(
+            deps.castRuntime.canDisplayType,
+            deps.castRuntime.getRawDeviceCapabilities()
+        );
+        deps.renderer.setDisplaySupported(capabilities.displaySupported);
+    }
+
     const overlayResolver = createOverlayResolver({
         dispatch: (event): void => {
             dispatch(event);
         },
-        displaySupported: capabilities.displaySupported,
         getClient: (): JellyfinClient | null => ensureApiClient(),
         getClock24h: (): boolean => state.preferences.ambientClock24h,
+        getDisplaySupported: (): boolean => capabilities.displaySupported,
         isDisposed: (): boolean => disposed,
+        isIdle: (): boolean => state.phase === 'idle',
         nowMs,
         preloadImage: deps.renderer.preloadImage
     });
 
     const mediaEnricher = createMediaEnricher({
         bitrateResolver,
-        capabilities,
         dispatch: (event): void => {
             dispatch(event);
         },
+        getCapabilities: (): DeviceCapabilitiesSnapshot => capabilities,
         getCapabilityOverrides: (): CapabilityOverrides =>
             getEffectiveCapabilityOverrides(),
         getClient: (): JellyfinClient | null => ensureApiClient(),
@@ -476,6 +488,12 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                     const signal = resetLoadAbort();
 
                     void (async (): Promise<void> => {
+                        try {
+                            await mediaEnricher.waitForPreferences(signal);
+                        } catch {
+                            return;
+                        }
+
                         const resolvedEvent = await resolvePlaybackForItem({
                             allowBitrateRefresh: state.session.itemId === null,
                             bitrateResolver,
@@ -674,6 +692,10 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             }
         }
 
+        if (prevState.phase !== 'idle' && state.phase === 'idle') {
+            overlayResolver.refreshClock();
+        }
+
         if (
             (event.type === 'PreferencesLoaded' ||
                 event.type === 'UpdatePreferencesRequested') &&
@@ -701,6 +723,8 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             getState: (): ReceiverState => state,
             nowMs,
             onReady: (): void => {
+                refreshCapabilities();
+                overlayResolver.startClock();
                 deps.renderer.render(deriveViewModel(state, nowMs()));
             },
             onShutdown: (): void => {

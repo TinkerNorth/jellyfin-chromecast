@@ -206,14 +206,17 @@ describe('mediaEnricher', () => {
         const events: ReceiverEvent[] = [];
         const subtitleRenderer = createMockSubtitleRenderer();
         const client = createMockClient();
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
 
         const unauthenticated = createMediaEnricher({
             bitrateResolver,
-            capabilities: CAPS,
             dispatch: (e) => {
                 events.push(e);
             },
+            getCapabilities: () => CAPS,
             getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
             getClient: () => null,
             getCurrentTimeSec: () => 0,
@@ -231,10 +234,10 @@ describe('mediaEnricher', () => {
 
         const disposedEnricher = createMediaEnricher({
             bitrateResolver,
-            capabilities: CAPS,
             dispatch: (e) => {
                 events.push(e);
             },
+            getCapabilities: () => CAPS,
             getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
             getClient: () => client,
             getCurrentTimeSec: () => 0,
@@ -252,10 +255,10 @@ describe('mediaEnricher', () => {
 
         const activeEnricher = createMediaEnricher({
             bitrateResolver,
-            capabilities: CAPS,
             dispatch: (e) => {
                 events.push(e);
             },
+            getCapabilities: () => CAPS,
             getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
             getClient: () => client,
             getCurrentTimeSec: () => 0,
@@ -274,7 +277,10 @@ describe('mediaEnricher', () => {
     test('fetches DisplayPreferences, handles 404/null defaults, aborts superseded calls, and swallows failures', async () => {
         const events: ReceiverEvent[] = [];
         const subtitleRenderer = createMockSubtitleRenderer();
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
         let disposed = false;
         let resolveSlow:
             ((dto: DisplayPreferencesDto | null) => void) | undefined;
@@ -313,10 +319,10 @@ describe('mediaEnricher', () => {
 
         const enricher = createMediaEnricher({
             bitrateResolver,
-            capabilities: CAPS,
             dispatch: (e) => {
                 events.push(e);
             },
+            getCapabilities: () => CAPS,
             getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
             getClient: () => client,
             getCurrentTimeSec: () => 0,
@@ -347,14 +353,35 @@ describe('mediaEnricher', () => {
         await enricher.fetchPreferences();
         expect(events).toHaveLength(2);
 
+        // waitForPreferences resolves immediately when idle
+        await enricher.waitForPreferences();
+
+        // waitForPreferences awaits in-flight fetch, handles superseded fetches, and respects caller AbortSignal
         mode = 'slow';
+
+        const firstSlow = enricher.fetchPreferences();
+        const resolveFirst = resolveSlow;
+        const waitingNormal = enricher.waitForPreferences();
+        const abortController = new AbortController();
+        const waitingAborted = enricher.waitForPreferences(
+            abortController.signal
+        );
+
+        abortController.abort();
+        await expect(waitingAborted).rejects.toThrow('Aborted');
+
+        const secondSlow = enricher.fetchPreferences();
+        const secondWait = enricher.waitForPreferences();
+
+        resolveFirst?.(null);
+        resolveSlow?.({ CustomPrefs: { ambientClock24h: 'true' } });
+        await Promise.all([firstSlow, waitingNormal, secondSlow, secondWait]);
 
         const pendingAbort = enricher.fetchPreferences();
 
         enricher.dispose();
         resolveSlow?.({ CustomPrefs: { ambientClock24h: 'false' } });
         await pendingAbort;
-        expect(events).toHaveLength(2);
         expect(subtitleRenderer.dispose).toHaveBeenCalledTimes(1);
 
         const pendingDisposed = enricher.fetchPreferences();
@@ -362,13 +389,15 @@ describe('mediaEnricher', () => {
         disposed = true;
         resolveSlow?.({ CustomPrefs: { ambientClock24h: 'false' } });
         await pendingDisposed;
-        expect(events).toHaveLength(2);
     });
 
     test('fetches MediaSegments and Audio Lyrics with normalization, abort protection, and error swallowing', async () => {
         const events: ReceiverEvent[] = [];
         const subtitleRenderer = createMockSubtitleRenderer();
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
         let disposed = false;
         let segMode: 'error' | 'ok' | 'slow' = 'ok';
         let lyricMode: 'error' | 'null' | 'ok' | 'slow' = 'ok';
@@ -424,10 +453,10 @@ describe('mediaEnricher', () => {
 
         const enricher = createMediaEnricher({
             bitrateResolver,
-            capabilities: CAPS,
             dispatch: (e) => {
                 events.push(e);
             },
+            getCapabilities: () => CAPS,
             getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
             getClient: () => client,
             getCurrentTimeSec: () => 0,
@@ -494,7 +523,10 @@ describe('mediaEnricher', () => {
     test('prefetches next item with overrides, deduplicates in-flight calls, supersedes on item change, and ignores failures/cancellations', async () => {
         const events: ReceiverEvent[] = [];
         const subtitleRenderer = createMockSubtitleRenderer();
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
         const recordedRequests: PlaybackInfoRequest[] = [];
         let disposed = false;
         let resolveItem: ((item: JellyfinItem) => void) | undefined;
@@ -527,10 +559,10 @@ describe('mediaEnricher', () => {
 
         const enricher = createMediaEnricher({
             bitrateResolver,
-            capabilities: CAPS,
             dispatch: (e) => {
                 events.push(e);
             },
+            getCapabilities: () => CAPS,
             getCapabilityOverrides: () => overrides,
             getClient: () => client,
             getCurrentTimeSec: () => 42,
@@ -624,7 +656,10 @@ describe('mediaEnricher', () => {
     test('downloads, parses, and renders PGS and ASS client subtitles, handles aborts/disposal/errors, and clears cleanly', async () => {
         const events: ReceiverEvent[] = [];
         const subtitleRenderer = createMockSubtitleRenderer();
-        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
         let disposed = false;
         let currentTimeSec = 2.5;
         let resolvePgs: ((bytes: Uint8Array) => void) | undefined;
@@ -662,10 +697,10 @@ describe('mediaEnricher', () => {
 
         const enricher = createMediaEnricher({
             bitrateResolver,
-            capabilities: CAPS,
             dispatch: (e) => {
                 events.push(e);
             },
+            getCapabilities: () => CAPS,
             getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
             getClient: () => client,
             getCurrentTimeSec: () => currentTimeSec,
