@@ -203,7 +203,7 @@ describe('capabilityProbe and deviceProfile', () => {
             'avc1.42401e'
         );
         expect(formatCodecString('hevc', 'main 10', 120)).toBe(
-            'hev1.1.4.L120.B0'
+            'hev1.2.4.L120.B0'
         );
         expect(formatCodecString('hevc', 'high', 150)).toBe('hev1.1.4.H150.B0');
         expect(formatCodecString('vp8')).toBe('vp8');
@@ -487,6 +487,32 @@ describe('capabilityProbe and deviceProfile', () => {
             expect(value).toBe('SDR');
         }
 
+        const noHdrBitDepthCeilings = noHdr.CodecProfiles.filter(
+            (entry) => entry.Type === 'Video'
+        )
+            .map((entry) =>
+                entry.Conditions.find(
+                    (c) =>
+                        c.Property === 'VideoBitDepth' &&
+                        c.Condition === 'LessThanEqual'
+                )
+            )
+            .filter((c): c is ProfileCondition => c !== undefined)
+            .map((c) => Number(c.Value));
+
+        expect(noHdrBitDepthCeilings.length).toBeGreaterThan(0);
+        expect(noHdrBitDepthCeilings.every((depth) => depth <= 8)).toBe(true);
+        expect(
+            noHdr.CodecProfiles.filter(
+                (entry) => entry.Type === 'Video' && entry.Codec === 'hevc'
+            ).flatMap(
+                (entry) =>
+                    entry.Conditions.find(
+                        (c) => c.Property === 'VideoProfile'
+                    )?.Value.split('|') ?? []
+            )
+        ).toStrictEqual(['main', 'high']);
+
         expect(videoHlsProfiles(noHdr)[0]?.VideoCodec).toBe('av1,hevc,h264');
 
         const noHevc = buildDeviceProfile(flagshipCaps, 40_000_000, {
@@ -588,9 +614,9 @@ describe('capabilityProbe and deviceProfile', () => {
         ]);
     });
 
-    test('orders H.264 profiles most capable first and leads HEVC with a server-rankable profile', () => {
-        const profile = buildMockProfile({ hevc: true });
-        const h264Profiles = profile.CodecProfiles.filter(
+    test('orders 8-bit H.264 profiles most capable first and leads HEVC with main 10 on HDR displays and main on SDR-only displays', () => {
+        const hdrProfile = buildMockProfile({ hdr: true, hevc: true });
+        const h264Profiles = hdrProfile.CodecProfiles.filter(
             (entry) => entry.Type === 'Video' && entry.Codec === 'h264'
         ).flatMap(
             (entry) =>
@@ -600,14 +626,13 @@ describe('capabilityProbe and deviceProfile', () => {
         );
 
         expect(h264Profiles).toStrictEqual([
-            'high 10',
             'high',
             'main',
             'baseline',
             'constrained baseline'
         ]);
 
-        const hevcProfiles = profile.CodecProfiles.filter(
+        const hdrHevcProfiles = hdrProfile.CodecProfiles.filter(
             (entry) => entry.Type === 'Video' && entry.Codec === 'hevc'
         ).flatMap(
             (entry) =>
@@ -616,7 +641,63 @@ describe('capabilityProbe and deviceProfile', () => {
                 )?.Value.split('|') ?? []
         );
 
-        expect(hevcProfiles[0]).toBe('main 10');
+        expect(hdrHevcProfiles[0]).toBe('main 10');
+
+        const sdrProfile = buildMockProfile({
+            av1: true,
+            hdr: false,
+            hevc: true,
+            vp9: true
+        });
+        const sdrHevcProfiles = sdrProfile.CodecProfiles.filter(
+            (entry) => entry.Type === 'Video' && entry.Codec === 'hevc'
+        ).flatMap(
+            (entry) =>
+                entry.Conditions.find(
+                    (c) => c.Property === 'VideoProfile'
+                )?.Value.split('|') ?? []
+        );
+        const sdrVp9Profiles = sdrProfile.CodecProfiles.filter(
+            (entry) => entry.Type === 'Video' && entry.Codec === 'vp9'
+        ).flatMap(
+            (entry) =>
+                entry.Conditions.find(
+                    (c) => c.Property === 'VideoProfile'
+                )?.Value.split('|') ?? []
+        );
+        const sdrVideoBitDepths = sdrProfile.CodecProfiles.filter(
+            (entry) => entry.Type === 'Video'
+        )
+            .map((entry) =>
+                entry.Conditions.find(
+                    (c) =>
+                        c.Property === 'VideoBitDepth' &&
+                        c.Condition === 'LessThanEqual'
+                )
+            )
+            .filter((c): c is ProfileCondition => c !== undefined)
+            .map((c) => Number(c.Value));
+
+        expect(sdrHevcProfiles).toStrictEqual(['main', 'high']);
+        expect(sdrVp9Profiles).toStrictEqual(['Profile 1', 'Profile 0']);
+        expect(sdrVideoBitDepths.every((depth) => depth <= 8)).toBe(true);
+
+        const dvOnlyProfile = buildMockProfile({
+            dovi: true,
+            dvSupported: true,
+            hdr: false,
+            hevc: true
+        });
+        const dvHevcProfiles = dvOnlyProfile.CodecProfiles.filter(
+            (entry) => entry.Type === 'Video' && entry.Codec === 'hevc'
+        ).flatMap(
+            (entry) =>
+                entry.Conditions.find(
+                    (c) => c.Property === 'VideoProfile'
+                )?.Value.split('|') ?? []
+        );
+
+        expect(dvHevcProfiles[0]).toBe('main 10');
     });
 
     test('announces HDR10/HDR10+/HLG and Dolby Vision independently across HEVC, AV1, VP9, and H.264', () => {
@@ -799,7 +880,7 @@ describe('capabilityProbe and deviceProfile', () => {
             dtsSupported: false,
             dvSupported: false,
             eac3Supported: false,
-            hdrSupported: false,
+            hdrSupported: true,
             hiResAudioSupported: false,
             hlsFmp4AudioCodecs: Object.freeze([]),
             hlsFmp4VideoCodecs: Object.freeze([]),
@@ -924,6 +1005,39 @@ describe('capabilityProbe and deviceProfile', () => {
             Type: 'Video',
             VideoCodec: 'h264'
         });
+
+        const sdrTenBitOnlySnapshot = Object.freeze({
+            ...snapshot,
+            hdrSupported: false,
+            videoCodecs: Object.freeze([
+                Object.freeze({
+                    codec: 'vp9' as const,
+                    profiles: Object.freeze([
+                        Object.freeze({
+                            maxBitDepth: 10,
+                            maxLevel: 5.0,
+                            maxResolution: Object.freeze({
+                                height: 2160,
+                                width: 3840
+                            }),
+                            minBitDepth: 10,
+                            profile: 'Profile 2',
+                            ranges: Object.freeze(['SDR'] as const)
+                        })
+                    ])
+                })
+            ])
+        });
+        const sdrTenBitOnlyProfile = buildDeviceProfile(
+            sdrTenBitOnlySnapshot,
+            20_000_000
+        );
+
+        expect(
+            sdrTenBitOnlyProfile.CodecProfiles.some(
+                (entry) => entry.Type === 'Video' && entry.Codec === 'vp9'
+            )
+        ).toBe(false);
 
         const noVideoCodecs = buildDeviceProfile(
             Object.freeze({

@@ -426,12 +426,16 @@ function resolveDeliveredDimensions(
     query: ParsedTranscodingQuery,
     telemetry?: PlaybackTelemetryInput | null
 ): Readonly<{ height: number | null; width: number | null }> {
+    if (!videoStream) {
+        return { height: null, width: null };
+    }
+
     if (telemetry?.width && telemetry.height) {
         return { height: telemetry.height, width: telemetry.width };
     }
 
-    const srcWidth = videoStream?.Width ?? null;
-    const srcHeight = videoStream?.Height ?? null;
+    const srcWidth = videoStream.Width ?? null;
+    const srcHeight = videoStream.Height ?? null;
 
     if (srcWidth && srcHeight) {
         if (isVideoTranscoded) {

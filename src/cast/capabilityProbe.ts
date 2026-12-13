@@ -88,7 +88,7 @@ const CODEC_MIME_TYPE: Readonly<Record<VideoCodec, string>> = {
 
 const CODEC_PROFILE_ORDER: Readonly<Record<VideoCodec, readonly string[]>> = {
     av1: ['professional', 'high', 'main'],
-    h264: ['high 10', 'high', 'main', 'baseline', 'constrained baseline'],
+    h264: ['high', 'main', 'baseline', 'constrained baseline'],
     hevc: ['main 10', 'main', 'high 10', 'high'],
     vp8: [''],
     vp9: ['Profile 3', 'Profile 2', 'Profile 1', 'Profile 0']
@@ -210,10 +210,11 @@ export function formatCodecString(
             const isTenBit =
                 normalizedProfile === 'main 10' ||
                 normalizedProfile === 'high 10';
+            const profileIdc = isTenBit ? 2 : 1;
             const tierFlag = isHighTier ? 'H' : 'L';
             const constraintFlag = isHighTier || isTenBit ? 4 : 0;
 
-            return `hev1.1.${constraintFlag}.${tierFlag}${level ?? 30}.B0`;
+            return `hev1.${profileIdc}.${constraintFlag}.${tierFlag}${level ?? 30}.B0`;
         }
         case 'vp8':
             return 'vp8';
@@ -267,7 +268,7 @@ function getCandidateBitDepths(
 
     switch (codec) {
         case 'h264':
-            return normalized === 'high 10' ? [10, 8] : [8];
+            return [8];
         case 'hevc':
             return normalized === 'main 10' || normalized === 'high 10'
                 ? [10, 8]

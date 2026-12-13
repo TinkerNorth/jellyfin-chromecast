@@ -794,5 +794,119 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
         expect(
             resolveDeliveredStream(videoCopyNoAudioBitrate)?.totalBitrateBps
         ).toBe(12_000_000);
+
+        const directPlayFlacWithStaleVideoTelemetry = patchPlaybackSession(
+            createEmptySession(),
+            {
+                audioStreamIndex: 0,
+                item: AUDIO_ITEM,
+                itemId: 'trk-flac-direct',
+                mediaSource: {
+                    Bitrate: 3_120_000,
+                    Container: 'flac',
+                    MediaStreams: [
+                        {
+                            BitDepth: 24,
+                            BitRate: 3_120_000,
+                            Channels: 2,
+                            Codec: 'flac',
+                            Index: 0,
+                            SampleRate: 96_000,
+                            Type: 'Audio'
+                        }
+                    ]
+                },
+                playMethod: 'DirectPlay'
+            }
+        );
+        const staleVideoTelemetry = {
+            decodedFrames: 1200,
+            droppedFrames: 0,
+            estimatedBandwidthBps: 40_000_000,
+            height: 2160,
+            stallsDetected: 0,
+            streamBandwidthBps: 3_120_000,
+            width: 3840
+        };
+
+        expect(
+            resolveDeliveredStream(
+                directPlayFlacWithStaleVideoTelemetry,
+                staleVideoTelemetry
+            )
+        ).toMatchObject({
+            audioChannels: 2,
+            audioCodec: 'flac',
+            height: null,
+            width: null
+        });
+        expect(
+            buildMediaBadges(
+                directPlayFlacWithStaleVideoTelemetry,
+                staleVideoTelemetry
+            )
+        ).toStrictEqual(['2.0 FLAC', 'Direct Play']);
+
+        const tenBitSdrTranscodedToEightBit = patchPlaybackSession(
+            createEmptySession(),
+            {
+                audioStreamIndex: 1,
+                item: MOVIE,
+                itemId: 'friends-sdr10',
+                mediaSource: {
+                    Bitrate: 22_151_324,
+                    Container: 'mkv',
+                    MediaStreams: [
+                        {
+                            BitDepth: 10,
+                            BitRate: 21_512_649,
+                            Codec: 'hevc',
+                            Height: 2160,
+                            Index: 0,
+                            Type: 'Video',
+                            VideoRangeType: 'SDR',
+                            Width: 3840
+                        },
+                        {
+                            BitRate: 640_000,
+                            Channels: 6,
+                            Codec: 'eac3',
+                            Index: 1,
+                            Type: 'Audio'
+                        }
+                    ],
+                    TranscodingContainer: 'mp4',
+                    TranscodingUrl:
+                        '/videos/friends/master.m3u8?VideoCodec=hevc,h264&AudioCodec=aac&VideoBitrate=39360000&AudioBitrate=640000&MaxWidth=3840&MaxHeight=2160&SegmentContainer=mp4&hevc-profile=main&hevc-videobitdepth=8&hevc-rangetype=SDR&aac-audiochannels=2&TranscodeReasons=ContainerNotSupported,AudioCodecNotSupported,VideoProfileNotSupported,VideoBitDepthNotSupported'
+                },
+                outputCapabilities: Object.freeze({
+                    displaySupported: true,
+                    dvSupported: false,
+                    hdrSupported: false,
+                    surroundSupported: false
+                }),
+                playMethod: 'Transcode',
+                playSessionId: 'ps-friends'
+            }
+        );
+
+        expect(
+            resolveDeliveredStream(tenBitSdrTranscodedToEightBit)
+        ).toMatchObject({
+            audioChannels: 2,
+            audioCodec: 'aac',
+            hdrLabel: 'SDR',
+            isAudioTranscoded: true,
+            isToneMapped: false,
+            isVideoTranscoded: true,
+            videoCodec: 'hevc'
+        });
+        expect(buildPlaybackStats(tenBitSdrTranscodedToEightBit)).toMatchObject(
+            {
+                playMethod:
+                    'Transcode (Container, Audio codec, Video profile, Bit depth)',
+                videoCodec: 'HEVC'
+            }
+        );
     });
 });

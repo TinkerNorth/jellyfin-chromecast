@@ -37,11 +37,11 @@ describe('formatCodecString and getMinimumBitDepth', () => {
         expect(formatCodecString('hevc')).toBe('hev1.1.0.L30.B0');
         expect(formatCodecString('hevc', 'main', 90)).toBe('hev1.1.0.L90.B0');
         expect(formatCodecString('hevc', 'Main 10', 120)).toBe(
-            'hev1.1.4.L120.B0'
+            'hev1.2.4.L120.B0'
         );
         expect(formatCodecString('hevc', 'high', 150)).toBe('hev1.1.4.H150.B0');
         expect(formatCodecString('hevc', 'HIGH 10', 180)).toBe(
-            'hev1.1.4.H180.B0'
+            'hev1.2.4.H180.B0'
         );
 
         expect(formatCodecString('vp8')).toBe('vp8');
@@ -246,9 +246,30 @@ describe('probeDeviceCapabilities', () => {
         const h264High = h264?.profiles.find((p) => p.profile === 'high');
         const h264Main = h264?.profiles.find((p) => p.profile === 'main');
 
+        expect(h264?.profiles.map((p) => p.profile)).toStrictEqual([
+            'high',
+            'main',
+            'baseline',
+            'constrained baseline'
+        ]);
         expect(h264High?.maxLevel).toBe(62);
         expect(h264High?.ranges).toStrictEqual(['SDR', 'DOVIWithSDR']);
         expect(h264Main?.ranges).toStrictEqual(['SDR']);
+
+        const hevc8BitOnly = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0) =>
+                width <= 3840 &&
+                height <= 2160 &&
+                mimeType === 'video/mp4' &&
+                codec.startsWith('hev1.1.'),
+            { displaySupported: true, hdrSupported: true }
+        );
+
+        expect(
+            findCodec(hevc8BitOnly.videoCodecs, 'hevc')?.profiles.map(
+                (p) => p.profile
+            )
+        ).toStrictEqual(['main', 'high']);
 
         const vp8 = findCodec(snapshot.videoCodecs, 'vp8');
 
