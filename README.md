@@ -15,9 +15,9 @@ Read the full engineering deep dive: **[Rebuilding the Jellyfin Chromecast Recei
 
 ## Screenshots
 
-| Video Playback OSD (4K HDR, Canvas ASS, Stats, Up Next, Intro Skip) | Music Now Playing (FLAC 24-bit / 96 kHz + Synced Lyrics)     |
-| ------------------------------------------------------------------- | ------------------------------------------------------------ |
-| ![Video Playback OSD](docs/screenshots/playback-osd.png)            | ![Music Now Playing](docs/screenshots/music-now-playing.png) |
+| Video Playback OSD (4K HDR10, 3-Layer Telemetry HUD, Canvas ASS, Up Next) | Music Now Playing (FLAC 24-bit / 96 kHz + Synced Lyrics)     |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| ![Video Playback OSD](docs/screenshots/playback-osd.png)                  | ![Music Now Playing](docs/screenshots/music-now-playing.png) |
 
 | Ambient Idle Screen (Clock + Continue Watching)           | Hosted Setup & Per-User Settings Companion (`/settings.html`)  |
 | --------------------------------------------------------- | -------------------------------------------------------------- |
@@ -37,7 +37,7 @@ _Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Sprin
 | Binge-watching & Media Segments          | None                                       | Intro/Recap auto-skip + pre-fetched gapless Up Next countdown                            |
 | Music casting                            | Basic audio screen                         | Dedicated Music Now Playing view + synced 3-line LRC lyrics                              |
 | Per-user receiver preferences            | None                                       | Persisted in Jellyfin `DisplayPreferences` via `/settings.html`                          |
-| Runtime npm dependencies                 | `@jellyfin/sdk` + `axios` (~220 kB)        | **0** runtime dependencies (~32 kB gzipped)                                              |
+| Runtime npm dependencies                 | `@jellyfin/sdk` + `axios` (~220 kB)        | **0** runtime dependencies (~35 kB gzipped)                                              |
 | Test coverage & CI gates                 | Minimal                                    | 100% Vitest V8 coverage across 35 modules + 7 Chromium E2E suites                        |
 
 ## Quick Setup (Hosted TinkerNorth Receiver)
@@ -107,7 +107,7 @@ Any user on your Jellyfin server can visit [`https://jellyfin-cast.tinkernorth.c
 
 ## Highlights
 
-- **Zero runtime npm dependencies (~32 kB gzipped):** Custom `fetch`-based Jellyfin client with strict origin+base-path `MediaBrowser` `Authorization` headers, `keepalive` shutdown reporting, and native `AbortSignal` cancellation.
+- **Zero runtime npm dependencies (~35 kB gzipped):** Custom `fetch`-based Jellyfin client with strict origin+base-path `MediaBrowser` `Authorization` headers, `keepalive` shutdown reporting, and native `AbortSignal` cancellation.
 - **Surround, HDR & Client-Side Subtitle Engine:** Probes CAF `EventType.READY` EDID flags (`IS_HDR_SUPPORTED`, `IS_DV_SUPPORTED`, `IS_DOLBY_ATMOS_SUPPORTED`, `HI_RES_AUDIO_SUPPORTED`), prioritizes 5.1/7.1 `eac3`/`ac3` over `aac`, and renders Blu-ray PGS (`.sup`) and styled ASS/SSA tracks directly on a `<canvas>` overlay on demand.
 - **Smart Player Intelligence & Surgical Recovery:** Tuned Shaka MSE buffers (`bufferingGoal: 20`, `bufferBehind: 10`) sized cleanly for 1 GB RAM Chromecast Ultra devices, 15-second buffering stall watchdog, multi-step downgrade recovery, Media Segments Intro/Recap auto-skip, background next-episode prefetching with Up Next countdown, Trickplay sprite seek previews, and native CAF `QueueManager` sync.
 - **Modern TV UX, Music Mode & Ambient Idle Screen:** Glassmorphic `Source → Stream` codec badges, 7-line live telemetry HUD (`ToggleStats` showing Source, Stream, and TV Output), branded loading overlay, dedicated Music Now Playing view with blurred cover art and 3-line synchronized lyrics, and dual-layer Ken Burns Continue Watching ambient idle screen.
