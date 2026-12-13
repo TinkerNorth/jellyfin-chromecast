@@ -5,8 +5,7 @@ import './css/receiver.css';
 import { createDomRenderer } from './ui/renderer';
 
 const castRuntime = createCafRuntime();
-const { displaySupported } = castRuntime.getRawDeviceCapabilities();
-const renderer = createDomRenderer(document, displaySupported);
+const renderer = createDomRenderer(document, true);
 const receiver = createReceiver({
     castRuntime,
     clientVersion,

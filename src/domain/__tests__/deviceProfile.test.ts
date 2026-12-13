@@ -254,7 +254,7 @@ describe('capabilityProbe and deviceProfile', () => {
             'ts'
         ]);
         expect(fmp4Hls).toStrictEqual({
-            AudioCodec: 'aac,eac3,ac3,opus,flac',
+            AudioCodec: 'eac3,ac3,aac,opus,flac',
             BreakOnNonKeyFrames: true,
             Container: 'mp4',
             Context: 'Streaming',
@@ -265,7 +265,7 @@ describe('capabilityProbe and deviceProfile', () => {
             VideoCodec: 'av1,hevc,h264'
         });
         expect(tsHls).toStrictEqual({
-            AudioCodec: 'aac,mp3,eac3,ac3',
+            AudioCodec: 'eac3,ac3,aac,mp3',
             BreakOnNonKeyFrames: false,
             Container: 'ts',
             Context: 'Streaming',
@@ -279,7 +279,7 @@ describe('capabilityProbe and deviceProfile', () => {
             (entry) => entry.Protocol === 'hls' && entry.Type === 'Audio'
         );
 
-        expect(audioHls?.AudioCodec).toBe('aac,mp3,eac3,ac3');
+        expect(audioHls?.AudioCodec).toBe('eac3,ac3,aac,mp3');
         expect(audioHls?.BreakOnNonKeyFrames).toBe(false);
 
         const mp4DirectPlay = profile.DirectPlayProfiles.find(
@@ -288,10 +288,10 @@ describe('capabilityProbe and deviceProfile', () => {
 
         expect(mp4DirectPlay?.VideoCodec).toBe('av1,hevc,h264');
         expect(mp4DirectPlay?.AudioCodec?.split(',')).toStrictEqual([
-            'aac',
-            'mp3',
             'eac3',
             'ac3',
+            'aac',
+            'mp3',
             'opus',
             'flac',
             'alac',
@@ -580,9 +580,9 @@ describe('capabilityProbe and deviceProfile', () => {
             'h264'
         ]);
         expect(flagshipCaps.hlsFmp4AudioCodecs).toStrictEqual([
-            'aac',
             'eac3',
             'ac3',
+            'aac',
             'opus',
             'flac'
         ]);

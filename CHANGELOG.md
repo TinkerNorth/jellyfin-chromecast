@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-12
+
+### Fixed
+
+- Deferred live CAF device capability probing (`getRawDeviceCapabilities()` / `canDisplayType()`) to refresh on `EventType.READY` and removed the pre-`start()` `getRawDeviceCapabilities()` call in `src/main.ts`, ensuring HDMI EDID flags (HDR10, Dolby Vision, Atmos, AC-3, E-AC-3, and display support) are never locked to incomplete pre-`READY` values.
+- Prioritized `eac3` and `ac3` ahead of `aac` in `hlsFmp4AudioCodecs`, `hlsTsAudioCodecs`, and `mp4AudioCodecs` so Jellyfin transcodes unsupported lossless surround tracks (TrueHD/DTS-HD) to 5.1 Dolby Digital Plus/Dolby Digital on surround-capable TVs/AVRs instead of falling back to the first-listed `aac` codec.
+- Eliminated the first-play `DisplayPreferences` race condition by awaiting any in-flight preference fetch (`mediaEnricher.waitForPreferences`) before sending the initial `PlaybackInfo` request and re-reporting `Sessions/Capabilities/Full` whenever profile-affecting preferences (`enableHdr`, `enableSurroundSound`, `enableClientSubtitles`, `maxBitrateCap`) change.
+
+### Changed
+
+- Tightened Shaka MSE streaming buffers (`bufferingGoal: 20`, `bufferBehind: 10`) in `src/cast/cafRuntime.ts` to cut peak 4K HEVC segment buffer RAM roughly in half on 1 GB RAM Chromecast Ultra devices.
+- Suppressed 30-second ambient `ClockTick` dispatches while playback is active (`phase !== 'idle'`) and refreshed the clock immediately upon returning to idle.
+
 ## [4.0.0] - 2026-12-12
 
 ### Added

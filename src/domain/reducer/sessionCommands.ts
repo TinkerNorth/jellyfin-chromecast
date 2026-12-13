@@ -1,4 +1,7 @@
-import { parseReceiverPreferences } from '../preferences';
+import {
+    parseReceiverPreferences,
+    type ReceiverPreferences
+} from '../preferences';
 import { createEmptyQueue } from '../queue';
 import { createEmptySession } from '../reporting';
 import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
@@ -60,7 +63,25 @@ export function handleClockTick(
 }
 
 /**
- * Store loaded Jellyfin DisplayPreferences and synchronize statsVisible when showStatsOverlay changed.
+ * Determine whether any DeviceProfile-affecting receiver preference changed.
+ * @param prev - Previous ReceiverPreferences.
+ * @param next - Updated ReceiverPreferences.
+ * @returns True when Jellyfin capabilities should be re-reported.
+ */
+function didProfilePreferencesChange(
+    prev: ReceiverPreferences,
+    next: ReceiverPreferences
+): boolean {
+    return (
+        prev.enableClientSubtitles !== next.enableClientSubtitles ||
+        prev.enableHdr !== next.enableHdr ||
+        prev.enableSurroundSound !== next.enableSurroundSound ||
+        prev.maxBitrateCap !== next.maxBitrateCap
+    );
+}
+
+/**
+ * Store loaded Jellyfin DisplayPreferences, sync statsVisible, and re-report capabilities if profile overrides changed.
  * @param state - Current ReceiverState.
  * @param event - Incoming PreferencesLoaded event.
  * @returns Frozen ReduceResult.
@@ -72,18 +93,32 @@ export function handlePreferencesLoaded(
     const statsChanged =
         event.preferences.showStatsOverlay !==
         state.preferences.showStatsOverlay;
+    const effects: ReceiverEffect[] = [];
 
-    return transition({
-        ...state,
-        preferences: event.preferences,
-        statsVisible: statsChanged
-            ? event.preferences.showStatsOverlay
-            : state.statsVisible
-    });
+    if (
+        state.auth &&
+        didProfilePreferencesChange(state.preferences, event.preferences)
+    ) {
+        effects.push({
+            serverKey: `${state.auth.serverAddress}|${state.auth.accessToken}`,
+            type: 'ReportCapabilities'
+        });
+    }
+
+    return transition(
+        {
+            ...state,
+            preferences: event.preferences,
+            statsVisible: statsChanged
+                ? event.preferences.showStatsOverlay
+                : state.statsVisible
+        },
+        effects
+    );
 }
 
 /**
- * Merge a partial preferences patch from a Cast sender, sync statsVisible if changed, and broadcast the update.
+ * Merge a partial preferences patch from a Cast sender, sync statsVisible, broadcast the update, and re-report capabilities if needed.
  * @param state - Current ReceiverState.
  * @param event - Incoming UpdatePreferencesRequested event.
  * @returns Frozen ReduceResult.
@@ -95,6 +130,25 @@ export function handleUpdatePreferencesRequested(
     const nextPrefs = parseReceiverPreferences(event.patch, state.preferences);
     const statsChanged =
         nextPrefs.showStatsOverlay !== state.preferences.showStatsOverlay;
+    const effects: ReceiverEffect[] = [
+        {
+            message: {
+                preferences: nextPrefs,
+                type: 'preferenceschange'
+            },
+            type: 'BroadcastBus'
+        }
+    ];
+
+    if (
+        state.auth &&
+        didProfilePreferencesChange(state.preferences, nextPrefs)
+    ) {
+        effects.push({
+            serverKey: `${state.auth.serverAddress}|${state.auth.accessToken}`,
+            type: 'ReportCapabilities'
+        });
+    }
 
     return transition(
         {
@@ -104,15 +158,7 @@ export function handleUpdatePreferencesRequested(
                 ? nextPrefs.showStatsOverlay
                 : state.statsVisible
         },
-        [
-            {
-                message: {
-                    preferences: nextPrefs,
-                    type: 'preferenceschange'
-                },
-                type: 'BroadcastBus'
-            }
-        ]
+        effects
     );
 }
 

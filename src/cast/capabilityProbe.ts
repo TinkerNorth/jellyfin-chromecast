@@ -578,23 +578,23 @@ export function probeDeviceCapabilities(
         ...(dtsSupported ? ['dts'] : [])
     ]);
     const hlsFmp4AudioCodecs = Object.freeze([
-        'aac',
         ...(eac3Supported ? ['eac3'] : []),
         ...(ac3Supported ? ['ac3'] : []),
+        'aac',
         ...(opusInMp4Supported ? ['opus'] : []),
         ...(flacInMp4Supported ? ['flac'] : [])
     ]);
     const hlsTsAudioCodecs = Object.freeze([
-        'aac',
-        'mp3',
-        ...(eac3Supported ? ['eac3'] : []),
-        ...(ac3Supported ? ['ac3'] : [])
-    ]);
-    const mp4AudioCodecs = Object.freeze([
-        'aac',
-        'mp3',
         ...(eac3Supported ? ['eac3'] : []),
         ...(ac3Supported ? ['ac3'] : []),
+        'aac',
+        'mp3'
+    ]);
+    const mp4AudioCodecs = Object.freeze([
+        ...(eac3Supported ? ['eac3'] : []),
+        ...(ac3Supported ? ['ac3'] : []),
+        'aac',
+        'mp3',
         ...(opusInMp4Supported ? ['opus'] : []),
         ...(flacInMp4Supported ? ['flac'] : []),
         ...(alacSupported ? ['alac'] : []),

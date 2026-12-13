@@ -96,10 +96,11 @@ describe('overlayResolver', () => {
 
         const audioOnly = createOverlayResolver({
             dispatch,
-            displaySupported: false,
             getClient: () => client,
             getClock24h: () => false,
+            getDisplaySupported: () => false,
             isDisposed: () => false,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 14, 30),
             preloadImage
         });
@@ -115,10 +116,11 @@ describe('overlayResolver', () => {
 
         const unauthenticated = createOverlayResolver({
             dispatch,
-            displaySupported: true,
             getClient: () => null,
             getClock24h: () => false,
+            getDisplaySupported: () => true,
             isDisposed: () => false,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 14, 30),
             preloadImage
         });
@@ -129,10 +131,11 @@ describe('overlayResolver', () => {
 
         const disposedResolver = createOverlayResolver({
             dispatch,
-            displaySupported: true,
             getClient: () => client,
             getClock24h: () => false,
+            getDisplaySupported: () => true,
             isDisposed: () => true,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 14, 30),
             preloadImage
         });
@@ -181,10 +184,11 @@ describe('overlayResolver', () => {
             dispatch: (event) => {
                 events.push(event);
             },
-            displaySupported: true,
             getClient: () => client,
             getClock24h: () => false,
+            getDisplaySupported: () => true,
             isDisposed: () => false,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 10, 0),
             preloadImage: (url) => Promise.resolve(url)
         });
@@ -287,10 +291,11 @@ describe('overlayResolver', () => {
             dispatch: (event) => {
                 events.push(event);
             },
-            displaySupported: true,
             getClient: () => activeClient,
             getClock24h: () => false,
+            getDisplaySupported: () => true,
             isDisposed: () => disposed,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 9, 15),
             preloadImage
         });
@@ -378,10 +383,11 @@ describe('overlayResolver', () => {
             dispatch: (event) => {
                 events.push(event);
             },
-            displaySupported: true,
             getClient: () => client,
             getClock24h: () => false,
+            getDisplaySupported: () => true,
             isDisposed: () => false,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 9, 15),
             preloadImage
         });
@@ -428,16 +434,18 @@ describe('overlayResolver', () => {
         let now = new Date(2026, 3, 15, 14, 5).getTime();
         let use24h = false;
         let disposed = false;
+        let idle = true;
         const client = createMockClient();
 
         const resolver = createOverlayResolver({
             dispatch: (event) => {
                 events.push(event);
             },
-            displaySupported: true,
             getClient: () => client,
             getClock24h: () => use24h,
+            getDisplaySupported: () => true,
             isDisposed: () => disposed,
+            isIdle: () => idle,
             nowMs: () => now,
             preloadImage: (url) => Promise.resolve(url)
         });
@@ -466,14 +474,27 @@ describe('overlayResolver', () => {
             type: 'ClockTick'
         });
 
-        disposed = true;
+        idle = false;
+        now += 60_000;
         await vi.advanceTimersByTimeAsync(CLOCK_TICK_MS);
         expect(events).toHaveLength(4);
+
+        idle = true;
+        resolver.refreshClock();
+        expect(events).toHaveLength(5);
+        expect(events.at(-1)).toStrictEqual({
+            formattedTime: formatClockTime(now, true),
+            type: 'ClockTick'
+        });
+
+        disposed = true;
+        await vi.advanceTimersByTimeAsync(CLOCK_TICK_MS);
+        expect(events).toHaveLength(5);
 
         disposed = false;
         resolver.stopAll();
         await vi.advanceTimersByTimeAsync(CLOCK_TICK_MS * 2);
-        expect(events).toHaveLength(4);
+        expect(events).toHaveLength(5);
     });
 
     test('resolves DisplayContent artwork, cancels cleanly before/after preload, and swallows errors', async () => {
@@ -487,10 +508,11 @@ describe('overlayResolver', () => {
             dispatch: (event) => {
                 events.push(event);
             },
-            displaySupported: true,
             getClient: () => client,
             getClock24h: () => false,
+            getDisplaySupported: () => true,
             isDisposed: () => false,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 9, 15),
             preloadImage
         });
@@ -523,10 +545,11 @@ describe('overlayResolver', () => {
             dispatch: (event) => {
                 events.push(event);
             },
-            displaySupported: true,
             getClient: () => slowClient,
             getClock24h: () => false,
+            getDisplaySupported: () => true,
             isDisposed: () => false,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 9, 15),
             preloadImage
         });
@@ -549,10 +572,11 @@ describe('overlayResolver', () => {
             dispatch: (event) => {
                 events.push(event);
             },
-            displaySupported: true,
             getClient: () => createMockClient(),
             getClock24h: () => false,
+            getDisplaySupported: () => true,
             isDisposed: () => false,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 9, 15),
             preloadImage: slowPreload
         });
@@ -573,13 +597,14 @@ describe('overlayResolver', () => {
             dispatch: (event) => {
                 events.push(event);
             },
-            displaySupported: true,
             getClient: () =>
                 createMockClient({
                     getItem: vi.fn(() => Promise.reject(new Error('500')))
                 }),
             getClock24h: () => false,
+            getDisplaySupported: () => true,
             isDisposed: () => false,
+            isIdle: () => true,
             nowMs: () => Date.UTC(2026, 0, 1, 9, 15),
             preloadImage
         });

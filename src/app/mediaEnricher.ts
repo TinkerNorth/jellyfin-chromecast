@@ -16,13 +16,14 @@ import type { CanvasSubtitleRenderer } from '../subtitles/canvasSubtitleRenderer
 import { parsePgsSup } from '../subtitles/pgsParser';
 import {
     type BitrateResolver,
+    raceWithAbort,
     resolvePlaybackForItem
 } from './playbackResolver';
 
 export interface MediaEnricherDependencies {
     readonly bitrateResolver: BitrateResolver;
-    readonly capabilities: DeviceCapabilitiesSnapshot;
     readonly dispatch: (event: ReceiverEvent) => void;
+    readonly getCapabilities: () => DeviceCapabilitiesSnapshot;
     readonly getCapabilityOverrides: () => CapabilityOverrides;
     readonly getClient: () => JellyfinClient | null;
     readonly getCurrentTimeSec: () => number;
@@ -46,6 +47,7 @@ export interface MediaEnricher {
         item: JellyfinItem,
         options?: PlayOptions
     ) => Promise<void>;
+    readonly waitForPreferences: (signal?: AbortSignal) => Promise<void>;
 }
 
 /**
@@ -76,6 +78,7 @@ function replaceAbort(current: AbortController | null): AbortController {
 export function createMediaEnricher(
     deps: MediaEnricherDependencies
 ): MediaEnricher {
+    let inFlightPreferences: Promise<void> | null = null;
     let inFlightPrefetchItemId: string | null = null;
     let lyricsAbort: AbortController | null = null;
     let preferencesAbort: AbortController | null = null;
@@ -100,25 +103,48 @@ export function createMediaEnricher(
         preferencesAbort = replaceAbort(preferencesAbort);
 
         const { signal } = preferencesAbort;
+        const task = (async (): Promise<void> => {
+            try {
+                const dto = await client.getDisplayPreferences(
+                    RECEIVER_PREFERENCES_CLIENT,
+                    RECEIVER_PREFERENCES_ID,
+                    signal
+                );
 
-        try {
-            const dto = await client.getDisplayPreferences(
-                RECEIVER_PREFERENCES_CLIENT,
-                RECEIVER_PREFERENCES_ID,
-                signal
-            );
+                if (isAborted(signal) || deps.isDisposed()) {
+                    return;
+                }
 
-            if (isAborted(signal) || deps.isDisposed()) {
+                deps.dispatch({
+                    preferences: parseReceiverPreferences(dto?.CustomPrefs),
+                    type: 'PreferencesLoaded'
+                });
+            } catch {
                 return;
             }
+        })();
 
-            deps.dispatch({
-                preferences: parseReceiverPreferences(dto?.CustomPrefs),
-                type: 'PreferencesLoaded'
-            });
-        } catch {
+        inFlightPreferences = task;
+
+        try {
+            await task;
+        } finally {
+            if (inFlightPreferences === task) {
+                inFlightPreferences = null;
+            }
+        }
+    }
+
+    /**
+     * Await any in-flight DisplayPreferences fetch so initial playback honors saved user overrides.
+     * @param signal - Optional caller AbortSignal to cancel waiting if the load is superseded.
+     */
+    async function waitForPreferences(signal?: AbortSignal): Promise<void> {
+        if (!inFlightPreferences) {
             return;
         }
+
+        await raceWithAbort(inFlightPreferences, signal);
     }
 
     /**
@@ -234,7 +260,7 @@ export function createMediaEnricher(
             const resolved = await resolvePlaybackForItem({
                 allowBitrateRefresh: false,
                 bitrateResolver: deps.bitrateResolver,
-                capabilities: deps.capabilities,
+                capabilities: deps.getCapabilities(),
                 capabilityOverrides: deps.getCapabilityOverrides(),
                 client,
                 generation: 0,
@@ -363,6 +389,7 @@ export function createMediaEnricher(
         fetchMediaSegments,
         fetchPreferences,
         loadClientSubtitle,
-        prefetchNextItem
+        prefetchNextItem,
+        waitForPreferences
     });
 }

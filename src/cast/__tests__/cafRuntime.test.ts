@@ -725,7 +725,8 @@ describe('createCafRuntime', () => {
         expect(options?.playbackConfig?.segmentRequestRetryLimit).toBe(3);
         expect(options?.playbackConfig?.shakaConfig).toStrictEqual({
             streaming: {
-                bufferingGoal: 30,
+                bufferBehind: 10,
+                bufferingGoal: 20,
                 rebufferingGoal: 2,
                 retryParameters: {
                     backoffFactor: 2,

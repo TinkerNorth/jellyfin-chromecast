@@ -161,10 +161,10 @@ describe('probeDeviceCapabilities', () => {
             'dts'
         ]);
         expect(snapshot.mp4AudioCodecs).toStrictEqual([
-            'aac',
-            'mp3',
             'eac3',
             'ac3',
+            'aac',
+            'mp3',
             'opus',
             'flac',
             'alac',
@@ -172,17 +172,17 @@ describe('probeDeviceCapabilities', () => {
         ]);
         expect(snapshot.webmAudioCodecs).toStrictEqual(['vorbis', 'opus']);
         expect(snapshot.hlsFmp4AudioCodecs).toStrictEqual([
-            'aac',
             'eac3',
             'ac3',
+            'aac',
             'opus',
             'flac'
         ]);
         expect(snapshot.hlsTsAudioCodecs).toStrictEqual([
-            'aac',
-            'mp3',
             'eac3',
-            'ac3'
+            'ac3',
+            'aac',
+            'mp3'
         ]);
         expect(snapshot.mp4VideoCodecs).toStrictEqual(['av1', 'hevc', 'h264']);
         expect(snapshot.hlsFmp4VideoCodecs).toStrictEqual([
@@ -572,9 +572,9 @@ describe('probeDeviceCapabilities', () => {
         expect(snapshot.eac3Supported).toBe(false);
         expect(snapshot.dtsSupported).toBe(false);
         expect(snapshot.surroundSupported).toBe(true);
-        expect(snapshot.mp4AudioCodecs).toStrictEqual(['aac', 'mp3', 'ac3']);
-        expect(snapshot.hlsFmp4AudioCodecs).toStrictEqual(['aac', 'ac3']);
-        expect(snapshot.hlsTsAudioCodecs).toStrictEqual(['aac', 'mp3', 'ac3']);
+        expect(snapshot.mp4AudioCodecs).toStrictEqual(['ac3', 'aac', 'mp3']);
+        expect(snapshot.hlsFmp4AudioCodecs).toStrictEqual(['ac3', 'aac']);
+        expect(snapshot.hlsTsAudioCodecs).toStrictEqual(['ac3', 'aac', 'mp3']);
 
         const h264 = findCodec(snapshot.videoCodecs, 'h264');
         const h264High = h264?.profiles.find((p) => p.profile === 'high');
@@ -645,9 +645,9 @@ describe('probeDeviceCapabilities', () => {
         expect(portrait.ac3Supported).toBe(false);
         expect(portrait.eac3Supported).toBe(true);
         expect(portrait.surroundSupported).toBe(true);
-        expect(portrait.mp4AudioCodecs).toStrictEqual(['aac', 'mp3', 'eac3']);
-        expect(portrait.hlsFmp4AudioCodecs).toStrictEqual(['aac', 'eac3']);
-        expect(portrait.hlsTsAudioCodecs).toStrictEqual(['aac', 'mp3', 'eac3']);
+        expect(portrait.mp4AudioCodecs).toStrictEqual(['eac3', 'aac', 'mp3']);
+        expect(portrait.hlsFmp4AudioCodecs).toStrictEqual(['eac3', 'aac']);
+        expect(portrait.hlsTsAudioCodecs).toStrictEqual(['eac3', 'aac', 'mp3']);
         expect(portrait.maxDefaultBitrate).toBe(40_000_000);
         expect(
             findCodec(portrait.videoCodecs, 'h264')?.profiles[0]?.maxResolution
