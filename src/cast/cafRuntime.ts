@@ -1,5 +1,5 @@
 import type { MediaLoadSpec, MediaMetadataSpec } from '../domain/metadata';
-import type { BusMessage } from '../domain/state';
+import type { BusMessage, PlaybackTelemetry } from '../domain/state';
 import type { SubtitleEdgeType, TextTrackStyleSpec } from '../domain/subtitles';
 import type { RawDeviceCapabilities } from './capabilityProbe';
 import type {
@@ -7,9 +7,14 @@ import type {
     CastCustomMessageEvent,
     CastInterceptorHandlers,
     CastPlayerEventCallbacks,
+    CastQueueSyncItem,
     CastRuntimePort,
     CastSystemEventCallbacks
 } from './types';
+
+const DEFAULT_AUTO_PAUSE_DURATION_SEC = 1;
+const DEFAULT_AUTO_RESUME_DURATION_SEC = 5;
+const DEFAULT_SEGMENT_RETRY_LIMIT = 3;
 
 type CastMetadataInstance =
     | framework.messages.GenericMediaMetadata
@@ -137,13 +142,46 @@ function readPlaySessionId(
 }
 
 /**
+ * Normalize an unknown stat field value to a finite number or null.
+ * @param value - Candidate stat value.
+ * @returns Finite number or null.
+ */
+function readFiniteNumber(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Build resilient Shaka streaming buffer and retry configuration for CAF playback.
+ * @returns Read-only Shaka configuration record.
+ */
+function buildShakaConfig(): Readonly<Record<string, unknown>> {
+    return {
+        streaming: {
+            bufferingGoal: 30,
+            rebufferingGoal: 2,
+            retryParameters: {
+                backoffFactor: 2,
+                baseDelay: 500,
+                fuzzFactor: 0.3,
+                maxAttempts: 4,
+                timeout: 15_000
+            },
+            stallEnabled: true,
+            stallThreshold: 1
+        }
+    };
+}
+
+/**
  * Create the live browser Google Cast CAF v3 runtime adapter.
  * @returns CastRuntimePort backed by cast.framework.CastReceiverContext.
  */
 export function createCafRuntime(): CastRuntimePort {
     const context = cast.framework.CastReceiverContext.getInstance();
     const playerManager = context.getPlayerManager();
+    let activePlaybackConfig: framework.PlaybackConfig | null = null;
     let authProvider: CastAuthHeaderProvider | null = null;
+    let pendingAutoResumeDurationSec = DEFAULT_AUTO_RESUME_DURATION_SEC;
 
     /**
      * Attach Jellyfin Authorization headers to outgoing CAF media requests when configured.
@@ -223,6 +261,33 @@ export function createCafRuntime(): CastRuntimePort {
             height?: number
         ): boolean => context.canDisplayType(mimeType, codecs, width, height),
         getCurrentTimeSec: (): number => playerManager.getCurrentTimeSec(),
+        getPlaybackTelemetry: (): PlaybackTelemetry | null => {
+            try {
+                const rawStats: unknown = playerManager.getStats();
+
+                if (!isRecord(rawStats)) {
+                    return null;
+                }
+
+                return Object.freeze({
+                    decodedFrames: readFiniteNumber(rawStats['decodedFrames']),
+                    droppedFrames: readFiniteNumber(rawStats['droppedFrames']),
+                    estimatedBandwidthBps: readFiniteNumber(
+                        rawStats['estimatedBandwidth']
+                    ),
+                    height: readFiniteNumber(rawStats['height']),
+                    stallsDetected: readFiniteNumber(
+                        rawStats['stallsDetected']
+                    ),
+                    streamBandwidthBps: readFiniteNumber(
+                        rawStats['streamBandwidth']
+                    ),
+                    width: readFiniteNumber(rawStats['width'])
+                });
+            } catch {
+                return null;
+            }
+        },
         getPrimarySenderId: (): string | null => {
             const senders = context.getSenders();
 
@@ -230,12 +295,20 @@ export function createCafRuntime(): CastRuntimePort {
         },
         getRawDeviceCapabilities: (): RawDeviceCapabilities => {
             const caps = context.getDeviceCapabilities();
-            const { DISPLAY_SUPPORTED, IS_HDR_SUPPORTED } =
-                cast.framework.system.DeviceCapabilities;
+            const {
+                DISPLAY_SUPPORTED,
+                HI_RES_AUDIO_SUPPORTED,
+                IS_DOLBY_ATMOS_SUPPORTED,
+                IS_DV_SUPPORTED,
+                IS_HDR_SUPPORTED
+            } = cast.framework.system.DeviceCapabilities;
 
             return Object.freeze({
                 displaySupported: Boolean(caps?.[DISPLAY_SUPPORTED]),
-                hdrSupported: Boolean(caps?.[IS_HDR_SUPPORTED])
+                dolbyAtmosSupported: Boolean(caps?.[IS_DOLBY_ATMOS_SUPPORTED]),
+                dvSupported: Boolean(caps?.[IS_DV_SUPPORTED]),
+                hdrSupported: Boolean(caps?.[IS_HDR_SUPPORTED]),
+                hiResAudioSupported: Boolean(caps?.[HI_RES_AUDIO_SUPPORTED])
             });
         },
         installInterceptors: (
@@ -380,16 +453,32 @@ export function createCafRuntime(): CastRuntimePort {
         ): void => {
             authProvider = provider;
         },
+        setAutoResumeDuration: (seconds: number): void => {
+            if (!Number.isFinite(seconds) || seconds <= 0) {
+                return;
+            }
+
+            pendingAutoResumeDurationSec = seconds;
+
+            if (activePlaybackConfig) {
+                activePlaybackConfig.autoResumeDuration = seconds;
+            }
+        },
         start: (): void => {
             const { Command } = cast.framework.messages;
             const { Controls, ControlsButton, ControlsSlot } =
                 cast.framework.ui;
             const playbackConfig = new cast.framework.PlaybackConfig();
 
-            playbackConfig.autoResumeDuration = 5;
+            playbackConfig.autoPauseDuration = DEFAULT_AUTO_PAUSE_DURATION_SEC;
+            playbackConfig.autoResumeDuration = pendingAutoResumeDurationSec;
+            playbackConfig.segmentRequestRetryLimit =
+                DEFAULT_SEGMENT_RETRY_LIMIT;
+            playbackConfig.shakaConfig = buildShakaConfig();
             playbackConfig.manifestRequestHandler = applyAuthHeader;
             playbackConfig.segmentRequestHandler = applyAuthHeader;
             playbackConfig.captionsRequestHandler = applyAuthHeader;
+            activePlaybackConfig = playbackConfig;
 
             const options = new cast.framework.CastReceiverOptions();
 
@@ -573,6 +662,53 @@ export function createCafRuntime(): CastRuntimePort {
                     onVolume
                 );
             };
+        },
+        syncQueue: (
+            items: readonly CastQueueSyncItem[],
+            currentIndex: number
+        ): void => {
+            const queueManager = playerManager.getQueueManager();
+
+            if (!queueManager) {
+                return;
+            }
+
+            const existingIds = queueManager
+                .getItems()
+                .map((entry) => entry.itemId)
+                .filter((id): id is number => typeof id === 'number');
+
+            if (existingIds.length > 0) {
+                queueManager.removeItems(existingIds);
+            }
+
+            if (items.length === 0) {
+                return;
+            }
+
+            const safeStartIndex = Number.isFinite(currentIndex)
+                ? Math.max(
+                      0,
+                      Math.min(Math.trunc(currentIndex), items.length - 1)
+                  )
+                : 0;
+            const { messages } = cast.framework;
+            const queueItems = items.slice(safeStartIndex).map((item) => {
+                const mediaInfo = new messages.MediaInformation();
+
+                mediaInfo.contentId = item.contentId;
+                mediaInfo.contentType = item.contentType;
+                mediaInfo.metadata = buildCafMetadata(item.metadata);
+
+                const queueItem = new messages.QueueItem(item.itemId);
+
+                queueItem.itemId = item.itemId;
+                queueItem.media = mediaInfo;
+
+                return queueItem;
+            });
+
+            queueManager.insertItems(queueItems);
         }
     });
 }

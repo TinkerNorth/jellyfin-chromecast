@@ -8,6 +8,12 @@ import type { JellyfinItem, RepeatMode } from '../jellyfin/types';
 import { secondsToTicks } from '../domain/mediaSource';
 
 export const LEGACY_CONNECTSDK_NAMESPACE = 'urn:x-cast:com.connectsdk';
+export const TINKERNORTH_CUSTOM_NAMESPACE =
+    'urn:x-cast:com.tinkernorth.jellyfin';
+
+export type LegacyTranslationResult =
+    | Readonly<{ error: string; kind: 'error' }>
+    | Readonly<{ events: readonly ReceiverEvent[]; kind: 'events' }>;
 
 export interface ParsedLegacyMessage {
     readonly accessToken?: string;
@@ -128,13 +134,13 @@ function parseRepeatMode(value: unknown): RepeatMode {
 }
 
 /**
- * Parse and validate an incoming legacy ConnectSDK payload (object or JSON string).
+ * Decode an untrusted Cast custom message payload (object or JSON string) into a record.
  * @param rawData - Incoming CAF custom message data.
- * @returns Frozen ParsedLegacyMessage or null if invalid.
+ * @returns Plain object record or null if malformed.
  */
-export function parseLegacyMessage(
+function parseJsonObject(
     rawData: unknown
-): ParsedLegacyMessage | null {
+): Readonly<Record<string, unknown>> | null {
     let candidate: unknown = rawData;
 
     if (typeof candidate === 'string') {
@@ -145,7 +151,20 @@ export function parseLegacyMessage(
         }
     }
 
-    if (!isRecord(candidate)) {
+    return isRecord(candidate) ? candidate : null;
+}
+
+/**
+ * Parse and validate an incoming legacy ConnectSDK payload (object or JSON string).
+ * @param rawData - Incoming CAF custom message data.
+ * @returns Frozen ParsedLegacyMessage or null if invalid.
+ */
+export function parseLegacyMessage(
+    rawData: unknown
+): ParsedLegacyMessage | null {
+    const candidate = parseJsonObject(rawData);
+
+    if (!candidate) {
         return null;
     }
 
@@ -185,9 +204,7 @@ export function translateLegacyMessage(
     fallbackDeviceId: string,
     clientVersion: string,
     currentMediaTimeSec: number
-):
-    | Readonly<{ error: string; kind: 'error' }>
-    | Readonly<{ events: readonly ReceiverEvent[]; kind: 'events' }> {
+): LegacyTranslationResult {
     if (!parsed.command || !parsed.serverAddress || !parsed.accessToken) {
         return Object.freeze({
             error: 'Missing one or more required params - command,options,userId,accessToken,serverAddress',
@@ -359,6 +376,14 @@ export function translateLegacyMessage(
                 })
             );
             break;
+        case 'SkipSegment':
+            events.push(
+                Object.freeze({
+                    currentMediaTimeSec,
+                    type: 'SkipActiveSegmentRequested'
+                })
+            );
+            break;
         case 'ToggleStats':
             events.push(Object.freeze({ type: 'ToggleStatsRequested' }));
             break;
@@ -373,4 +398,73 @@ export function translateLegacyMessage(
     }
 
     return Object.freeze({ events: Object.freeze(events), kind: 'events' });
+}
+
+/**
+ * Translate a TinkerNorth custom namespace message into typed domain ReceiverEvents.
+ * @param raw - Incoming CAF custom message payload (object or JSON string).
+ * @param currentMediaTimeSec - Current player time in seconds.
+ * @returns Validation error or ordered ReceiverEvent list.
+ */
+export function translateTinkerNorthMessage(
+    raw: unknown,
+    currentMediaTimeSec: number
+): LegacyTranslationResult {
+    const record = parseJsonObject(raw);
+
+    if (!record) {
+        return Object.freeze({
+            error: 'Invalid TinkerNorth message payload',
+            kind: 'error'
+        });
+    }
+
+    const command = readString(record, 'command');
+
+    switch (command) {
+        case 'UpdatePreferences': {
+            const preferences = record['preferences'];
+
+            if (!isRecord(preferences)) {
+                return Object.freeze({
+                    error: 'UpdatePreferences requires a preferences object',
+                    kind: 'error'
+                });
+            }
+
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        patch: Object.freeze({ ...preferences }),
+                        type: 'UpdatePreferencesRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        }
+        case 'SkipSegment':
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        currentMediaTimeSec,
+                        type: 'SkipActiveSegmentRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        case 'ToggleStats':
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({ type: 'ToggleStatsRequested' })
+                ]),
+                kind: 'events'
+            });
+        default:
+            return Object.freeze({
+                error: command
+                    ? `Unsupported TinkerNorth command: ${command}`
+                    : 'Missing TinkerNorth command',
+                kind: 'error'
+            });
+    }
 }

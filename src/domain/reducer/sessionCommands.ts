@@ -1,10 +1,16 @@
+import { parseReceiverPreferences } from '../preferences';
 import { createEmptyQueue } from '../queue';
 import { createEmptySession } from '../reporting';
 import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
-import { buildProgressPair, type ReduceResult, transition } from './helpers';
+import {
+    buildProgressPair,
+    createClearedPlaybackFields,
+    type ReduceResult,
+    transition
+} from './helpers';
 
 /**
- * Store Jellyfin auth credentials, optional overrides, and report capabilities once per server/token pair.
+ * Store Jellyfin auth credentials, optional overrides, and report capabilities/fetch preferences once per server/token pair.
  * @param state - Current ReceiverState.
  * @param event - Incoming Authenticate event.
  * @returns Frozen ReduceResult.
@@ -28,8 +34,102 @@ export function handleAuthenticate(
 
     return transition(
         nextState,
-        needsCapabilities ? [{ serverKey, type: 'ReportCapabilities' }] : []
+        needsCapabilities
+            ? [
+                  { serverKey, type: 'ReportCapabilities' },
+                  { type: 'FetchPreferences' }
+              ]
+            : []
     );
+}
+
+/**
+ * Update the formatted ambient clock string displayed on idle/waiting screens.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming ClockTick event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleClockTick(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'ClockTick' }>
+): ReduceResult {
+    return transition({
+        ...state,
+        ambientClock: event.formattedTime
+    });
+}
+
+/**
+ * Store loaded Jellyfin DisplayPreferences and synchronize statsVisible when showStatsOverlay changed.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming PreferencesLoaded event.
+ * @returns Frozen ReduceResult.
+ */
+export function handlePreferencesLoaded(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'PreferencesLoaded' }>
+): ReduceResult {
+    const statsChanged =
+        event.preferences.showStatsOverlay !==
+        state.preferences.showStatsOverlay;
+
+    return transition({
+        ...state,
+        preferences: event.preferences,
+        statsVisible: statsChanged
+            ? event.preferences.showStatsOverlay
+            : state.statsVisible
+    });
+}
+
+/**
+ * Merge a partial preferences patch from a Cast sender, sync statsVisible if changed, and broadcast the update.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming UpdatePreferencesRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleUpdatePreferencesRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'UpdatePreferencesRequested' }>
+): ReduceResult {
+    const nextPrefs = parseReceiverPreferences(event.patch, state.preferences);
+    const statsChanged =
+        nextPrefs.showStatsOverlay !== state.preferences.showStatsOverlay;
+
+    return transition(
+        {
+            ...state,
+            preferences: nextPrefs,
+            statsVisible: statsChanged
+                ? nextPrefs.showStatsOverlay
+                : state.statsVisible
+        },
+        [
+            {
+                message: {
+                    preferences: nextPrefs,
+                    type: 'preferenceschange'
+                },
+                type: 'BroadcastBus'
+            }
+        ]
+    );
+}
+
+/**
+ * Store the latest live playback telemetry sample for diagnostics.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming TelemetryUpdated event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleTelemetryUpdated(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'TelemetryUpdated' }>
+): ReduceResult {
+    return transition({
+        ...state,
+        telemetry: event.telemetry
+    });
 }
 
 /**
@@ -190,7 +290,8 @@ export function handleShutdownRequested(
 ): ReduceResult {
     const effects: ReceiverEffect[] = [
         { type: 'StopBackdropRotation' },
-        { type: 'StopTranscoderPing' }
+        { type: 'StopTranscoderPing' },
+        { type: 'ClearClientSubtitle' }
     ];
 
     if (state.session.itemId) {
@@ -218,6 +319,7 @@ export function handleShutdownRequested(
     return transition(
         {
             ...state,
+            ...createClearedPlaybackFields(),
             details: null,
             loadGeneration: state.loadGeneration + 1,
             overlayIntent: 'waiting',

@@ -4,8 +4,10 @@ import type {
     CastCustomMessageEvent,
     CastInterceptorHandlers,
     CastPlayerEventCallbacks,
+    CastQueueSyncItem,
     CastRuntimePort,
-    CastSystemEventCallbacks
+    CastSystemEventCallbacks,
+    PlaybackTelemetry
 } from '../cast/types';
 import type { MediaLoadSpec } from '../domain/metadata';
 import type { BusMessage } from '../domain/state';
@@ -28,6 +30,7 @@ export class FakeCastRuntime implements CastRuntimePort {
     public readonly appliedTextTracks: AppliedTextTrackCall[] = [];
     public autoEmitOnLoad = false;
     public autoEmitOnStop = false;
+    public autoResumeDurationSec = 5;
     public currentTimeSec = 0;
     public loadError: Error | null = null;
     public readonly loadSpecs: MediaLoadSpec[] = [];
@@ -36,12 +39,20 @@ export class FakeCastRuntime implements CastRuntimePort {
     public primarySenderId: string | null = 'sender-1';
     public rawCaps: RawDeviceCapabilities = {
         displaySupported: true,
-        hdrSupported: false
+        dolbyAtmosSupported: false,
+        dvSupported: false,
+        hdrSupported: false,
+        hiResAudioSupported: false
     };
     public readonly seekCalls: number[] = [];
     public readonly sentMessages: SentCustomMessage[] = [];
     public started = false;
     public readonly stopCalls: number[] = [];
+    public syncedQueue: Readonly<{
+        currentIndex: number;
+        items: readonly CastQueueSyncItem[];
+    }> | null = null;
+    public telemetry: PlaybackTelemetry | null = null;
 
     private authProvider: CastAuthHeaderProvider | null = null;
     private readonly customListeners = new Map<
@@ -332,6 +343,14 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 
     /**
+     * Return configured mock PlaybackTelemetry.
+     * @returns Telemetry snapshot or null.
+     */
+    public getPlaybackTelemetry(): PlaybackTelemetry | null {
+        return this.telemetry;
+    }
+
+    /**
      * Return primary sender ID.
      * @returns Sender ID or null.
      */
@@ -441,6 +460,14 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 
     /**
+     * Record configured CAF autoResumeDuration.
+     * @param seconds - Auto-resume buffer duration in seconds.
+     */
+    public setAutoResumeDuration(seconds: number): void {
+        this.autoResumeDurationSec = seconds;
+    }
+
+    /**
      * Mark runtime started.
      */
     public start(): void {
@@ -487,6 +514,18 @@ export class FakeCastRuntime implements CastRuntimePort {
             this.systemSubscribers.delete(callbacks);
         };
     }
+
+    /**
+     * Record queue synchronization into CAF QueueManager.
+     * @param items - Queue items to mirror.
+     * @param currentIndex - Active item index.
+     */
+    public syncQueue(
+        items: readonly CastQueueSyncItem[],
+        currentIndex: number
+    ): void {
+        this.syncedQueue = Object.freeze({ currentIndex, items: [...items] });
+    }
 }
 
 /**
@@ -498,9 +537,14 @@ export function mountReceiverDom(doc: Document): void {
     doc.body.style.display = '';
     doc.body.innerHTML = `
         <div id="waiting-container-backdrop"></div>
+        <div id="waiting-backdrop-alt"></div>
         <div id="waiting-container">
+            <div id="waiting-clock" class="waitingClock"></div>
             <div class="waitingContent">Ready to cast</div>
-            <div id="waiting-description" class="waitingDescription"></div>
+            <div class="waitingMeta">
+                <div id="waiting-label" class="waitingLabel d-none"></div>
+                <div id="waiting-description" class="waitingDescription"></div>
+            </div>
         </div>
         <div id="loading-overlay">
             <div id="loading-backdrop"></div>
@@ -513,6 +557,29 @@ export function mountReceiverDom(doc: Document): void {
             </div>
         </div>
         <cast-media-player id="video-player"></cast-media-player>
+        <canvas id="subtitle-canvas" width="1920" height="1080"></canvas>
+        <div id="music-overlay">
+            <div id="music-backdrop"></div>
+            <div class="musicContent">
+                <div id="music-cover" class="musicCover"></div>
+                <div class="musicInfo">
+                    <div id="music-title" class="musicTitle"></div>
+                    <div id="music-artist" class="musicArtist"></div>
+                    <div id="music-album" class="musicAlbum"></div>
+                    <div id="music-badge" class="musicBadge d-none"></div>
+                    <div class="musicProgressRow">
+                        <span id="music-position"></span>
+                        <progress id="music-progress" max="100" value="0"></progress>
+                        <span id="music-duration"></span>
+                    </div>
+                    <div class="musicLyrics">
+                        <div id="music-lyric-prev" class="lyricLine lyricPrev"></div>
+                        <div id="music-lyric-active" class="lyricLine lyricActive"></div>
+                        <div id="music-lyric-next" class="lyricLine lyricNext"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
         <div class="detailContent">
             <div class="detailImage">
                 <div id="played-indicator-ok" class="playedIndicator d-none"></div>
@@ -536,6 +603,18 @@ export function mountReceiverDom(doc: Document): void {
             </div>
         </div>
         <div class="detailLogo"></div>
+        <div id="media-badges" class="mediaBadges d-none"></div>
+        <div id="segment-toast" class="segmentToast d-none"></div>
+        <div id="error-toast" class="errorToast d-none"></div>
+        <div id="trickplay-preview" class="trickplayPreview d-none"></div>
+        <div id="up-next-overlay" class="upNextOverlay d-none">
+            <div id="up-next-thumb" class="upNextThumb"></div>
+            <div class="upNextMeta">
+                <div id="up-next-countdown" class="upNextCountdown"></div>
+                <div id="up-next-title" class="upNextTitle"></div>
+                <div id="up-next-subtitle" class="upNextSubtitle"></div>
+            </div>
+        </div>
         <div id="stats-overlay" class="statsOverlay d-none"></div>
     `;
 }

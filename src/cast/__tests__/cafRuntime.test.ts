@@ -10,6 +10,7 @@ import type {
     CastCustomMessageEvent,
     CastInterceptorHandlers,
     CastPlayerEventCallbacks,
+    CastQueueSyncItem,
     CastSystemEventCallbacks
 } from '../types';
 
@@ -170,13 +171,32 @@ class MockLoadRequestData {
 }
 
 /**
+ * In-memory stand-in for cast.framework.messages.QueueItem.
+ */
+class MockQueueItem {
+    public itemId?: number;
+    public media?: MockMediaInformation;
+
+    /**
+     * Construct a MockQueueItem.
+     * @param itemId - Optional numeric queue item identifier.
+     */
+    constructor(itemId?: number) {
+        this.itemId = itemId;
+    }
+}
+
+/**
  * In-memory stand-in for cast.framework.PlaybackConfig.
  */
 class MockPlaybackConfig {
+    public autoPauseDuration?: number;
     public autoResumeDuration?: number;
     public captionsRequestHandler?: (requestInfo: MockNetworkRequest) => void;
     public manifestRequestHandler?: (requestInfo: MockNetworkRequest) => void;
     public segmentRequestHandler?: (requestInfo: MockNetworkRequest) => void;
+    public segmentRequestRetryLimit?: number;
+    public shakaConfig?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -204,7 +224,9 @@ interface MockCafHarness {
     readonly dispatchSystemEvent: (type: string, event?: unknown) => void;
     readonly getActiveTrackCalls: () => (number[] | null)[];
     readonly getAppliedStyles: () => MockTextTrackStyle[];
+    readonly getInsertedQueueBatches: () => MockQueueItem[][];
     readonly getLoadedRequests: () => MockLoadRequestData[];
+    readonly getRemovedQueueIdBatches: () => number[][];
     readonly getStartOptions: () => MockCastReceiverOptions | null;
     readonly interceptors: Map<string, MockInterceptorFn | null>;
     readonly mocks: {
@@ -240,10 +262,15 @@ interface MockCafHarness {
     readonly setDeviceCapabilities: (
         caps: Readonly<Record<string, boolean>> | null | undefined
     ) => void;
+    readonly setExistingQueueItems: (
+        items: readonly { readonly itemId?: number }[]
+    ) => void;
     readonly setMediaInformation: (
         info: { readonly customData?: unknown } | null | undefined
     ) => void;
+    readonly setQueueManagerAvailable: (available: boolean) => void;
     readonly setSenders: (senders: readonly { readonly id: string }[]) => void;
+    readonly setStatsProvider: (provider: () => unknown) => void;
     readonly setTracks: (tracks: readonly MockTrackEntry[]) => void;
     readonly systemListeners: Map<string, Set<MockListener>>;
 }
@@ -263,17 +290,25 @@ function installMockCaf(): MockCafHarness {
     }[] = [];
     const activeTrackCalls: (number[] | null)[] = [];
     const appliedStyles: MockTextTrackStyle[] = [];
+    const insertedQueueBatches: MockQueueItem[][] = [];
     const loadedRequests: MockLoadRequestData[] = [];
+    const removedQueueIdBatches: number[][] = [];
 
     let clearedSlots = false;
     let currentTimeSec = 0;
     let deviceCaps: Readonly<Record<string, boolean>> | null | undefined = {
         display_supported: true,
+        hi_res_audio_supported: false,
+        is_dolby_atmos_supported: false,
+        is_dv_supported: false,
         is_hdr_supported: false
     };
+    let existingQueueItems: readonly { readonly itemId?: number }[] = [];
     let mediaInfo: { readonly customData?: unknown } | null | undefined = null;
+    let queueManagerAvailable = true;
     let senders: readonly { readonly id: string }[] = [];
     let startOptions: MockCastReceiverOptions | null = null;
+    let statsProvider: () => unknown = () => ({});
     let tracks: readonly MockTrackEntry[] = [];
 
     const canDisplayType = vi.fn<
@@ -349,6 +384,23 @@ function installMockCaf(): MockCafHarness {
         }
     };
 
+    const queueManager = {
+        getItems: (): readonly { readonly itemId?: number }[] => [
+            ...existingQueueItems
+        ],
+        insertItems: (items: MockQueueItem[]): void => {
+            insertedQueueBatches.push([...items]);
+        },
+        removeItems: (itemIds: number[]): void => {
+            removedQueueIdBatches.push([...itemIds]);
+            existingQueueItems = existingQueueItems.filter(
+                (entry) =>
+                    entry.itemId === undefined ||
+                    !itemIds.includes(entry.itemId)
+            );
+        }
+    };
+
     const playerManager = {
         addEventListener: (type: string, listener: MockListener): void => {
             addListener(playerListeners, type, listener);
@@ -356,6 +408,9 @@ function installMockCaf(): MockCafHarness {
         getCurrentTimeSec: (): number => currentTimeSec,
         getMediaInformation: ():
             { readonly customData?: unknown } | null | undefined => mediaInfo,
+        getQueueManager: (): typeof queueManager | null =>
+            queueManagerAvailable ? queueManager : null,
+        getStats: (): unknown => statsProvider(),
         getTextTracksManager: (): typeof textTracksManager => textTracksManager,
         load,
         pause,
@@ -464,6 +519,7 @@ function installMockCaf(): MockCafHarness {
                 MovieMediaMetadata: MockMovieMediaMetadata,
                 MusicTrackMediaMetadata: MockMusicTrackMediaMetadata,
                 PhotoMediaMetadata: MockPhotoMediaMetadata,
+                QueueItem: MockQueueItem,
                 StreamType: {
                     BUFFERED: 'BUFFERED',
                     LIVE: 'LIVE'
@@ -492,6 +548,9 @@ function installMockCaf(): MockCafHarness {
             system: {
                 DeviceCapabilities: {
                     DISPLAY_SUPPORTED: 'display_supported',
+                    HI_RES_AUDIO_SUPPORTED: 'hi_res_audio_supported',
+                    IS_DOLBY_ATMOS_SUPPORTED: 'is_dolby_atmos_supported',
+                    IS_DV_SUPPORTED: 'is_dv_supported',
                     IS_HDR_SUPPORTED: 'is_hdr_supported'
                 },
                 EventType: {
@@ -546,7 +605,9 @@ function installMockCaf(): MockCafHarness {
         },
         getActiveTrackCalls: (): (number[] | null)[] => activeTrackCalls,
         getAppliedStyles: (): MockTextTrackStyle[] => appliedStyles,
+        getInsertedQueueBatches: (): MockQueueItem[][] => insertedQueueBatches,
         getLoadedRequests: (): MockLoadRequestData[] => loadedRequests,
+        getRemovedQueueIdBatches: (): number[][] => removedQueueIdBatches,
         getStartOptions: (): MockCastReceiverOptions | null => startOptions,
         interceptors,
         mocks: {
@@ -565,11 +626,20 @@ function installMockCaf(): MockCafHarness {
         setDeviceCapabilities: (caps): void => {
             deviceCaps = caps;
         },
+        setExistingQueueItems: (items): void => {
+            existingQueueItems = items;
+        },
         setMediaInformation: (info): void => {
             mediaInfo = info;
         },
+        setQueueManagerAvailable: (available): void => {
+            queueManagerAvailable = available;
+        },
         setSenders: (next): void => {
             senders = next;
+        },
+        setStatsProvider: (provider): void => {
+            statsProvider = provider;
         },
         setTracks: (next): void => {
             tracks = next;
@@ -650,7 +720,24 @@ describe('createCafRuntime', () => {
         expect(options?.supportedCommands).toBe(
             12303 | 64 | 128 | 262144 | 4096
         );
+        expect(options?.playbackConfig?.autoPauseDuration).toBe(1);
         expect(options?.playbackConfig?.autoResumeDuration).toBe(5);
+        expect(options?.playbackConfig?.segmentRequestRetryLimit).toBe(3);
+        expect(options?.playbackConfig?.shakaConfig).toStrictEqual({
+            streaming: {
+                bufferingGoal: 30,
+                rebufferingGoal: 2,
+                retryParameters: {
+                    backoffFactor: 2,
+                    baseDelay: 500,
+                    fuzzFactor: 0.3,
+                    maxAttempts: 4,
+                    timeout: 15_000
+                },
+                stallEnabled: true,
+                stallThreshold: 1
+            }
+        });
         expect(env.clearedDefaultSlots()).toBe(true);
         expect(env.assignedButtons).toStrictEqual([
             { button: 'queue-prev', slot: 'slot-secondary-1' },
@@ -1384,14 +1471,35 @@ describe('createCafRuntime', () => {
         env.setSenders([{ id: 'sender-first' }, { id: 'sender-second' }]);
         expect(runtime.getPrimarySenderId()).toBe('sender-first');
 
-        // Raw device capabilities (true/false/null/undefined)
+        // Raw device capabilities across all 5 flags (true/false/partial/null/undefined)
         env.setDeviceCapabilities({
             display_supported: true,
+            hi_res_audio_supported: true,
+            is_dolby_atmos_supported: true,
+            is_dv_supported: true,
             is_hdr_supported: true
         });
         expect(runtime.getRawDeviceCapabilities()).toStrictEqual({
             displaySupported: true,
-            hdrSupported: true
+            dolbyAtmosSupported: true,
+            dvSupported: true,
+            hdrSupported: true,
+            hiResAudioSupported: true
+        });
+
+        env.setDeviceCapabilities({
+            display_supported: true,
+            hi_res_audio_supported: false,
+            is_dolby_atmos_supported: true,
+            is_dv_supported: false,
+            is_hdr_supported: true
+        });
+        expect(runtime.getRawDeviceCapabilities()).toStrictEqual({
+            displaySupported: true,
+            dolbyAtmosSupported: true,
+            dvSupported: false,
+            hdrSupported: true,
+            hiResAudioSupported: false
         });
 
         env.setDeviceCapabilities({
@@ -1400,19 +1508,28 @@ describe('createCafRuntime', () => {
         });
         expect(runtime.getRawDeviceCapabilities()).toStrictEqual({
             displaySupported: false,
-            hdrSupported: false
+            dolbyAtmosSupported: false,
+            dvSupported: false,
+            hdrSupported: false,
+            hiResAudioSupported: false
         });
 
         env.setDeviceCapabilities(null);
         expect(runtime.getRawDeviceCapabilities()).toStrictEqual({
             displaySupported: false,
-            hdrSupported: false
+            dolbyAtmosSupported: false,
+            dvSupported: false,
+            hdrSupported: false,
+            hiResAudioSupported: false
         });
 
         env.setDeviceCapabilities(undefined);
         expect(runtime.getRawDeviceCapabilities()).toStrictEqual({
             displaySupported: false,
-            hdrSupported: false
+            dolbyAtmosSupported: false,
+            dvSupported: false,
+            hdrSupported: false,
+            hiResAudioSupported: false
         });
 
         // canDisplayType delegation
@@ -1446,5 +1563,218 @@ describe('createCafRuntime', () => {
         expect(env.mocks.pause).toHaveBeenCalledTimes(1);
         expect(env.mocks.seek).toHaveBeenCalledWith(180);
         expect(env.mocks.stop).toHaveBeenCalledTimes(1);
+    });
+
+    test('dynamically updates PlaybackConfig.autoResumeDuration before and after start() while ignoring invalid values', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+
+        // Setting before start() remembers pending duration; invalid values are ignored
+        runtime.setAutoResumeDuration(2);
+        runtime.setAutoResumeDuration(0);
+        runtime.setAutoResumeDuration(-4);
+        runtime.setAutoResumeDuration(Number.NaN);
+        runtime.setAutoResumeDuration(Number.POSITIVE_INFINITY);
+
+        runtime.start();
+        expect(env.getStartOptions()?.playbackConfig?.autoResumeDuration).toBe(
+            2
+        );
+
+        // Updating after start() mutates the live playbackConfig directly
+        runtime.setAutoResumeDuration(5);
+        expect(env.getStartOptions()?.playbackConfig?.autoResumeDuration).toBe(
+            5
+        );
+
+        runtime.setAutoResumeDuration(2);
+        expect(env.getStartOptions()?.playbackConfig?.autoResumeDuration).toBe(
+            2
+        );
+
+        // Invalid values after start() leave active value unchanged
+        runtime.setAutoResumeDuration(0);
+        runtime.setAutoResumeDuration(-1);
+        runtime.setAutoResumeDuration(Number.NaN);
+        expect(env.getStartOptions()?.playbackConfig?.autoResumeDuration).toBe(
+            2
+        );
+    });
+
+    test('normalizes CAF playerManager.getStats() telemetry and returns null when unavailable or throwing', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+
+        // Full finite stats including zero values
+        env.setStatsProvider(() => ({
+            decodedFrames: 1200,
+            droppedFrames: 0,
+            estimatedBandwidth: 25_000_000,
+            height: 2160,
+            stallsDetected: 1,
+            streamBandwidth: 18_500_000,
+            width: 3840
+        }));
+
+        const full = runtime.getPlaybackTelemetry();
+
+        expect(full).toStrictEqual({
+            decodedFrames: 1200,
+            droppedFrames: 0,
+            estimatedBandwidthBps: 25_000_000,
+            height: 2160,
+            stallsDetected: 1,
+            streamBandwidthBps: 18_500_000,
+            width: 3840
+        });
+        expect(Object.isFrozen(full)).toBe(true);
+
+        // Non-finite, missing, and non-numeric fields normalize to null
+        env.setStatsProvider(() => ({
+            decodedFrames: Number.NaN,
+            droppedFrames: Number.POSITIVE_INFINITY,
+            estimatedBandwidth: 'fast',
+            height: undefined,
+            stallsDetected: null,
+            streamBandwidth: Number.NEGATIVE_INFINITY,
+            width: 1920
+        }));
+        expect(runtime.getPlaybackTelemetry()).toStrictEqual({
+            decodedFrames: null,
+            droppedFrames: null,
+            estimatedBandwidthBps: null,
+            height: null,
+            stallsDetected: null,
+            streamBandwidthBps: null,
+            width: 1920
+        });
+
+        // Null / undefined / primitive returns produce null
+        env.setStatsProvider(() => null);
+        expect(runtime.getPlaybackTelemetry()).toBeNull();
+
+        env.setStatsProvider(() => undefined);
+        expect(runtime.getPlaybackTelemetry()).toBeNull();
+
+        env.setStatsProvider(() => 'not-stats');
+        expect(runtime.getPlaybackTelemetry()).toBeNull();
+
+        // Throwing getStats() fails safely to null
+        env.setStatsProvider(() => {
+            throw new Error('Stats unavailable before load');
+        });
+        expect(runtime.getPlaybackTelemetry()).toBeNull();
+    });
+
+    test('synchronizes Cast QueueManager clearing existing items and guarding null manager, empty arrays, and currentIndex bounds', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+
+        const syncItems: readonly CastQueueSyncItem[] = [
+            {
+                contentId: 'https://jf.example/Videos/1/stream.mp4',
+                contentType: 'video/mp4',
+                itemId: 101,
+                metadata: {
+                    kind: 'movie',
+                    posterUrl: 'https://jf.example/img/1.jpg',
+                    releaseDate: '2024-01-01',
+                    subtitle: 'PG-13',
+                    title: 'Movie One'
+                }
+            },
+            {
+                contentId: 'https://jf.example/Videos/2/stream.mp4',
+                contentType: 'video/mp4',
+                itemId: 102,
+                metadata: {
+                    episode: 3,
+                    kind: 'tvShow',
+                    posterUrl: null,
+                    season: 1,
+                    seriesTitle: 'Show A',
+                    title: 'Episode Three'
+                }
+            },
+            {
+                contentId: 'https://jf.example/Audio/3/stream.mp3',
+                contentType: 'audio/mpeg',
+                itemId: 103,
+                metadata: {
+                    artist: 'Artist Z',
+                    kind: 'music',
+                    posterUrl: null,
+                    title: 'Track Three'
+                }
+            }
+        ];
+
+        // 1. Null QueueManager is a safe no-op
+        env.setQueueManagerAvailable(false);
+        runtime.syncQueue(syncItems, 0);
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(0);
+        expect(env.getInsertedQueueBatches()).toHaveLength(0);
+
+        // 2. Existing queue with mixed defined/undefined itemIds gets cleared before inserting from currentIndex=1
+        env.setQueueManagerAvailable(true);
+        env.setExistingQueueItems([
+            { itemId: 11 },
+            { itemId: undefined },
+            { itemId: 12 }
+        ]);
+        runtime.syncQueue(syncItems, 1);
+
+        expect(env.getRemovedQueueIdBatches()).toStrictEqual([[11, 12]]);
+
+        const firstBatch = env.getInsertedQueueBatches()[0];
+
+        expect(firstBatch).toHaveLength(2);
+        expect(firstBatch?.[0]).toBeInstanceOf(MockQueueItem);
+        expect(firstBatch?.[0]?.itemId).toBe(102);
+        expect(firstBatch?.[0]?.media?.contentId).toBe(
+            'https://jf.example/Videos/2/stream.mp4'
+        );
+        expect(firstBatch?.[0]?.media?.contentType).toBe('video/mp4');
+        expect(firstBatch?.[0]?.media?.metadata).toBeInstanceOf(
+            MockTvShowMediaMetadata
+        );
+        expect(firstBatch?.[0]?.media?.metadata).toMatchObject({
+            episode: 3,
+            season: 1,
+            seriesTitle: 'Show A',
+            title: 'Episode Three'
+        });
+        expect(firstBatch?.[1]?.itemId).toBe(103);
+        expect(firstBatch?.[1]?.media?.metadata).toBeInstanceOf(
+            MockMusicTrackMediaMetadata
+        );
+
+        // 3. Empty existing queue skips removeItems; negative currentIndex clamps to 0
+        env.setExistingQueueItems([]);
+        runtime.syncQueue(syncItems, -5);
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(1);
+        expect(env.getInsertedQueueBatches()[1]).toHaveLength(3);
+        expect(env.getInsertedQueueBatches()[1]?.[0]?.itemId).toBe(101);
+        expect(
+            env.getInsertedQueueBatches()[1]?.[0]?.media?.metadata
+        ).toBeInstanceOf(MockMovieMediaMetadata);
+
+        // 4. Overflow currentIndex clamps to last item; non-finite currentIndex defaults to 0
+        runtime.syncQueue(syncItems, 99);
+        expect(env.getInsertedQueueBatches()[2]).toHaveLength(1);
+        expect(env.getInsertedQueueBatches()[2]?.[0]?.itemId).toBe(103);
+
+        runtime.syncQueue(syncItems, Number.NaN);
+        expect(env.getInsertedQueueBatches()[3]).toHaveLength(3);
+        expect(env.getInsertedQueueBatches()[3]?.[0]?.itemId).toBe(101);
+
+        // 5. Empty items clears existing queue items and does not insert anything
+        env.setExistingQueueItems([{ itemId: 101 }, { itemId: 102 }]);
+        runtime.syncQueue([], 0);
+        expect(env.getRemovedQueueIdBatches()).toStrictEqual([
+            [11, 12],
+            [101, 102]
+        ]);
+        expect(env.getInsertedQueueBatches()).toHaveLength(4);
     });
 });

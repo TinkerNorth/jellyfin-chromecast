@@ -2,7 +2,9 @@ import { describe, expect, test } from 'vitest';
 import {
     LEGACY_CONNECTSDK_NAMESPACE,
     parseLegacyMessage,
-    translateLegacyMessage
+    TINKERNORTH_CUSTOM_NAMESPACE,
+    translateLegacyMessage,
+    translateTinkerNorthMessage
 } from '../connectSdkAdapter';
 
 describe('connectSdkAdapter', () => {
@@ -476,6 +478,13 @@ describe('connectSdkAdapter', () => {
             ['PlayPause', { type: 'PlayPauseRequested' }],
             ['Pause', { type: 'PauseRequested' }],
             ['Unpause', { type: 'UnpauseRequested' }],
+            [
+                'SkipSegment',
+                {
+                    currentMediaTimeSec: 12,
+                    type: 'SkipActiveSegmentRequested'
+                }
+            ],
             ['ToggleStats', { type: 'ToggleStatsRequested' }],
             [
                 'UnknownCmd',
@@ -519,5 +528,162 @@ describe('connectSdkAdapter', () => {
                 expect(res.events[0]?.type).toBe('Authenticate');
             }
         }
+    });
+
+    test('exposes TinkerNorth custom namespace and translates valid and invalid TinkerNorth messages', () => {
+        expect(TINKERNORTH_CUSTOM_NAMESPACE).toBe(
+            'urn:x-cast:com.tinkernorth.jellyfin'
+        );
+
+        // Malformed payloads (primitives, arrays, broken JSON, non-object JSON)
+        for (const badPayload of [
+            null,
+            undefined,
+            42,
+            [1, 2],
+            '{broken',
+            'null',
+            '[1,2]',
+            '"hello"'
+        ]) {
+            const result = translateTinkerNorthMessage(badPayload, 10);
+
+            expect(result).toStrictEqual({
+                error: 'Invalid TinkerNorth message payload',
+                kind: 'error'
+            });
+            expect(Object.isFrozen(result)).toBe(true);
+        }
+
+        // Missing or non-string command
+        expect(translateTinkerNorthMessage({}, 10)).toStrictEqual({
+            error: 'Missing TinkerNorth command',
+            kind: 'error'
+        });
+        expect(translateTinkerNorthMessage({ command: 123 }, 10)).toStrictEqual(
+            {
+                error: 'Missing TinkerNorth command',
+                kind: 'error'
+            }
+        );
+
+        // Unknown command
+        expect(
+            translateTinkerNorthMessage({ command: 'UnknownAction' }, 10)
+        ).toStrictEqual({
+            error: 'Unsupported TinkerNorth command: UnknownAction',
+            kind: 'error'
+        });
+
+        // UpdatePreferences: plain object, JSON string, immutability, and invalid preferences field
+        const mutablePrefs = {
+            autoSkipIntro: false,
+            maxBitrateCap: 20_000_000
+        };
+        const updateFromObj = translateTinkerNorthMessage(
+            { command: 'UpdatePreferences', preferences: mutablePrefs },
+            5
+        );
+
+        mutablePrefs.autoSkipIntro = true;
+
+        expect(updateFromObj).toStrictEqual({
+            events: [
+                {
+                    patch: {
+                        autoSkipIntro: false,
+                        maxBitrateCap: 20_000_000
+                    },
+                    type: 'UpdatePreferencesRequested'
+                }
+            ],
+            kind: 'events'
+        });
+        expect(Object.isFrozen(updateFromObj)).toBe(true);
+
+        if (updateFromObj.kind === 'events') {
+            expect(Object.isFrozen(updateFromObj.events)).toBe(true);
+            expect(Object.isFrozen(updateFromObj.events[0])).toBe(true);
+
+            const firstEvent = updateFromObj.events[0];
+
+            if (firstEvent?.type === 'UpdatePreferencesRequested') {
+                expect(Object.isFrozen(firstEvent.patch)).toBe(true);
+            }
+        }
+
+        const updateFromJson = translateTinkerNorthMessage(
+            JSON.stringify({
+                command: 'UpdatePreferences',
+                preferences: { enableHdr: false }
+            }),
+            5
+        );
+
+        expect(updateFromJson).toStrictEqual({
+            events: [
+                {
+                    patch: { enableHdr: false },
+                    type: 'UpdatePreferencesRequested'
+                }
+            ],
+            kind: 'events'
+        });
+
+        for (const badPrefs of [undefined, null, 'bad', 99, ['a']]) {
+            expect(
+                translateTinkerNorthMessage(
+                    { command: 'UpdatePreferences', preferences: badPrefs },
+                    5
+                )
+            ).toStrictEqual({
+                error: 'UpdatePreferences requires a preferences object',
+                kind: 'error'
+            });
+        }
+
+        // SkipSegment from object and JSON string
+        expect(
+            translateTinkerNorthMessage({ command: 'SkipSegment' }, 77.5)
+        ).toStrictEqual({
+            events: [
+                {
+                    currentMediaTimeSec: 77.5,
+                    type: 'SkipActiveSegmentRequested'
+                }
+            ],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage(
+                JSON.stringify({ command: 'SkipSegment' }),
+                0
+            )
+        ).toStrictEqual({
+            events: [
+                {
+                    currentMediaTimeSec: 0,
+                    type: 'SkipActiveSegmentRequested'
+                }
+            ],
+            kind: 'events'
+        });
+
+        // ToggleStats from object and JSON string
+        expect(
+            translateTinkerNorthMessage({ command: 'ToggleStats' }, 15)
+        ).toStrictEqual({
+            events: [{ type: 'ToggleStatsRequested' }],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage(
+                JSON.stringify({ command: 'ToggleStats' }),
+                15
+            )
+        ).toStrictEqual({
+            events: [{ type: 'ToggleStatsRequested' }],
+            kind: 'events'
+        });
     });
 });

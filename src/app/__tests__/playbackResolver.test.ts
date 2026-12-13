@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 import { probeDeviceCapabilities } from '../../cast/capabilityProbe';
+import type { CapabilityOverrides } from '../../domain/recovery';
 import {
     createJellyfinClient,
     type JellyfinClient
@@ -787,5 +788,67 @@ describe('resolvePlaybackForItem', () => {
                 skipItemLookup: true
             })
         ).toBeNull();
+    });
+
+    test('forwards capabilityOverrides into buildDeviceProfile for surgical downgrade and user preference caps', async () => {
+        const hdrCaps = probeDeviceCapabilities(
+            (mimeType, codecs) =>
+                mimeType === 'video/mp4' &&
+                (!codecs ||
+                    codecs.startsWith('avc1') ||
+                    codecs.startsWith('hvc1') ||
+                    codecs.startsWith('ac-3')),
+            { displaySupported: true, dvSupported: true, hdrSupported: true }
+        );
+        const bitrateResolver = createBitrateResolver(40_000_000, () => 10_000);
+        const recordedRequests: PlaybackInfoRequest[] = [];
+        const client = createMockClient({
+            getPlaybackInfo: vi.fn((_id: string, req: PlaybackInfoRequest) => {
+                recordedRequests.push(req);
+
+                return Promise.resolve(DIRECT_PLAY_INFO);
+            })
+        });
+        const overrides: CapabilityOverrides = {
+            disableAv1: true,
+            disableClientSubtitles: true,
+            disableHdr: true,
+            disableHevc: true,
+            disableSurround: true
+        };
+
+        const event = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: hdrCaps,
+            capabilityOverrides: overrides,
+            client,
+            generation: 1,
+            getCurrentTimeSec: () => 0,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: 15_000_000,
+            options: { items: [] },
+            signal: new AbortController().signal,
+            skipItemLookup: true
+        });
+
+        expect(event?.type).toBe('PlaybackReady');
+
+        const profile = recordedRequests[0]?.DeviceProfile;
+
+        expect(profile?.SubtitleProfiles.map((s) => s.Format)).toStrictEqual([
+            'vtt',
+            'vtt'
+        ]);
+        expect(
+            profile?.CodecProfiles.some(
+                (c) => c.Type === 'Video' && c.Codec === 'hevc'
+            )
+        ).toBe(false);
+        expect(
+            profile?.DirectPlayProfiles.some(
+                (p) => p.Type === 'Audio' && p.AudioCodec === 'ac3'
+            )
+        ).toBe(false);
     });
 });

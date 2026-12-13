@@ -1,10 +1,13 @@
 import type {
     ClientCapabilitiesPayload,
+    DisplayPreferencesDto,
     ItemsQuery,
     JellyfinItem,
     JellyfinItemsResult,
     JellyfinUser,
     LiveStreamResponse,
+    LyricResponseDto,
+    MediaSegmentsResult,
     OpenLiveStreamRequest,
     PlaybackInfoRequest,
     PlaybackInfoResponse,
@@ -29,7 +32,11 @@ const INSTANT_MIX_TYPES = new Set([
     'Playlist'
 ]);
 
-const DEFAULT_REQUIRED_FIELDS = ['MediaSources', 'Chapters'] as const;
+const DEFAULT_REQUIRED_FIELDS = [
+    'MediaSources',
+    'Chapters',
+    'Trickplay'
+] as const;
 const BITRATE_TEST_LIMIT_BYTES = 10_000_000;
 const BITRATE_TEST_INITIAL_BYTES = 500_000;
 const BITRATE_TEST_MIN_CEILING_BYTES = 1_000_000;
@@ -238,6 +245,22 @@ export function buildItemsQueryParams(query: ItemsQuery): URLSearchParams {
 }
 
 /**
+ * Resolve an absolute HTTP(S) URL as-is or join a server-relative path onto serverAddress.
+ * @param serverAddress - Jellyfin server base URL.
+ * @param url - Absolute or server-relative resource URL.
+ * @returns Resolved resource URL.
+ */
+function resolveResourceUrl(serverAddress: string, url: string): string {
+    const trimmed = url.trim();
+
+    if (/^https?:\/\//i.test(trimmed)) {
+        return trimmed;
+    }
+
+    return buildServerUrl(serverAddress, trimmed);
+}
+
+/**
  * HTTP error thrown when a Jellyfin server endpoint responds with a non-2xx status.
  */
 export class JellyfinHttpError extends Error {
@@ -266,7 +289,21 @@ export interface JellyfinClient {
         signal?: AbortSignal,
         maxBitrateCeiling?: number
     ) => Promise<number>;
+    readonly fetchBinary: (
+        url: string,
+        signal?: AbortSignal
+    ) => Promise<Uint8Array>;
+    readonly fetchText: (url: string, signal?: AbortSignal) => Promise<string>;
+    readonly getAudioLyrics: (
+        itemId: string,
+        signal?: AbortSignal
+    ) => Promise<LyricResponseDto | null>;
     readonly getCurrentUser: (signal?: AbortSignal) => Promise<JellyfinUser>;
+    readonly getDisplayPreferences: (
+        clientName: string,
+        id: string,
+        signal?: AbortSignal
+    ) => Promise<DisplayPreferencesDto | null>;
     readonly getEpisodes: (
         seriesId: string,
         signal?: AbortSignal
@@ -283,11 +320,19 @@ export interface JellyfinClient {
         query: ItemsQuery,
         signal?: AbortSignal
     ) => Promise<JellyfinItemsResult>;
+    readonly getMediaSegments: (
+        itemId: string,
+        signal?: AbortSignal
+    ) => Promise<MediaSegmentsResult>;
     readonly getPlaybackInfo: (
         itemId: string,
         request: PlaybackInfoRequest,
         signal?: AbortSignal
     ) => Promise<PlaybackInfoResponse>;
+    readonly getResumeItems: (
+        limit: number,
+        signal?: AbortSignal
+    ) => Promise<JellyfinItemsResult>;
     readonly openLiveStream: (
         request: OpenLiveStreamRequest,
         signal?: AbortSignal
@@ -317,6 +362,12 @@ export interface JellyfinClient {
         playSessionId: string,
         signal?: AbortSignal,
         keepalive?: boolean
+    ) => Promise<void>;
+    readonly updateDisplayPreferences: (
+        clientName: string,
+        id: string,
+        payload: DisplayPreferencesDto,
+        signal?: AbortSignal
     ) => Promise<void>;
 }
 
@@ -395,6 +446,35 @@ export function createJellyfinClient(
         const response = await request(method, path, body, signal);
 
         return (await response.json()) as T;
+    }
+
+    /**
+     * Fetch a subtitle or media resource, attaching Authorization only for same-server URLs.
+     * @param url - Absolute or server-relative resource URL.
+     * @param signal - Optional AbortSignal.
+     * @returns Verified Response object.
+     */
+    async function fetchResource(
+        url: string,
+        signal?: AbortSignal
+    ): Promise<Response> {
+        const resolvedUrl = resolveResourceUrl(auth.serverAddress, url);
+        const sameOrigin = isSameServerOrigin(auth.serverAddress, resolvedUrl);
+        const response = await fetchFn(resolvedUrl, {
+            ...(sameOrigin ? { headers: { Authorization: authHeader } } : {}),
+            method: 'GET',
+            signal
+        });
+
+        if (!response.ok) {
+            throw new JellyfinHttpError(
+                response.status,
+                resolvedUrl,
+                response.statusText
+            );
+        }
+
+        return response;
     }
 
     /**
@@ -484,8 +564,69 @@ export function createJellyfinClient(
             signal?: AbortSignal,
             maxBitrateCeiling?: number
         ): Promise<number> => detectBitrate(signal, maxBitrateCeiling),
+        fetchBinary: async (
+            url: string,
+            signal?: AbortSignal
+        ): Promise<Uint8Array> => {
+            const response = await fetchResource(url, signal);
+
+            return new Uint8Array(await response.arrayBuffer());
+        },
+        fetchText: async (
+            url: string,
+            signal?: AbortSignal
+        ): Promise<string> => {
+            const response = await fetchResource(url, signal);
+
+            return response.text();
+        },
+        getAudioLyrics: async (
+            itemId: string,
+            signal?: AbortSignal
+        ): Promise<LyricResponseDto | null> => {
+            try {
+                return await requestJson<LyricResponseDto>(
+                    'GET',
+                    `Audio/${encodeURIComponent(itemId)}/Lyrics`,
+                    undefined,
+                    signal
+                );
+            } catch (error: unknown) {
+                if (
+                    error instanceof JellyfinHttpError &&
+                    error.status === 404
+                ) {
+                    return null;
+                }
+
+                throw error;
+            }
+        },
         getCurrentUser: (signal?: AbortSignal): Promise<JellyfinUser> =>
             requestJson<JellyfinUser>('GET', 'Users/Me', undefined, signal),
+        getDisplayPreferences: async (
+            clientName: string,
+            id: string,
+            signal?: AbortSignal
+        ): Promise<DisplayPreferencesDto | null> => {
+            try {
+                return await requestJson<DisplayPreferencesDto>(
+                    'GET',
+                    `DisplayPreferences/${encodeURIComponent(id)}?client=${encodeURIComponent(clientName)}`,
+                    undefined,
+                    signal
+                );
+            } catch (error: unknown) {
+                if (
+                    error instanceof JellyfinHttpError &&
+                    error.status === 404
+                ) {
+                    return null;
+                }
+
+                throw error;
+            }
+        },
         getEpisodes: (
             seriesId: string,
             signal?: AbortSignal
@@ -544,6 +685,28 @@ export function createJellyfinClient(
                 undefined,
                 signal
             ),
+        getMediaSegments: async (
+            itemId: string,
+            signal?: AbortSignal
+        ): Promise<MediaSegmentsResult> => {
+            try {
+                return await requestJson<MediaSegmentsResult>(
+                    'GET',
+                    `MediaSegments/${encodeURIComponent(itemId)}`,
+                    undefined,
+                    signal
+                );
+            } catch (error: unknown) {
+                if (
+                    error instanceof JellyfinHttpError &&
+                    (error.status === 404 || error.status === 405)
+                ) {
+                    return Object.freeze({ Items: Object.freeze([]) });
+                }
+
+                throw error;
+            }
+        },
         getPlaybackInfo: (
             itemId: string,
             body: PlaybackInfoRequest,
@@ -553,6 +716,16 @@ export function createJellyfinClient(
                 'POST',
                 `Items/${encodeURIComponent(itemId)}/PlaybackInfo`,
                 body,
+                signal
+            ),
+        getResumeItems: (
+            limit: number,
+            signal?: AbortSignal
+        ): Promise<JellyfinItemsResult> =>
+            requestJson<JellyfinItemsResult>(
+                'GET',
+                `UserItems/Resume?Limit=${limit}&Fields=MediaSources,Chapters&ImageTypes=Backdrop&MediaTypes=Video`,
+                undefined,
                 signal
             ),
         openLiveStream: (
@@ -632,6 +805,19 @@ export function createJellyfinClient(
                 undefined,
                 signal,
                 keepalive
+            );
+        },
+        updateDisplayPreferences: async (
+            clientName: string,
+            id: string,
+            payload: DisplayPreferencesDto,
+            signal?: AbortSignal
+        ): Promise<void> => {
+            await request(
+                'POST',
+                `DisplayPreferences/${encodeURIComponent(id)}?client=${encodeURIComponent(clientName)}`,
+                payload,
+                signal
             );
         }
     });

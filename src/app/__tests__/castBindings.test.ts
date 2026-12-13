@@ -1,5 +1,8 @@
 import { describe, expect, test, vi } from 'vitest';
-import { LEGACY_CONNECTSDK_NAMESPACE } from '../../cast/connectSdkAdapter';
+import {
+    LEGACY_CONNECTSDK_NAMESPACE,
+    TINKERNORTH_CUSTOM_NAMESPACE
+} from '../../cast/connectSdkAdapter';
 import {
     createInitialState,
     type ReceiverEvent,
@@ -107,6 +110,13 @@ describe('bindCastRuntime', () => {
 
         state = {
             ...state,
+            auth: {
+                accessToken: 'tok-1',
+                clientVersion: '4.0.0',
+                deviceId: 'dev-1',
+                deviceName: 'Cast',
+                serverAddress: 'https://jf.example'
+            },
             session: {
                 ...state.session,
                 canClientSeek: false,
@@ -115,13 +125,29 @@ describe('bindCastRuntime', () => {
                     Id: 'ms-1',
                     MediaStreams: [
                         {
+                            Codec: 'vtt',
                             DeliveryMethod: 'External',
+                            DeliveryUrl: '/subs/2.vtt',
                             Index: 2,
                             Type: 'Subtitle'
                         },
                         {
                             DeliveryMethod: 'Encode',
                             Index: 3,
+                            Type: 'Subtitle'
+                        },
+                        {
+                            Codec: 'pgssub',
+                            DeliveryMethod: 'External',
+                            DeliveryUrl: '/subs/4.sup',
+                            Index: 4,
+                            Type: 'Subtitle'
+                        },
+                        {
+                            Codec: 'ass',
+                            DeliveryMethod: 'External',
+                            DeliveryUrl: '/subs/5.ass',
+                            Index: 5,
                             Type: 'Subtitle'
                         }
                     ]
@@ -153,6 +179,13 @@ describe('bindCastRuntime', () => {
         };
         expect(runtime.triggerEditTracksInterceptor([2])).toBe(false);
         expect(runtime.triggerEditTracksInterceptor([3])).toBe(true);
+        expect(runtime.triggerEditTracksInterceptor([4])).toBe(true);
+        expect(runtime.triggerEditTracksInterceptor([5])).toBe(true);
+        expect(events.at(-1)).toStrictEqual({
+            currentMediaTimeSec: 22,
+            index: 5,
+            type: 'SetSubtitleStreamIndexRequested'
+        });
 
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, '{bad-json');
         expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
@@ -181,6 +214,48 @@ describe('bindCastRuntime', () => {
             type: 'Authenticate'
         });
         expect(events.at(-1)).toStrictEqual({ type: 'PauseRequested' });
+
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UpdatePreferences',
+            preferences: { ambientClock24h: true, autoSkipIntro: false }
+        });
+        expect(events.at(-1)).toStrictEqual({
+            patch: { ambientClock24h: true, autoSkipIntro: false },
+            type: 'UpdatePreferencesRequested'
+        });
+
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SkipSegment'
+        });
+        expect(events.at(-1)).toStrictEqual({
+            currentMediaTimeSec: 22,
+            type: 'SkipActiveSegmentRequested'
+        });
+
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'ToggleStats'
+        });
+        expect(events.at(-1)).toStrictEqual({ type: 'ToggleStatsRequested' });
+
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, '{bad-json');
+        expect(runtime.sentMessages.at(-1)).toStrictEqual({
+            message: {
+                message: 'Invalid TinkerNorth message payload',
+                type: 'error'
+            },
+            namespace: TINKERNORTH_CUSTOM_NAMESPACE
+        });
+
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UnknownAction'
+        });
+        expect(runtime.sentMessages.at(-1)).toStrictEqual({
+            message: {
+                message: 'Unsupported TinkerNorth command: UnknownAction',
+                type: 'error'
+            },
+            namespace: TINKERNORTH_CUSTOM_NAMESPACE
+        });
 
         unbind();
         unbind();
@@ -231,7 +306,9 @@ describe('bindCastRuntime', () => {
 
         vi.spyOn(runtime, 'addCustomMessageListener').mockImplementation(
             (ns, listener) => {
-                capturedListener = listener;
+                if (ns === LEGACY_CONNECTSDK_NAMESPACE) {
+                    capturedListener = listener;
+                }
 
                 return originalAdd(ns, listener);
             }

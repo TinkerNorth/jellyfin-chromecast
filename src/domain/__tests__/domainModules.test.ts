@@ -1,8 +1,12 @@
 import { describe, expect, test } from 'vitest';
 import type { JellyfinItem, MediaSourceInfo } from '../../jellyfin/types';
 import {
+    buildMediaBadges,
+    buildMusicViewModel,
     buildPlaybackStats,
+    formatClockTime,
     formatDisplayName,
+    formatDurationMmSs,
     formatMiscInfo,
     formatRunningTime,
     resolveBackdropImageUrl,
@@ -12,6 +16,7 @@ import {
     resolvePrimaryImageUrl,
     resolveProgressBarState
 } from '../formatting';
+import { normalizeLyrics } from '../lyrics';
 import {
     buildExternalSubtitleTracks,
     buildStreamInfo,
@@ -49,8 +54,11 @@ import {
     evaluateProgressThrottle,
     patchPlaybackSession
 } from '../reporting';
-import { createInitialState } from '../state';
+import { createInitialState, type PlaybackTelemetry } from '../state';
 import {
+    classifyClientSubtitleFormat,
+    resolveClientSubtitleSpec,
+    resolveExternalSubtitleUrl,
     resolveSubtitleFontScale,
     resolveSubtitleSwitchAction,
     resolveTextTrackStyle
@@ -145,45 +153,136 @@ describe('queue module', () => {
 });
 
 describe('subtitles module', () => {
-    test('resolves subtitle switch actions for external, encoded, missing, and disabled targets', () => {
-        const ext = { DeliveryMethod: 'External' as const, Index: 2 };
+    test('classifies client PGS/ASS formats, resolves external subtitle URLs, and chooses all subtitle switch actions', () => {
+        expect(classifyClientSubtitleFormat('pgssub')).toBe('pgs');
+        expect(classifyClientSubtitleFormat(' PGSSUB ')).toBe('pgs');
+        expect(classifyClientSubtitleFormat('pgs')).toBe('pgs');
+        expect(classifyClientSubtitleFormat('hdmv_pgs_subtitle')).toBe('pgs');
+        expect(classifyClientSubtitleFormat('ass')).toBe('ass');
+        expect(classifyClientSubtitleFormat('SSA')).toBe('ass');
+        expect(classifyClientSubtitleFormat('vtt')).toBeNull();
+        expect(classifyClientSubtitleFormat('subrip')).toBeNull();
+        expect(classifyClientSubtitleFormat(null)).toBeNull();
+        expect(classifyClientSubtitleFormat(undefined)).toBeNull();
+
+        const vttExt = {
+            Codec: 'vtt',
+            DeliveryMethod: 'External' as const,
+            DeliveryUrl: '/subs/en.vtt',
+            Index: 2
+        };
+        const pgsExt = {
+            Codec: 'pgssub',
+            DeliveryMethod: 'External' as const,
+            DeliveryUrl: '/subs/en.sup',
+            Index: 5
+        };
+        const assExtAbsolute = {
+            Codec: 'ass',
+            DeliveryMethod: 'External' as const,
+            DeliveryUrl: 'https://cdn.example/jp.ass',
+            Index: 6,
+            IsExternalUrl: true
+        };
+        const pgsNoUrl = {
+            Codec: 'pgssub',
+            DeliveryMethod: 'External' as const,
+            Index: 7
+        };
         const enc = { DeliveryMethod: 'Encode' as const, Index: 3 };
         const embed = { DeliveryMethod: 'Embed' as const, Index: 4 };
 
+        expect(resolveExternalSubtitleUrl(pgsNoUrl, SERVER)).toBeNull();
+        expect(resolveExternalSubtitleUrl(pgsExt, '')).toBeNull();
+        expect(resolveExternalSubtitleUrl(pgsExt, SERVER)).toBe(
+            'https://jellyfin.example/subs/en.sup'
+        );
+        expect(resolveExternalSubtitleUrl(assExtAbsolute, SERVER)).toBe(
+            'https://cdn.example/jp.ass'
+        );
+
+        expect(resolveClientSubtitleSpec(undefined, SERVER)).toBeNull();
+        expect(resolveClientSubtitleSpec(enc, SERVER)).toBeNull();
+        expect(resolveClientSubtitleSpec(vttExt, SERVER)).toBeNull();
+        expect(resolveClientSubtitleSpec(pgsNoUrl, SERVER)).toBeNull();
+        expect(resolveClientSubtitleSpec(pgsExt, SERVER)).toStrictEqual({
+            format: 'pgs',
+            url: 'https://jellyfin.example/subs/en.sup'
+        });
+        expect(resolveClientSubtitleSpec(assExtAbsolute, SERVER)).toStrictEqual(
+            {
+                format: 'ass',
+                url: 'https://cdn.example/jp.ass'
+            }
+        );
+
         expect(resolveSubtitleSwitchAction(undefined, -1, undefined)).toEqual({
-            kind: 'disable-text-track'
+            kind: 'disable'
         });
         expect(resolveSubtitleSwitchAction(undefined, null, undefined)).toEqual(
             {
-                kind: 'disable-text-track'
+                kind: 'disable'
             }
         );
+        expect(resolveSubtitleSwitchAction(pgsExt, -1, undefined)).toEqual({
+            kind: 'disable'
+        });
         expect(resolveSubtitleSwitchAction(enc, -1, undefined)).toEqual({
             kind: 'reload-stream',
-            subtitleStreamIndex: -1
+            targetIndex: -1
         });
         expect(resolveSubtitleSwitchAction(enc, null, undefined)).toEqual({
             kind: 'reload-stream',
-            subtitleStreamIndex: -1
+            targetIndex: -1
         });
         expect(resolveSubtitleSwitchAction(undefined, 9, undefined)).toEqual({
             kind: 'noop'
         });
-        expect(resolveSubtitleSwitchAction(undefined, 2, ext)).toEqual({
-            kind: 'activate-text-track',
+        expect(
+            resolveSubtitleSwitchAction(undefined, 2, vttExt, SERVER)
+        ).toEqual({
+            kind: 'apply-vtt',
             trackIndex: 2
         });
-        expect(resolveSubtitleSwitchAction(enc, 2, ext)).toEqual({
-            kind: 'reload-stream',
-            subtitleStreamIndex: 2
+        expect(resolveSubtitleSwitchAction(pgsExt, 2, vttExt, SERVER)).toEqual({
+            kind: 'apply-vtt',
+            trackIndex: 2
         });
-        expect(resolveSubtitleSwitchAction(ext, 3, enc)).toEqual({
-            kind: 'reload-stream',
-            subtitleStreamIndex: 3
+        expect(resolveSubtitleSwitchAction(vttExt, 5, pgsExt, SERVER)).toEqual({
+            format: 'pgs',
+            kind: 'apply-client',
+            trackIndex: 5,
+            url: 'https://jellyfin.example/subs/en.sup'
         });
-        expect(resolveSubtitleSwitchAction(ext, 4, embed)).toEqual({
+        expect(
+            resolveSubtitleSwitchAction(undefined, 6, assExtAbsolute, SERVER)
+        ).toEqual({
+            format: 'ass',
+            kind: 'apply-client',
+            trackIndex: 6,
+            url: 'https://cdn.example/jp.ass'
+        });
+        expect(
+            resolveSubtitleSwitchAction(undefined, 7, pgsNoUrl, SERVER)
+        ).toEqual({
             kind: 'reload-stream',
-            subtitleStreamIndex: 4
+            targetIndex: 7
+        });
+        expect(resolveSubtitleSwitchAction(enc, 2, vttExt, SERVER)).toEqual({
+            kind: 'reload-stream',
+            targetIndex: 2
+        });
+        expect(resolveSubtitleSwitchAction(enc, 5, pgsExt, SERVER)).toEqual({
+            kind: 'reload-stream',
+            targetIndex: 5
+        });
+        expect(resolveSubtitleSwitchAction(vttExt, 3, enc, SERVER)).toEqual({
+            kind: 'reload-stream',
+            targetIndex: 3
+        });
+        expect(resolveSubtitleSwitchAction(vttExt, 4, embed, SERVER)).toEqual({
+            kind: 'reload-stream',
+            targetIndex: 4
         });
     });
 
@@ -345,6 +444,7 @@ describe('mediaSource and metadata modules', () => {
                     Type: 'Subtitle'
                 },
                 {
+                    Codec: 'vtt',
                     DeliveryMethod: 'External',
                     DeliveryUrl: '/subs/en.vtt',
                     DisplayTitle: 'English',
@@ -357,6 +457,33 @@ describe('mediaSource and metadata modules', () => {
                     DeliveryUrl: 'https://cdn.example/fr.vtt',
                     Index: 3,
                     IsExternalUrl: true,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.sup',
+                    DisplayTitle: 'English PGS',
+                    Index: 5,
+                    Language: 'eng',
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'ass',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/jp.ass',
+                    DisplayTitle: 'Japanese ASS',
+                    Index: 6,
+                    Language: 'jpn',
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'ssa',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/es.ssa',
+                    DisplayTitle: 'Spanish SSA',
+                    Index: 7,
+                    Language: 'spa',
                     Type: 'Subtitle'
                 }
             ],
@@ -391,6 +518,8 @@ describe('mediaSource and metadata modules', () => {
         const tracks = buildExternalSubtitleTracks(hlsSource, SERVER);
 
         expect(tracks).toHaveLength(2);
+        expect(resolveInitialActiveTrackIds(2, tracks)).toStrictEqual([2]);
+        expect(resolveInitialActiveTrackIds(5, tracks)).toStrictEqual([]);
         expect(tracks[0]).toStrictEqual({
             contentId: 'https://jellyfin.example/subs/en.vtt',
             contentType: 'text/vtt',
@@ -902,11 +1031,59 @@ describe('reporting, formatting, and viewModel modules', () => {
             audioCodec: 'AAC',
             bitrateMbps: '15.0 Mbps',
             container: 'MP4',
+            droppedFrames: 'N/A',
+            hdrRange: 'SDR',
+            liveBitrateMbps: 'N/A',
             playMethod: 'Transcode',
             playSessionId: 'ps-1',
             resolution: '3840×2160',
+            stalls: 'N/A',
             subtitle: 'English',
             videoCodec: 'HEVC'
+        });
+
+        const telemetry: PlaybackTelemetry = {
+            decodedFrames: 2400,
+            droppedFrames: 3,
+            estimatedBandwidthBps: 42_500_000,
+            height: 1080,
+            stallsDetected: 1,
+            streamBandwidthBps: 18_000_000,
+            width: 1920
+        };
+
+        expect(buildPlaybackStats(session, telemetry)).toStrictEqual({
+            audioCodec: 'AAC',
+            bitrateMbps: '15.0 Mbps',
+            container: 'MP4',
+            droppedFrames: '3 / 2400',
+            hdrRange: 'SDR',
+            liveBitrateMbps: '42.5 Mbps',
+            playMethod: 'Transcode',
+            playSessionId: 'ps-1',
+            resolution: '1920×1080',
+            stalls: '1',
+            subtitle: 'English',
+            videoCodec: 'HEVC'
+        });
+
+        const streamBandwidthFallbackTelemetry: PlaybackTelemetry = {
+            decodedFrames: 0,
+            droppedFrames: 0,
+            estimatedBandwidthBps: null,
+            height: null,
+            stallsDetected: 0,
+            streamBandwidthBps: 12_300_000,
+            width: null
+        };
+
+        expect(
+            buildPlaybackStats(session, streamBandwidthFallbackTelemetry)
+        ).toMatchObject({
+            droppedFrames: '0',
+            liveBitrateMbps: '12.3 Mbps',
+            resolution: '3840×2160',
+            stalls: '0'
         });
         expect(buildPlaybackStats(empty)).toBeNull();
     });
@@ -1088,9 +1265,13 @@ describe('reporting, formatting, and viewModel modules', () => {
             audioCodec: 'OPUS',
             bitrateMbps: 'N/A',
             container: 'WEBM',
+            droppedFrames: 'N/A',
+            hdrRange: 'SDR',
+            liveBitrateMbps: 'N/A',
             playMethod: 'Unknown',
             playSessionId: 'N/A',
             resolution: 'N/A',
+            stalls: 'N/A',
             subtitle: 'eng',
             videoCodec: 'N/A'
         });
@@ -1114,9 +1295,13 @@ describe('reporting, formatting, and viewModel modules', () => {
             audioCodec: 'N/A',
             bitrateMbps: 'N/A',
             container: 'N/A',
+            droppedFrames: 'N/A',
+            hdrRange: 'N/A',
+            liveBitrateMbps: 'N/A',
             playMethod: 'Unknown',
             playSessionId: 'N/A',
             resolution: 'N/A',
+            stalls: 'N/A',
             subtitle: 'Off',
             videoCodec: 'N/A'
         });
@@ -1237,5 +1422,498 @@ describe('reporting, formatting, and viewModel modules', () => {
                 'playback'
             );
         }
+    });
+
+    test('formats media badges, HDR labels, clock times, durations, music view model, and all v4 viewModel overlays', () => {
+        expect(formatClockTime(Number.NaN, true)).toBe('');
+        expect(
+            formatClockTime(new Date(2026, 0, 1, 0, 5).getTime(), true)
+        ).toBe('00:05');
+        expect(
+            formatClockTime(new Date(2026, 0, 1, 0, 5).getTime(), false)
+        ).toBe('12:05 AM');
+        expect(
+            formatClockTime(new Date(2026, 0, 1, 9, 30).getTime(), false)
+        ).toBe('9:30 AM');
+        expect(
+            formatClockTime(new Date(2026, 0, 1, 12, 0).getTime(), false)
+        ).toBe('12:00 PM');
+        expect(
+            formatClockTime(new Date(2026, 0, 1, 13, 7).getTime(), false)
+        ).toBe('1:07 PM');
+        expect(
+            formatClockTime(new Date(2026, 0, 1, 23, 59).getTime(), true)
+        ).toBe('23:59');
+
+        expect(formatDurationMmSs(-5)).toBe('00:00');
+        expect(formatDurationMmSs(Number.NaN)).toBe('00:00');
+        expect(formatDurationMmSs(222)).toBe('03:42');
+        expect(formatDurationMmSs(3912)).toBe('1:05:12');
+
+        expect(buildMediaBadges(createEmptySession())).toStrictEqual([]);
+
+        const dovi4kSession = patchPlaybackSession(createEmptySession(), {
+            audioStreamIndex: 1,
+            item: MOVIE,
+            itemId: 'm-4k',
+            mediaSource: {
+                MediaStreams: [
+                    {
+                        Codec: 'hevc',
+                        Height: 2160,
+                        Type: 'Video',
+                        VideoRangeType: 'DOVIWithHDR10',
+                        Width: 3840
+                    },
+                    {
+                        Channels: 6,
+                        Codec: 'eac3',
+                        Index: 1,
+                        Type: 'Audio'
+                    }
+                ]
+            },
+            playMethod: 'DirectStream'
+        });
+
+        expect(buildMediaBadges(dovi4kSession)).toStrictEqual([
+            '4K',
+            'Dolby Vision',
+            'HEVC',
+            '5.1 E-AC-3',
+            'Direct Stream'
+        ]);
+        expect(buildPlaybackStats(dovi4kSession)?.hdrRange).toBe(
+            'Dolby Vision'
+        );
+
+        const hdr10Plus1440Session = patchPlaybackSession(
+            createEmptySession(),
+            {
+                item: MOVIE,
+                itemId: 'm-1440',
+                mediaSource: {
+                    MediaStreams: [
+                        {
+                            Codec: 'av1',
+                            Height: 1440,
+                            Type: 'Video',
+                            VideoRangeType: 'HDR10Plus',
+                            Width: 2560
+                        },
+                        {
+                            Channels: 8,
+                            Codec: 'truehd',
+                            Index: 1,
+                            Type: 'Audio'
+                        }
+                    ]
+                },
+                playMethod: 'DirectPlay'
+            }
+        );
+
+        expect(buildMediaBadges(hdr10Plus1440Session)).toStrictEqual([
+            '1440p',
+            'HDR10+',
+            'AV1',
+            '7.1 TrueHD',
+            'Direct Play'
+        ]);
+
+        const sdr1080Session = patchPlaybackSession(createEmptySession(), {
+            item: MOVIE,
+            itemId: 'm-1080',
+            mediaSource: {
+                MediaStreams: [
+                    {
+                        Codec: 'h264',
+                        Height: 1080,
+                        Type: 'Video',
+                        VideoRangeType: 'SDR',
+                        Width: 1920
+                    },
+                    {
+                        Channels: 2,
+                        Codec: 'aac',
+                        Index: 1,
+                        Type: 'Audio'
+                    }
+                ]
+            },
+            playMethod: 'DirectPlay'
+        });
+
+        expect(buildMediaBadges(sdr1080Session)).toStrictEqual([
+            '1080p',
+            'H.264',
+            '2.0 AAC',
+            'Direct Play'
+        ]);
+
+        const hlg720Session = patchPlaybackSession(createEmptySession(), {
+            item: MOVIE,
+            itemId: 'm-720',
+            mediaSource: {
+                MediaStreams: [
+                    {
+                        Codec: 'vp9',
+                        Height: 720,
+                        Type: 'Video',
+                        VideoRangeType: 'HLG',
+                        Width: 1280
+                    },
+                    {
+                        Channels: 1,
+                        Codec: 'opus',
+                        Index: 1,
+                        Type: 'Audio'
+                    }
+                ]
+            },
+            playMethod: 'Transcode'
+        });
+
+        expect(buildMediaBadges(hlg720Session)).toStrictEqual([
+            '720p',
+            'HLG',
+            'VP9',
+            '1.0 Opus',
+            'Transcode'
+        ]);
+
+        const hdr10SdCustomSession = patchPlaybackSession(
+            createEmptySession(),
+            {
+                item: MOVIE,
+                itemId: 'm-sd',
+                mediaSource: {
+                    MediaStreams: [
+                        {
+                            Codec: 'mpeg4',
+                            Height: 480,
+                            Type: 'Video',
+                            VideoRangeType: 'HDR10',
+                            Width: 720
+                        },
+                        {
+                            Channels: 4,
+                            Codec: 'vorbis',
+                            Index: 1,
+                            Type: 'Audio'
+                        }
+                    ]
+                },
+                playMethod: null
+            }
+        );
+
+        expect(buildMediaBadges(hdr10SdCustomSession)).toStrictEqual([
+            'SD',
+            'HDR10',
+            'MPEG4',
+            '4ch VORBIS'
+        ]);
+
+        const videoRangeFallbackSession = patchPlaybackSession(
+            createEmptySession(),
+            {
+                item: MOVIE,
+                itemId: 'm-range',
+                mediaSource: {
+                    MediaStreams: [
+                        {
+                            Codec: '',
+                            Type: 'Video',
+                            VideoRange: 'HDR'
+                        },
+                        {
+                            Channels: 0,
+                            Codec: '',
+                            Index: 1,
+                            Type: 'Audio'
+                        }
+                    ]
+                }
+            }
+        );
+
+        expect(buildMediaBadges(videoRangeFallbackSession)).toStrictEqual([
+            'HDR10'
+        ]);
+        expect(
+            buildMediaBadges(
+                patchPlaybackSession(createEmptySession(), {
+                    itemId: 'm-empty-streams',
+                    mediaSource: {}
+                })
+            )
+        ).toStrictEqual([]);
+
+        expect(
+            buildMusicViewModel(createEmptySession(), 0, [], SERVER)
+        ).toBeNull();
+
+        const flacTrack: JellyfinItem = {
+            Album: 'Random Access Memories',
+            AlbumArtist: 'Daft Punk',
+            AlbumId: 'alb-ram',
+            AlbumPrimaryImageTag: 'tag-ram',
+            Artists: ['Daft Punk', 'Pharrell Williams'],
+            Id: 'trk-1',
+            MediaType: 'Audio',
+            Name: 'Get Lucky',
+            RunTimeTicks: 3_690_000_000,
+            Type: 'Audio'
+        };
+        const musicSession = patchPlaybackSession(createEmptySession(), {
+            audioStreamIndex: 0,
+            canClientSeek: true,
+            item: flacTrack,
+            itemId: 'trk-1',
+            mediaSource: {
+                Container: 'flac',
+                MediaStreams: [
+                    {
+                        BitDepth: 24,
+                        Codec: 'flac',
+                        Index: 0,
+                        SampleRate: 96_000,
+                        Type: 'Audio'
+                    }
+                ]
+            },
+            runtimeTicks: 3_690_000_000
+        });
+        const trackLyrics = normalizeLyrics([
+            { Start: 100_000_000, Text: 'Like the legend of the phoenix' },
+            { Start: 200_000_000, Text: 'All ends with beginnings' }
+        ]);
+        const musicVm = buildMusicViewModel(
+            musicSession,
+            15,
+            trackLyrics,
+            SERVER
+        );
+
+        expect(musicVm).toStrictEqual({
+            album: 'Random Access Memories',
+            artist: 'Daft Punk, Pharrell Williams',
+            artworkUrl:
+                'https://jellyfin.example/Items/alb-ram/Images/Primary/0?tag=tag-ram',
+            audioBadge: 'FLAC · 24-bit / 96 kHz',
+            durationLabel: '06:09',
+            lyrics: {
+                active: 'Like the legend of the phoenix',
+                next: 'All ends with beginnings',
+                previous: '',
+                synced: true
+            },
+            positionLabel: '00:15',
+            progressPercent: 4,
+            title: 'Get Lucky'
+        });
+
+        const defaultAudioStreamMusicSession = patchPlaybackSession(
+            createEmptySession(),
+            {
+                audioStreamIndex: null,
+                item: flacTrack,
+                itemId: 'trk-default-audio',
+                mediaSource: {
+                    MediaStreams: [
+                        {
+                            BitDepth: 16,
+                            Codec: 'flac',
+                            Index: 0,
+                            SampleRate: 44_100,
+                            Type: 'Audio'
+                        }
+                    ]
+                },
+                runtimeTicks: 3_690_000_000
+            }
+        );
+
+        expect(
+            buildMusicViewModel(defaultAudioStreamMusicSession, 30, [], SERVER)
+                ?.audioBadge
+        ).toBe('FLAC · 16-bit / 44.1 kHz');
+
+        const minimalMusicSession = patchPlaybackSession(createEmptySession(), {
+            item: {
+                AlbumArtist: 'Solo Artist',
+                Id: 'trk-min',
+                ImageTags: { Primary: 'p-min' },
+                MediaType: 'Audio',
+                Type: 'Audio'
+            },
+            itemId: 'trk-min',
+            mediaSource: { Container: 'mp3' },
+            runtimeTicks: 0
+        });
+
+        expect(
+            buildMusicViewModel(minimalMusicSession, 10, [], SERVER)
+        ).toStrictEqual({
+            album: '',
+            artist: 'Solo Artist',
+            artworkUrl:
+                'https://jellyfin.example/Items/trk-min/Images/Primary/0?tag=p-min',
+            audioBadge: 'MP3',
+            durationLabel: '00:00',
+            lyrics: null,
+            positionLabel: '00:10',
+            progressPercent: 0,
+            title: ''
+        });
+
+        const noMetaMusicSession = patchPlaybackSession(createEmptySession(), {
+            item: { MediaType: 'Audio', RunTimeTicks: 1_000_000_000 },
+            itemId: 'trk-nometa',
+            runtimeTicks: 0
+        });
+
+        expect(
+            buildMusicViewModel(noMetaMusicSession, 50, [], SERVER)
+        ).toMatchObject({
+            album: '',
+            artist: '',
+            artworkUrl: null,
+            audioBadge: '',
+            durationLabel: '01:40',
+            positionLabel: '00:50',
+            progressPercent: 50,
+            title: ''
+        });
+
+        const initial = createInitialState();
+        const auth = {
+            accessToken: 'tok',
+            clientVersion: '4.0.0',
+            deviceId: 'dev',
+            deviceName: 'TV',
+            serverAddress: SERVER
+        };
+
+        const musicStateVm = deriveViewModel(
+            {
+                ...initial,
+                ambientClock: '8:15 PM',
+                auth,
+                currentMediaTimeSec: 15,
+                errorBanner: 'Notice',
+                lyrics: trackLyrics,
+                mediaBadgesVisibleUntilMs: 5_000,
+                phase: 'playing',
+                session: musicSession
+            },
+            2_000
+        );
+
+        expect(musicStateVm.mode).toBe('music');
+        expect(musicStateVm.ambientClock).toBe('8:15 PM');
+        expect(musicStateVm.errorBanner).toBe('Notice');
+        expect(musicStateVm.music?.title).toBe('Get Lucky');
+        expect(musicStateVm.mediaBadges).toStrictEqual(['FLAC']);
+
+        const nextEpisodeWithPoster: JellyfinItem = {
+            Id: 'ep-2',
+            ImageTags: { Primary: 'ep2-poster' },
+            IndexNumber: 2,
+            MediaType: 'Video',
+            Name: 'Lies',
+            ParentIndexNumber: 1,
+            SeriesName: 'Dark',
+            Type: 'Episode'
+        };
+        const trickplaySample = {
+            height: 180,
+            offsetX: 320,
+            offsetY: 0,
+            tileIndex: 0,
+            timestampSec: 45,
+            url: 'https://jellyfin.example/Videos/m-4k/Trickplay/320/0.jpg',
+            width: 320
+        };
+        const richVideoState = {
+            ...initial,
+            auth,
+            mediaBadgesVisibleUntilMs: 10_000,
+            phase: 'playing' as const,
+            queue: createQueue([MOVIE, nextEpisodeWithPoster], 0),
+            segmentToast: { expiresAtMs: 8_000, label: 'Skipped Intro' },
+            session: dovi4kSession,
+            trickplayPreview: trickplaySample,
+            trickplayVisibleUntilMs: 9_000,
+            upNextCountdownSec: 12
+        };
+
+        const activeOverlaysVm = deriveViewModel(richVideoState, 7_500);
+
+        expect(activeOverlaysVm.mediaBadges).toStrictEqual([
+            '4K',
+            'Dolby Vision',
+            'HEVC',
+            '5.1 E-AC-3',
+            'Direct Stream'
+        ]);
+        expect(activeOverlaysVm.segmentToast).toBe('Skipped Intro');
+        expect(activeOverlaysVm.trickplay).toStrictEqual(trickplaySample);
+        expect(activeOverlaysVm.upNext).toStrictEqual({
+            artworkUrl:
+                'https://jellyfin.example/Items/ep-2/Images/Primary/0?tag=ep2-poster',
+            countdownSec: 12,
+            subtitle: 'Dark',
+            title: 'S1:E2: Lies'
+        });
+
+        const expiredOverlaysVm = deriveViewModel(richVideoState, 12_000);
+
+        expect(expiredOverlaysVm.mediaBadges).toStrictEqual([]);
+        expect(expiredOverlaysVm.segmentToast).toBeNull();
+        expect(expiredOverlaysVm.trickplay).toBeNull();
+
+        const pausedAfterExpiryVm = deriveViewModel(
+            { ...richVideoState, phase: 'paused' },
+            12_000
+        );
+
+        expect(pausedAfterExpiryVm.mediaBadges).toHaveLength(5);
+
+        const badgesDisabledVm = deriveViewModel(
+            {
+                ...richVideoState,
+                preferences: {
+                    ...initial.preferences,
+                    showCodecBadges: false,
+                    showUpNext: false
+                }
+            },
+            7_500
+        );
+
+        expect(badgesDisabledVm.mediaBadges).toStrictEqual([]);
+        expect(badgesDisabledVm.upNext).toBeNull();
+
+        const upNextEndOfQueueVm = deriveViewModel({
+            ...richVideoState,
+            queue: createQueue([MOVIE], 0)
+        });
+
+        expect(upNextEndOfQueueVm.upNext).toBeNull();
+
+        const upNextMovieBackdropVm = deriveViewModel({
+            ...richVideoState,
+            queue: createQueue([nextEpisodeWithPoster, MOVIE], 0)
+        });
+
+        expect(upNextMovieBackdropVm.upNext).toStrictEqual({
+            artworkUrl:
+                'https://jellyfin.example/Items/m-1/Images/Backdrop/0?tag=bd-1',
+            countdownSec: 12,
+            subtitle: '2016  •  PG-13  •  1h 56m',
+            title: 'Arrival'
+        });
     });
 });

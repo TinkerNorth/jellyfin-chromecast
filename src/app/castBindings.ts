@@ -1,7 +1,9 @@
 import {
     LEGACY_CONNECTSDK_NAMESPACE,
     parseLegacyMessage,
-    translateLegacyMessage
+    TINKERNORTH_CUSTOM_NAMESPACE,
+    translateLegacyMessage,
+    translateTinkerNorthMessage
 } from '../cast/connectSdkAdapter';
 import type { CastRuntimePort } from '../cast/types';
 import { getStreamByIndex, secondsToTicks } from '../domain/mediaSource';
@@ -123,7 +125,8 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
                 const action = resolveSubtitleSwitchAction(
                     currentStream,
                     targetIndex,
-                    targetStream
+                    targetStream,
+                    state.auth?.serverAddress ?? ''
                 );
 
                 deps.dispatch({
@@ -132,7 +135,10 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
                     type: 'SetSubtitleStreamIndexRequested'
                 });
 
-                return action.kind === 'reload-stream';
+                return (
+                    action.kind === 'reload-stream' ||
+                    action.kind === 'apply-client'
+                );
             },
             onQueueJump: (jump): boolean => {
                 if (jump > 0) {
@@ -199,6 +205,31 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
                 if (translated.kind === 'error') {
                     deps.castRuntime.sendCustomMessage(
                         LEGACY_CONNECTSDK_NAMESPACE,
+                        {
+                            message: translated.error,
+                            type: 'error'
+                        }
+                    );
+
+                    return;
+                }
+
+                for (const event of translated.events) {
+                    deps.dispatch(event);
+                }
+            }
+        ),
+        deps.castRuntime.addCustomMessageListener(
+            TINKERNORTH_CUSTOM_NAMESPACE,
+            (messageEvent): void => {
+                const translated = translateTinkerNorthMessage(
+                    messageEvent.data,
+                    deps.castRuntime.getCurrentTimeSec()
+                );
+
+                if (translated.kind === 'error') {
+                    deps.castRuntime.sendCustomMessage(
+                        TINKERNORTH_CUSTOM_NAMESPACE,
                         {
                             message: translated.error,
                             type: 'error'

@@ -50,6 +50,7 @@ export interface TranscodingProfile {
     readonly BreakOnNonKeyFrames?: boolean;
     readonly Container: string;
     readonly Context: 'Streaming';
+    readonly CopyTimestamps?: boolean;
     readonly MinSegments?: number;
     readonly Protocol: 'hls' | 'http';
     readonly Type: 'Audio' | 'Video';
@@ -87,6 +88,8 @@ export interface ClientCapabilitiesPayload {
 }
 
 export interface MediaStream {
+    readonly BitDepth?: number | null;
+    readonly Channels?: number | null;
     readonly Codec?: string | null;
     readonly DeliveryMethod?: SubtitleDeliveryMethod | null;
     readonly DeliveryUrl?: string | null;
@@ -95,7 +98,10 @@ export interface MediaStream {
     readonly Index?: number | null;
     readonly IsExternalUrl?: boolean | null;
     readonly Language?: string | null;
+    readonly SampleRate?: number | null;
     readonly Type?: string | null;
+    readonly VideoRange?: string | null;
+    readonly VideoRangeType?: VideoRangeType | null;
     readonly Width?: number | null;
 }
 
@@ -134,6 +140,46 @@ export interface UserItemData {
     readonly UnplayedItemCount?: number | null;
 }
 
+export interface TrickplayInfo {
+    readonly Bandwidth?: number | null;
+    readonly Height: number;
+    readonly Interval: number;
+    readonly ThumbnailCount: number;
+    readonly TileHeight: number;
+    readonly TileWidth: number;
+    readonly Width: number;
+}
+
+export type MediaSegmentType =
+    'Commercial' | 'Intro' | 'Outro' | 'Preview' | 'Recap' | 'Unknown';
+
+export interface MediaSegmentDto {
+    readonly EndTicks: number;
+    readonly Id: string;
+    readonly ItemId?: string;
+    readonly StartTicks: number;
+    readonly Type: MediaSegmentType;
+}
+
+export interface MediaSegmentsResult {
+    readonly Items?: readonly MediaSegmentDto[] | null;
+}
+
+export interface LyricLineDto {
+    readonly Start?: number | null;
+    readonly Text: string;
+}
+
+export interface LyricResponseDto {
+    readonly Lyrics?: readonly LyricLineDto[] | null;
+}
+
+export interface DisplayPreferencesDto {
+    readonly Client?: string | null;
+    readonly CustomPrefs?: Readonly<Record<string, string | null>> | null;
+    readonly Id?: string | null;
+}
+
 export interface JellyfinItem {
     readonly Album?: string | null;
     readonly AlbumArtist?: string | null;
@@ -168,6 +214,9 @@ export interface JellyfinItem {
     readonly SeriesName?: string | null;
     readonly SeriesPrimaryImageTag?: string | null;
     readonly Status?: string | null;
+    readonly Trickplay?: Readonly<
+        Record<string, Readonly<Record<string, TrickplayInfo>>>
+    > | null;
     readonly Type?: string | null;
     readonly UserData?: UserItemData | null;
 }

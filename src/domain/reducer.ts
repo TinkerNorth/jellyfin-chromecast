@@ -12,13 +12,18 @@ import {
     handleSetRepeatModeRequested,
     handleSetSubtitleStreamIndexRequested,
     handleShuffleRequested,
+    handleSkipActiveSegmentRequested,
     handleStopRequested,
     handleUnpauseRequested
 } from './reducer/playbackCommands';
 import {
+    handleLyricsLoaded,
     handleMediaFinished,
+    handleMediaSegmentsLoaded,
+    handleNextItemPrefetched,
     handlePlaybackReady,
     handlePlaybackResolutionFailed,
+    handlePlaybackStalled,
     handlePlayerBuffering,
     handlePlayerError,
     handlePlayerLoadComplete,
@@ -29,13 +34,17 @@ import {
 } from './reducer/playerEvents';
 import {
     handleAuthenticate,
+    handleClockTick,
     handleDetailsLoaded,
     handleDisplayContentRequested,
     handleIdentifyRequested,
+    handlePreferencesLoaded,
     handleShutdownRequested,
     handleSystemVolumeChanged,
+    handleTelemetryUpdated,
     handleToggleStatsRequested,
     handleUnsupportedCommand,
+    handleUpdatePreferencesRequested,
     handleWaitingBackdropLoaded
 } from './reducer/sessionCommands';
 import type { ReceiverEvent, ReceiverState } from './state';
@@ -57,6 +66,14 @@ export function reduceReceiver(
     switch (event.type) {
         case 'Authenticate':
             return handleAuthenticate(state, event);
+        case 'ClockTick':
+            return handleClockTick(state, event);
+        case 'PreferencesLoaded':
+            return handlePreferencesLoaded(state, event);
+        case 'UpdatePreferencesRequested':
+            return handleUpdatePreferencesRequested(state, event);
+        case 'TelemetryUpdated':
+            return handleTelemetryUpdated(state, event);
         case 'DisplayContentRequested':
             return handleDisplayContentRequested(state, event);
         case 'DetailsLoaded':
@@ -82,17 +99,19 @@ export function reduceReceiver(
         case 'StopRequested':
             return handleStopRequested(state, event);
         case 'NextTrackRequested':
-            return handleNextTrackRequested(state);
+            return handleNextTrackRequested(state, nowMs);
         case 'PreviousTrackRequested':
             return handlePreviousTrackRequested(state);
         case 'QueueItemsAppended':
             return handleQueueItemsAppended(state, event);
         case 'SeekRequested':
-            return handleSeekRequested(state, event);
+            return handleSeekRequested(state, event, nowMs);
         case 'SetAudioStreamIndexRequested':
             return handleSetAudioStreamIndexRequested(state, event);
         case 'SetSubtitleStreamIndexRequested':
             return handleSetSubtitleStreamIndexRequested(state, event);
+        case 'SkipActiveSegmentRequested':
+            return handleSkipActiveSegmentRequested(state, event, nowMs);
         case 'SetRepeatModeRequested':
             return handleSetRepeatModeRequested(state, event);
         case 'PlayPauseRequested':
@@ -101,12 +120,20 @@ export function reduceReceiver(
             return handlePauseRequested(state);
         case 'UnpauseRequested':
             return handleUnpauseRequested(state);
+        case 'MediaSegmentsLoaded':
+            return handleMediaSegmentsLoaded(state, event);
+        case 'LyricsLoaded':
+            return handleLyricsLoaded(state, event);
+        case 'NextItemPrefetched':
+            return handleNextItemPrefetched(state, event);
         case 'PlayItemsResolved':
             return handlePlayItemsResolved(state, event);
         case 'PlaybackReady':
-            return handlePlaybackReady(state, event);
+            return handlePlaybackReady(state, event, nowMs);
         case 'PlaybackResolutionFailed':
             return handlePlaybackResolutionFailed(state, event);
+        case 'PlaybackStalled':
+            return handlePlaybackStalled(state, event);
         case 'PlayerLoadComplete':
             return handlePlayerLoadComplete(state);
         case 'PlayerBuffering':
@@ -120,6 +147,6 @@ export function reduceReceiver(
         case 'PlayerError':
             return handlePlayerError(state, event);
         case 'MediaFinished':
-            return handleMediaFinished(state, event);
+            return handleMediaFinished(state, event, nowMs);
     }
 }

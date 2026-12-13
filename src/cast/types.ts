@@ -1,10 +1,19 @@
-import type { MediaLoadSpec } from '../domain/metadata';
-import type { BusMessage } from '../domain/state';
+import type { MediaLoadSpec, MediaMetadataSpec } from '../domain/metadata';
+import type { BusMessage, PlaybackTelemetry } from '../domain/state';
 import type { TextTrackStyleSpec } from '../domain/subtitles';
 import type {
     CanDisplayTypeFn,
     RawDeviceCapabilities
 } from './capabilityProbe';
+
+export type { PlaybackTelemetry };
+
+export interface CastQueueSyncItem {
+    readonly contentId: string;
+    readonly contentType: string;
+    readonly itemId: number;
+    readonly metadata: MediaMetadataSpec;
+}
 
 export interface CastPlayerEventCallbacks {
     readonly onBuffering: () => void;
@@ -57,6 +66,7 @@ export interface CastRuntimePort {
     ) => void;
     readonly canDisplayType: CanDisplayTypeFn;
     readonly getCurrentTimeSec: () => number;
+    readonly getPlaybackTelemetry: () => PlaybackTelemetry | null;
     readonly getPrimarySenderId: () => string | null;
     readonly getRawDeviceCapabilities: () => RawDeviceCapabilities;
     readonly installInterceptors: (
@@ -73,6 +83,7 @@ export interface CastRuntimePort {
     readonly setAuthHeaderProvider: (
         provider: CastAuthHeaderProvider | null
     ) => void;
+    readonly setAutoResumeDuration: (seconds: number) => void;
     readonly start: () => void;
     readonly stop: () => void;
     readonly subscribePlayerEvents: (
@@ -81,4 +92,8 @@ export interface CastRuntimePort {
     readonly subscribeSystemEvents: (
         callbacks: CastSystemEventCallbacks
     ) => () => void;
+    readonly syncQueue: (
+        items: readonly CastQueueSyncItem[],
+        currentIndex: number
+    ) => void;
 }

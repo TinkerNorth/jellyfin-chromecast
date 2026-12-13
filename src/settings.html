@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Jellyfin Cast Receiver Settings — TinkerNorth</title>
+        <link rel="icon" href="./favicon.ico" />
+        <script type="module" src="./settings.ts"></script>
+    </head>
+    <body>
+        <main class="settingsShell">
+            <header class="settingsHeader">
+                <img
+                    class="brandLogo"
+                    src="./img/logo.svg"
+                    alt="Jellyfin"
+                    width="44"
+                    height="44"
+                />
+                <div class="headerText">
+                    <h1>Cast Receiver Settings</h1>
+                    <p>
+                        Configure your TinkerNorth Jellyfin Cast receiver
+                        preferences directly on your Jellyfin server.
+                    </p>
+                </div>
+            </header>
+
+            <div
+                id="status-banner"
+                class="statusBanner d-none"
+                role="status"
+                aria-live="polite"
+            ></div>
+
+            <section class="card" aria-labelledby="connect-heading">
+                <h2 id="connect-heading" class="cardTitle">
+                    1. Connect to Jellyfin
+                </h2>
+                <form id="connection-form" class="formStack" novalidate>
+                    <div class="fieldGroup">
+                        <label class="fieldLabel" for="server-url">
+                            Jellyfin Server URL
+                        </label>
+                        <input
+                            id="server-url"
+                            class="textInput"
+                            type="url"
+                            placeholder="https://jellyfin.example.com"
+                            autocomplete="url"
+                            required
+                        />
+                    </div>
+
+                    <div
+                        class="modeToggle"
+                        role="group"
+                        aria-label="Authentication method"
+                    >
+                        <button
+                            id="auth-mode-password"
+                            class="modeButton isActive"
+                            type="button"
+                            aria-pressed="true"
+                        >
+                            Username &amp; Password
+                        </button>
+                        <button
+                            id="auth-mode-token"
+                            class="modeButton"
+                            type="button"
+                            aria-pressed="false"
+                        >
+                            Access Token
+                        </button>
+                    </div>
+
+                    <div id="password-fields" class="formStack">
+                        <div class="fieldGroup">
+                            <label class="fieldLabel" for="username">
+                                Username
+                            </label>
+                            <input
+                                id="username"
+                                class="textInput"
+                                type="text"
+                                autocomplete="username"
+                            />
+                        </div>
+                        <div class="fieldGroup">
+                            <label class="fieldLabel" for="password">
+                                Password
+                            </label>
+                            <input
+                                id="password"
+                                class="textInput"
+                                type="password"
+                                autocomplete="current-password"
+                            />
+                        </div>
+                    </div>
+
+                    <div id="token-fields" class="formStack d-none">
+                        <div class="fieldGroup">
+                            <label class="fieldLabel" for="api-token">
+                                Jellyfin User Access Token
+                            </label>
+                            <input
+                                id="api-token"
+                                class="textInput"
+                                type="password"
+                                autocomplete="off"
+                            />
+                        </div>
+                    </div>
+
+                    <div class="buttonRow">
+                        <button
+                            id="connect-button"
+                            class="primaryButton"
+                            type="submit"
+                        >
+                            Connect &amp; Load Settings
+                        </button>
+                    </div>
+
+                    <p class="privacyNote">
+                        Requests go directly from your browser to your Jellyfin
+                        server. Password logins are automatically signed out
+                        after saving.
+                    </p>
+                </form>
+            </section>
+
+            <section
+                id="preferences-section"
+                class="card d-none"
+                aria-labelledby="preferences-heading"
+            >
+                <div class="sectionHeader">
+                    <div>
+                        <h2 id="preferences-heading" class="cardTitle">
+                            2. Receiver Preferences
+                        </h2>
+                        <p
+                            id="connection-summary"
+                            class="connectionSummary"
+                        ></p>
+                    </div>
+                    <button
+                        id="disconnect-button"
+                        class="ghostButton"
+                        type="button"
+                    >
+                        Disconnect
+                    </button>
+                </div>
+
+                <form id="preferences-form" class="formStack" novalidate>
+                    <fieldset class="prefGroup">
+                        <legend class="groupLegend">
+                            Playback &amp; Automation
+                        </legend>
+
+                        <label class="toggleRow" for="pref-auto-skip-intro">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Auto-skip intros
+                                </span>
+                                <span class="toggleDesc">
+                                    Automatically jump past detected Intro
+                                    segments.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-auto-skip-intro"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label class="toggleRow" for="pref-auto-skip-recap">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Auto-skip recaps
+                                </span>
+                                <span class="toggleDesc">
+                                    Automatically jump past detected Recap
+                                    segments.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-auto-skip-recap"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label class="toggleRow" for="pref-show-up-next">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Show Up-Next card
+                                </span>
+                                <span class="toggleDesc">
+                                    Display the countdown overlay before the
+                                    next queued episode starts.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-show-up-next"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+                    </fieldset>
+
+                    <fieldset class="prefGroup">
+                        <legend class="groupLegend">
+                            Video, Audio &amp; Subtitles
+                        </legend>
+
+                        <label class="toggleRow" for="pref-enable-hdr">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Enable HDR10 &amp; Dolby Vision
+                                </span>
+                                <span class="toggleDesc">
+                                    Allow HDR playback when supported by the
+                                    connected TV and Cast device.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-enable-hdr"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-enable-surround-sound"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Enable surround sound
+                                </span>
+                                <span class="toggleDesc">
+                                    Allow multichannel AC3, EAC3, and Atmos
+                                    passthrough when supported.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-enable-surround-sound"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-enable-client-subtitles"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Enable client-side canvas subtitles
+                                </span>
+                                <span class="toggleDesc">
+                                    Render ASS/SSA and PGS subtitle tracks on
+                                    the receiver without burning into video.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-enable-client-subtitles"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <div class="fieldGroup">
+                            <label class="fieldLabel" for="pref-max-bitrate">
+                                Maximum Bitrate Cap
+                            </label>
+                            <select id="pref-max-bitrate" class="selectInput">
+                                <option value="">Automatic (No Cap)</option>
+                                <option value="120000000">
+                                    120 Mbps (4K Remux)
+                                </option>
+                                <option value="80000000">
+                                    80 Mbps (4K UHD)
+                                </option>
+                                <option value="40000000">
+                                    40 Mbps (4K Standard)
+                                </option>
+                                <option value="20000000">
+                                    20 Mbps (1080p High)
+                                </option>
+                                <option value="10000000">
+                                    10 Mbps (1080p Medium)
+                                </option>
+                                <option value="6000000">6 Mbps (720p)</option>
+                                <option value="3000000">
+                                    3 Mbps (Low Bandwidth)
+                                </option>
+                                <option value="custom">Custom (Mbps)</option>
+                            </select>
+                        </div>
+
+                        <div id="custom-bitrate-row" class="fieldGroup d-none">
+                            <label
+                                class="fieldLabel"
+                                for="pref-max-bitrate-custom"
+                            >
+                                Custom Bitrate Cap (Mbps)
+                            </label>
+                            <input
+                                id="pref-max-bitrate-custom"
+                                class="textInput"
+                                type="number"
+                                min="0.5"
+                                max="500"
+                                step="0.5"
+                                placeholder="e.g. 25"
+                            />
+                        </div>
+                    </fieldset>
+
+                    <fieldset class="prefGroup">
+                        <legend class="groupLegend">
+                            On-Screen Display &amp; Ambient
+                        </legend>
+
+                        <label class="toggleRow" for="pref-show-codec-badges">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Show codec &amp; HDR badges
+                                </span>
+                                <span class="toggleDesc">
+                                    Briefly display resolution, HDR, and audio
+                                    badges when playback begins.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-show-codec-badges"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label class="toggleRow" for="pref-show-stats-overlay">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Show telemetry stats overlay
+                                </span>
+                                <span class="toggleDesc">
+                                    Display live codec, bitrate, dropped frame,
+                                    and stall diagnostics during playback.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-show-stats-overlay"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label class="toggleRow" for="pref-ambient-clock-24h">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Use 24-hour ambient clock
+                                </span>
+                                <span class="toggleDesc">
+                                    Format the idle backdrop clock in 24-hour
+                                    time instead of 12-hour AM/PM.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-ambient-clock-24h"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+                    </fieldset>
+
+                    <div class="buttonRow">
+                        <button
+                            id="reset-defaults-button"
+                            class="secondaryButton"
+                            type="button"
+                        >
+                            Reset to Defaults
+                        </button>
+                        <button
+                            id="save-button"
+                            class="primaryButton"
+                            type="submit"
+                        >
+                            Save to Jellyfin
+                        </button>
+                    </div>
+                </form>
+            </section>
+        </main>
+    </body>
+</html>

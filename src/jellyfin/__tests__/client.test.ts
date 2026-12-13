@@ -13,6 +13,9 @@ import {
 } from '../client';
 import type {
     ClientCapabilitiesPayload,
+    DisplayPreferencesDto,
+    LyricResponseDto,
+    MediaSegmentsResult,
     PlaybackProgressPayload
 } from '../types';
 
@@ -218,7 +221,7 @@ describe('Jellyfin auth, URL, origin, and query helpers', () => {
         const minimal = buildItemsQueryParams({});
 
         expect(minimal.get('ExcludeLocationTypes')).toBe('Virtual');
-        expect(minimal.get('Fields')).toBe('MediaSources,Chapters');
+        expect(minimal.get('Fields')).toBe('MediaSources,Chapters,Trickplay');
         expect(minimal.get('Limit')).toBe('100');
         expect(minimal.has('ArtistIds')).toBe(false);
         expect(minimal.has('Filters')).toBe(false);
@@ -392,7 +395,7 @@ describe('createJellyfinClient', () => {
             getRequestHeader(calls[0]?.init, 'Content-Type')
         ).toBeUndefined();
         expect(calls[4]?.url).toContain(
-            '/Items/alb-1/InstantMix?Fields=MediaSources%2CChapters&Limit=50'
+            '/Items/alb-1/InstantMix?Fields=MediaSources%2CChapters%2CTrickplay&Limit=50'
         );
         expect(getRequestHeader(calls[5]?.init, 'Content-Type')).toBe(
             'application/json'
@@ -649,5 +652,442 @@ describe('createJellyfinClient', () => {
 
         await vi.advanceTimersByTimeAsync(5_000);
         await expectation;
+    });
+
+    test('fetches media segments and falls back to empty Items on 404/405 while rethrowing other errors', async () => {
+        const segmentsPayload: MediaSegmentsResult = {
+            Items: [
+                {
+                    EndTicks: 900_000_000,
+                    Id: 'seg-1',
+                    ItemId: 'ep/1',
+                    StartTicks: 100_000_000,
+                    Type: 'Intro'
+                }
+            ]
+        };
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const mockFetch = vi
+            .fn((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(segmentsPayload));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(segmentsPayload));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Not Found', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Method Not Allowed', {
+                        status: 405,
+                        statusText: 'Method Not Allowed'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Server Error', {
+                        status: 500,
+                        statusText: 'Internal Server Error'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.reject(new TypeError('Network failure'));
+            });
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        const loaded = await client.getMediaSegments(
+            'ep/1?v=2',
+            controller.signal
+        );
+
+        expect(loaded).toStrictEqual(segmentsPayload);
+        expect(calls[0]?.url).toBe(
+            'https://jellyfin.example/MediaSegments/ep%2F1%3Fv%3D2'
+        );
+        expect(calls[0]?.init?.method).toBe('GET');
+        expect(calls[0]?.init?.signal).toBe(controller.signal);
+        expect(getRequestHeader(calls[0]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+
+        const missing404 = await client.getMediaSegments(
+            'ep-404',
+            controller.signal
+        );
+
+        expect(missing404).toStrictEqual({ Items: [] });
+        expect(Object.isFrozen(missing404)).toBe(true);
+        expect(Object.isFrozen(missing404.Items)).toBe(true);
+
+        const missing405 = await client.getMediaSegments('ep-405');
+
+        expect(missing405).toStrictEqual({ Items: [] });
+
+        await expect(client.getMediaSegments('ep-500')).rejects.toThrow(
+            JellyfinHttpError
+        );
+        await expect(client.getMediaSegments('ep-net')).rejects.toThrow(
+            'Network failure'
+        );
+    });
+
+    test('fetches audio lyrics, returns null on 404, and rethrows other errors', async () => {
+        const lyricsPayload: LyricResponseDto = {
+            Lyrics: [{ Start: 12_000_000, Text: 'Hello world' }]
+        };
+        const mockFetch = vi
+            .fn()
+            .mockResolvedValueOnce(jsonResponse(lyricsPayload))
+            .mockResolvedValueOnce(
+                new Response('Not Found', {
+                    status: 404,
+                    statusText: 'Not Found'
+                })
+            )
+            .mockResolvedValueOnce(
+                new Response('Forbidden', {
+                    status: 403,
+                    statusText: 'Forbidden'
+                })
+            )
+            .mockRejectedValueOnce(new TypeError('Offline'));
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        const lyrics = await client.getAudioLyrics(
+            'track/9',
+            controller.signal
+        );
+
+        expect(lyrics).toStrictEqual(lyricsPayload);
+        expect(mockFetch).toHaveBeenNthCalledWith(
+            1,
+            'https://jellyfin.example/Audio/track%2F9/Lyrics',
+            expect.objectContaining({
+                method: 'GET',
+                signal: controller.signal
+            })
+        );
+
+        expect(await client.getAudioLyrics('track-missing')).toBeNull();
+        await expect(client.getAudioLyrics('track-403')).rejects.toThrow(
+            JellyfinHttpError
+        );
+        await expect(client.getAudioLyrics('track-net')).rejects.toThrow(
+            'Offline'
+        );
+    });
+
+    test('reads and updates DisplayPreferences with 404 null fallback and error propagation', async () => {
+        const prefsDto: DisplayPreferencesDto = {
+            Client: 'tinkernorth-cast',
+            CustomPrefs: { autoSkipIntro: 'true', showUpNext: 'false' },
+            Id: 'usersettings'
+        };
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const mockFetch = vi
+            .fn((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(prefsDto));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(prefsDto));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Not Found', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Server Error', {
+                        status: 500,
+                        statusText: 'Internal Server Error'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.reject(new TypeError('Timeout'));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Bad Request', {
+                        status: 400,
+                        statusText: 'Bad Request'
+                    })
+                );
+            });
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        const loaded = await client.getDisplayPreferences(
+            'tinkernorth cast',
+            'user/settings',
+            controller.signal
+        );
+
+        expect(loaded).toStrictEqual(prefsDto);
+        expect(calls[0]?.url).toBe(
+            'https://jellyfin.example/DisplayPreferences/user%2Fsettings?client=tinkernorth%20cast'
+        );
+        expect(calls[0]?.init?.method).toBe('GET');
+        expect(calls[0]?.init?.signal).toBe(controller.signal);
+
+        expect(
+            await client.getDisplayPreferences(
+                'tinkernorth-cast',
+                'usersettings'
+            )
+        ).toBeNull();
+        await expect(
+            client.getDisplayPreferences('tinkernorth-cast', 'usersettings')
+        ).rejects.toThrow(JellyfinHttpError);
+        await expect(
+            client.getDisplayPreferences('tinkernorth-cast', 'usersettings')
+        ).rejects.toThrow('Timeout');
+
+        await client.updateDisplayPreferences(
+            'tinkernorth-cast',
+            'usersettings',
+            prefsDto,
+            controller.signal
+        );
+
+        expect(calls[4]?.url).toBe(
+            'https://jellyfin.example/DisplayPreferences/usersettings?client=tinkernorth-cast'
+        );
+        expect(calls[4]?.init?.method).toBe('POST');
+        expect(calls[4]?.init?.body).toBe(JSON.stringify(prefsDto));
+        expect(getRequestHeader(calls[4]?.init, 'Content-Type')).toBe(
+            'application/json'
+        );
+        expect(getRequestHeader(calls[4]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+        expect(calls[4]?.init?.signal).toBe(controller.signal);
+
+        await expect(
+            client.updateDisplayPreferences(
+                'tinkernorth-cast',
+                'usersettings',
+                prefsDto
+            )
+        ).rejects.toThrow(JellyfinHttpError);
+    });
+
+    test('fetches resumable video items with expected query fields and AbortSignal', async () => {
+        const resumeResult = { Items: [{ Id: 'movie-9', Name: 'Dune' }] };
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const mockFetch = vi.fn((url: string, init?: RequestInit) => {
+            calls.push({ init, url });
+
+            return Promise.resolve(jsonResponse(resumeResult));
+        });
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        const items = await client.getResumeItems(8, controller.signal);
+
+        expect(items).toStrictEqual(resumeResult);
+        expect(calls[0]?.url).toBe(
+            'https://jellyfin.example/UserItems/Resume?Limit=8&Fields=MediaSources,Chapters&ImageTypes=Backdrop&MediaTypes=Video'
+        );
+        expect(calls[0]?.init?.method).toBe('GET');
+        expect(calls[0]?.init?.signal).toBe(controller.signal);
+        expect(getRequestHeader(calls[0]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+    });
+
+    test('fetches binary and text resources attaching Authorization only for same-server URLs and failing on non-2xx', async () => {
+        const supBytes = new Uint8Array([0x50, 0x47, 0x00, 0x01, 0xff]);
+        const assText = '[Script Info]\nTitle: Sample\n';
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const mockFetch = vi
+            .fn((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(supBytes));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(supBytes));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(supBytes));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(supBytes));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(assText));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(assText));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(assText));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Missing', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Bad Gateway', {
+                        status: 502,
+                        statusText: 'Bad Gateway'
+                    })
+                );
+            });
+        const subpathAuth: JellyfinAuthContext = Object.freeze({
+            ...AUTH,
+            serverAddress: 'https://jellyfin.example/jf'
+        });
+        const client = createJellyfinClient(subpathAuth, mockFetch);
+        const controller = new AbortController();
+
+        // 1. Server-relative .sup -> resolved under base path with Authorization
+        const relativeBin = await client.fetchBinary(
+            '/Videos/1/Subtitles/2/Stream.sup',
+            controller.signal
+        );
+
+        expect(relativeBin).toStrictEqual(supBytes);
+        expect(calls[0]?.url).toBe(
+            'https://jellyfin.example/jf/Videos/1/Subtitles/2/Stream.sup'
+        );
+        expect(getRequestHeader(calls[0]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+        expect(calls[0]?.init?.signal).toBe(controller.signal);
+
+        // 2. Absolute same-origin & same-base-path .sup -> Authorization attached
+        const absoluteSameBin = await client.fetchBinary(
+            'https://jellyfin.example/jf/Videos/1/Subtitles/2/Stream.sup'
+        );
+
+        expect(absoluteSameBin).toStrictEqual(supBytes);
+        expect(getRequestHeader(calls[1]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+
+        // 3. Absolute foreign-origin .sup -> Authorization omitted
+        const foreignBin = await client.fetchBinary(
+            'https://cdn.other.example/sub.sup',
+            controller.signal
+        );
+
+        expect(foreignBin).toStrictEqual(supBytes);
+        expect(calls[2]?.url).toBe('https://cdn.other.example/sub.sup');
+        expect(calls[2]?.init?.headers).toBeUndefined();
+        expect(
+            getRequestHeader(calls[2]?.init, 'Authorization')
+        ).toBeUndefined();
+
+        // 4. Server-relative .ass -> Authorization attached
+        const relativeText = await client.fetchText(
+            'Videos/1/Subtitles/3/Stream.ass',
+            controller.signal
+        );
+
+        expect(relativeText).toBe(assText);
+        expect(calls[3]?.url).toBe(
+            'https://jellyfin.example/jf/Videos/1/Subtitles/3/Stream.ass'
+        );
+        expect(getRequestHeader(calls[3]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+
+        // 5. Same origin but outside base path -> Authorization omitted
+        const outsidePathText = await client.fetchText(
+            'https://jellyfin.example/other/Stream.ass'
+        );
+
+        expect(outsidePathText).toBe(assText);
+        expect(calls[4]?.init?.headers).toBeUndefined();
+
+        // 6. Prefix-bypass domain -> Authorization omitted
+        const prefixBypassText = await client.fetchText(
+            'https://jellyfin.example.evil.com/jf/Stream.ass'
+        );
+
+        expect(prefixBypassText).toBe(assText);
+        expect(calls[5]?.init?.headers).toBeUndefined();
+
+        // 7 & 8. Non-2xx throws JellyfinHttpError for both fetchBinary and fetchText
+        await expect(
+            client.fetchBinary('/Videos/1/missing.sup')
+        ).rejects.toThrow(
+            'Jellyfin request failed (404 Not Found): https://jellyfin.example/jf/Videos/1/missing.sup'
+        );
+        await expect(
+            client.fetchText('https://cdn.other.example/broken.ass')
+        ).rejects.toThrow(
+            'Jellyfin request failed (502 Bad Gateway): https://cdn.other.example/broken.ass'
+        );
     });
 });

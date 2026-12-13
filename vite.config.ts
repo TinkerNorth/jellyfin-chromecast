@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 
 export default defineConfig({
@@ -6,6 +7,12 @@ export default defineConfig({
         assetsInlineLimit: 1024,
         emptyOutDir: true,
         outDir: '../dist',
+        rolldownOptions: {
+            input: {
+                index: resolve(import.meta.dirname, 'src/index.html'),
+                settings: resolve(import.meta.dirname, 'src/settings.html')
+            }
+        },
         target: 'es2022'
     },
     root: 'src',

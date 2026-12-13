@@ -6,6 +6,7 @@ import {
     selectOptimalMediaSource
 } from '../domain/mediaSource';
 import { buildMediaLoadSpec } from '../domain/metadata';
+import type { CapabilityOverrides } from '../domain/recovery';
 import type { PlayOptions, ReceiverEvent } from '../domain/state';
 import type { JellyfinClient } from '../jellyfin/client';
 import type { JellyfinItem, PlaybackInfoRequest } from '../jellyfin/types';
@@ -27,6 +28,7 @@ export interface PlaybackResolutionParams {
     readonly allowBitrateRefresh?: boolean;
     readonly bitrateResolver: BitrateResolver;
     readonly capabilities: DeviceCapabilitiesSnapshot;
+    readonly capabilityOverrides?: CapabilityOverrides;
     readonly client: JellyfinClient;
     readonly generation: number;
     readonly getCurrentTimeSec: () => number;
@@ -220,7 +222,8 @@ export async function resolvePlaybackForItem(
 
         const deviceProfile = buildDeviceProfile(
             params.capabilities,
-            maxBitrate
+            maxBitrate,
+            params.capabilityOverrides
         );
         const playbackRequest: PlaybackInfoRequest = {
             ...(params.options.audioStreamIndex != null

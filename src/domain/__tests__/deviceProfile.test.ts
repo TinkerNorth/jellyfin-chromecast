@@ -13,20 +13,28 @@ import type {
     TranscodingProfile
 } from '../../jellyfin/types';
 import { buildDeviceProfile } from '../deviceProfile';
-
-const NOT_PLAYABLE_IN_FMP4 = ['mp3', 'opus', 'ac3', 'eac3'];
-const NOT_PLAYABLE_IN_TS = ['opus', 'flac', 'alac', 'vorbis', 'ac3', 'eac3'];
+import {
+    EMPTY_CAPABILITY_OVERRIDES,
+    type CapabilityOverrides
+} from '../recovery';
 
 interface MockDeviceOptions {
     readonly ac3?: boolean;
+    readonly alac?: boolean;
+    readonly atmos?: boolean;
     readonly av1?: boolean;
     readonly display?: boolean;
     readonly dovi?: boolean;
+    readonly dts?: boolean;
+    readonly dvSupported?: boolean;
     readonly eac3?: boolean;
+    readonly flacInMp4?: boolean;
     readonly hdr?: boolean;
     readonly hevc?: boolean;
+    readonly hiResAudio?: boolean;
     readonly maxHeight?: number;
     readonly maxWidth?: number;
+    readonly opusInMp4?: boolean;
     readonly vp9?: boolean;
 }
 
@@ -45,15 +53,22 @@ function createCanDisplayType(options: MockDeviceOptions): CanDisplayTypeFn {
         }
 
         if (mimeType === 'audio/mp4') {
-            if (codec === 'ac-3') {
-                return options.ac3 ?? false;
+            switch (codec) {
+                case 'ac-3':
+                    return options.ac3 ?? false;
+                case 'ec-3':
+                    return options.eac3 ?? false;
+                case 'dtsc':
+                    return options.dts ?? false;
+                case 'opus':
+                    return options.opusInMp4 ?? false;
+                case 'flac':
+                    return options.flacInMp4 ?? false;
+                case 'alac':
+                    return options.alac ?? false;
+                default:
+                    return false;
             }
-
-            if (codec === 'ec-3') {
-                return options.eac3 ?? false;
-            }
-
-            return false;
         }
 
         if (mimeType === 'video/mp4') {
@@ -105,21 +120,47 @@ function createCanDisplayType(options: MockDeviceOptions): CanDisplayTypeFn {
 }
 
 /**
+ * Probe capabilities for a simulated Cast device.
+ * @param options - Simulated device capabilities.
+ * @returns Frozen DeviceCapabilitiesSnapshot.
+ */
+function probeMockCapabilities(
+    options: MockDeviceOptions
+): DeviceCapabilitiesSnapshot {
+    return probeDeviceCapabilities(createCanDisplayType(options), {
+        displaySupported: options.display ?? true,
+        ...(options.atmos !== undefined
+            ? { dolbyAtmosSupported: options.atmos }
+            : {}),
+        ...(options.dvSupported !== undefined
+            ? { dvSupported: options.dvSupported }
+            : {}),
+        hdrSupported: options.hdr ?? false,
+        ...(options.hiResAudio !== undefined
+            ? { hiResAudioSupported: options.hiResAudio }
+            : {})
+    });
+}
+
+/**
  * Probe and build a DeviceProfile for a simulated Cast device.
  * @param options - Simulated device capabilities.
  * @param maxBitrate - Optional bitrate override.
+ * @param overrides - Optional CapabilityOverrides.
  * @returns Frozen Jellyfin DeviceProfile.
  */
 function buildMockProfile(
     options: MockDeviceOptions,
-    maxBitrate?: number
+    maxBitrate?: number,
+    overrides?: CapabilityOverrides
 ): DeviceProfile {
-    const caps = probeDeviceCapabilities(createCanDisplayType(options), {
-        displaySupported: options.display ?? true,
-        hdrSupported: options.hdr ?? false
-    });
+    const caps = probeMockCapabilities(options);
 
-    return buildDeviceProfile(caps, maxBitrate ?? caps.maxDefaultBitrate);
+    return buildDeviceProfile(
+        caps,
+        maxBitrate ?? caps.maxDefaultBitrate,
+        overrides
+    );
 }
 
 /**
@@ -131,6 +172,28 @@ function videoHlsProfiles(profile: DeviceProfile): TranscodingProfile[] {
     return profile.TranscodingProfiles.filter(
         (entry) => entry.Protocol === 'hls' && entry.Type === 'Video'
     );
+}
+
+/**
+ * Look up the advertised AudioChannels ceiling for a given CodecProfile type and codec.
+ * @param profile - Built DeviceProfile.
+ * @param type - Target CodecProfile Type ('Audio' or 'VideoAudio').
+ * @param codec - Target audio codec name.
+ * @returns Channel ceiling string, or undefined if absent.
+ */
+function findChannelLimit(
+    profile: DeviceProfile,
+    type: 'Audio' | 'VideoAudio',
+    codec: string
+): string | undefined {
+    const entry = profile.CodecProfiles.find(
+        (candidate) =>
+            candidate.Type === type &&
+            candidate.Codec === codec &&
+            candidate.Conditions.some((c) => c.Property === 'AudioChannels')
+    );
+
+    return entry?.Conditions.find((c) => c.Property === 'AudioChannels')?.Value;
 }
 
 describe('capabilityProbe and deviceProfile', () => {
@@ -156,22 +219,13 @@ describe('capabilityProbe and deviceProfile', () => {
     });
 
     test('derives realistic device-tier default bitrates for 4K, 1080p, and audio-only devices', () => {
-        const fourK = probeDeviceCapabilities(
-            createCanDisplayType({
-                hevc: true,
-                maxHeight: 2160,
-                maxWidth: 3840
-            }),
-            { displaySupported: true, hdrSupported: true }
-        );
-        const hd = probeDeviceCapabilities(createCanDisplayType({}), {
-            displaySupported: true,
-            hdrSupported: false
+        const fourK = probeMockCapabilities({
+            hevc: true,
+            maxHeight: 2160,
+            maxWidth: 3840
         });
-        const audioOnly = probeDeviceCapabilities(createCanDisplayType({}), {
-            displaySupported: false,
-            hdrSupported: false
-        });
+        const hd = probeMockCapabilities({});
+        const audioOnly = probeMockCapabilities({ display: false });
 
         expect(fourK.maxDefaultBitrate).toBe(40_000_000);
         expect(hd.maxDefaultBitrate).toBe(20_000_000);
@@ -179,38 +233,54 @@ describe('capabilityProbe and deviceProfile', () => {
         expect(audioOnly.videoCodecs).toStrictEqual([]);
     });
 
-    test('announces fMP4 HLS before TS HLS, most-capable video codecs first, and MSE-safe audio', () => {
+    test('announces fMP4 HLS with BreakOnNonKeyFrames/CopyTimestamps, expanded surround/modern audio, and 320 kbps music ceiling', () => {
         const profile = buildMockProfile({
             ac3: true,
+            alac: true,
             av1: true,
+            dts: true,
             eac3: true,
-            hevc: true
+            flacInMp4: true,
+            hevc: true,
+            hiResAudio: true,
+            opusInMp4: true
         });
         const hls = videoHlsProfiles(profile);
-
         const [fmp4Hls, tsHls] = hls;
 
+        expect(profile.MusicStreamingTranscodingBitrate).toBe(320_000);
         expect(hls.map((entry) => entry.Container)).toStrictEqual([
             'mp4',
             'ts'
         ]);
-        expect(fmp4Hls?.VideoCodec).toBe('av1,hevc,h264');
-        expect(fmp4Hls?.AudioCodec).toBe('aac');
-        expect(tsHls?.VideoCodec).toBe('h264');
-        expect(tsHls?.AudioCodec).toBe('aac,mp3');
+        expect(fmp4Hls).toStrictEqual({
+            AudioCodec: 'aac,eac3,ac3,opus,flac',
+            BreakOnNonKeyFrames: true,
+            Container: 'mp4',
+            Context: 'Streaming',
+            CopyTimestamps: true,
+            MinSegments: 1,
+            Protocol: 'hls',
+            Type: 'Video',
+            VideoCodec: 'av1,hevc,h264'
+        });
+        expect(tsHls).toStrictEqual({
+            AudioCodec: 'aac,mp3,eac3,ac3',
+            BreakOnNonKeyFrames: false,
+            Container: 'ts',
+            Context: 'Streaming',
+            MinSegments: 1,
+            Protocol: 'hls',
+            Type: 'Video',
+            VideoCodec: 'h264'
+        });
 
-        for (const hlsProfile of hls) {
-            expect(hlsProfile.BreakOnNonKeyFrames).toBe(false);
+        const audioHls = profile.TranscodingProfiles.find(
+            (entry) => entry.Protocol === 'hls' && entry.Type === 'Audio'
+        );
 
-            const forbidden =
-                hlsProfile.Container === 'mp4'
-                    ? NOT_PLAYABLE_IN_FMP4
-                    : NOT_PLAYABLE_IN_TS;
-
-            for (const codec of hlsProfile.AudioCodec.split(',')) {
-                expect(forbidden).not.toContain(codec);
-            }
-        }
+        expect(audioHls?.AudioCodec).toBe('aac,mp3,eac3,ac3');
+        expect(audioHls?.BreakOnNonKeyFrames).toBe(false);
 
         const mp4DirectPlay = profile.DirectPlayProfiles.find(
             (entry) => entry.Type === 'Video' && entry.Container.includes('mp4')
@@ -221,7 +291,11 @@ describe('capabilityProbe and deviceProfile', () => {
             'aac',
             'mp3',
             'eac3',
-            'ac3'
+            'ac3',
+            'opus',
+            'flac',
+            'alac',
+            'dts'
         ]);
 
         const webmVideoCodecs = profile.DirectPlayProfiles.filter(
@@ -229,6 +303,289 @@ describe('capabilityProbe and deviceProfile', () => {
         ).map((entry) => entry.VideoCodec);
 
         expect(webmVideoCodecs).toStrictEqual(['av1', 'vp9', 'vp8']);
+
+        const flacQualityProfile = profile.CodecProfiles.find(
+            (entry) =>
+                entry.Type === 'Audio' &&
+                entry.Codec === 'flac' &&
+                entry.Conditions.some((c) => c.Property === 'AudioSampleRate')
+        );
+
+        expect(flacQualityProfile?.Conditions).toStrictEqual([
+            {
+                Condition: 'LessThanEqual',
+                IsRequired: false,
+                Property: 'AudioSampleRate',
+                Value: '96000'
+            },
+            {
+                Condition: 'LessThanEqual',
+                IsRequired: false,
+                Property: 'AudioBitDepth',
+                Value: '24'
+            }
+        ]);
+    });
+
+    test('lifts audio channel ceilings to 6ch/8ch on surround devices and clamps to 2ch on stereo-only devices', () => {
+        const surroundProfile = buildMockProfile({
+            ac3: true,
+            alac: true,
+            dts: true,
+            eac3: true,
+            flacInMp4: true,
+            opusInMp4: true
+        });
+
+        for (const type of ['Audio', 'VideoAudio'] as const) {
+            expect(findChannelLimit(surroundProfile, type, 'aac')).toBe('6');
+            expect(findChannelLimit(surroundProfile, type, 'ac3')).toBe('6');
+            expect(findChannelLimit(surroundProfile, type, 'dts')).toBe('6');
+            expect(findChannelLimit(surroundProfile, type, 'eac3')).toBe('8');
+            expect(findChannelLimit(surroundProfile, type, 'opus')).toBe('8');
+            expect(findChannelLimit(surroundProfile, type, 'flac')).toBe('8');
+            expect(findChannelLimit(surroundProfile, type, 'mp3')).toBe('2');
+            expect(findChannelLimit(surroundProfile, type, 'vorbis')).toBe('2');
+            expect(findChannelLimit(surroundProfile, type, 'wav')).toBe('2');
+            expect(findChannelLimit(surroundProfile, type, 'alac')).toBe('2');
+        }
+
+        const stereoProfile = buildMockProfile({
+            alac: true,
+            flacInMp4: true,
+            opusInMp4: true
+        });
+
+        for (const type of ['Audio', 'VideoAudio'] as const) {
+            for (const codec of [
+                'aac',
+                'opus',
+                'flac',
+                'mp3',
+                'vorbis',
+                'wav',
+                'alac'
+            ]) {
+                expect(findChannelLimit(stereoProfile, type, codec)).toBe('2');
+            }
+        }
+
+        const audioOnlySurround = buildMockProfile({
+            ac3: true,
+            display: false,
+            dts: true,
+            eac3: true
+        });
+
+        expect(findChannelLimit(audioOnlySurround, 'Audio', 'aac')).toBe('6');
+        expect(findChannelLimit(audioOnlySurround, 'Audio', 'eac3')).toBe('8');
+        expect(findChannelLimit(audioOnlySurround, 'Audio', 'opus')).toBe('8');
+        expect(findChannelLimit(audioOnlySurround, 'Audio', 'mp3')).toBe('2');
+        expect(
+            audioOnlySurround.CodecProfiles.some(
+                (entry) => entry.Type === 'VideoAudio'
+            )
+        ).toBe(false);
+    });
+
+    test('advertises client-rendered subtitle formats by default and restricts to WebVTT when disableClientSubtitles is set', () => {
+        const defaultProfile = buildMockProfile({});
+
+        expect(defaultProfile.SubtitleProfiles).toStrictEqual([
+            { Format: 'vtt', Method: 'External' },
+            { Format: 'vtt', Method: 'Hls' },
+            { Format: 'pgssub', Method: 'External' },
+            { Format: 'ass', Method: 'External' },
+            { Format: 'ssa', Method: 'External' }
+        ]);
+
+        const vttOnlyProfile = buildMockProfile({}, undefined, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableClientSubtitles: true
+        });
+
+        expect(vttOnlyProfile.SubtitleProfiles).toStrictEqual([
+            { Format: 'vtt', Method: 'External' },
+            { Format: 'vtt', Method: 'Hls' }
+        ]);
+
+        const audioOnly = buildMockProfile({ display: false }, undefined, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableClientSubtitles: false
+        });
+
+        expect(audioOnly.SubtitleProfiles).toStrictEqual([]);
+    });
+
+    test('applies each CapabilityOverrides flag individually and combined without mutating the base capabilities', () => {
+        const flagshipCaps = probeMockCapabilities({
+            ac3: true,
+            alac: true,
+            atmos: true,
+            av1: true,
+            dovi: true,
+            dts: true,
+            dvSupported: true,
+            eac3: true,
+            flacInMp4: true,
+            hdr: true,
+            hevc: true,
+            hiResAudio: true,
+            maxHeight: 2160,
+            maxWidth: 3840,
+            opusInMp4: true
+        });
+
+        const noSurround = buildDeviceProfile(flagshipCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableSurround: true
+        });
+        const [noSurroundFmp4, noSurroundTs] = videoHlsProfiles(noSurround);
+        const noSurroundMp4 = noSurround.DirectPlayProfiles.find(
+            (entry) => entry.Type === 'Video' && entry.Container.includes('mp4')
+        );
+        const noSurroundAudioDirect = noSurround.DirectPlayProfiles.filter(
+            (entry) => entry.Type === 'Audio'
+        ).map((entry) => entry.AudioCodec);
+
+        expect(noSurroundFmp4?.AudioCodec).toBe('aac,opus,flac');
+        expect(noSurroundTs?.AudioCodec).toBe('aac,mp3');
+        expect(noSurroundMp4?.AudioCodec).toBe('aac,mp3,opus,flac,alac');
+        expect(noSurroundAudioDirect).toStrictEqual([
+            'opus',
+            'vorbis',
+            'mp3',
+            'aac',
+            'flac',
+            'wav',
+            'alac'
+        ]);
+        expect(findChannelLimit(noSurround, 'Audio', 'aac')).toBe('2');
+        expect(findChannelLimit(noSurround, 'Audio', 'opus')).toBe('2');
+        expect(findChannelLimit(noSurround, 'Audio', 'flac')).toBe('2');
+        expect(findChannelLimit(noSurround, 'VideoAudio', 'aac')).toBe('2');
+        expect(findChannelLimit(noSurround, 'Audio', 'ac3')).toBeUndefined();
+        expect(findChannelLimit(noSurround, 'Audio', 'eac3')).toBeUndefined();
+        expect(findChannelLimit(noSurround, 'Audio', 'dts')).toBeUndefined();
+
+        const noHdr = buildDeviceProfile(flagshipCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableHdr: true
+        });
+        const noHdrRangeValues = noHdr.CodecProfiles.filter(
+            (entry) => entry.Type === 'Video'
+        )
+            .map((entry) =>
+                entry.Conditions.find((c) => c.Property === 'VideoRangeType')
+            )
+            .filter((c): c is ProfileCondition => c !== undefined)
+            .map((c) => c.Value);
+
+        expect(noHdrRangeValues.length).toBeGreaterThan(0);
+
+        for (const value of noHdrRangeValues) {
+            expect(value).toBe('SDR');
+        }
+
+        expect(videoHlsProfiles(noHdr)[0]?.VideoCodec).toBe('av1,hevc,h264');
+
+        const noHevc = buildDeviceProfile(flagshipCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableHevc: true
+        });
+
+        expect(videoHlsProfiles(noHevc)[0]?.VideoCodec).toBe('av1,h264');
+        expect(
+            noHevc.DirectPlayProfiles.find(
+                (entry) =>
+                    entry.Type === 'Video' && entry.Container.includes('mp4')
+            )?.VideoCodec
+        ).toBe('av1,h264');
+        expect(
+            noHevc.CodecProfiles.some(
+                (entry) => entry.Type === 'Video' && entry.Codec === 'hevc'
+            )
+        ).toBe(false);
+        expect(
+            noHevc.CodecProfiles.some(
+                (entry) => entry.Type === 'Video' && entry.Codec === 'av1'
+            )
+        ).toBe(true);
+
+        const noAv1 = buildDeviceProfile(flagshipCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableAv1: true
+        });
+
+        expect(videoHlsProfiles(noAv1)[0]?.VideoCodec).toBe('hevc,h264');
+        expect(
+            noAv1.DirectPlayProfiles.find(
+                (entry) =>
+                    entry.Type === 'Video' && entry.Container.includes('mp4')
+            )?.VideoCodec
+        ).toBe('hevc,h264');
+        expect(
+            noAv1.DirectPlayProfiles.filter(
+                (entry) => entry.Type === 'Video' && entry.Container === 'webm'
+            ).map((entry) => entry.VideoCodec)
+        ).toStrictEqual(['vp9', 'vp8']);
+        expect(
+            noAv1.CodecProfiles.some(
+                (entry) => entry.Type === 'Video' && entry.Codec === 'av1'
+            )
+        ).toBe(false);
+        expect(
+            noAv1.CodecProfiles.some(
+                (entry) => entry.Type === 'Video' && entry.Codec === 'hevc'
+            )
+        ).toBe(true);
+
+        const allDisabled = buildDeviceProfile(flagshipCaps, 40_000_000, {
+            disableAv1: true,
+            disableClientSubtitles: true,
+            disableHdr: true,
+            disableHevc: true,
+            disableSurround: true
+        });
+
+        expect(videoHlsProfiles(allDisabled)[0]?.VideoCodec).toBe('h264');
+        expect(videoHlsProfiles(allDisabled)[0]?.AudioCodec).toBe(
+            'aac,opus,flac'
+        );
+        expect(videoHlsProfiles(allDisabled)[1]?.AudioCodec).toBe('aac,mp3');
+        expect(
+            allDisabled.DirectPlayProfiles.filter(
+                (entry) => entry.Type === 'Video' && entry.Container === 'webm'
+            ).map((entry) => entry.VideoCodec)
+        ).toStrictEqual(['vp9', 'vp8']);
+        expect(allDisabled.SubtitleProfiles).toStrictEqual([
+            { Format: 'vtt', Method: 'External' },
+            { Format: 'vtt', Method: 'Hls' }
+        ]);
+        expect(findChannelLimit(allDisabled, 'VideoAudio', 'aac')).toBe('2');
+        expect(
+            allDisabled.CodecProfiles.filter(
+                (entry) => entry.Type === 'Video'
+            ).every((entry) =>
+                entry.Conditions.filter(
+                    (c) => c.Property === 'VideoRangeType'
+                ).every((c) => c.Value === 'SDR')
+            )
+        ).toBe(true);
+
+        expect(flagshipCaps.surroundSupported).toBe(true);
+        expect(flagshipCaps.mp4VideoCodecs).toStrictEqual([
+            'av1',
+            'hevc',
+            'h264'
+        ]);
+        expect(flagshipCaps.hlsFmp4AudioCodecs).toStrictEqual([
+            'aac',
+            'eac3',
+            'ac3',
+            'opus',
+            'flac'
+        ]);
     });
 
     test('orders H.264 profiles most capable first and leads HEVC with a server-rankable profile', () => {
@@ -439,8 +796,11 @@ describe('capabilityProbe and deviceProfile', () => {
             ac3Supported: true,
             audioCodecs: Object.freeze(['aac', 'flac', 'ac3', 'alac']),
             displaySupported: true,
+            dtsSupported: false,
+            dvSupported: false,
             eac3Supported: false,
             hdrSupported: false,
+            hiResAudioSupported: false,
             hlsFmp4AudioCodecs: Object.freeze([]),
             hlsFmp4VideoCodecs: Object.freeze([]),
             hlsTsAudioCodecs: Object.freeze(['aac']),
@@ -448,6 +808,7 @@ describe('capabilityProbe and deviceProfile', () => {
             maxDefaultBitrate: 10_000_000,
             mp4AudioCodecs: Object.freeze(['aac']),
             mp4VideoCodecs: Object.freeze(['h264'] as const),
+            surroundSupported: true,
             videoCodecs: Object.freeze([
                 Object.freeze({
                     codec: 'av1' as const,
@@ -573,7 +934,7 @@ describe('capabilityProbe and deviceProfile', () => {
             5_000_000
         );
 
-        expect(noVideoCodecs.MusicStreamingTranscodingBitrate).toBe(192_000);
+        expect(noVideoCodecs.MusicStreamingTranscodingBitrate).toBe(320_000);
         expect(
             noVideoCodecs.DirectPlayProfiles.some(
                 (entry) => entry.Type === 'Video'
@@ -587,10 +948,7 @@ describe('capabilityProbe and deviceProfile', () => {
     });
 
     test('emits TS-only or fMP4-only HLS transcoding profiles when only one HLS container has codecs', () => {
-        const base = probeDeviceCapabilities(createCanDisplayType({}), {
-            displaySupported: true,
-            hdrSupported: false
-        });
+        const base = probeMockCapabilities({});
         const fmp4Only = buildDeviceProfile(
             Object.freeze({
                 ...base,

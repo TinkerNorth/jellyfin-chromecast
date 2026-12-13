@@ -2,9 +2,17 @@ import {
     probeDeviceCapabilities,
     type DeviceCapabilitiesSnapshot
 } from '../cast/capabilityProbe';
-import { LEGACY_CONNECTSDK_NAMESPACE } from '../cast/connectSdkAdapter';
-import type { CastRuntimePort } from '../cast/types';
+import {
+    LEGACY_CONNECTSDK_NAMESPACE,
+    TINKERNORTH_CUSTOM_NAMESPACE
+} from '../cast/connectSdkAdapter';
+import type { CastQueueSyncItem, CastRuntimePort } from '../cast/types';
 import { buildDeviceProfile } from '../domain/deviceProfile';
+import { buildMediaMetadataSpec } from '../domain/metadata';
+import {
+    mergeCapabilityOverrides,
+    type CapabilityOverrides
+} from '../domain/recovery';
 import { reduceReceiver } from '../domain/reducer';
 import {
     createInitialState,
@@ -21,9 +29,14 @@ import {
     type FetchFn,
     type JellyfinClient
 } from '../jellyfin/client';
+import {
+    createCanvasSubtitleRenderer,
+    type CanvasSubtitleRenderer
+} from '../subtitles/canvasSubtitleRenderer';
 import type { DomRenderer } from '../ui/renderer';
 import { bindCastRuntime } from './castBindings';
 import { resolveRequestedItems, resolveShuffleItems } from './itemResolution';
+import { createMediaEnricher } from './mediaEnricher';
 import { createOverlayResolver } from './overlayResolver';
 import {
     createBitrateResolver,
@@ -31,12 +44,15 @@ import {
     resolvePlaybackForItem
 } from './playbackResolver';
 
+export const STALL_WATCHDOG_MS = 15_000;
+
 export interface ReceiverDependencies {
     readonly castRuntime: CastRuntimePort;
     readonly clientVersion: string;
     readonly fetchFn?: FetchFn;
     readonly nowMs?: () => number;
     readonly renderer: DomRenderer;
+    readonly subtitleRenderer?: CanvasSubtitleRenderer;
 }
 
 export interface ReceiverController {
@@ -64,7 +80,7 @@ async function ignoreErrors(task: Promise<void>): Promise<void> {
 
 /**
  * Create a dependency-injected Cast receiver coordinator backed by the pure FSM reducer.
- * @param deps - Injected Cast runtime, DOM renderer, version, clock, and fetch.
+ * @param deps - Injected Cast runtime, DOM renderer, optional subtitle renderer, version, clock, and fetch.
  * @returns Frozen ReceiverController handle with deterministic shutdown() and dispose().
  */
 export function createReceiver(deps: ReceiverDependencies): ReceiverController {
@@ -77,15 +93,38 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         capabilities.maxDefaultBitrate,
         nowMs
     );
+    const subtitleRenderer =
+        deps.subtitleRenderer ??
+        createCanvasSubtitleRenderer(deps.renderer.getSubtitleCanvas());
 
-    let state: ReceiverState = createInitialState();
+    let activeLoadAbort: AbortController | null = null;
     let apiClient: JellyfinClient | null = null;
     let disposed = false;
-    let shutdownDispatched = false;
-    let activeLoadAbort: AbortController | null = null;
-    let transcoderPingTimer: ReturnType<typeof setInterval> | null = null;
     let lastTranscoderCheckInMs = 0;
+    let shutdownDispatched = false;
+    let stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+    let state: ReceiverState = createInitialState();
+    let transcoderPingTimer: ReturnType<typeof setInterval> | null = null;
     let unbindCast: (() => void) | null = null;
+
+    /**
+     * Derive effective DeviceProfile capability overrides from active recovery downgrades and user preferences.
+     * @returns Frozen effective CapabilityOverrides.
+     */
+    function getEffectiveCapabilityOverrides(): CapabilityOverrides {
+        return mergeCapabilityOverrides(
+            state.recovery.overrides,
+            state.preferences
+        );
+    }
+
+    /**
+     * Resolve effective max bitrate override, prioritizing sender override over user DisplayPreferences cap.
+     * @returns Bitrate cap in bits per second, or null when uncapped.
+     */
+    function getEffectiveMaxBitrateOverride(): number | null {
+        return state.maxBitrateOverride ?? state.preferences.maxBitrateCap;
+    }
 
     const overlayResolver = createOverlayResolver({
         dispatch: (event): void => {
@@ -93,8 +132,26 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         },
         displaySupported: capabilities.displaySupported,
         getClient: (): JellyfinClient | null => ensureApiClient(),
+        getClock24h: (): boolean => state.preferences.ambientClock24h,
         isDisposed: (): boolean => disposed,
+        nowMs,
         preloadImage: deps.renderer.preloadImage
+    });
+
+    const mediaEnricher = createMediaEnricher({
+        bitrateResolver,
+        capabilities,
+        dispatch: (event): void => {
+            dispatch(event);
+        },
+        getCapabilityOverrides: (): CapabilityOverrides =>
+            getEffectiveCapabilityOverrides(),
+        getClient: (): JellyfinClient | null => ensureApiClient(),
+        getCurrentTimeSec: (): number => deps.castRuntime.getCurrentTimeSec(),
+        getMaxBitrateOverride: (): number | null =>
+            getEffectiveMaxBitrateOverride(),
+        isDisposed: (): boolean => disposed,
+        subtitleRenderer
     });
 
     /**
@@ -106,6 +163,33 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         activeLoadAbort = new AbortController();
 
         return activeLoadAbort.signal;
+    }
+
+    /**
+     * Clear any armed buffering stall watchdog timeout.
+     */
+    function clearStallWatchdog(): void {
+        if (stallWatchdogTimer !== null) {
+            clearTimeout(stallWatchdogTimer);
+            stallWatchdogTimer = null;
+        }
+    }
+
+    /**
+     * Arm a one-shot stall watchdog timeout when none is currently pending.
+     */
+    function armStallWatchdog(): void {
+        if (stallWatchdogTimer !== null) {
+            return;
+        }
+
+        stallWatchdogTimer = setTimeout(() => {
+            stallWatchdogTimer = null;
+            dispatch({
+                currentMediaTimeSec: deps.castRuntime.getCurrentTimeSec(),
+                type: 'PlaybackStalled'
+            });
+        }, STALL_WATCHDOG_MS);
     }
 
     /**
@@ -187,6 +271,51 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
      */
     function executeEffect(effect: ReceiverEffect): void {
         switch (effect.type) {
+            case 'FetchPreferences':
+                void mediaEnricher.fetchPreferences();
+                break;
+            case 'FetchMediaSegments':
+                void mediaEnricher.fetchMediaSegments(effect.itemId);
+                break;
+            case 'FetchLyrics':
+                void mediaEnricher.fetchLyrics(effect.itemId);
+                break;
+            case 'PrefetchNextItem':
+                void mediaEnricher.prefetchNextItem(effect.item);
+                break;
+            case 'LoadClientSubtitle':
+                void mediaEnricher.loadClientSubtitle(
+                    effect.format,
+                    effect.url
+                );
+                break;
+            case 'ClearClientSubtitle':
+                mediaEnricher.clearClientSubtitle();
+                break;
+            case 'SetAutoResumeDuration':
+                deps.castRuntime.setAutoResumeDuration(effect.seconds);
+                break;
+            case 'SyncCastQueue': {
+                const serverAddress = state.auth?.serverAddress ?? '';
+                const syncItems: readonly CastQueueSyncItem[] =
+                    effect.items.map((item, index) =>
+                        Object.freeze({
+                            contentId: item.Id ?? `queue-${index + 1}`,
+                            contentType:
+                                item.MediaType?.toLowerCase() === 'audio'
+                                    ? 'audio/mp4'
+                                    : 'video/mp4',
+                            itemId: index + 1,
+                            metadata: buildMediaMetadataSpec(
+                                item,
+                                serverAddress
+                            )
+                        })
+                    );
+
+                deps.castRuntime.syncQueue(syncItems, effect.currentIndex);
+                break;
+            }
             case 'ReportCapabilities': {
                 withApiClient((client) => {
                     void (async (): Promise<void> => {
@@ -194,7 +323,8 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                             const bitrate = await bitrateResolver.resolve({
                                 allowRefresh: state.session.itemId === null,
                                 client,
-                                maxBitrateOverride: state.maxBitrateOverride
+                                maxBitrateOverride:
+                                    getEffectiveMaxBitrateOverride()
                             });
 
                             if (disposed) {
@@ -203,7 +333,8 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                             const deviceProfile = buildDeviceProfile(
                                 capabilities,
-                                bitrate
+                                bitrate,
+                                getEffectiveCapabilityOverrides()
                             );
 
                             await client.postFullCapabilities({
@@ -340,6 +471,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 break;
             }
             case 'ResolvePlayback': {
+                mediaEnricher.cancelPlaybackEnrichments();
                 withApiClient((client) => {
                     const signal = resetLoadAbort();
 
@@ -348,6 +480,8 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                             allowBitrateRefresh: state.session.itemId === null,
                             bitrateResolver,
                             capabilities,
+                            capabilityOverrides:
+                                getEffectiveCapabilityOverrides(),
                             client,
                             generation: effect.generation,
                             getCurrentTimeSec: (): number =>
@@ -356,7 +490,8 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                                 !disposed &&
                                 state.loadGeneration === effect.generation,
                             item: effect.item,
-                            maxBitrateOverride: state.maxBitrateOverride,
+                            maxBitrateOverride:
+                                getEffectiveMaxBitrateOverride(),
                             options: effect.options,
                             signal,
                             skipItemLookup: effect.skipItemLookup
@@ -374,6 +509,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 break;
             }
             case 'LoadMediaOnPlayer': {
+                mediaEnricher.cancelPlaybackEnrichments();
                 void (async (): Promise<void> => {
                     try {
                         await deps.castRuntime.loadMedia(effect.loadSpec);
@@ -399,6 +535,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             case 'PlayerStop':
                 activeLoadAbort?.abort();
                 activeLoadAbort = null;
+                mediaEnricher.cancelPlaybackEnrichments();
                 deps.castRuntime.stop();
                 break;
             case 'PlayerSeek':
@@ -466,7 +603,9 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 break;
             case 'BroadcastBus':
                 deps.castRuntime.sendCustomMessage(
-                    LEGACY_CONNECTSDK_NAMESPACE,
+                    effect.message.type === 'preferenceschange'
+                        ? TINKERNORTH_CUSTOM_NAMESPACE
+                        : LEGACY_CONNECTSDK_NAMESPACE,
                     effect.message
                 );
                 break;
@@ -474,7 +613,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 overlayResolver.startWaitingBackdropRotation();
                 break;
             case 'StopBackdropRotation':
-                overlayResolver.stopAll();
+                overlayResolver.stopBackdropRotation();
                 break;
             case 'StartTranscoderPing':
                 startTranscoderPing(effect.playSessionId);
@@ -486,7 +625,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
-     * Dispatch an event through the pure FSM reducer, project UI, and run effects.
+     * Dispatch an event through the pure FSM reducer, sync timers, project UI, and run effects.
      * @param event - ReceiverEvent to apply.
      */
     function dispatch(event: ReceiverEvent): void {
@@ -494,25 +633,67 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             return;
         }
 
-        const result = reduceReceiver(state, event, nowMs());
+        const prevState = state;
+        const currentNowMs = nowMs();
+        const result = reduceReceiver(state, event, currentNowMs);
 
         state = result.state;
-        deps.renderer.render(deriveViewModel(state));
+
+        if (state.phase !== 'buffering') {
+            clearStallWatchdog();
+        } else if (
+            event.type === 'PlayerTimeUpdate' &&
+            event.currentMediaTimeSec > prevState.currentMediaTimeSec
+        ) {
+            clearStallWatchdog();
+        } else if (
+            event.type === 'PlayerBuffering' ||
+            event.type === 'PlaybackStalled'
+        ) {
+            armStallWatchdog();
+        }
+
+        deps.renderer.render(deriveViewModel(state, currentNowMs));
 
         for (const effect of result.effects) {
             executeEffect(effect);
         }
+
+        if (event.type === 'PlayerTimeUpdate') {
+            subtitleRenderer.renderAtTime(event.currentMediaTimeSec);
+
+            if (state.statsVisible) {
+                const telemetry = deps.castRuntime.getPlaybackTelemetry();
+
+                if (telemetry !== null || state.telemetry !== null) {
+                    dispatch({
+                        telemetry,
+                        type: 'TelemetryUpdated'
+                    });
+                }
+            }
+        }
+
+        if (
+            (event.type === 'PreferencesLoaded' ||
+                event.type === 'UpdatePreferencesRequested') &&
+            prevState.preferences.ambientClock24h !==
+                state.preferences.ambientClock24h
+        ) {
+            overlayResolver.refreshClock();
+        }
     }
 
     /**
-     * Bind all Cast listeners, interceptors, and ConnectSDK message adapter, then start CAF.
+     * Bind all Cast listeners, interceptors, and message adapters, start ambient clock, then start CAF.
      */
     function start(): void {
         if (disposed || unbindCast !== null) {
             return;
         }
 
-        deps.renderer.render(deriveViewModel(state));
+        deps.renderer.render(deriveViewModel(state, nowMs()));
+        overlayResolver.startClock();
         unbindCast = bindCastRuntime({
             castRuntime: deps.castRuntime,
             clientVersion: deps.clientVersion,
@@ -520,7 +701,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             getState: (): ReceiverState => state,
             nowMs,
             onReady: (): void => {
-                deps.renderer.render(deriveViewModel(state));
+                deps.renderer.render(deriveViewModel(state, nowMs()));
             },
             onShutdown: (): void => {
                 shutdownDispatched = true;
@@ -547,7 +728,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
-     * Tear down every listener, interceptor, timer, and AbortController cleanly and idempotently.
+     * Tear down every listener, interceptor, timer, subtitle renderer, and AbortController cleanly and idempotently.
      */
     function dispose(): void {
         if (disposed) {
@@ -557,6 +738,8 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         disposed = true;
         activeLoadAbort?.abort();
         activeLoadAbort = null;
+        clearStallWatchdog();
+        mediaEnricher.dispose();
         overlayResolver.stopAll();
         stopTranscoderPingTimer();
         deps.castRuntime.setAuthHeaderProvider(null);
