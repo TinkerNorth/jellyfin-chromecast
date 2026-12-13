@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.4] - 2026-12-13
+
+### Fixed
+
+- Fixed HEVC `Main 10` / `High 10` capability probing in `formatCodecString()` (`src/cast/capabilityProbe.ts`) to use ISO/IEC 14496-15 profile IDC `2` (`hev1.2.4...`) instead of 8-bit Main profile `1` (`hev1.1.4...`).
+- Capped advertised video profiles and `VideoBitDepth` to 8-bit SDR when display output has neither HDR nor Dolby Vision enabled (including SDR-only TVs, user `enableHdr: false`, and surgical `disableHdr` recovery), preventing Chromecast Ultra hardware-decoder crashes/reboots caused by stream-copying raw 10-bit HEVC `Main 10` SDR (`yuv420p10le`) encodes into an 8-bit SDR display pipeline.
+- Removed H.264 `High 10` (10-bit AVC) from `CODEC_PROFILE_ORDER` so Cast devices without hardware 10-bit H.264 decoding do not attempt broken Direct Play on Hi10P streams.
+- Guarded `resolveDeliveredDimensions()` (`src/domain/deliveredStream.ts`) so audio-only tracks (`!videoStream`) ignore stale CAF video telemetry dimensions and never display a spurious video resolution badge on music playback.
+
 ## [4.0.3] - 2026-12-13
 
 ### Added

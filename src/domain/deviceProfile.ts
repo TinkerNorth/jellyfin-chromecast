@@ -33,6 +33,12 @@ const SURROUND_MAX_AUDIO_CHANNELS: Readonly<Record<string, number>> =
     });
 
 const SDR_ONLY_RANGES: readonly VideoRangeType[] = Object.freeze(['SDR']);
+const TEN_BIT_VIDEO_PROFILES = new Set([
+    'high 10',
+    'main 10',
+    'profile 2',
+    'profile 3'
+]);
 const MUSIC_TRANSCODE_MAX_BITRATE = 320_000;
 
 const AUDIO_CONTAINERS: Readonly<Record<string, string>> = Object.freeze({
@@ -100,38 +106,56 @@ function filterVideoCodecs(
 }
 
 /**
- * Apply HEVC, AV1, and HDR capability overrides to probed video codec entries.
+ * Apply HEVC, AV1, and HDR/SDR 8-bit capability constraints to probed video codec entries.
+ * On SDR-only outputs (no HDR or Dolby Vision), excludes 10-bit profiles (such as HEVC Main 10
+ * and VP9 Profile 2/3) and caps advertised video bit depth to 8-bit so Jellyfin transcodes
+ * 10-bit SDR encodes instead of stream-copying them into an 8-bit Cast display pipeline.
  * @param videoCodecs - Probed video codecs and profiles.
  * @param overrides - Active capability overrides.
+ * @param allowTenBit - True when HDR or Dolby Vision output is enabled on the display.
  * @returns Frozen effective ProbedVideoCodec list.
  */
 function filterProbedVideoCodecs(
     videoCodecs: readonly ProbedVideoCodec[],
-    overrides: CapabilityOverrides
+    overrides: CapabilityOverrides,
+    allowTenBit: boolean
 ): readonly ProbedVideoCodec[] {
     const allowedCodecs = videoCodecs.filter((entry) =>
         isVideoCodecAllowed(entry.codec, overrides)
     );
 
-    if (!overrides.disableHdr) {
+    if (allowTenBit) {
         return Object.freeze(allowedCodecs);
     }
 
-    return Object.freeze(
-        allowedCodecs.map((entry) =>
-            Object.freeze({
-                codec: entry.codec,
-                profiles: Object.freeze(
-                    entry.profiles.map((profile) =>
-                        Object.freeze({
-                            ...profile,
-                            ranges: SDR_ONLY_RANGES
-                        })
-                    )
-                )
-            })
-        )
-    );
+    const sdrCodecs: ProbedVideoCodec[] = [];
+
+    for (const entry of allowedCodecs) {
+        const eightBitProfiles = entry.profiles
+            .filter(
+                (profile) =>
+                    profile.minBitDepth <= 8 &&
+                    !TEN_BIT_VIDEO_PROFILES.has(profile.profile.toLowerCase())
+            )
+            .map((profile) =>
+                Object.freeze({
+                    ...profile,
+                    maxBitDepth: Math.min(profile.maxBitDepth, 8),
+                    ranges: SDR_ONLY_RANGES
+                })
+            );
+
+        if (eightBitProfiles.length > 0) {
+            sdrCodecs.push(
+                Object.freeze({
+                    codec: entry.codec,
+                    profiles: Object.freeze(eightBitProfiles)
+                })
+            );
+        }
+    }
+
+    return Object.freeze(sdrCodecs);
 }
 
 /**
@@ -145,6 +169,9 @@ export function applyCapabilityOverrides(
     overrides: CapabilityOverrides
 ): DeviceCapabilitiesSnapshot {
     const { disableHdr, disableSurround } = overrides;
+    const effectiveDvSupported = !disableHdr && capabilities.dvSupported;
+    const effectiveHdrSupported = !disableHdr && capabilities.hdrSupported;
+    const allowTenBit = effectiveHdrSupported || effectiveDvSupported;
 
     return Object.freeze({
         ac3Supported: !disableSurround && capabilities.ac3Supported,
@@ -154,9 +181,9 @@ export function applyCapabilityOverrides(
         ),
         displaySupported: capabilities.displaySupported,
         dtsSupported: !disableSurround && capabilities.dtsSupported,
-        dvSupported: !disableHdr && capabilities.dvSupported,
+        dvSupported: effectiveDvSupported,
         eac3Supported: !disableSurround && capabilities.eac3Supported,
-        hdrSupported: !disableHdr && capabilities.hdrSupported,
+        hdrSupported: effectiveHdrSupported,
         hiResAudioSupported: capabilities.hiResAudioSupported,
         hlsFmp4AudioCodecs: filterAudioCodecs(
             capabilities.hlsFmp4AudioCodecs,
@@ -186,7 +213,8 @@ export function applyCapabilityOverrides(
         surroundSupported: !disableSurround && capabilities.surroundSupported,
         videoCodecs: filterProbedVideoCodecs(
             capabilities.videoCodecs,
-            overrides
+            overrides,
+            allowTenBit
         ),
         webmAudioCodecs: capabilities.webmAudioCodecs,
         webmVideoCodecs: filterVideoCodecs(
