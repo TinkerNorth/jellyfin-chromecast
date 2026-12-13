@@ -23,6 +23,10 @@ Read the full engineering deep dive: **[Rebuilding the Jellyfin Chromecast Recei
 | --------------------------------------------------------- | -------------------------------------------------------------- |
 | ![Ambient Idle Screen](docs/screenshots/ambient-idle.png) | ![Settings Companion](docs/screenshots/settings-companion.png) |
 
+_Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Spring (Blender Foundation, CC BY-SA 4.0), Charade (1963, Public Domain), and B.B. King live portrait (Wikimedia Commons, CC BY-SA 3.0)._
+
+_Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Spring (Blender Foundation, CC BY-SA 4.0), Charade (1963, Public Domain), and B.B. King live portrait (Wikimedia Commons, CC BY-SA 3.0)._
+
 ## Official Stable vs. TinkerNorth v4
 
 | Capability                               | Official Stable (`F007D354`)               | TinkerNorth v4 (`B6A716E6`)                                                              |
