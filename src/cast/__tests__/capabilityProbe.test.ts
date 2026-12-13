@@ -374,6 +374,44 @@ describe('probeDeviceCapabilities', () => {
             'DOVIWithHLG',
             'DOVIWithHDR10'
         ]);
+        expect(
+            findCodec(explicitDvOnly.videoCodecs, 'av1')?.profiles.find(
+                (p) => p.profile === 'main'
+            )?.ranges
+        ).toStrictEqual([
+            'SDR',
+            'DOVI',
+            'DOVIWithSDR',
+            'DOVIWithHLG',
+            'DOVIWithHDR10'
+        ]);
+
+        const sdrDisplayWithHdrDecoders = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0) =>
+                width <= 3840 &&
+                height <= 2160 &&
+                ((mimeType === 'video/webm' &&
+                    (codec.startsWith('av01') || codec.startsWith('vp09'))) ||
+                    (mimeType === 'video/mp4' && codec.startsWith('hev1'))),
+            {
+                displaySupported: true,
+                dvSupported: false,
+                hdrSupported: false
+            }
+        );
+
+        expect(
+            findCodec(
+                sdrDisplayWithHdrDecoders.videoCodecs,
+                'av1'
+            )?.profiles.find((p) => p.profile === 'main')?.ranges
+        ).toStrictEqual(['SDR']);
+        expect(
+            findCodec(
+                sdrDisplayWithHdrDecoders.videoCodecs,
+                'vp9'
+            )?.profiles.find((p) => p.profile === 'Profile 2')?.ranges
+        ).toStrictEqual(['SDR']);
     });
 
     test('probes surround and lossless audio codecs individually across DTS variants, Atmos, Opus, FLAC, and ALAC', () => {

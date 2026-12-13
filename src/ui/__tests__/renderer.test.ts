@@ -39,6 +39,7 @@ const BASE_STATS: PlaybackStatsSummary = {
     resolution: '3840×2160',
     stalls: '0',
     subtitle: 'English',
+    tvOutput: '3840×2160 • HDR • Surround',
     videoCodec: 'HEVC'
 };
 
@@ -552,6 +553,7 @@ describe('createDomRenderer', () => {
                 'Video: HEVC • HDR10 • 3840×2160',
                 'Audio: EAC3 • MP4',
                 'Bitrate: 12.4 Mbps (Live: 18.2 Mbps)',
+                'TV Output: 3840×2160 • HDR • Surround',
                 'Frames: Dropped 2 / 4800 • Stalls 0',
                 'Subtitle: English'
             ].join('\n')

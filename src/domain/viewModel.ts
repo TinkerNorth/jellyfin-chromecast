@@ -167,7 +167,7 @@ export function deriveViewModel(
         errorBanner: state.errorBanner,
         loading: buildLoadingViewModel(state, serverAddress),
         mediaBadges: showMediaBadges
-            ? buildMediaBadges(state.session)
+            ? buildMediaBadges(state.session, state.telemetry)
             : Object.freeze([]),
         mode,
         music:

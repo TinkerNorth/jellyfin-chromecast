@@ -932,6 +932,52 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
+            if (pathname === '/api/Items/movie-hdr-tx/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 65_426_973,
+                            Container: 'mkv',
+                            DefaultAudioStreamIndex: 1,
+                            DefaultSubtitleStreamIndex: null,
+                            Id: 'src-hdr-tx',
+                            MediaStreams: [
+                                {
+                                    BitRate: 60_524_721,
+                                    Codec: 'hevc',
+                                    Height: 2160,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    VideoRange: 'HDR',
+                                    VideoRangeType: 'HDR10',
+                                    Width: 3840
+                                },
+                                {
+                                    BitRate: 4_288_624,
+                                    Channels: 8,
+                                    Codec: 'truehd',
+                                    DisplayTitle: 'English TrueHD 7.1',
+                                    Index: 1,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                }
+                            ],
+                            RunTimeTicks: 51_491_200_000,
+                            SupportsDirectPlay: false,
+                            SupportsDirectStream: false,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl:
+                                '/api/videos/movie-hdr-tx/main.m3u8?VideoCodec=hevc,h264&AudioCodec=aac,opus,flac&VideoBitrate=35711376&AudioBitrate=4288624&MaxWidth=3840&MaxHeight=2160&SegmentContainer=mp4&hevc-rangetype=SDR&aac-audiochannels=2&TranscodeReasons=AudioCodecNotSupported,ContainerBitrateExceedsLimit'
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-hdr-tx'
+                });
+
+                return;
+            }
+
             if (pathname === '/api/Items/movie-a') {
                 if (delayMovieAMs > 0) {
                     await new Promise((resolve) =>
@@ -1023,6 +1069,18 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                     Name: 'Starlight Overture',
                     RunTimeTicks: 2_400_000_000,
                     Type: 'Audio'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-hdr-tx') {
+                sendJson(res, {
+                    Id: 'movie-hdr-tx',
+                    MediaType: 'Video',
+                    Name: 'HDR Transcode Feature',
+                    RunTimeTicks: 51_491_200_000,
+                    Type: 'Movie'
                 });
 
                 return;
@@ -1867,6 +1925,70 @@ test('v4.0.0 hosted settings companion page authenticates, loads preferences, pe
         expect(savedCustomPrefs?.['showUpNext']).toBe('true');
         expect(logoutReq).toBeDefined();
         expect(logoutReq?.authorization).toContain('Token="settings-tok"');
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.0.3 transcode transparency: shows Source → Stream codec badges and 3-layer Source/Stream/TV Output stats without false HDR10 or 7.1 badges', async ({
+    page
+}) => {
+    const server = await startTestServer();
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [{ Id: 'movie-hdr-tx', Type: 'Movie' }]
+                },
+                receiverName: 'Family room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 1
+        );
+
+        await page.evaluate(() => {
+            window.__testCast?.sendTinkerNorth({ command: 'ToggleStats' });
+        });
+
+        const view = await page.evaluate(() => ({
+            badges: Array.from(
+                document.querySelectorAll('#media-badges .mediaBadge')
+            ).map((el) => el.textContent),
+            statsText:
+                document.getElementById('stats-overlay')?.textContent ?? ''
+        }));
+
+        expect(view.badges).toStrictEqual([
+            '4K',
+            'HDR10 → SDR',
+            'HEVC',
+            '7.1 TrueHD → 2.0 AAC',
+            'Transcode'
+        ]);
+        expect(view.badges).not.toContain('HDR10');
+        expect(view.badges).not.toContain('7.1 TrueHD');
+        expect(view.statsText).toContain(
+            'Play Method: Transcode (Audio codec, Bitrate limit)'
+        );
+        expect(view.statsText).toContain(
+            'Video: HEVC • HDR10 → SDR (Tone-mapped) • 3840×2160'
+        );
+        expect(view.statsText).toContain(
+            'Audio: TrueHD 7.1 → AAC 2.0 • MKV → MP4'
+        );
+        expect(view.statsText).toContain(
+            'Bitrate: 65.4 → 36.0 Mbps (Live: 35.0 Mbps)'
+        );
+        expect(view.statsText).toContain('TV Output: 3840×2160 •');
     } finally {
         await server.close();
     }

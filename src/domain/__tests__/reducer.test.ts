@@ -2988,5 +2988,175 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(h265Err.state.recovery.overrides.disableHevc).toBe(true);
+
+        const sdrStereoTranscode: MediaSourceInfo = {
+            Bitrate: 65_426_973,
+            Container: 'mkv',
+            DefaultAudioStreamIndex: 1,
+            Id: 'src-grinch-sdr',
+            MediaStreams: [
+                {
+                    BitRate: 60_524_721,
+                    Codec: 'hevc',
+                    Height: 2160,
+                    Index: 0,
+                    Type: 'Video',
+                    VideoRangeType: 'HDR10',
+                    Width: 3840
+                },
+                {
+                    BitRate: 4_288_624,
+                    Channels: 8,
+                    Codec: 'truehd',
+                    Index: 1,
+                    Type: 'Audio'
+                }
+            ],
+            SupportsDirectPlay: false,
+            SupportsDirectStream: false,
+            SupportsTranscoding: true,
+            TranscodingContainer: 'mp4',
+            TranscodingSubProtocol: 'hls',
+            TranscodingUrl:
+                '/videos/movie-a/main.m3u8?VideoCodec=hevc,h264&AudioCodec=aac&VideoBitrate=35711376&AudioBitrate=4288624&hevc-rangetype=SDR&aac-audiochannels=2&TranscodeReasons=AudioCodecNotSupported,ContainerBitrateExceedsLimit'
+        };
+        const alreadySdrStereo = playingState(
+            MOVIE_A,
+            sdrStereoTranscode,
+            'ps-sdr-stereo'
+        );
+
+        const sdrStereoAudioErr = reduceReceiver(
+            alreadySdrStereo,
+            {
+                currentMediaTimeSec: 20,
+                detailedErrorCode: '301',
+                recoverable: false,
+                type: 'PlayerError'
+            },
+            3_200
+        );
+
+        expect(sdrStereoAudioErr.state.recovery.overrides.disableSurround).toBe(
+            false
+        );
+        expect(sdrStereoAudioErr.state.recovery.overrides.disableHdr).toBe(
+            false
+        );
+        expect(sdrStereoAudioErr.state.recovery.overrides.disableHevc).toBe(
+            true
+        );
+
+        const h264SdrStereo: MediaSourceInfo = {
+            ...sdrStereoTranscode,
+            TranscodingUrl:
+                '/videos/movie-a/main.m3u8?VideoCodec=h264&AudioCodec=aac&aac-audiochannels=2&TranscodeReasons=VideoCodecNotSupported,AudioCodecNotSupported'
+        };
+        const alreadyH264Sdr = playingState(
+            MOVIE_A,
+            h264SdrStereo,
+            'ps-h264-sdr'
+        );
+        const exhaustedImmediately = reduceReceiver(
+            alreadyH264Sdr,
+            {
+                currentMediaTimeSec: 25,
+                detailedErrorCode: '905',
+                recoverable: false,
+                type: 'PlayerError'
+            },
+            3_300
+        );
+
+        expect(exhaustedImmediately.state.phase).toBe('idle');
+        expect(exhaustedImmediately.state.errorBanner).toBe(
+            'Playback failed (905)'
+        );
+
+        const itemWithoutMediaSourceErr = reduceReceiver(
+            {
+                ...alreadyH264Sdr,
+                session: {
+                    ...alreadyH264Sdr.session,
+                    mediaSource: null
+                }
+            },
+            {
+                currentMediaTimeSec: 12,
+                detailedErrorCode: '905',
+                recoverable: false,
+                type: 'PlayerError'
+            },
+            3_400
+        );
+
+        expect(itemWithoutMediaSourceErr.state.phase).toBe('idle');
+        expect(itemWithoutMediaSourceErr.state.errorBanner).toBe(
+            'Playback failed (905)'
+        );
+    });
+
+    test('refreshes mediaBadgesVisibleUntilMs on initial PlayerPlaying start but not on subsequent resume', () => {
+        const authState = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            1_000
+        ).state;
+        const loadReq = reduceReceiver(
+            authState,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            1_100
+        ).state;
+        const streamInfo = buildStreamInfo(
+            MOVIE_A,
+            TRANSCODE_SOURCE,
+            0,
+            AUTH.serverAddress,
+            AUTH.accessToken
+        );
+        const ready = reduceReceiver(
+            loadReq,
+            {
+                currentMediaTimeSec: 0,
+                generation: loadReq.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-badge-refresh',
+                    MOVIE_A,
+                    streamInfo,
+                    AUTH.serverAddress
+                ),
+                mediaSource: TRANSCODE_SOURCE,
+                type: 'PlaybackReady'
+            },
+            2_000
+        ).state;
+
+        expect(ready.mediaBadgesVisibleUntilMs).toBe(6_500);
+
+        const firstPlaying = reduceReceiver(
+            ready,
+            { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+            10_000
+        ).state;
+
+        expect(firstPlaying.mediaBadgesVisibleUntilMs).toBe(14_500);
+
+        const paused = reduceReceiver(
+            firstPlaying,
+            { currentMediaTimeSec: 30, type: 'PlayerPaused' },
+            20_000
+        ).state;
+        const resumed = reduceReceiver(
+            paused,
+            { currentMediaTimeSec: 30, type: 'PlayerPlaying' },
+            25_000
+        ).state;
+
+        expect(resumed.mediaBadgesVisibleUntilMs).toBe(14_500);
     });
 });

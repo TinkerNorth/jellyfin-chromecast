@@ -1,12 +1,18 @@
 import type { DeviceCapabilitiesSnapshot } from '../cast/capabilityProbe';
-import { buildDeviceProfile } from '../domain/deviceProfile';
+import {
+    applyCapabilityOverrides,
+    buildDeviceProfile
+} from '../domain/deviceProfile';
 import {
     buildStreamInfo,
     normalizeMediaSource,
     selectOptimalMediaSource
 } from '../domain/mediaSource';
 import { buildMediaLoadSpec } from '../domain/metadata';
-import type { CapabilityOverrides } from '../domain/recovery';
+import {
+    EMPTY_CAPABILITY_OVERRIDES,
+    type CapabilityOverrides
+} from '../domain/recovery';
 import type { PlayOptions, ReceiverEvent } from '../domain/state';
 import type { JellyfinClient } from '../jellyfin/client';
 import type { JellyfinItem, PlaybackInfoRequest } from '../jellyfin/types';
@@ -221,6 +227,10 @@ export async function resolvePlaybackForItem(
             return null;
         }
 
+        const effectiveCapabilities = applyCapabilityOverrides(
+            params.capabilities,
+            params.capabilityOverrides ?? EMPTY_CAPABILITY_OVERRIDES
+        );
         const deviceProfile = buildDeviceProfile(
             params.capabilities,
             maxBitrate,
@@ -318,7 +328,13 @@ export async function resolvePlaybackForItem(
             playbackInfo.PlaySessionId,
             fullItem,
             streamInfo,
-            params.client.auth.serverAddress
+            params.client.auth.serverAddress,
+            {
+                displaySupported: effectiveCapabilities.displaySupported,
+                dvSupported: effectiveCapabilities.dvSupported,
+                hdrSupported: effectiveCapabilities.hdrSupported,
+                surroundSupported: effectiveCapabilities.surroundSupported
+            }
         );
 
         return Object.freeze({

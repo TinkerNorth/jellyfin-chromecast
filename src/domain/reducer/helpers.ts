@@ -25,7 +25,7 @@ export interface PlaybackCommitPayload {
     readonly mediaSource: MediaSourceInfo;
 }
 
-const MEDIA_BADGES_DURATION_MS = 4_500;
+export const MEDIA_BADGES_DURATION_MS = 4_500;
 
 /**
  * Freeze and return a ReduceResult pair.

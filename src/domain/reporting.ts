@@ -6,7 +6,7 @@ import type {
     RepeatMode
 } from '../jellyfin/types';
 import { secondsToTicks } from './mediaSource';
-import type { MediaCustomData } from './metadata';
+import type { EffectiveOutputCapabilities, MediaCustomData } from './metadata';
 
 export interface SystemVolumeState {
     readonly level: number;
@@ -24,6 +24,7 @@ export interface PlaybackSession {
     readonly liveStreamId: string | null;
     readonly mediaSource: MediaSourceInfo | null;
     readonly mediaSourceId: string | null;
+    readonly outputCapabilities?: EffectiveOutputCapabilities;
     readonly playMethod: PlayMethod | null;
     readonly playNextItemBool: boolean;
     readonly playSessionId: string | null;
@@ -128,6 +129,9 @@ export function createPlaybackSession(
         liveStreamId: customData.liveStreamId,
         mediaSource,
         mediaSourceId: customData.mediaSourceId || null,
+        ...(customData.outputCapabilities
+            ? { outputCapabilities: customData.outputCapabilities }
+            : {}),
         playMethod: customData.playMethod,
         playNextItemBool: false,
         playSessionId: customData.playSessionId || null,

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.3] - 2026-12-13
+
+### Added
+
+- Added pure delivered-stream resolution (`src/domain/deliveredStream.ts`) parsing Jellyfin `TranscodingUrl` parameters (`VideoCodec`, `AudioCodec`, `TranscodeReasons`, `VideoBitrate`, `AudioBitrate`, `MaxWidth`/`MaxHeight`, `<codec>-rangetype`, and `<codec>-audiochannels`) alongside negotiated Cast HDMI/audio capabilities and live Shaka/CAF playback telemetry.
+- Added a dedicated `TV Output` layer to the playback diagnostics HUD (`#stats-overlay`) alongside inline `Source → Stream` transitions across video codec, HDR tone-mapping (`HDR10 → SDR (Tone-mapped)`), resolution, audio codec/channels, container, bitrate, human-readable transcode reasons, and burned-in subtitle indicators.
+
+### Fixed
+
+- Fixed transient codec badges (`#media-badges`), diagnostics stats (`#stats-overlay`), and music now-playing badges (`#music-badge`) displaying raw source MKV/FLAC metadata (such as `HDR10` and `7.1 TrueHD`) instead of showing accurate `Source → Delivered` transcode transitions (such as `HDR10 → SDR` and `7.1 TrueHD → 2.0 AAC`) when Jellyfin transcodes, tone-maps, downmixes, or downscales.
+- Fixed surgical playback error recovery (`buildRecoveryContext`) inspecting raw source streams instead of the delivered stream, preventing redundant reload cycles attempting to disable HDR or surround on streams already transcoded to SDR stereo.
+- Fixed AV1 and VP9 HDR capability probing (`probeVideoRanges`) to gate `HDR10`, `HDR10Plus`, and `HLG` on `hdrSupported` consistently with HEVC so SDR-only displays never advertise HDR ranges for AV1/VP9.
+- Sampled live CAF/Shaka playback telemetry on `PlayerPlaying`, `PlayerPaused`, and `ToggleStatsRequested` in addition to `PlayerTimeUpdate`, and refreshed the transient codec badge timer on initial `PlayerPlaying` so badges do not expire during slow 4K transcode spin-up.
+
 ## [4.0.2] - 2026-12-12
 
 ### Added

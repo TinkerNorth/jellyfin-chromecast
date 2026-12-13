@@ -16,6 +16,7 @@ import {
 import { reduceReceiver } from '../domain/reducer';
 import {
     createInitialState,
+    type PlaybackTelemetry,
     type ReceiverEffect,
     type ReceiverEvent,
     type ReceiverState
@@ -65,6 +66,37 @@ export interface ReceiverController {
 
 const TRANSCODER_PING_INTERVAL_MS = 1_000;
 const TRANSCODER_PING_MIN_GAP_MS = 5_000;
+
+const TELEMETRY_KEYS: readonly (keyof PlaybackTelemetry)[] = Object.freeze([
+    'decodedFrames',
+    'droppedFrames',
+    'estimatedBandwidthBps',
+    'height',
+    'stallsDetected',
+    'streamBandwidthBps',
+    'width'
+]);
+
+/**
+ * Compare two optional PlaybackTelemetry snapshots by field value to skip redundant dispatches.
+ * @param first - Existing telemetry sample or null.
+ * @param second - Incoming telemetry sample or null.
+ * @returns True when every telemetry field matches.
+ */
+function areTelemetryEqual(
+    first: PlaybackTelemetry | null,
+    second: PlaybackTelemetry | null
+): boolean {
+    if (first === second) {
+        return true;
+    }
+
+    if (!first || !second) {
+        return false;
+    }
+
+    return TELEMETRY_KEYS.every((key) => first[key] === second[key]);
+}
 
 /**
  * Execute an async side effect without propagating network errors to unhandled rejections.
@@ -679,16 +711,24 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
         if (event.type === 'PlayerTimeUpdate') {
             subtitleRenderer.renderAtTime(event.currentMediaTimeSec);
+        }
 
-            if (state.statsVisible) {
-                const telemetry = deps.castRuntime.getPlaybackTelemetry();
+        const shouldSampleTelemetry =
+            (event.type === 'PlayerTimeUpdate' && state.statsVisible) ||
+            (state.session.itemId !== null &&
+                ((event.type === 'ToggleStatsRequested' &&
+                    state.statsVisible) ||
+                    event.type === 'PlayerPlaying' ||
+                    event.type === 'PlayerPaused'));
 
-                if (telemetry !== null || state.telemetry !== null) {
-                    dispatch({
-                        telemetry,
-                        type: 'TelemetryUpdated'
-                    });
-                }
+        if (shouldSampleTelemetry) {
+            const telemetry = deps.castRuntime.getPlaybackTelemetry();
+
+            if (!areTelemetryEqual(state.telemetry, telemetry)) {
+                dispatch({
+                    telemetry,
+                    type: 'TelemetryUpdated'
+                });
             }
         }
 
