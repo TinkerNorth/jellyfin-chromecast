@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.2] - 2026-12-12
+
+### Added
+
+- Added 1-click **Server Cast Receiver Setup** to the hosted companion page (`/settings.html`): Jellyfin administrators can register TinkerNorth (`B6A716E6`) first in `CastReceiverApplications`, promote an existing entry to default, or remove it cleanly via `/System/Configuration` without editing `system.xml` or restarting Jellyfin. Non-admin users continue to see only their personal receiver preferences.
+- Added high-resolution receiver and settings screenshots (`docs/screenshots/`), a feature comparison table against the official Stable receiver, 3 server setup paths, and TinkerNorth project/support links to `README.md` and the `/settings.html` companion footer (keeping the TV receiver completely free of promotional or donation chrome).
+
 ## [4.0.1] - 2026-12-12
 
 ### Fixed

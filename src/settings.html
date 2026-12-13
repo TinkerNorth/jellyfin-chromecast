@@ -3,7 +3,7 @@
     <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>Jellyfin Cast Receiver Settings — TinkerNorth</title>
+        <title>Jellyfin Cast Receiver Settings - TinkerNorth</title>
         <link rel="icon" href="./favicon.ico" />
         <script type="module" src="./settings.ts"></script>
     </head>
@@ -35,7 +35,7 @@
 
             <section class="card" aria-labelledby="connect-heading">
                 <h2 id="connect-heading" class="cardTitle">
-                    1. Connect to Jellyfin
+                    Connect to Jellyfin
                 </h2>
                 <form id="connection-form" class="formStack" novalidate>
                     <div class="fieldGroup">
@@ -133,6 +133,38 @@
             </section>
 
             <section
+                id="server-setup-section"
+                class="card d-none"
+                aria-labelledby="server-setup-heading"
+            >
+                <div class="sectionHeader">
+                    <div>
+                        <h2 id="server-setup-heading" class="cardTitle">
+                            Server Cast Receiver Setup
+                        </h2>
+                        <p id="server-setup-status" class="sectionSub"></p>
+                        <p id="server-setup-list" class="privacyNote"></p>
+                    </div>
+                </div>
+                <div class="buttonRow">
+                    <button
+                        id="remove-receiver-button"
+                        class="secondaryButton d-none"
+                        type="button"
+                    >
+                        Remove from Server
+                    </button>
+                    <button
+                        id="install-receiver-button"
+                        class="primaryButton"
+                        type="button"
+                    >
+                        Install Receiver (B6A716E6)
+                    </button>
+                </div>
+            </section>
+
+            <section
                 id="preferences-section"
                 class="card d-none"
                 aria-labelledby="preferences-heading"
@@ -140,7 +172,7 @@
                 <div class="sectionHeader">
                     <div>
                         <h2 id="preferences-heading" class="cardTitle">
-                            2. Receiver Preferences
+                            Receiver Preferences
                         </h2>
                         <p
                             id="connection-summary"
@@ -399,6 +431,51 @@
                     </div>
                 </form>
             </section>
+
+            <footer class="settingsFooter">
+                <p class="footerNote">
+                    Open-source under GPL-2.0-or-later by
+                    <a
+                        href="https://tinkernorth.com/"
+                        rel="noopener noreferrer"
+                        target="_blank"
+                        >TinkerNorth</a
+                    >. Everything runs locally in your browser with zero
+                    tracking.
+                </p>
+                <nav class="footerLinks" aria-label="Project and support links">
+                    <a
+                        href="https://github.com/TinkerNorth/jellyfin-chromecast"
+                        rel="noopener noreferrer"
+                        target="_blank"
+                        >GitHub</a
+                    >
+                    <a
+                        href="https://tinkernorth.com/rebuilding-jellyfin-chromecast/"
+                        rel="noopener noreferrer"
+                        target="_blank"
+                        >Writeup</a
+                    >
+                    <a
+                        href="https://github.com/sponsors/TinkerNorth"
+                        rel="noopener noreferrer"
+                        target="_blank"
+                        >GitHub Sponsors</a
+                    >
+                    <a
+                        href="https://ko-fi.com/tinkernorth"
+                        rel="noopener noreferrer"
+                        target="_blank"
+                        >Ko-fi</a
+                    >
+                    <a
+                        href="https://buymeacoffee.com/tinkernorth"
+                        rel="noopener noreferrer"
+                        target="_blank"
+                        >Buy Me a Coffee</a
+                    >
+                </nav>
+            </footer>
         </main>
     </body>
 </html>

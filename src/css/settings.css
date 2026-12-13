@@ -327,6 +327,48 @@ body {
     color: #849bb5;
 }
 
+#server-setup-section .sectionHeader {
+    margin-bottom: 14px;
+}
+
+#server-setup-list {
+    margin-top: 6px;
+}
+
+.settingsFooter {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px 4px 0;
+    border-top: 1px solid rgb(255 255 255 / 10%);
+    font-size: 0.84rem;
+    color: #849bb5;
+}
+
+.footerNote {
+    margin: 0;
+    line-height: 1.5;
+}
+
+.footerLinks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+}
+
+.settingsFooter a {
+    color: #88c0d0;
+    text-decoration: none;
+    font-weight: 500;
+}
+
+.settingsFooter a:hover,
+.settingsFooter a:focus-visible {
+    color: #b4e2ef;
+    text-decoration: underline;
+    outline: none;
+}
+
 @media (width <= 540px) {
     .settingsShell {
         padding: 24px 14px 48px;

@@ -21,6 +21,7 @@ interface TestServerHandle {
     readonly receiverUrl: string;
     readonly requests: RecordedApiRequest[];
     readonly savedPreferences: unknown[];
+    readonly savedServerConfigs: unknown[];
     readonly settingsUrl: string;
 }
 
@@ -521,6 +522,7 @@ function sendText(
 async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
     const requests: RecordedApiRequest[] = [];
     const savedPreferences: unknown[] = [];
+    const savedServerConfigs: unknown[] = [];
     const server: Server = createServer((req, res) => {
         void (async (): Promise<void> => {
             const url = req.url ?? '/';
@@ -663,8 +665,26 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
             ) {
                 sendJson(res, {
                     AccessToken: 'settings-tok',
-                    User: { Id: 'u-1' }
+                    User: { Id: 'u-1', Policy: { IsAdministrator: true } }
                 });
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/System/Configuration') {
+                sendJson(res, {
+                    CastReceiverApplications: [
+                        { Id: 'F007D354', Name: 'Stable' }
+                    ],
+                    ServerName: 'Test Jellyfin'
+                });
+
+                return;
+            }
+
+            if (method === 'POST' && pathname === '/api/System/Configuration') {
+                savedServerConfigs.push(parsedBody);
+                sendNoContent(res);
 
                 return;
             }
@@ -1048,6 +1068,7 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
         receiverUrl: `${baseUrl}/receiver/`,
         requests,
         savedPreferences,
+        savedServerConfigs,
         settingsUrl: `${baseUrl}/receiver/settings.html`
     };
 }
@@ -1779,6 +1800,32 @@ test('v4.0.0 hosted settings companion page authenticates, loads preferences, pe
         await page.click('#connect-button');
 
         await expect(page.locator('#preferences-section')).toBeVisible();
+        await expect(page.locator('#server-setup-section')).toBeVisible();
+        await expect(page.locator('#server-setup-status')).toContainText(
+            'not registered on this server yet'
+        );
+
+        await page.click('#install-receiver-button');
+
+        await expect(page.locator('#server-setup-status')).toContainText(
+            'installed and set as the default receiver'
+        );
+        await expect(page.locator('#install-receiver-button')).toBeHidden();
+        await expect(page.locator('#remove-receiver-button')).toBeVisible();
+        expect(server.savedServerConfigs).toHaveLength(1);
+
+        const savedConfig = isRecord(server.savedServerConfigs[0])
+            ? server.savedServerConfigs[0]
+            : null;
+        const savedCastApps = savedConfig
+            ? readRecordArray(savedConfig, 'CastReceiverApplications')
+            : [];
+
+        expect(savedCastApps).toStrictEqual([
+            { Id: 'B6A716E6', Name: 'TinkerNorth' },
+            { Id: 'F007D354', Name: 'Stable' }
+        ]);
+
         await expect(page.locator('#pref-auto-skip-intro')).toBeChecked();
         await expect(page.locator('#pref-show-codec-badges')).toBeChecked();
         await expect(page.locator('#pref-show-up-next')).toBeChecked();
@@ -1793,6 +1840,7 @@ test('v4.0.0 hosted settings companion page authenticates, loads preferences, pe
             'Preferences saved to Jellyfin and temporary session signed out.'
         );
         await expect(page.locator('#preferences-section')).toBeHidden();
+        await expect(page.locator('#server-setup-section')).toBeHidden();
         await expect(page.locator('#password')).toHaveValue('');
 
         const saveReq = server.requests.find(
