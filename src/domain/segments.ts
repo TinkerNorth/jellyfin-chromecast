@@ -1,0 +1,162 @@
+import type { MediaSegmentDto, MediaSegmentType } from '../jellyfin/types';
+import { ticksToSeconds } from './mediaSource';
+import type { ReceiverPreferences } from './preferences';
+
+export interface MediaSegment {
+    readonly endSec: number;
+    readonly id: string;
+    readonly startSec: number;
+    readonly type: MediaSegmentType;
+}
+
+export interface SegmentEvaluation {
+    readonly autoSkipSegment: MediaSegment | null;
+    readonly inOutro: boolean;
+    readonly outroRemainingSec: number | null;
+    readonly skippableSegment: MediaSegment | null;
+}
+
+const SKIPPABLE_TYPES = new Set<MediaSegmentType>([
+    'Commercial',
+    'Intro',
+    'Preview',
+    'Recap'
+]);
+
+/**
+ * Normalize raw Jellyfin MediaSegmentDto entries into sorted frozen second-based segments.
+ * @param items - Raw MediaSegmentDto array from /MediaSegments/{itemId}.
+ * @returns Sorted frozen MediaSegment list.
+ */
+export function normalizeMediaSegments(
+    items: readonly MediaSegmentDto[] | null | undefined
+): readonly MediaSegment[] {
+    if (!items || items.length === 0) {
+        return Object.freeze([]);
+    }
+
+    const normalized: MediaSegment[] = [];
+
+    for (const entry of items) {
+        const startSec = ticksToSeconds(entry.StartTicks);
+        const endSec = ticksToSeconds(entry.EndTicks);
+
+        if (endSec <= startSec || !entry.Id) {
+            continue;
+        }
+
+        normalized.push(
+            Object.freeze({
+                endSec,
+                id: entry.Id,
+                startSec,
+                type: entry.Type
+            })
+        );
+    }
+
+    normalized.sort((a, b) => a.startSec - b.startSec);
+
+    return Object.freeze(normalized);
+}
+
+/**
+ * Check whether a MediaSegment should auto-skip under the current user preferences.
+ * @param segment - Candidate MediaSegment.
+ * @param prefs - Active ReceiverPreferences.
+ * @returns True when automatic skipping is enabled for this segment type.
+ */
+function shouldAutoSkip(
+    segment: MediaSegment,
+    prefs: ReceiverPreferences
+): boolean {
+    if (segment.type === 'Intro') {
+        return prefs.autoSkipIntro;
+    }
+
+    if (segment.type === 'Recap') {
+        return prefs.autoSkipRecap;
+    }
+
+    return false;
+}
+
+/**
+ * Format a human-readable TV toast label for a skipped media segment.
+ * @param type - Skipped MediaSegmentType.
+ * @returns Concise toast string.
+ */
+export function formatSegmentSkipLabel(type: MediaSegmentType): string {
+    switch (type) {
+        case 'Intro':
+            return 'Skipped Intro';
+        case 'Recap':
+            return 'Skipped Recap';
+        case 'Commercial':
+            return 'Skipped Ad';
+        case 'Preview':
+            return 'Skipped Preview';
+        case 'Outro':
+            return 'Skipped Credits';
+        default:
+            return 'Skipped Segment';
+    }
+}
+
+/**
+ * Evaluate active MediaSegments at the current playback time for auto-skip and Up-Next outro triggers.
+ * @param segments - Normalized MediaSegment list.
+ * @param skippedIds - Segment IDs already auto-skipped during this playback session.
+ * @param timeSec - Current playback position in seconds.
+ * @param durationSec - Total item duration in seconds, or 0 if unknown.
+ * @param prefs - Active ReceiverPreferences.
+ * @returns Frozen SegmentEvaluation.
+ */
+export function evaluateMediaSegments(
+    segments: readonly MediaSegment[],
+    skippedIds: readonly string[],
+    timeSec: number,
+    durationSec: number,
+    prefs: ReceiverPreferences
+): SegmentEvaluation {
+    let autoSkipSegment: MediaSegment | null = null;
+    let skippableSegment: MediaSegment | null = null;
+    let inOutro = false;
+    let outroRemainingSec: number | null = null;
+
+    for (const segment of segments) {
+        if (timeSec < segment.startSec || timeSec >= segment.endSec - 0.5) {
+            continue;
+        }
+
+        if (segment.type === 'Outro') {
+            inOutro = true;
+            outroRemainingSec = Math.max(
+                0,
+                Math.ceil(
+                    (durationSec > 0 ? durationSec : segment.endSec) - timeSec
+                )
+            );
+            continue;
+        }
+
+        if (SKIPPABLE_TYPES.has(segment.type)) {
+            skippableSegment ??= segment;
+
+            if (
+                !autoSkipSegment &&
+                shouldAutoSkip(segment, prefs) &&
+                !skippedIds.includes(segment.id)
+            ) {
+                autoSkipSegment = segment;
+            }
+        }
+    }
+
+    return Object.freeze({
+        autoSkipSegment,
+        inOutro,
+        outroRemainingSec,
+        skippableSegment
+    });
+}

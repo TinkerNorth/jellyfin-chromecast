@@ -9,6 +9,7 @@ export default defineConfig({
                 'cast/types.ts',
                 'jellyfin/types.ts',
                 'main.ts',
+                'settings.ts',
                 'test/**'
             ],
             include: ['**/*.ts'],

@@ -22,7 +22,6 @@ function findCodec(
 
 describe('formatCodecString and getMinimumBitDepth', () => {
     test('formats RFC 6381 strings across H.264, HEVC, VP8, VP9, and AV1 profiles, levels, bit depths, and defaults', () => {
-        // H.264 profiles + default/unknown profile + default level
         expect(formatCodecString('h264')).toBe('avc1.42000a');
         expect(formatCodecString('h264', 'baseline', 30)).toBe('avc1.42001e');
         expect(formatCodecString('h264', 'Constrained Baseline', 31)).toBe(
@@ -35,7 +34,6 @@ describe('formatCodecString and getMinimumBitDepth', () => {
             'avc1.42000a'
         );
 
-        // HEVC main, main 10, high, high 10, and default level/profile
         expect(formatCodecString('hevc')).toBe('hev1.1.0.L30.B0');
         expect(formatCodecString('hevc', 'main', 90)).toBe('hev1.1.0.L90.B0');
         expect(formatCodecString('hevc', 'Main 10', 120)).toBe(
@@ -46,11 +44,9 @@ describe('formatCodecString and getMinimumBitDepth', () => {
             'hev1.1.4.H180.B0'
         );
 
-        // VP8 ignores profile/level/bitDepth
         expect(formatCodecString('vp8')).toBe('vp8');
         expect(formatCodecString('vp8', '', 0, 8)).toBe('vp8');
 
-        // VP9 profiles 0..3, fallback profile, and defaults
         expect(formatCodecString('vp9')).toBe('vp09.00.10.08');
         expect(formatCodecString('vp9', 'Profile 0', 4.1, 8)).toBe(
             'vp09.00.41.08'
@@ -66,7 +62,6 @@ describe('formatCodecString and getMinimumBitDepth', () => {
         );
         expect(formatCodecString('vp9', 'unknown')).toBe('vp09.00.10.08');
 
-        // AV1 main, high, professional, fallback profile, and defaults
         expect(formatCodecString('av1')).toBe('av01.0.00M.08');
         expect(formatCodecString('av1', 'main', 4, 8)).toBe('av01.0.04M.08');
         expect(formatCodecString('av1', 'high', 12, 8)).toBe('av01.1.12M.08');
@@ -89,7 +84,15 @@ describe('formatCodecString and getMinimumBitDepth', () => {
 });
 
 describe('probeDeviceCapabilities', () => {
-    test('probes a 4K HDR Dolby Vision flagship device across all codecs, aspect candidates, and audio formats', () => {
+    test('probes a 4K HDR Dolby Vision flagship device across all video, surround, and lossless audio formats', () => {
+        const supportedMp4Audio = new Set([
+            'ac-3',
+            'alac',
+            'dtsc',
+            'ec-3',
+            'flac',
+            'opus'
+        ]);
         const canDisplayType: CanDisplayTypeFn = (
             mimeType,
             codec = '',
@@ -101,7 +104,7 @@ describe('probeDeviceCapabilities', () => {
             }
 
             if (mimeType === 'audio/mp4') {
-                return codec === 'ac-3' || codec === 'ec-3';
+                return supportedMp4Audio.has(codec);
             }
 
             if (mimeType === 'video/mp4') {
@@ -129,14 +132,21 @@ describe('probeDeviceCapabilities', () => {
 
         const snapshot = probeDeviceCapabilities(canDisplayType, {
             displaySupported: true,
-            hdrSupported: true
+            dolbyAtmosSupported: true,
+            dvSupported: true,
+            hdrSupported: true,
+            hiResAudioSupported: true
         });
 
         expect(Object.isFrozen(snapshot)).toBe(true);
         expect(snapshot.displaySupported).toBe(true);
         expect(snapshot.hdrSupported).toBe(true);
+        expect(snapshot.dvSupported).toBe(true);
         expect(snapshot.ac3Supported).toBe(true);
         expect(snapshot.eac3Supported).toBe(true);
+        expect(snapshot.dtsSupported).toBe(true);
+        expect(snapshot.surroundSupported).toBe(true);
+        expect(snapshot.hiResAudioSupported).toBe(true);
         expect(snapshot.maxDefaultBitrate).toBe(40_000_000);
         expect(snapshot.audioCodecs).toStrictEqual([
             'opus',
@@ -144,17 +154,36 @@ describe('probeDeviceCapabilities', () => {
             'mp3',
             'aac',
             'flac',
-            'wav'
+            'wav',
+            'alac',
+            'eac3',
+            'ac3',
+            'dts'
         ]);
         expect(snapshot.mp4AudioCodecs).toStrictEqual([
             'aac',
             'mp3',
             'eac3',
-            'ac3'
+            'ac3',
+            'opus',
+            'flac',
+            'alac',
+            'dts'
         ]);
         expect(snapshot.webmAudioCodecs).toStrictEqual(['vorbis', 'opus']);
-        expect(snapshot.hlsFmp4AudioCodecs).toStrictEqual(['aac']);
-        expect(snapshot.hlsTsAudioCodecs).toStrictEqual(['aac', 'mp3']);
+        expect(snapshot.hlsFmp4AudioCodecs).toStrictEqual([
+            'aac',
+            'eac3',
+            'ac3',
+            'opus',
+            'flac'
+        ]);
+        expect(snapshot.hlsTsAudioCodecs).toStrictEqual([
+            'aac',
+            'mp3',
+            'eac3',
+            'ac3'
+        ]);
         expect(snapshot.mp4VideoCodecs).toStrictEqual(['av1', 'hevc', 'h264']);
         expect(snapshot.hlsFmp4VideoCodecs).toStrictEqual([
             'av1',
@@ -235,6 +264,190 @@ describe('probeDeviceCapabilities', () => {
         ]);
     });
 
+    test('gates Dolby Vision probing on explicit dvSupported while preserving hdrSupported fallback for legacy callers', () => {
+        const doviCapablePredicate: CanDisplayTypeFn = (
+            mimeType,
+            codec = '',
+            width = 0,
+            height = 0
+        ): boolean => {
+            if (width > 1920 || height > 1080) {
+                return false;
+            }
+
+            if (mimeType === 'video/mp4') {
+                return (
+                    codec.startsWith('avc1') ||
+                    codec.startsWith('hev1') ||
+                    codec.startsWith('dvhe.') ||
+                    codec.startsWith('dvav.')
+                );
+            }
+
+            if (mimeType === 'video/webm') {
+                return codec.startsWith('av01') || codec.startsWith('dav1.');
+            }
+
+            return false;
+        };
+
+        const explicitDvFalse = probeDeviceCapabilities(doviCapablePredicate, {
+            displaySupported: true,
+            dvSupported: false,
+            hdrSupported: true
+        });
+
+        expect(explicitDvFalse.dvSupported).toBe(false);
+        expect(explicitDvFalse.hdrSupported).toBe(true);
+        expect(
+            findCodec(explicitDvFalse.videoCodecs, 'hevc')?.profiles.find(
+                (p) => p.profile === 'main 10'
+            )?.ranges
+        ).toStrictEqual(['SDR', 'HDR10', 'HDR10Plus', 'HLG']);
+        expect(
+            findCodec(explicitDvFalse.videoCodecs, 'av1')?.profiles.find(
+                (p) => p.profile === 'main'
+            )?.ranges
+        ).toStrictEqual(['SDR', 'HDR10', 'HDR10Plus', 'HLG']);
+        expect(
+            findCodec(explicitDvFalse.videoCodecs, 'h264')?.profiles.find(
+                (p) => p.profile === 'high'
+            )?.ranges
+        ).toStrictEqual(['SDR']);
+
+        const legacyHdrCaller = probeDeviceCapabilities(doviCapablePredicate, {
+            displaySupported: true,
+            hdrSupported: true
+        });
+
+        expect(legacyHdrCaller.dvSupported).toBe(false);
+        expect(
+            findCodec(legacyHdrCaller.videoCodecs, 'hevc')?.profiles.find(
+                (p) => p.profile === 'main 10'
+            )?.ranges
+        ).toStrictEqual([
+            'SDR',
+            'HDR10',
+            'HDR10Plus',
+            'HLG',
+            'DOVI',
+            'DOVIWithSDR',
+            'DOVIWithHLG',
+            'DOVIWithHDR10'
+        ]);
+        expect(
+            findCodec(legacyHdrCaller.videoCodecs, 'av1')?.profiles.find(
+                (p) => p.profile === 'main'
+            )?.ranges
+        ).toStrictEqual([
+            'SDR',
+            'HDR10',
+            'HDR10Plus',
+            'HLG',
+            'DOVI',
+            'DOVIWithSDR',
+            'DOVIWithHLG',
+            'DOVIWithHDR10'
+        ]);
+        expect(
+            findCodec(legacyHdrCaller.videoCodecs, 'h264')?.profiles.find(
+                (p) => p.profile === 'high'
+            )?.ranges
+        ).toStrictEqual(['SDR', 'DOVIWithSDR']);
+
+        const explicitDvOnly = probeDeviceCapabilities(doviCapablePredicate, {
+            displaySupported: true,
+            dvSupported: true,
+            hdrSupported: false
+        });
+
+        expect(explicitDvOnly.dvSupported).toBe(true);
+        expect(explicitDvOnly.hdrSupported).toBe(false);
+        expect(
+            findCodec(explicitDvOnly.videoCodecs, 'hevc')?.profiles.find(
+                (p) => p.profile === 'main 10'
+            )?.ranges
+        ).toStrictEqual([
+            'SDR',
+            'DOVI',
+            'DOVIWithSDR',
+            'DOVIWithHLG',
+            'DOVIWithHDR10'
+        ]);
+    });
+
+    test('probes surround and lossless audio codecs individually across DTS variants, Atmos, Opus, FLAC, and ALAC', () => {
+        const dtsPlusOnly = probeDeviceCapabilities(
+            (mimeType, codec) => mimeType === 'audio/mp4' && codec === 'dts+',
+            { displaySupported: false, hdrSupported: false }
+        );
+
+        expect(dtsPlusOnly.dtsSupported).toBe(true);
+        expect(dtsPlusOnly.ac3Supported).toBe(false);
+        expect(dtsPlusOnly.eac3Supported).toBe(false);
+        expect(dtsPlusOnly.surroundSupported).toBe(true);
+        expect(dtsPlusOnly.audioCodecs).toStrictEqual([
+            'opus',
+            'vorbis',
+            'mp3',
+            'aac',
+            'flac',
+            'wav',
+            'dts'
+        ]);
+        expect(dtsPlusOnly.mp4AudioCodecs).toStrictEqual(['aac', 'mp3', 'dts']);
+        expect(dtsPlusOnly.hlsFmp4AudioCodecs).toStrictEqual(['aac']);
+        expect(dtsPlusOnly.hlsTsAudioCodecs).toStrictEqual(['aac', 'mp3']);
+
+        const atmosOnly = probeDeviceCapabilities(() => false, {
+            displaySupported: false,
+            dolbyAtmosSupported: true,
+            hdrSupported: false,
+            hiResAudioSupported: true
+        });
+
+        expect(atmosOnly.surroundSupported).toBe(true);
+        expect(atmosOnly.hiResAudioSupported).toBe(true);
+        expect(atmosOnly.ac3Supported).toBe(false);
+        expect(atmosOnly.eac3Supported).toBe(false);
+        expect(atmosOnly.dtsSupported).toBe(false);
+
+        const modernMp4AudioNoSurround = probeDeviceCapabilities(
+            (mimeType, codec) =>
+                mimeType === 'audio/mp4' &&
+                (codec === 'opus' || codec === 'flac' || codec === 'alac'),
+            { displaySupported: false, hdrSupported: false }
+        );
+
+        expect(modernMp4AudioNoSurround.surroundSupported).toBe(false);
+        expect(modernMp4AudioNoSurround.hiResAudioSupported).toBe(false);
+        expect(modernMp4AudioNoSurround.audioCodecs).toStrictEqual([
+            'opus',
+            'vorbis',
+            'mp3',
+            'aac',
+            'flac',
+            'wav',
+            'alac'
+        ]);
+        expect(modernMp4AudioNoSurround.mp4AudioCodecs).toStrictEqual([
+            'aac',
+            'mp3',
+            'opus',
+            'flac',
+            'alac'
+        ]);
+        expect(modernMp4AudioNoSurround.hlsFmp4AudioCodecs).toStrictEqual([
+            'aac',
+            'opus',
+            'flac'
+        ]);
+        expect(modernMp4AudioNoSurround.hlsTsAudioCodecs).toStrictEqual([
+            'aac',
+            'mp3'
+        ]);
+    });
+
     test('probes realistic level ceilings, Dolby Vision tier table lookups, and bit depth fallbacks', () => {
         const allowedH264Levels = new Set([
             10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41
@@ -258,7 +471,6 @@ describe('probeDeviceCapabilities', () => {
             }
 
             if (mimeType === 'video/mp4') {
-                // H.264 capped at level 41 (0x29); high 10 falls back from 10-bit to 8-bit? Note H.264 string has no bit-depth field.
                 if (codec.startsWith('avc1.')) {
                     const levelHex = codec.slice(-2);
                     const level = Number.parseInt(levelHex, 16);
@@ -266,7 +478,6 @@ describe('probeDeviceCapabilities', () => {
                     return allowedH264Levels.has(level);
                 }
 
-                // HEVC capped at level 150 (5.0)
                 if (codec.startsWith('hev1.')) {
                     const match = /\.[HL](\d+)\.B0$/.exec(codec);
 
@@ -276,7 +487,6 @@ describe('probeDeviceCapabilities', () => {
                     );
                 }
 
-                // Tier-matched Dolby Vision levels (HEVC 150 -> '07', H.264 41 -> '05')
                 if (codec === 'dvhe.05.07' || codec === 'dvav.09.05') {
                     return true;
                 }
@@ -285,7 +495,6 @@ describe('probeDeviceCapabilities', () => {
             }
 
             if (mimeType === 'video/webm') {
-                // AV1 capped at level 12; professional rejects 10-bit so falls back to 8-bit
                 if (codec.startsWith('av01.')) {
                     if (
                         codec.endsWith('.110.09.16.09.0') ||
@@ -311,12 +520,10 @@ describe('probeDeviceCapabilities', () => {
                     return allowedAv1Levels.has(level);
                 }
 
-                // AV1 Dolby Vision tier match (level 12 -> '07')
                 if (codec === 'dav1.10.07') {
                     return true;
                 }
 
-                // VP9 capped at level 5.0; Profile 2 rejects 12-bit (falls back to 10-bit); Profile 3 rejects both 12-bit and 10-bit (returns 0!)
                 if (codec.startsWith('vp09.')) {
                     if (codec.endsWith('.01.09.16.09.01')) {
                         return false;
@@ -356,14 +563,18 @@ describe('probeDeviceCapabilities', () => {
 
         const snapshot = probeDeviceCapabilities(canDisplayType, {
             displaySupported: true,
+            dvSupported: true,
             hdrSupported: false
         });
 
-        // 1080p HD tier with cinema 1.9:1 aspect candidate (1080 * 1.9 = 2052)
         expect(snapshot.maxDefaultBitrate).toBe(20_000_000);
         expect(snapshot.ac3Supported).toBe(true);
         expect(snapshot.eac3Supported).toBe(false);
+        expect(snapshot.dtsSupported).toBe(false);
+        expect(snapshot.surroundSupported).toBe(true);
         expect(snapshot.mp4AudioCodecs).toStrictEqual(['aac', 'mp3', 'ac3']);
+        expect(snapshot.hlsFmp4AudioCodecs).toStrictEqual(['aac', 'ac3']);
+        expect(snapshot.hlsTsAudioCodecs).toStrictEqual(['aac', 'mp3', 'ac3']);
 
         const h264 = findCodec(snapshot.videoCodecs, 'h264');
         const h264High = h264?.profiles.find((p) => p.profile === 'high');
@@ -409,7 +620,6 @@ describe('probeDeviceCapabilities', () => {
     });
 
     test('derives 4K bitrate for tall portrait displays (height >= 2160) and audio-only 1 Mbps tier', () => {
-        // Portrait/tall display: 16:9 loop caps at 1920x1080, then portrait 16:9 candidate (1920x3408) passes
         const tallPortraitCanDisplay: CanDisplayTypeFn = (
             mimeType,
             codec = '',
@@ -434,7 +644,10 @@ describe('probeDeviceCapabilities', () => {
 
         expect(portrait.ac3Supported).toBe(false);
         expect(portrait.eac3Supported).toBe(true);
+        expect(portrait.surroundSupported).toBe(true);
         expect(portrait.mp4AudioCodecs).toStrictEqual(['aac', 'mp3', 'eac3']);
+        expect(portrait.hlsFmp4AudioCodecs).toStrictEqual(['aac', 'eac3']);
+        expect(portrait.hlsTsAudioCodecs).toStrictEqual(['aac', 'mp3', 'eac3']);
         expect(portrait.maxDefaultBitrate).toBe(40_000_000);
         expect(
             findCodec(portrait.videoCodecs, 'h264')?.profiles[0]?.maxResolution
@@ -443,7 +656,6 @@ describe('probeDeviceCapabilities', () => {
             width: 1920
         });
 
-        // Audio-only Cast device skips video probing entirely and defaults to 1 Mbps
         const audioOnly = probeDeviceCapabilities(tallPortraitCanDisplay, {
             displaySupported: false,
             hdrSupported: false
@@ -454,7 +666,7 @@ describe('probeDeviceCapabilities', () => {
         expect(audioOnly.maxDefaultBitrate).toBe(1_000_000);
     });
 
-    test('probes a 1080p SDR-only multi-codec device without HDR or Dolby Vision support', () => {
+    test('probes a 1080p SDR-only multi-codec device and HDR-without-DoVi decoder gracefully', () => {
         const sdrOnlyCanDisplay: CanDisplayTypeFn = (
             mimeType,
             codec = '',
@@ -496,6 +708,9 @@ describe('probeDeviceCapabilities', () => {
         expect(sdr.maxDefaultBitrate).toBe(20_000_000);
         expect(sdr.ac3Supported).toBe(false);
         expect(sdr.eac3Supported).toBe(false);
+        expect(sdr.dtsSupported).toBe(false);
+        expect(sdr.surroundSupported).toBe(false);
+        expect(sdr.dvSupported).toBe(false);
 
         const hevcMain10 = findCodec(sdr.videoCodecs, 'hevc')?.profiles.find(
             (p) => p.profile === 'main 10'
@@ -514,10 +729,31 @@ describe('probeDeviceCapabilities', () => {
         expect(av1Main?.ranges).toStrictEqual(['SDR']);
         expect(vp9Profile2?.ranges).toStrictEqual(['SDR']);
         expect(h264High?.ranges).toStrictEqual(['SDR']);
+
+        const hdrNoDoviDecoders = probeDeviceCapabilities(sdrOnlyCanDisplay, {
+            displaySupported: true,
+            dvSupported: true,
+            hdrSupported: true
+        });
+
+        expect(
+            findCodec(hdrNoDoviDecoders.videoCodecs, 'hevc')?.profiles.find(
+                (p) => p.profile === 'main 10'
+            )?.ranges
+        ).toStrictEqual(['SDR', 'HDR10', 'HDR10Plus', 'HLG']);
+        expect(
+            findCodec(hdrNoDoviDecoders.videoCodecs, 'av1')?.profiles.find(
+                (p) => p.profile === 'main'
+            )?.ranges
+        ).toStrictEqual(['SDR']);
+        expect(
+            findCodec(hdrNoDoviDecoders.videoCodecs, 'h264')?.profiles.find(
+                (p) => p.profile === 'high'
+            )?.ranges
+        ).toStrictEqual(['SDR']);
     });
 
     test('handles all-false predicates, flaky base-only codec responses, and thrown errors', () => {
-        // Every canDisplayType call returns false
         const allFalse = probeDeviceCapabilities(() => false, {
             displaySupported: true,
             hdrSupported: false
@@ -525,7 +761,13 @@ describe('probeDeviceCapabilities', () => {
 
         expect(allFalse.ac3Supported).toBe(false);
         expect(allFalse.eac3Supported).toBe(false);
+        expect(allFalse.dtsSupported).toBe(false);
+        expect(allFalse.surroundSupported).toBe(false);
+        expect(allFalse.dvSupported).toBe(false);
+        expect(allFalse.hiResAudioSupported).toBe(false);
         expect(allFalse.mp4AudioCodecs).toStrictEqual(['aac', 'mp3']);
+        expect(allFalse.hlsFmp4AudioCodecs).toStrictEqual(['aac']);
+        expect(allFalse.hlsTsAudioCodecs).toStrictEqual(['aac', 'mp3']);
         expect(allFalse.mp4VideoCodecs).toStrictEqual([]);
         expect(allFalse.webmVideoCodecs).toStrictEqual([]);
         expect(allFalse.hlsFmp4VideoCodecs).toStrictEqual([]);
@@ -533,13 +775,11 @@ describe('probeDeviceCapabilities', () => {
         expect(allFalse.videoCodecs).toStrictEqual([]);
         expect(allFalse.maxDefaultBitrate).toBe(20_000_000);
 
-        // Base codec check returns true once for h264 inside the video loop, then all profile probes return false
         let h264Calls = 0;
         const transientBaseOnly: CanDisplayTypeFn = (mimeType, codec = '') => {
             if (mimeType === 'video/mp4' && codec === 'avc1.42000a') {
                 h264Calls += 1;
 
-                // Call 1: mp4VideoCodecs check; Call 2: videoCodecs base check; Call 3+: profile checks -> false
                 return h264Calls <= 2;
             }
 
@@ -554,7 +794,6 @@ describe('probeDeviceCapabilities', () => {
         expect(transientResult.mp4VideoCodecs).toStrictEqual(['h264']);
         expect(transientResult.videoCodecs).toStrictEqual([]);
 
-        // Throwing canDisplayType propagates cleanly
         const throwingProbe: CanDisplayTypeFn = () => {
             throw new Error('CAF media probe unavailable');
         };

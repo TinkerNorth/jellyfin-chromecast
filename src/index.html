@@ -9,12 +9,17 @@
     </head>
     <body class="waiting">
         <div id="waiting-container-backdrop"></div>
+        <div id="waiting-backdrop-alt"></div>
         <div id="waiting-container">
+            <div id="waiting-clock" class="waitingClock"></div>
             <div class="waitingContent">
-                <img class="logo" src="img/logo.svg" alt="Jellyfin" />
+                <img class="logo" src="./img/logo.svg" alt="Jellyfin" />
                 Ready to cast
             </div>
-            <div id="waiting-description" class="waitingDescription"></div>
+            <div class="waitingMeta">
+                <div id="waiting-label" class="waitingLabel d-none"></div>
+                <div id="waiting-description" class="waitingDescription"></div>
+            </div>
         </div>
         <div id="loading-overlay">
             <div id="loading-backdrop"></div>
@@ -27,6 +32,42 @@
             </div>
         </div>
         <cast-media-player id="video-player"></cast-media-player>
+        <canvas id="subtitle-canvas" width="1920" height="1080"></canvas>
+        <div id="music-overlay">
+            <div id="music-backdrop"></div>
+            <div class="musicContent">
+                <div id="music-cover" class="musicCover"></div>
+                <div class="musicInfo">
+                    <div id="music-title" class="musicTitle"></div>
+                    <div id="music-artist" class="musicArtist"></div>
+                    <div id="music-album" class="musicAlbum"></div>
+                    <div id="music-badge" class="musicBadge d-none"></div>
+                    <div class="musicProgressRow">
+                        <span id="music-position"></span>
+                        <progress
+                            id="music-progress"
+                            max="100"
+                            value="0"
+                        ></progress>
+                        <span id="music-duration"></span>
+                    </div>
+                    <div class="musicLyrics">
+                        <div
+                            id="music-lyric-prev"
+                            class="lyricLine lyricPrev"
+                        ></div>
+                        <div
+                            id="music-lyric-active"
+                            class="lyricLine lyricActive"
+                        ></div>
+                        <div
+                            id="music-lyric-next"
+                            class="lyricLine lyricNext"
+                        ></div>
+                    </div>
+                </div>
+            </div>
+        </div>
         <div class="detailContent">
             <div class="detailImage">
                 <div id="played-indicator-ok" class="playedIndicator d-none">
@@ -64,6 +105,18 @@
             </div>
         </div>
         <div class="detailLogo"></div>
+        <div id="media-badges" class="mediaBadges d-none"></div>
+        <div id="segment-toast" class="segmentToast d-none"></div>
+        <div id="error-toast" class="errorToast d-none"></div>
+        <div id="trickplay-preview" class="trickplayPreview d-none"></div>
+        <div id="up-next-overlay" class="upNextOverlay d-none">
+            <div id="up-next-thumb" class="upNextThumb"></div>
+            <div class="upNextMeta">
+                <div id="up-next-countdown" class="upNextCountdown"></div>
+                <div id="up-next-title" class="upNextTitle"></div>
+                <div id="up-next-subtitle" class="upNextSubtitle"></div>
+            </div>
+        </div>
         <div id="stats-overlay" class="statsOverlay d-none"></div>
     </body>
 </html>

@@ -6,16 +6,23 @@ import {
     retreatQueue
 } from '../queue';
 import { computePositionTicks, patchPlaybackSession } from '../reporting';
+import { evaluateMediaSegments, formatSegmentSkipLabel } from '../segments';
 import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
 import { resolveSubtitleSwitchAction } from '../subtitles';
+import { resolveTrickplayPreview } from '../trickplay';
 import {
     beginQueueStep,
     beginStreamReload,
     buildProgressPair,
     buildReloadOptions,
+    commitPlaybackLoad,
+    createClearedPlaybackFields,
     type ReduceResult,
     transition
 } from './helpers';
+
+const SEGMENT_TOAST_DURATION_MS = 3_500;
+const TRICKPLAY_VISIBLE_DURATION_MS = 3_000;
 
 /**
  * Handle PlayNow, PlayNext, and PlayLast requests from senders.
@@ -43,6 +50,7 @@ export function handlePlayRequested(
     return transition(
         {
             ...state,
+            errorBanner: null,
             loadGeneration: generation,
             pendingItem: event.options.items[0] ?? null,
             phase: 'resolving'
@@ -74,6 +82,7 @@ export function handleShuffleRequested(
     return transition(
         {
             ...state,
+            errorBanner: null,
             loadGeneration: generation,
             pendingItem: event.item,
             phase: 'resolving'
@@ -105,6 +114,7 @@ export function handleInstantMixRequested(
     return transition(
         {
             ...state,
+            errorBanner: null,
             loadGeneration: generation,
             pendingItem: event.item,
             phase: 'resolving'
@@ -131,7 +141,10 @@ export function handleStopRequested(
     state: ReceiverState,
     event: Extract<ReceiverEvent, { type: 'StopRequested' }>
 ): ReduceResult {
-    const effects: ReceiverEffect[] = [{ type: 'StopTranscoderPing' }];
+    const effects: ReceiverEffect[] = [
+        { type: 'StopTranscoderPing' },
+        { type: 'ClearClientSubtitle' }
+    ];
 
     if (
         state.session.playMethod === 'Transcode' &&
@@ -150,6 +163,7 @@ export function handleStopRequested(
     return transition(
         {
             ...state,
+            ...createClearedPlaybackFields(),
             loadGeneration: state.loadGeneration + 1,
             overlayIntent: 'waiting',
             pendingItem: null,
@@ -161,12 +175,40 @@ export function handleStopRequested(
 }
 
 /**
- * Advance the playback queue to the next item according to repeatMode.
+ * Advance the playback queue to the next item, using a prefetched MediaLoadSpec instantly when available.
  * @param state - Current ReceiverState.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
-export function handleNextTrackRequested(state: ReceiverState): ReduceResult {
-    return beginQueueStep(state, advanceQueue(state.queue, state.repeatMode));
+export function handleNextTrackRequested(
+    state: ReceiverState,
+    nowMs: number
+): ReduceResult {
+    const step = advanceQueue(state.queue, state.repeatMode);
+    const prefetched = state.prefetchedNext;
+
+    if (step.item?.Id && prefetched?.itemId === step.item.Id) {
+        const generation = state.loadGeneration + 1;
+
+        return commitPlaybackLoad(
+            {
+                ...state,
+                loadGeneration: generation,
+                queue: step.queue
+            },
+            {
+                currentMediaTimeSec: state.currentMediaTimeSec,
+                generation,
+                item: prefetched.item,
+                loadSpec: prefetched.loadSpec,
+                mediaSource: prefetched.mediaSource
+            },
+            nowMs,
+            [{ type: 'StopBackdropRotation' }]
+        );
+    }
+
+    return beginQueueStep(state, step);
 }
 
 /**
@@ -197,26 +239,45 @@ export function handleQueueItemsAppended(
 }
 
 /**
- * Seek directly on the player when client-seekable, or reload the server-transcoded stream at the target ticks.
+ * Seek directly on the player when client-seekable, or reload the server-transcoded stream, showing Trickplay preview.
  * @param state - Current ReceiverState.
  * @param event - Incoming SeekRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleSeekRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'SeekRequested' }>
+    event: Extract<ReceiverEvent, { type: 'SeekRequested' }>,
+    nowMs: number
 ): ReduceResult {
     if (!state.session.itemId) {
         return transition(state);
     }
 
     const targetTicks = Math.max(0, event.positionTicks);
+    const positionSec = ticksToSeconds(targetTicks);
+    const preview = resolveTrickplayPreview(
+        state.session.item,
+        state.session.mediaSourceId,
+        positionSec,
+        state.auth?.serverAddress ?? '',
+        state.auth?.accessToken ?? ''
+    );
+    const nextState: ReceiverState = {
+        ...state,
+        trickplayPreview: preview,
+        trickplayVisibleUntilMs: preview
+            ? nowMs + TRICKPLAY_VISIBLE_DURATION_MS
+            : 0
+    };
 
     if (state.session.canClientSeek) {
-        const positionSec = ticksToSeconds(targetTicks);
-        const { params, senderData } = buildProgressPair(state, positionSec);
+        const { params, senderData } = buildProgressPair(
+            nextState,
+            positionSec
+        );
 
-        return transition(state, [
+        return transition(nextState, [
             {
                 positionSec,
                 type: 'PlayerSeek'
@@ -232,7 +293,7 @@ export function handleSeekRequested(
     }
 
     return beginStreamReload(
-        state,
+        nextState,
         buildReloadOptions(state.session, {
             startPositionTicks: targetTicks
         })
@@ -264,7 +325,7 @@ export function handleSetAudioStreamIndexRequested(
 }
 
 /**
- * Switch subtitle tracks in-place for external VTT tracks or reload the stream for burned-in subtitles.
+ * Switch subtitle tracks in-place for external VTT or client-rendered PGS/ASS tracks, or reload for burned-in streams.
  * @param state - Current ReceiverState.
  * @param event - Incoming SetSubtitleStreamIndexRequested event.
  * @returns Frozen ReduceResult.
@@ -293,13 +354,14 @@ export function handleSetSubtitleStreamIndexRequested(
     const action = resolveSubtitleSwitchAction(
         currentStream,
         event.index,
-        targetStream
+        targetStream,
+        state.auth?.serverAddress ?? ''
     );
 
     switch (action.kind) {
         case 'noop':
             return transition(state);
-        case 'disable-text-track':
+        case 'disable':
             return transition(
                 {
                     ...state,
@@ -312,10 +374,11 @@ export function handleSetSubtitleStreamIndexRequested(
                         appearance: state.subtitleAppearance,
                         trackIndex: null,
                         type: 'ApplyTextTrack'
-                    }
+                    },
+                    { type: 'ClearClientSubtitle' }
                 ]
             );
-        case 'activate-text-track':
+        case 'apply-vtt':
             return transition(
                 {
                     ...state,
@@ -328,6 +391,28 @@ export function handleSetSubtitleStreamIndexRequested(
                         appearance: state.subtitleAppearance,
                         trackIndex: action.trackIndex,
                         type: 'ApplyTextTrack'
+                    },
+                    { type: 'ClearClientSubtitle' }
+                ]
+            );
+        case 'apply-client':
+            return transition(
+                {
+                    ...state,
+                    session: patchPlaybackSession(state.session, {
+                        subtitleStreamIndex: action.trackIndex
+                    })
+                },
+                [
+                    {
+                        appearance: state.subtitleAppearance,
+                        trackIndex: null,
+                        type: 'ApplyTextTrack'
+                    },
+                    {
+                        format: action.format,
+                        type: 'LoadClientSubtitle',
+                        url: action.url
                     }
                 ]
             );
@@ -341,11 +426,71 @@ export function handleSetSubtitleStreamIndexRequested(
                 state,
                 buildReloadOptions(state.session, {
                     startPositionTicks: positionTicks,
-                    subtitleStreamIndex: action.subtitleStreamIndex
-                })
+                    subtitleStreamIndex: action.targetIndex
+                }),
+                false,
+                [{ type: 'ClearClientSubtitle' }]
             );
         }
     }
+}
+
+/**
+ * Skip the currently active skippable media segment (Intro, Recap, Commercial, Preview) on user demand.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SkipActiveSegmentRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSkipActiveSegmentRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SkipActiveSegmentRequested' }>,
+    nowMs: number
+): ReduceResult {
+    if (!state.session.itemId || state.segments.length === 0) {
+        return transition(state);
+    }
+
+    const effectiveTimeSec = ticksToSeconds(
+        computePositionTicks(state.session, event.currentMediaTimeSec)
+    );
+    const durationSec =
+        state.session.runtimeTicks > 0
+            ? ticksToSeconds(state.session.runtimeTicks)
+            : 0;
+    const evaluation = evaluateMediaSegments(
+        state.segments,
+        state.skippedSegmentIds,
+        effectiveTimeSec,
+        durationSec,
+        state.preferences
+    );
+    const target = evaluation.skippableSegment;
+
+    if (!target) {
+        return transition(state);
+    }
+
+    const skippedSegmentIds = state.skippedSegmentIds.includes(target.id)
+        ? state.skippedSegmentIds
+        : Object.freeze([...state.skippedSegmentIds, target.id]);
+
+    return transition(
+        {
+            ...state,
+            segmentToast: Object.freeze({
+                expiresAtMs: nowMs + SEGMENT_TOAST_DURATION_MS,
+                label: formatSegmentSkipLabel(target.type)
+            }),
+            skippedSegmentIds
+        },
+        [
+            {
+                positionSec: target.endSec,
+                type: 'PlayerSeek'
+            }
+        ]
+    );
 }
 
 /**

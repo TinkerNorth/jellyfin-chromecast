@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-12
+
+### Added
+
+- **Surround & Hi-Res Audio Passthrough**: Advertises 5.1/7.1 surround codecs (`eac3`, `ac3`, `opus`, `flac`, `alac`, `dts`) across fMP4 HLS, TS HLS, and MP4 DirectPlay/Transcoding profiles with per-codec multichannel `AudioChannels` ceilings, `BreakOnNonKeyFrames: true`, `CopyTimestamps: true`, and a 320 kbps music transcoding ceiling.
+- **Explicit HDR / Dolby Vision / Atmos Probing**: Probes CAF `DeviceCapabilities` (`IS_HDR_SUPPORTED`, `IS_DV_SUPPORTED`, `IS_DOLBY_ATMOS_SUPPORTED`, `HI_RES_AUDIO_SUPPORTED`) alongside codec probes and composes `CapabilityOverrides` cleanly into `buildDeviceProfile`.
+- **Zero-Dependency Client-Side PGS & ASS/SSA Subtitle Engine (`src/subtitles/`)**: Pure-TypeScript Blu-ray PGS (`.sup`) binary RLE decoder (`pgsParser.ts`), ASS/SSA styled subtitle parser (`assParser.ts`), and synchronized memoized `<canvas id="subtitle-canvas">` renderer (`canvasSubtitleRenderer.ts`) loaded on-demand only when selected — eliminating startup subtitle extraction stalls and 4K HDR burn-in transcodes.
+- **Surgical Multi-Step Playback Recovery & Stall Watchdog (`src/domain/recovery.ts`)**: Escalates playback errors cleanly (`network retry → stereo downgrade → SDR downgrade → H.264 downgrade → forceTranscode → TV error toast`) and monitors sustained buffering stalls with a 15-second watchdog (`STALL_WATCHDOG_MS`).
+- **Shaka Player & CAF Buffer Tuning**: Configures Shaka buffer targets, rebuffering goals, and segment retries, adapts `autoResumeDuration` dynamically (2 s DirectPlay / 5 s Transcode), and samples live `playerManager.getStats()` telemetry for the 6-line playback diagnostics HUD (`#stats-overlay`).
+- **Media Segments Auto-Skip (`src/domain/segments.ts`)**: Queries Jellyfin's `/MediaSegments/{itemId}` endpoint to auto-skip Intro/Recap segments with an on-screen toast (`#segment-toast`), supports on-demand `SkipActiveSegment`, and surfaces Outro triggers.
+- **Gapless Binge-Watching & Pre-Fetched Up Next**: Pre-resolves the next queued episode's `PlaybackInfo` and `MediaLoadSpec` in the background (`PrefetchNextItem`), displays a bottom-right **Up Next** countdown card (`#up-next-overlay`), and executes instant zero-fetch handoffs on `END_OF_STREAM` or Next.
+- **Native CAF v3 `QueueManager` Sync**: Keeps Google Cast's native `QueueManager` synchronized with Jellyfin queue state (`syncQueue`) for Google Home, voice control, and Stream Transfer interoperability.
+- **Jellyfin Trickplay Seek Previews (`src/domain/trickplay.ts`)**: Resolves authenticated Trickplay sprite tiles and crops (`#trickplay-preview`) during `SeekRequested` events.
+- **Modern TV OSD & Codec Badges**: Displays transient glassmorphic stream badges (`#media-badges`: `4K`, `HDR10` / `Dolby Vision`, `HEVC`, `5.1 E-AC-3`, `Direct Stream`), `#segment-toast`, `#error-toast`, and 6-line live telemetry in `#stats-overlay`.
+- **Music Now Playing & Synchronized Karaoke Lyrics (`src/domain/lyrics.ts`)**: Dedicated `body.music` layout (`#music-overlay`) featuring blurred album art backdrop, cover art, Hi-Res/FLAC codec badge, progress bar, and real-time 3-line synchronized lyrics via `/Audio/{id}/Lyrics`.
+- **Upgraded Ambient Idle Mode**: Dual-layer Ken Burns backdrop crossfade (`#waiting-container-backdrop` / `#waiting-backdrop-alt`), live clock (`#waiting-clock` with 12h/24h support), and `"Continue Watching"` backdrop rotation (`/UserItems/Resume` with PG-13 library fallback).
+- **Per-User Receiver Settings & Hosted Companion Page (`/settings.html`)**: Persists per-user receiver preferences in Jellyfin `DisplayPreferences/usersettings?client=tinkernorth-cast` (`src/domain/preferences.ts`), exposes an additive Cast namespace (`urn:x-cast:com.tinkernorth.jellyfin`), and ships a zero-dependency web companion at `https://jellyfin-cast.tinkernorth.com/settings.html` (`src/ui/settingsApp.ts`).
+
+### Changed
+
+- Upgraded Vite 8 production build to a multi-page build (`dist/index.html` + `dist/settings.html`) while keeping **zero runtime npm dependencies** (`dependencies: {}`).
+- Expanded Vitest V8 test coverage to **100% statements, 100% branches, 100% functions, and 100% lines** across all **34** runtime modules (19 test files, 178 tests) and expanded Playwright real-Chromium E2E verification to 6 end-to-end scenarios covering both the receiver and the hosted settings companion page.
+
 ## [3.1.2] - 2026-12-12
 
 ### Fixed

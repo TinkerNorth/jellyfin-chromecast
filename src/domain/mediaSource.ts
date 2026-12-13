@@ -5,6 +5,7 @@ import type {
     MediaStream,
     PlayMethod
 } from '../jellyfin/types';
+import { classifyClientSubtitleFormat } from './subtitles';
 
 export const TICKS_PER_SECOND = 10_000_000;
 
@@ -147,14 +148,23 @@ export function resolveHlsSegmentFormat(
 }
 
 /**
- * Resolve initial CAF LoadRequestData.activeTrackIds so disabled subtitles stay inactive.
+ * Resolve initial CAF LoadRequestData.activeTrackIds so disabled or non-VTT subtitles stay inactive on CAF.
  * @param subtitleStreamIndex - Selected subtitle stream index, or null/-1 when disabled.
- * @returns Active track ID list (empty when subtitles are off).
+ * @param tracks - Optional registered CAF VTT subtitle tracks to validate track presence.
+ * @returns Active track ID list (empty when subtitles are off or client-rendered).
  */
 export function resolveInitialActiveTrackIds(
-    subtitleStreamIndex: number | null
+    subtitleStreamIndex: number | null,
+    tracks?: readonly ExternalSubtitleTrackSpec[]
 ): readonly number[] {
     if (subtitleStreamIndex == null || subtitleStreamIndex < 0) {
+        return Object.freeze([]);
+    }
+
+    if (
+        tracks &&
+        !tracks.some((track) => track.trackId === subtitleStreamIndex)
+    ) {
         return Object.freeze([]);
     }
 
@@ -163,6 +173,7 @@ export function resolveInitialActiveTrackIds(
 
 /**
  * Build pure external VTT subtitle track specifications for a media source.
+ * Excludes client-rendered PGS/ASS/SSA tracks so CAF/Shaka never parses them as WebVTT.
  * @param mediaSource - Selected MediaSourceInfo.
  * @param serverAddress - Jellyfin server base URL.
  * @returns Frozen array of ExternalSubtitleTrackSpec entries.
@@ -179,7 +190,8 @@ export function buildExternalSubtitleTracks(
             stream.Type !== 'Subtitle' ||
             stream.DeliveryMethod !== 'External' ||
             stream.Index == null ||
-            !stream.DeliveryUrl
+            !stream.DeliveryUrl ||
+            classifyClientSubtitleFormat(stream.Codec) !== null
         ) {
             continue;
         }

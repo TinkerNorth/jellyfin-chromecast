@@ -20,10 +20,25 @@ interface TestServerHandle {
     readonly close: () => Promise<void>;
     readonly receiverUrl: string;
     readonly requests: RecordedApiRequest[];
+    readonly savedPreferences: unknown[];
+    readonly settingsUrl: string;
+}
+
+interface E2eQueueItem {
+    readonly itemId?: number;
+    readonly media?: {
+        readonly contentId?: string;
+        readonly contentType?: string;
+        readonly metadata?: {
+            readonly title?: string;
+        };
+    };
 }
 
 interface E2eBridge {
+    readonly emitMediaFinished: (endedReason: string) => void;
     readonly emitShutdown: () => void;
+    readonly emitTimeUpdate: (sec: number) => void;
     readonly getActiveTrackIds: () => number[];
     readonly getLoadCalls: () => {
         readonly activeTrackIds?: number[];
@@ -31,8 +46,11 @@ interface E2eBridge {
             readonly customData?: { readonly itemId?: string };
         };
     }[];
+    readonly getQueueItems: () => E2eQueueItem[];
+    readonly getSeekCalls: () => number[];
     readonly probeManifestAuth: (url: string) => string | null;
     readonly sendLegacy: (payload: Record<string, unknown>) => void;
+    readonly sendTinkerNorth: (payload: Record<string, unknown>) => void;
 }
 
 declare global {
@@ -53,6 +71,27 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
     '.svg': 'image/svg+xml'
 };
 
+const TRANSPARENT_PIXEL_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+    'base64'
+);
+
+const SAMPLE_ASS_SUBTITLE = [
+    '[Script Info]',
+    'Title: Episode 1 Subtitles',
+    'ScriptType: v4.00+',
+    'PlayResX: 1920',
+    'PlayResY: 1080',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    'Style: Default,Arial,72,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,40,40,60,1',
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    'Dialogue: 0,0:01:50.00,0:02:15.00,Default,,0,0,0,,Hello from client-rendered ASS!'
+].join('\n');
+
 const CAF_BROWSER_STUB = `
 (() => {
     const playerListeners = new Map();
@@ -61,6 +100,8 @@ const CAF_BROWSER_STUB = `
     const interceptors = new Map();
     const sentMessages = [];
     const loadCalls = [];
+    const seekCalls = [];
+    let queueItems = [];
     let currentTimeSec = 0;
     let mediaInfo = null;
     let playerState = 'IDLE';
@@ -85,6 +126,19 @@ const CAF_BROWSER_STUB = `
         setTextTrackStyle: () => {}
     };
 
+    const queueManager = {
+        getItems: () => [...queueItems],
+        insertItems: (items) => {
+            if (Array.isArray(items)) {
+                queueItems.push(...items);
+            }
+        },
+        removeItems: (itemIds) => {
+            const toRemove = new Set(itemIds ?? []);
+            queueItems = queueItems.filter((item) => !toRemove.has(item.itemId));
+        }
+    };
+
     const playerManager = {
         addEventListener: (type, fn) => {
             const types = Array.isArray(type) ? type : [type];
@@ -96,6 +150,16 @@ const CAF_BROWSER_STUB = `
         getCurrentTimeSec: () => currentTimeSec,
         getMediaInformation: () => mediaInfo,
         getPlayerState: () => playerState,
+        getQueueManager: () => queueManager,
+        getStats: () => ({
+            decodedFrames: 600,
+            droppedFrames: 1,
+            estimatedBandwidth: 35_000_000,
+            height: 2160,
+            stallsDetected: 0,
+            streamBandwidth: 20_000_000,
+            width: 3840
+        }),
         getTextTracksManager: () => textTracksManager,
         load: async (req) => {
             const hadMedia = mediaInfo !== null;
@@ -135,6 +199,7 @@ const CAF_BROWSER_STUB = `
             }
         },
         seek: (time) => {
+            seekCalls.push(time);
             currentTimeSec = time;
         },
         setMessageInterceptor: (type, fn) => {
@@ -164,9 +229,13 @@ const CAF_BROWSER_STUB = `
             }
         },
         canDisplayType: (mime, codec) =>
-            mime === 'video/mp4' && (!codec || codec.startsWith('avc1')),
+            (mime === 'video/mp4' && (!codec || codec.startsWith('avc1'))) ||
+            (mime === 'audio/mp4' && (codec === 'ec-3' || codec === 'ac-3')),
         getDeviceCapabilities: () => ({
             display_supported: true,
+            hi_res_audio_supported: true,
+            is_dolby_atmos_supported: true,
+            is_dv_supported: true,
             is_hdr_supported: false
         }),
         getPlayerManager: () => playerManager,
@@ -204,6 +273,12 @@ const CAF_BROWSER_STUB = `
     class CastImage {
         constructor(url) {
             this.url = url;
+        }
+    }
+    class QueueItem {
+        constructor(itemId) {
+            this.itemId = itemId;
+            this.media = null;
         }
     }
 
@@ -254,6 +329,7 @@ const CAF_BROWSER_STUB = `
                     PAUSED: 'PAUSED',
                     PLAYING: 'PLAYING'
                 },
+                QueueItem,
                 StreamType: { BUFFERED: 'BUFFERED', LIVE: 'LIVE' },
                 TextTrackEdgeType: {
                     DEPRESSED: 'DEPRESSED',
@@ -272,6 +348,9 @@ const CAF_BROWSER_STUB = `
             system: {
                 DeviceCapabilities: {
                     DISPLAY_SUPPORTED: 'display_supported',
+                    HI_RES_AUDIO_SUPPORTED: 'hi_res_audio_supported',
+                    IS_DOLBY_ATMOS_SUPPORTED: 'is_dolby_atmos_supported',
+                    IS_DV_SUPPORTED: 'is_dv_supported',
                     IS_HDR_SUPPORTED: 'is_hdr_supported'
                 },
                 EventType: {
@@ -299,13 +378,26 @@ const CAF_BROWSER_STUB = `
     };
 
     window.__testCast = {
+        emitMediaFinished: (endedReason) => {
+            playerState = 'IDLE';
+            emitPlayer('MEDIA_FINISHED', {
+                currentMediaTime: currentTimeSec,
+                endedReason
+            });
+        },
         emitShutdown: () => {
             for (const fn of [...(systemListeners.get('shutdown') ?? [])]) {
                 fn({ type: 'shutdown' });
             }
         },
+        emitTimeUpdate: (sec) => {
+            currentTimeSec = sec;
+            emitPlayer('TIME_UPDATE', { currentMediaTime: currentTimeSec });
+        },
         getActiveTrackIds: () => [...activeTrackIds],
         getLoadCalls: () => loadCalls,
+        getQueueItems: () => [...queueItems],
+        getSeekCalls: () => [...seekCalls],
         probeManifestAuth: (url) => {
             const req = { headers: {}, url };
             startOptions?.playbackConfig?.manifestRequestHandler?.(req);
@@ -318,10 +410,48 @@ const CAF_BROWSER_STUB = `
             for (const fn of listeners) {
                 fn({ data: payload, senderId: 'phone-sender', type: 'message' });
             }
+        },
+        sendTinkerNorth: (payload) => {
+            const listeners = [
+                ...(customListeners.get('urn:x-cast:com.tinkernorth.jellyfin') ?? [])
+            ];
+            for (const fn of listeners) {
+                fn({ data: payload, senderId: 'phone-sender', type: 'message' });
+            }
         }
     };
 })();
 `;
+
+/**
+ * Narrow an unknown value to a plain object record.
+ * @param value - Candidate value to test.
+ * @returns True when value is a non-null, non-array object.
+ */
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Extract an array of plain records from a named property on a parent record.
+ * @param parent - Parent record to inspect.
+ * @param key - Property key expected to hold an array.
+ * @returns Filtered list of plain record entries.
+ */
+function readRecordArray(
+    parent: Readonly<Record<string, unknown>>,
+    key: string
+): readonly Readonly<Record<string, unknown>>[] {
+    const raw = parent[key];
+
+    if (!Array.isArray(raw)) {
+        return [];
+    }
+
+    return raw.filter((entry): entry is Readonly<Record<string, unknown>> =>
+        isRecord(entry)
+    );
+}
 
 /**
  * Read a request body as UTF-8 text.
@@ -355,15 +485,46 @@ function sendJson(res: ServerResponse, payload: unknown): void {
 }
 
 /**
+ * Send a 204 No Content response with permissive CORS headers.
+ * @param res - Node ServerResponse.
+ */
+function sendNoContent(res: ServerResponse): void {
+    res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*'
+    });
+    res.end();
+}
+
+/**
+ * Send a UTF-8 text response with permissive CORS headers.
+ * @param res - Node ServerResponse.
+ * @param contentType - MIME content type header value.
+ * @param text - UTF-8 response body.
+ */
+function sendText(
+    res: ServerResponse,
+    contentType: string,
+    text: string
+): void {
+    res.writeHead(200, {
+        'Access-Control-Allow-Origin': '*',
+        'Content-Type': contentType
+    });
+    res.end(text);
+}
+
+/**
  * Start a local HTTP server serving compiled dist/ assets and mock Jellyfin API routes.
  * @param delayMovieAMs - Optional artificial delay on /Items/movie-a for race testing.
  * @returns Running TestServerHandle.
  */
 async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
     const requests: RecordedApiRequest[] = [];
+    const savedPreferences: unknown[] = [];
     const server: Server = createServer((req, res) => {
         void (async (): Promise<void> => {
             const url = req.url ?? '/';
+            const pathname = url.split('?')[0] ?? url;
             const method = req.method ?? 'GET';
 
             if (method === 'OPTIONS') {
@@ -377,7 +538,7 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
-            if (url === '/receiver/' || url === '/receiver') {
+            if (pathname === '/receiver/' || pathname === '/receiver') {
                 const html = readFileSync(
                     join(DIST_DIR, 'index.html'),
                     'utf8'
@@ -394,7 +555,21 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
-            if (url === '/caf-stub.js') {
+            if (pathname === '/receiver/settings.html') {
+                const html = readFileSync(
+                    join(DIST_DIR, 'settings.html'),
+                    'utf8'
+                );
+
+                res.writeHead(200, {
+                    'Content-Type': 'text/html; charset=utf-8'
+                });
+                res.end(html);
+
+                return;
+            }
+
+            if (pathname === '/caf-stub.js') {
                 res.writeHead(200, {
                     'Content-Type': 'application/javascript; charset=utf-8'
                 });
@@ -403,8 +578,8 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
-            if (url.startsWith('/receiver/')) {
-                const relPath = url.slice('/receiver/'.length);
+            if (pathname.startsWith('/receiver/')) {
+                const relPath = pathname.slice('/receiver/'.length);
                 const fullPath = join(DIST_DIR, relPath);
                 const ext = extname(fullPath);
 
@@ -420,6 +595,20 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                     res.writeHead(404);
                     res.end('Not found');
                 }
+
+                return;
+            }
+
+            if (
+                method === 'GET' &&
+                (pathname.includes('/Images/') ||
+                    pathname.includes('/Trickplay/'))
+            ) {
+                res.writeHead(200, {
+                    'Access-Control-Allow-Origin': '*',
+                    'Content-Type': 'image/png'
+                });
+                res.end(TRANSPARENT_PIXEL_PNG);
 
                 return;
             }
@@ -442,7 +631,108 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 url
             });
 
-            if (url.startsWith('/api/Items/movie-a/PlaybackInfo')) {
+            if (
+                method === 'GET' &&
+                pathname === '/api/DisplayPreferences/usersettings'
+            ) {
+                sendJson(res, {
+                    CustomPrefs: {
+                        autoSkipIntro: 'true',
+                        showCodecBadges: 'true',
+                        showUpNext: 'true'
+                    },
+                    Id: 'usersettings'
+                });
+
+                return;
+            }
+
+            if (
+                method === 'POST' &&
+                pathname === '/api/DisplayPreferences/usersettings'
+            ) {
+                savedPreferences.push(parsedBody);
+                sendNoContent(res);
+
+                return;
+            }
+
+            if (
+                method === 'POST' &&
+                pathname === '/api/Users/AuthenticateByName'
+            ) {
+                sendJson(res, {
+                    AccessToken: 'settings-tok',
+                    User: { Id: 'u-1' }
+                });
+
+                return;
+            }
+
+            if (method === 'POST' && pathname === '/api/Sessions/Logout') {
+                sendNoContent(res);
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/MediaSegments/ep-1') {
+                sendJson(res, {
+                    Items: [
+                        {
+                            EndTicks: 600_000_000,
+                            Id: 'seg-intro',
+                            StartTicks: 100_000_000,
+                            Type: 'Intro'
+                        },
+                        {
+                            EndTicks: 3_600_000_000,
+                            Id: 'seg-outro',
+                            StartTicks: 3_300_000_000,
+                            Type: 'Outro'
+                        }
+                    ]
+                });
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/Audio/track-1/Lyrics') {
+                sendJson(res, {
+                    Lyrics: [
+                        { Start: 0, Text: 'First verse begins' },
+                        { Start: 100_000_000, Text: 'Chorus shines bright' },
+                        { Start: 200_000_000, Text: 'Bridge fades away' }
+                    ]
+                });
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/UserItems/Resume') {
+                sendJson(res, {
+                    Items: [
+                        {
+                            BackdropImageTags: ['resume-bd-tag'],
+                            Id: 'resume-movie',
+                            MediaType: 'Video',
+                            Name: 'Resume Feature',
+                            Type: 'Movie',
+                            UserData: { PlayedPercentage: 42 }
+                        }
+                    ],
+                    TotalRecordCount: 1
+                });
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/subs/ep-1.ass') {
+                sendText(res, 'text/x-ssa; charset=utf-8', SAMPLE_ASS_SUBTITLE);
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-a/PlaybackInfo') {
                 sendJson(res, {
                     MediaSources: [
                         {
@@ -482,7 +772,7 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
-            if (url.startsWith('/api/Items/movie-b/PlaybackInfo')) {
+            if (pathname === '/api/Items/movie-b/PlaybackInfo') {
                 sendJson(res, {
                     MediaSources: [
                         {
@@ -503,7 +793,126 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
-            if (url === '/api/Items/movie-a') {
+            if (pathname === '/api/Items/ep-1/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 24_000_000,
+                            Container: 'mp4',
+                            DefaultAudioStreamIndex: 1,
+                            DefaultSubtitleStreamIndex: null,
+                            Id: 'src-ep-1',
+                            MediaStreams: [
+                                {
+                                    Codec: 'hevc',
+                                    Height: 2160,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    VideoRange: 'HDR',
+                                    VideoRangeType: 'HDR10',
+                                    Width: 3840
+                                },
+                                {
+                                    Channels: 6,
+                                    Codec: 'eac3',
+                                    DisplayTitle: 'English 5.1 E-AC-3',
+                                    Index: 1,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                },
+                                {
+                                    Codec: 'ass',
+                                    DeliveryMethod: 'External',
+                                    DeliveryUrl: '/subs/ep-1.ass',
+                                    DisplayTitle: 'English (ASS)',
+                                    Index: 3,
+                                    Language: 'eng',
+                                    Type: 'Subtitle'
+                                }
+                            ],
+                            Protocol: 'Http',
+                            RunTimeTicks: 3_600_000_000,
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-ep-1'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/ep-2/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 18_000_000,
+                            Container: 'mp4',
+                            DefaultAudioStreamIndex: 1,
+                            DefaultSubtitleStreamIndex: null,
+                            Id: 'src-ep-2',
+                            MediaStreams: [
+                                {
+                                    Codec: 'h264',
+                                    Height: 1080,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    Width: 1920
+                                },
+                                {
+                                    Channels: 6,
+                                    Codec: 'eac3',
+                                    Index: 1,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                }
+                            ],
+                            Protocol: 'Http',
+                            RunTimeTicks: 3_600_000_000,
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-ep-2'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/track-1/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 3_200_000,
+                            Container: 'flac',
+                            DefaultAudioStreamIndex: 0,
+                            Id: 'src-track-1',
+                            MediaStreams: [
+                                {
+                                    BitDepth: 24,
+                                    Channels: 2,
+                                    Codec: 'flac',
+                                    Index: 0,
+                                    SampleRate: 96_000,
+                                    Type: 'Audio'
+                                }
+                            ],
+                            Protocol: 'Http',
+                            RunTimeTicks: 2_400_000_000,
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-track-1'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-a') {
                 if (delayMovieAMs > 0) {
                     await new Promise((resolve) =>
                         setTimeout(resolve, delayMovieAMs)
@@ -521,7 +930,7 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
-            if (url === '/api/Items/movie-b') {
+            if (pathname === '/api/Items/movie-b') {
                 sendJson(res, {
                     Id: 'movie-b',
                     MediaType: 'Video',
@@ -533,7 +942,73 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
-            if (url === '/api/Items/xss-item') {
+            if (pathname === '/api/Items/ep-1') {
+                sendJson(res, {
+                    BackdropImageTags: ['ep1-bd'],
+                    Id: 'ep-1',
+                    ImageTags: { Primary: 'ep1-primary' },
+                    IndexNumber: 1,
+                    MediaType: 'Video',
+                    Name: 'Pilot Episode',
+                    ParentIndexNumber: 1,
+                    RunTimeTicks: 3_600_000_000,
+                    SeriesId: 'series-1',
+                    SeriesName: 'Cosmic Frontier',
+                    Trickplay: {
+                        'src-ep-1': {
+                            '320': {
+                                Height: 180,
+                                Interval: 10_000,
+                                ThumbnailCount: 36,
+                                TileHeight: 10,
+                                TileWidth: 10,
+                                Width: 320
+                            }
+                        }
+                    },
+                    Type: 'Episode'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/ep-2') {
+                sendJson(res, {
+                    BackdropImageTags: ['ep2-bd'],
+                    Id: 'ep-2',
+                    ImageTags: { Primary: 'ep2-primary' },
+                    IndexNumber: 2,
+                    MediaType: 'Video',
+                    Name: 'Into the Nebula',
+                    ParentIndexNumber: 1,
+                    RunTimeTicks: 3_600_000_000,
+                    SeriesId: 'series-1',
+                    SeriesName: 'Cosmic Frontier',
+                    Type: 'Episode'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/track-1') {
+                sendJson(res, {
+                    Album: 'Midnight Echoes',
+                    AlbumArtist: 'Nova Ensemble',
+                    AlbumId: 'album-1',
+                    AlbumPrimaryImageTag: 'album1-tag',
+                    Artists: ['Nova Ensemble'],
+                    Id: 'track-1',
+                    ImageTags: { Primary: 'track1-tag' },
+                    MediaType: 'Audio',
+                    Name: 'Starlight Overture',
+                    RunTimeTicks: 2_400_000_000,
+                    Type: 'Audio'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/xss-item') {
                 sendJson(res, {
                     Id: 'xss-item',
                     Name: '<img src=x onerror="window.__xss=true">Safe Title',
@@ -571,7 +1046,9 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 });
             }),
         receiverUrl: `${baseUrl}/receiver/`,
-        requests
+        requests,
+        savedPreferences,
+        settingsUrl: `${baseUrl}/receiver/settings.html`
     };
 }
 
@@ -830,6 +1307,519 @@ test('scopes CAF auth headers strictly by origin+basePath, uses SVG spinner, and
                     r.url.includes('playSessionId=ps-e2e-a')
             )
         ).toBe(true);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, intro auto-skip, canvas ASS subtitles, trickplay preview, and gapless up-next prefetch', async ({
+    page
+}) => {
+    const server = await startTestServer();
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'ep-1',
+                            IndexNumber: 1,
+                            MediaType: 'Video',
+                            Name: 'Pilot Episode',
+                            ParentIndexNumber: 1,
+                            SeriesName: 'Cosmic Frontier',
+                            Type: 'Episode'
+                        },
+                        {
+                            Id: 'ep-2',
+                            IndexNumber: 2,
+                            MediaType: 'Video',
+                            Name: 'Into the Nebula',
+                            ParentIndexNumber: 1,
+                            SeriesName: 'Cosmic Frontier',
+                            Type: 'Episode'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 1
+        );
+
+        const ep1PlaybackReq = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url.startsWith('/api/Items/ep-1/PlaybackInfo')
+        );
+        const playbackBody = isRecord(ep1PlaybackReq?.body)
+            ? ep1PlaybackReq.body
+            : null;
+        const deviceProfile =
+            playbackBody && isRecord(playbackBody['DeviceProfile'])
+                ? playbackBody['DeviceProfile']
+                : null;
+        const transcodingProfiles = deviceProfile
+            ? readRecordArray(deviceProfile, 'TranscodingProfiles')
+            : [];
+        const subtitleProfiles = deviceProfile
+            ? readRecordArray(deviceProfile, 'SubtitleProfiles')
+            : [];
+        const hlsFmp4Profile = transcodingProfiles.find(
+            (profile) =>
+                profile['Type'] === 'Video' &&
+                profile['Protocol'] === 'hls' &&
+                profile['Container'] === 'mp4'
+        );
+        const hlsAudioCodec =
+            typeof hlsFmp4Profile?.['AudioCodec'] === 'string'
+                ? hlsFmp4Profile['AudioCodec']
+                : '';
+
+        expect(hlsAudioCodec).toContain('eac3');
+        expect(hlsAudioCodec).toContain('ac3');
+        expect(
+            subtitleProfiles.some(
+                (profile) =>
+                    profile['Format'] === 'pgssub' &&
+                    profile['Method'] === 'External'
+            )
+        ).toBe(true);
+        expect(
+            subtitleProfiles.some(
+                (profile) =>
+                    profile['Format'] === 'ass' &&
+                    profile['Method'] === 'External'
+            )
+        ).toBe(true);
+
+        const initialPlaybackView = await page.evaluate(() => {
+            const badgesContainer = document.getElementById('media-badges');
+            const badges = Array.from(
+                document.querySelectorAll('#media-badges .mediaBadge')
+            ).map((el) => el.textContent);
+
+            return {
+                badges,
+                badgesVisible:
+                    badgesContainer !== null &&
+                    !badgesContainer.classList.contains('d-none'),
+                queueLength: window.__testCast?.getQueueItems().length ?? 0
+            };
+        });
+
+        expect(initialPlaybackView.badgesVisible).toBe(true);
+        expect(initialPlaybackView.badges).toContain('4K');
+        expect(initialPlaybackView.badges).toContain('HDR10');
+        expect(initialPlaybackView.badges).toContain('HEVC');
+        expect(initialPlaybackView.badges).toContain('5.1 E-AC-3');
+        expect(initialPlaybackView.badges).toContain('Direct Play');
+        expect(initialPlaybackView.queueLength).toBe(2);
+
+        await expect
+            .poll(() =>
+                server.requests.some(
+                    (r) =>
+                        r.method === 'GET' &&
+                        r.url.includes('/MediaSegments/ep-1')
+                )
+            )
+            .toBe(true);
+        await expect
+            .poll(() =>
+                server.requests.some(
+                    (r) =>
+                        r.method === 'GET' &&
+                        r.url.includes('/DisplayPreferences/usersettings')
+                )
+            )
+            .toBe(true);
+
+        await expect
+            .poll(async () => {
+                const seekCalls = await page.evaluate(() => {
+                    const existing = window.__testCast?.getSeekCalls() ?? [];
+
+                    if (!existing.includes(60)) {
+                        window.__testCast?.emitTimeUpdate(15);
+                    }
+
+                    return window.__testCast?.getSeekCalls() ?? [];
+                });
+
+                return seekCalls.includes(60);
+            })
+            .toBe(true);
+
+        const skipToast = await page.evaluate(() => {
+            const toast = document.getElementById('segment-toast');
+
+            return {
+                text: toast?.textContent ?? '',
+                visible: toast !== null && !toast.classList.contains('d-none')
+            };
+        });
+
+        expect(skipToast.visible).toBe(true);
+        expect(skipToast.text).toBe('Skipped Intro');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.emitTimeUpdate(120);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'SetSubtitleStreamIndex',
+                options: { index: 3 },
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await expect
+            .poll(() =>
+                server.requests.some(
+                    (r) =>
+                        r.method === 'GET' && r.url.includes('/subs/ep-1.ass')
+                )
+            )
+            .toBe(true);
+
+        await expect
+            .poll(async () =>
+                page.evaluate(() => {
+                    window.__testCast?.emitTimeUpdate(121);
+
+                    const canvas = document.getElementById('subtitle-canvas');
+
+                    if (!(canvas instanceof HTMLCanvasElement)) {
+                        return false;
+                    }
+
+                    const ctx = canvas.getContext('2d');
+
+                    if (!ctx) {
+                        return false;
+                    }
+
+                    const { data } = ctx.getImageData(
+                        0,
+                        0,
+                        canvas.width,
+                        canvas.height
+                    );
+
+                    for (let i = 3; i < data.length; i += 4) {
+                        if ((data[i] ?? 0) > 0) {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                })
+            )
+            .toBe(true);
+
+        const afterAssSub = await page.evaluate(() => ({
+            activeTracks: window.__testCast?.getActiveTrackIds() ?? [],
+            loadCount: window.__testCast?.getLoadCalls().length ?? 0
+        }));
+
+        expect(afterAssSub.loadCount).toBe(1);
+        expect(afterAssSub.activeTracks).toStrictEqual([]);
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'Seek',
+                options: { position: 150 },
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        const trickplayCheck = await page.evaluate(() => {
+            const preview = document.getElementById('trickplay-preview');
+
+            return {
+                backgroundImage: preview?.style.backgroundImage ?? '',
+                height: preview?.style.height ?? '',
+                seekCalls: window.__testCast?.getSeekCalls() ?? [],
+                visible:
+                    preview !== null && !preview.classList.contains('d-none'),
+                width: preview?.style.width ?? ''
+            };
+        });
+
+        expect(trickplayCheck.visible).toBe(true);
+        expect(trickplayCheck.backgroundImage).toContain(
+            '/Videos/ep-1/Trickplay/320/0.jpg?mediaSourceId=src-ep-1&api_key=e2e-token'
+        );
+        expect(trickplayCheck.width).toBe('320px');
+        expect(trickplayCheck.height).toBe('180px');
+        expect(trickplayCheck.seekCalls).toContain(150);
+
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(340);
+        });
+
+        const upNextView = await page.evaluate(() => {
+            const overlay = document.getElementById('up-next-overlay');
+
+            return {
+                countdown:
+                    document.getElementById('up-next-countdown')?.textContent ??
+                    '',
+                subtitle:
+                    document.getElementById('up-next-subtitle')?.textContent ??
+                    '',
+                title:
+                    document.getElementById('up-next-title')?.textContent ?? '',
+                visible:
+                    overlay !== null && !overlay.classList.contains('d-none')
+            };
+        });
+
+        expect(upNextView.visible).toBe(true);
+        expect(upNextView.title).toContain('Into the Nebula');
+        expect(upNextView.subtitle).toBe('Cosmic Frontier');
+        expect(upNextView.countdown).toBe('Up Next in 20s');
+
+        await expect
+            .poll(() =>
+                server.requests.some(
+                    (r) =>
+                        r.method === 'POST' &&
+                        r.url.startsWith('/api/Items/ep-2/PlaybackInfo')
+                )
+            )
+            .toBe(true);
+
+        await page.waitForTimeout(150);
+
+        const ep2PlaybackCountBeforeEnd = server.requests.filter(
+            (r) =>
+                r.method === 'POST' &&
+                r.url.startsWith('/api/Items/ep-2/PlaybackInfo')
+        ).length;
+
+        await page.evaluate(() => {
+            window.__testCast?.emitMediaFinished('END_OF_STREAM');
+        });
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 2
+        );
+
+        const afterGaplessAdvance = await page.evaluate(() => ({
+            bodyClass: document.body.className,
+            loadedId:
+                window.__testCast?.getLoadCalls()[1]?.media?.customData?.itemId
+        }));
+
+        expect(afterGaplessAdvance.bodyClass).toBe('playback');
+        expect(afterGaplessAdvance.loadedId).toBe('ep-2');
+        expect(
+            server.requests.filter(
+                (r) =>
+                    r.method === 'POST' &&
+                    r.url.startsWith('/api/Items/ep-2/PlaybackInfo')
+            ).length
+        ).toBe(ep2PlaybackCountBeforeEnd);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.0.0 music now playing: FLAC badge, synchronized LRC lyrics, and TinkerNorth namespace telemetry stats', async ({
+    page
+}) => {
+    const server = await startTestServer();
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        { Id: 'track-1', MediaType: 'Audio', Type: 'Audio' }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 1
+        );
+
+        await page.waitForFunction(
+            () =>
+                document.getElementById('music-lyric-active')?.textContent ===
+                'First verse begins'
+        );
+
+        const initialMusicView = await page.evaluate(() => {
+            const overlay = document.getElementById('music-overlay');
+            const badge = document.getElementById('music-badge');
+
+            return {
+                album:
+                    document.getElementById('music-album')?.textContent ?? '',
+                artist:
+                    document.getElementById('music-artist')?.textContent ?? '',
+                badgeText: badge?.textContent ?? '',
+                badgeVisible:
+                    badge !== null && !badge.classList.contains('d-none'),
+                bodyClass: document.body.className,
+                duration:
+                    document.getElementById('music-duration')?.textContent ??
+                    '',
+                overlayDisplay: overlay
+                    ? getComputedStyle(overlay).display
+                    : '',
+                title: document.getElementById('music-title')?.textContent ?? ''
+            };
+        });
+
+        expect(initialMusicView.bodyClass).toBe('music');
+        expect(initialMusicView.overlayDisplay).toBe('block');
+        expect(initialMusicView.title).toBe('Starlight Overture');
+        expect(initialMusicView.artist).toBe('Nova Ensemble');
+        expect(initialMusicView.album).toBe('Midnight Echoes');
+        expect(initialMusicView.badgeVisible).toBe(true);
+        expect(initialMusicView.badgeText).toContain('FLAC');
+        expect(initialMusicView.badgeText).toContain('24-bit');
+        expect(initialMusicView.badgeText).toContain('96 kHz');
+        expect(initialMusicView.duration).toBe('04:00');
+
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(12);
+        });
+
+        const syncedLyrics = await page.evaluate(() => ({
+            active:
+                document.getElementById('music-lyric-active')?.textContent ??
+                '',
+            next:
+                document.getElementById('music-lyric-next')?.textContent ?? '',
+            position:
+                document.getElementById('music-position')?.textContent ?? '',
+            prev: document.getElementById('music-lyric-prev')?.textContent ?? ''
+        }));
+
+        expect(syncedLyrics.prev).toBe('First verse begins');
+        expect(syncedLyrics.active).toBe('Chorus shines bright');
+        expect(syncedLyrics.next).toBe('Bridge fades away');
+        expect(syncedLyrics.position).toBe('00:12');
+
+        await page.evaluate(() => {
+            window.__testCast?.sendTinkerNorth({ command: 'ToggleStats' });
+            window.__testCast?.emitTimeUpdate(12.5);
+        });
+
+        await page.waitForFunction(() => {
+            const statsEl = document.getElementById('stats-overlay');
+
+            if (!statsEl || statsEl.classList.contains('d-none')) {
+                return false;
+            }
+
+            const text = statsEl.textContent;
+
+            return text.includes('35.0 Mbps') && text.includes('1 / 600');
+        });
+
+        const statsText = await page.evaluate(
+            () => document.getElementById('stats-overlay')?.textContent ?? ''
+        );
+
+        expect(statsText.split('\n').length).toBeGreaterThanOrEqual(6);
+        expect(statsText).toContain('Play Method: DirectPlay');
+        expect(statsText).toContain('Audio: FLAC');
+        expect(statsText).toContain('35.0 Mbps');
+        expect(statsText).toContain('Dropped 1 / 600');
+        expect(statsText).toContain('Stalls 0');
+        expect(statsText).toContain('3840\u00d72160');
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.0.0 hosted settings companion page authenticates, loads preferences, persists updated CustomPrefs, and logs out cleanly', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const externalRequests: string[] = [];
+
+    page.on('request', (req) => {
+        if (!req.url().startsWith('http://127.0.0.1:')) {
+            externalRequests.push(req.url());
+        }
+    });
+
+    try {
+        await page.goto(server.settingsUrl, { waitUntil: 'networkidle' });
+
+        expect(externalRequests).toStrictEqual([]);
+        await expect(page.locator('#preferences-section')).toBeHidden();
+
+        await page.fill('#server-url', server.apiBaseUrl);
+        await page.fill('#username', 'alice');
+        await page.fill('#password', 's3cr3t');
+        await page.click('#connect-button');
+
+        await expect(page.locator('#preferences-section')).toBeVisible();
+        await expect(page.locator('#pref-auto-skip-intro')).toBeChecked();
+        await expect(page.locator('#pref-show-codec-badges')).toBeChecked();
+        await expect(page.locator('#pref-show-up-next')).toBeChecked();
+
+        await page.uncheck('#pref-auto-skip-intro');
+        await page.selectOption('#pref-max-bitrate', 'custom');
+        await expect(page.locator('#custom-bitrate-row')).toBeVisible();
+        await page.fill('#pref-max-bitrate-custom', '25');
+        await page.click('#save-button');
+
+        await expect(page.locator('#status-banner')).toContainText(
+            'Preferences saved to Jellyfin and temporary session signed out.'
+        );
+        await expect(page.locator('#preferences-section')).toBeHidden();
+        await expect(page.locator('#password')).toHaveValue('');
+
+        const saveReq = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url.startsWith(
+                    '/api/DisplayPreferences/usersettings?client=tinkernorth-cast'
+                )
+        );
+        const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
+        const savedCustomPrefs =
+            saveBody && isRecord(saveBody['CustomPrefs'])
+                ? saveBody['CustomPrefs']
+                : null;
+        const logoutReq = server.requests.find(
+            (r) => r.method === 'POST' && r.url === '/api/Sessions/Logout'
+        );
+
+        expect(saveReq).toBeDefined();
+        expect(server.savedPreferences).toHaveLength(1);
+        expect(savedCustomPrefs?.['autoSkipIntro']).toBe('false');
+        expect(savedCustomPrefs?.['maxBitrateCap']).toBe('25000000');
+        expect(savedCustomPrefs?.['showCodecBadges']).toBe('true');
+        expect(savedCustomPrefs?.['showUpNext']).toBe('true');
+        expect(logoutReq).toBeDefined();
+        expect(logoutReq?.authorization).toContain('Token="settings-tok"');
     } finally {
         await server.close();
     }

@@ -1,0 +1,789 @@
+import { describe, expect, test } from 'vitest';
+import type {
+    JellyfinItem,
+    LyricLineDto,
+    MediaSegmentDto,
+    TrickplayInfo
+} from '../../jellyfin/types';
+import { normalizeLyrics, resolveActiveLyricsWindow } from '../lyrics';
+import {
+    DEFAULT_RECEIVER_PREFERENCES,
+    parseReceiverPreferences,
+    RECEIVER_PREFERENCES_CLIENT,
+    RECEIVER_PREFERENCES_ID,
+    serializeReceiverPreferences
+} from '../preferences';
+import {
+    classifyPlaybackError,
+    computeNextRecoveryStep,
+    createInitialRecoveryState,
+    EMPTY_CAPABILITY_OVERRIDES,
+    mergeCapabilityOverrides
+} from '../recovery';
+import {
+    evaluateMediaSegments,
+    formatSegmentSkipLabel,
+    normalizeMediaSegments
+} from '../segments';
+import { resolveTrickplayPreview } from '../trickplay';
+
+describe('preferences module', () => {
+    test('parses booleans, string encodings, bitrate ceilings, fallbacks, and round-trips serialization immutably', () => {
+        expect(RECEIVER_PREFERENCES_CLIENT).toBe('tinkernorth-cast');
+        expect(RECEIVER_PREFERENCES_ID).toBe('usersettings');
+        expect(Object.isFrozen(DEFAULT_RECEIVER_PREFERENCES)).toBe(true);
+
+        expect(parseReceiverPreferences(null)).toBe(
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+        expect(parseReceiverPreferences(undefined)).toBe(
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+
+        const parsed = parseReceiverPreferences({
+            ambientClock24h: 'true',
+            autoSkipIntro: '0',
+            autoSkipRecap: ' 1 ',
+            enableClientSubtitles: 'FALSE',
+            enableHdr: false,
+            enableSurroundSound: true,
+            maxBitrateCap: '24000000.6',
+            showCodecBadges: 'invalid-bool',
+            showStatsOverlay: 42,
+            showUpNext: null
+        });
+
+        expect(Object.isFrozen(parsed)).toBe(true);
+        expect(parsed).toStrictEqual({
+            ambientClock24h: true,
+            autoSkipIntro: false,
+            autoSkipRecap: true,
+            enableClientSubtitles: false,
+            enableHdr: false,
+            enableSurroundSound: true,
+            maxBitrateCap: 24_000_001,
+            showCodecBadges: true,
+            showStatsOverlay: false,
+            showUpNext: true
+        });
+
+        const serialized = serializeReceiverPreferences(parsed);
+
+        expect(Object.isFrozen(serialized)).toBe(true);
+        expect(serialized).toStrictEqual({
+            ambientClock24h: 'true',
+            autoSkipIntro: 'false',
+            autoSkipRecap: 'true',
+            enableClientSubtitles: 'false',
+            enableHdr: 'false',
+            enableSurroundSound: 'true',
+            maxBitrateCap: '24000001',
+            showCodecBadges: 'true',
+            showStatsOverlay: 'false',
+            showUpNext: 'true'
+        });
+
+        expect(parseReceiverPreferences(serialized)).toStrictEqual(parsed);
+        expect(
+            serializeReceiverPreferences(DEFAULT_RECEIVER_PREFERENCES)[
+                'maxBitrateCap'
+            ]
+        ).toBe('');
+    });
+
+    test('handles every maxBitrateCap edge case and merges partial patches onto a custom base', () => {
+        const base = parseReceiverPreferences({
+            ambientClock24h: true,
+            maxBitrateCap: 15_000_000
+        });
+
+        expect(base.maxBitrateCap).toBe(15_000_000);
+        expect(
+            parseReceiverPreferences({ maxBitrateCap: null }, base)
+                .maxBitrateCap
+        ).toBeNull();
+        expect(
+            parseReceiverPreferences({ maxBitrateCap: '' }, base).maxBitrateCap
+        ).toBeNull();
+        expect(
+            parseReceiverPreferences({ maxBitrateCap: '0' }, base).maxBitrateCap
+        ).toBeNull();
+        expect(
+            parseReceiverPreferences({ maxBitrateCap: 0 }, base).maxBitrateCap
+        ).toBe(15_000_000);
+        expect(
+            parseReceiverPreferences({ maxBitrateCap: -500 }, base)
+                .maxBitrateCap
+        ).toBe(15_000_000);
+        expect(
+            parseReceiverPreferences(
+                { maxBitrateCap: Number.POSITIVE_INFINITY },
+                base
+            ).maxBitrateCap
+        ).toBe(15_000_000);
+        expect(
+            parseReceiverPreferences({ maxBitrateCap: '-100' }, base)
+                .maxBitrateCap
+        ).toBe(15_000_000);
+        expect(
+            parseReceiverPreferences({ maxBitrateCap: 'not-a-number' }, base)
+                .maxBitrateCap
+        ).toBe(15_000_000);
+        expect(
+            parseReceiverPreferences({ maxBitrateCap: true }, base)
+                .maxBitrateCap
+        ).toBe(15_000_000);
+        expect(
+            parseReceiverPreferences({ maxBitrateCap: 8_500_000.4 }, base)
+                .maxBitrateCap
+        ).toBe(8_500_000);
+
+        const patched = parseReceiverPreferences(
+            { showStatsOverlay: true },
+            base
+        );
+
+        expect(patched.ambientClock24h).toBe(true);
+        expect(patched.maxBitrateCap).toBe(15_000_000);
+        expect(patched.showStatsOverlay).toBe(true);
+    });
+});
+
+describe('recovery module', () => {
+    test('classifies CAF detailed error codes and merges user preferences with recovery overrides', () => {
+        expect(classifyPlaybackError(undefined)).toBe('video');
+        expect(classifyPlaybackError('')).toBe('video');
+        expect(classifyPlaybackError('905')).toBe('video');
+        expect(classifyPlaybackError('102')).toBe('network');
+        expect(classifyPlaybackError('104')).toBe('network');
+        expect(classifyPlaybackError('NETWORK_ERROR')).toBe('network');
+        expect(classifyPlaybackError('HTTP_503')).toBe('network');
+        expect(classifyPlaybackError('Request timeout')).toBe('network');
+        expect(classifyPlaybackError('HLS_MANIFEST_LOAD_ERROR')).toBe(
+            'network'
+        );
+        expect(classifyPlaybackError('301')).toBe('audio');
+        expect(classifyPlaybackError('302')).toBe('audio');
+        expect(classifyPlaybackError('AUDIO_DECODER_INIT_FAILED')).toBe(
+            'audio'
+        );
+
+        const initial = createInitialRecoveryState();
+
+        expect(Object.isFrozen(initial)).toBe(true);
+        expect(initial.overrides).toBe(EMPTY_CAPABILITY_OVERRIDES);
+
+        const mergedAllEnabled = mergeCapabilityOverrides(initial.overrides, {
+            enableClientSubtitles: true,
+            enableHdr: true,
+            enableSurroundSound: true
+        });
+
+        expect(mergedAllEnabled).toStrictEqual(EMPTY_CAPABILITY_OVERRIDES);
+
+        const mergedDisabledByPrefs = mergeCapabilityOverrides(
+            initial.overrides,
+            {
+                enableClientSubtitles: false,
+                enableHdr: false,
+                enableSurroundSound: false
+            }
+        );
+
+        expect(mergedDisabledByPrefs).toStrictEqual({
+            disableAv1: false,
+            disableClientSubtitles: true,
+            disableHdr: true,
+            disableHevc: false,
+            disableSurround: true
+        });
+
+        const mergedDisabledByRecovery = mergeCapabilityOverrides(
+            Object.freeze({
+                disableAv1: true,
+                disableClientSubtitles: true,
+                disableHdr: true,
+                disableHevc: true,
+                disableSurround: true
+            }),
+            {
+                enableClientSubtitles: true,
+                enableHdr: true,
+                enableSurroundSound: true
+            }
+        );
+
+        expect(mergedDisabledByRecovery).toStrictEqual({
+            disableAv1: true,
+            disableClientSubtitles: true,
+            disableHdr: true,
+            disableHevc: true,
+            disableSurround: true
+        });
+    });
+
+    test('walks full surgical multi-step recovery sequence before falling back to transcode and exhausting', () => {
+        let recovery = createInitialRecoveryState();
+        const streamTraits = {
+            isHdrActive: true,
+            isHevcOrAv1Active: true,
+            isSurroundActive: true,
+            isTranscoding: false
+        };
+
+        const stepNet = computeNextRecoveryStep(recovery, {
+            ...streamTraits,
+            detailedErrorCode: '104'
+        });
+
+        expect(stepNet.kind).toBe('retry');
+
+        if (stepNet.kind === 'retry') {
+            expect(stepNet.forceTranscode).toBe(false);
+            expect(stepNet.nextRecovery.networkRetryCount).toBe(1);
+            recovery = stepNet.nextRecovery;
+        }
+
+        const stepAudio = computeNextRecoveryStep(recovery, {
+            ...streamTraits,
+            detailedErrorCode: '301'
+        });
+
+        expect(stepAudio.kind).toBe('retry');
+
+        if (stepAudio.kind === 'retry') {
+            expect(stepAudio.forceTranscode).toBe(false);
+            expect(stepAudio.nextRecovery.overrides.disableSurround).toBe(true);
+            recovery = stepAudio.nextRecovery;
+        }
+
+        const stepHdr = computeNextRecoveryStep(recovery, {
+            ...streamTraits,
+            detailedErrorCode: '302'
+        });
+
+        expect(stepHdr.kind).toBe('retry');
+
+        if (stepHdr.kind === 'retry') {
+            expect(stepHdr.forceTranscode).toBe(false);
+            expect(stepHdr.nextRecovery.overrides.disableHdr).toBe(true);
+            recovery = stepHdr.nextRecovery;
+        }
+
+        const partialHevcDisabled = Object.freeze({
+            ...recovery,
+            overrides: Object.freeze({
+                ...recovery.overrides,
+                disableHevc: true
+            })
+        });
+        const stepAv1 = computeNextRecoveryStep(partialHevcDisabled, {
+            ...streamTraits,
+            detailedErrorCode: '905'
+        });
+
+        expect(stepAv1.kind).toBe('retry');
+
+        if (stepAv1.kind === 'retry') {
+            expect(stepAv1.forceTranscode).toBe(false);
+            expect(stepAv1.nextRecovery.overrides.disableAv1).toBe(true);
+            expect(stepAv1.nextRecovery.overrides.disableHevc).toBe(true);
+            recovery = stepAv1.nextRecovery;
+        }
+
+        const stepTranscode = computeNextRecoveryStep(recovery, {
+            ...streamTraits,
+            detailedErrorCode: '104'
+        });
+
+        expect(stepTranscode.kind).toBe('retry');
+
+        if (stepTranscode.kind === 'retry') {
+            expect(stepTranscode.forceTranscode).toBe(true);
+            expect(stepTranscode.nextRecovery.usedForceTranscode).toBe(true);
+            recovery = stepTranscode.nextRecovery;
+        }
+
+        const exhaustedNamed = computeNextRecoveryStep(recovery, {
+            ...streamTraits,
+            detailedErrorCode: '905',
+            isTranscoding: true
+        });
+
+        expect(exhaustedNamed).toStrictEqual({
+            kind: 'exhausted',
+            message: 'Playback failed (905)'
+        });
+
+        const exhaustedDefault = computeNextRecoveryStep(recovery, {
+            isHdrActive: false,
+            isHevcOrAv1Active: false,
+            isSurroundActive: false,
+            isTranscoding: true
+        });
+
+        expect(exhaustedDefault).toStrictEqual({
+            kind: 'exhausted',
+            message: 'Playback failed (MediaError)'
+        });
+    });
+
+    test('triggers HEVC/AV1 downgrade directly when disableHevc is false and skips inapplicable steps', () => {
+        const directHevc = computeNextRecoveryStep(
+            createInitialRecoveryState(),
+            {
+                detailedErrorCode: '301',
+                isHdrActive: false,
+                isHevcOrAv1Active: true,
+                isSurroundActive: false,
+                isTranscoding: false
+            }
+        );
+
+        expect(directHevc.kind).toBe('retry');
+
+        if (directHevc.kind === 'retry') {
+            expect(directHevc.nextRecovery.overrides.disableHevc).toBe(true);
+            expect(directHevc.nextRecovery.overrides.disableAv1).toBe(true);
+        }
+    });
+});
+
+describe('segments module', () => {
+    test('normalizes, filters invalid entries, sorts segments, and formats every segment type label', () => {
+        expect(normalizeMediaSegments(null)).toStrictEqual([]);
+        expect(normalizeMediaSegments(undefined)).toStrictEqual([]);
+        expect(normalizeMediaSegments([])).toStrictEqual([]);
+
+        const raw: readonly MediaSegmentDto[] = [
+            {
+                EndTicks: 1_200_000_000,
+                Id: 'seg-intro',
+                StartTicks: 300_000_000,
+                Type: 'Intro'
+            },
+            {
+                EndTicks: 200_000_000,
+                Id: 'seg-recap',
+                StartTicks: 50_000_000,
+                Type: 'Recap'
+            },
+            {
+                EndTicks: 100_000_000,
+                Id: 'seg-bad-range',
+                StartTicks: 100_000_000,
+                Type: 'Commercial'
+            },
+            {
+                EndTicks: 400_000_000,
+                Id: '',
+                StartTicks: 100_000_000,
+                Type: 'Preview'
+            }
+        ];
+
+        const normalized = normalizeMediaSegments(raw);
+
+        expect(Object.isFrozen(normalized)).toBe(true);
+        expect(normalized).toStrictEqual([
+            { endSec: 20, id: 'seg-recap', startSec: 5, type: 'Recap' },
+            { endSec: 120, id: 'seg-intro', startSec: 30, type: 'Intro' }
+        ]);
+
+        expect(formatSegmentSkipLabel('Intro')).toBe('Skipped Intro');
+        expect(formatSegmentSkipLabel('Recap')).toBe('Skipped Recap');
+        expect(formatSegmentSkipLabel('Commercial')).toBe('Skipped Ad');
+        expect(formatSegmentSkipLabel('Preview')).toBe('Skipped Preview');
+        expect(formatSegmentSkipLabel('Outro')).toBe('Skipped Credits');
+        expect(formatSegmentSkipLabel('Unknown')).toBe('Skipped Segment');
+    });
+
+    test('evaluates auto-skip preferences, manual skippable windows, overlaps, and outro countdowns', () => {
+        const segments = normalizeMediaSegments([
+            {
+                EndTicks: 300_000_000,
+                Id: 'recap-1',
+                StartTicks: 0,
+                Type: 'Recap'
+            },
+            {
+                EndTicks: 900_000_000,
+                Id: 'intro-1',
+                StartTicks: 250_000_000,
+                Type: 'Intro'
+            },
+            {
+                EndTicks: 950_000_000,
+                Id: 'intro-2',
+                StartTicks: 400_000_000,
+                Type: 'Intro'
+            },
+            {
+                EndTicks: 1_500_000_000,
+                Id: 'ad-1',
+                StartTicks: 1_200_000_000,
+                Type: 'Commercial'
+            },
+            {
+                EndTicks: 2_000_000_000,
+                Id: 'unknown-1',
+                StartTicks: 1_800_000_000,
+                Type: 'Unknown'
+            },
+            {
+                EndTicks: 3_000_000_000,
+                Id: 'outro-1',
+                StartTicks: 2_700_000_000,
+                Type: 'Outro'
+            }
+        ]);
+
+        const recapOff = evaluateMediaSegments(
+            segments,
+            [],
+            10,
+            300,
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+
+        expect(recapOff.autoSkipSegment).toBeNull();
+        expect(recapOff.skippableSegment?.id).toBe('recap-1');
+
+        const recapOn = evaluateMediaSegments(segments, [], 10, 300, {
+            ...DEFAULT_RECEIVER_PREFERENCES,
+            autoSkipRecap: true
+        });
+
+        expect(recapOn.autoSkipSegment?.id).toBe('recap-1');
+
+        const overlap = evaluateMediaSegments(
+            segments,
+            [],
+            50,
+            300,
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+
+        expect(overlap.skippableSegment?.id).toBe('intro-1');
+        expect(overlap.autoSkipSegment?.id).toBe('intro-1');
+
+        const alreadySkipped = evaluateMediaSegments(
+            segments,
+            ['intro-1', 'intro-2'],
+            50,
+            300,
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+
+        expect(alreadySkipped.skippableSegment?.id).toBe('intro-1');
+        expect(alreadySkipped.autoSkipSegment).toBeNull();
+
+        const commercial = evaluateMediaSegments(
+            segments,
+            [],
+            130,
+            300,
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+
+        expect(commercial.skippableSegment?.id).toBe('ad-1');
+        expect(commercial.autoSkipSegment).toBeNull();
+
+        const unknownSegment = evaluateMediaSegments(
+            segments,
+            [],
+            190,
+            300,
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+
+        expect(unknownSegment).toStrictEqual({
+            autoSkipSegment: null,
+            inOutro: false,
+            outroRemainingSec: null,
+            skippableSegment: null
+        });
+
+        const outroWithDuration = evaluateMediaSegments(
+            segments,
+            [],
+            280.4,
+            300,
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+
+        expect(outroWithDuration).toStrictEqual({
+            autoSkipSegment: null,
+            inOutro: true,
+            outroRemainingSec: 20,
+            skippableSegment: null
+        });
+
+        const outroZeroDuration = evaluateMediaSegments(
+            segments,
+            [],
+            290,
+            0,
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+
+        expect(outroZeroDuration.inOutro).toBe(true);
+        expect(outroZeroDuration.outroRemainingSec).toBe(10);
+
+        const endBoundary = evaluateMediaSegments(
+            segments,
+            [],
+            299.6,
+            300,
+            DEFAULT_RECEIVER_PREFERENCES
+        );
+
+        expect(endBoundary.inOutro).toBe(false);
+    });
+});
+
+describe('lyrics module', () => {
+    test('normalizes synced, unsynced, negative, blank, and unsorted lyrics', () => {
+        expect(normalizeLyrics(null)).toStrictEqual([]);
+        expect(normalizeLyrics(undefined)).toStrictEqual([]);
+        expect(normalizeLyrics([])).toStrictEqual([]);
+
+        const syncedRaw: readonly LyricLineDto[] = [
+            { Start: 200_000_000, Text: '  Line Two  ' },
+            { Start: 50_000_000, Text: '   ' },
+            { Start: -10_000_000, Text: 'Line Zero' },
+            { Start: 100_000_000, Text: 'Line One' }
+        ];
+        const synced = normalizeLyrics(syncedRaw);
+
+        expect(Object.isFrozen(synced)).toBe(true);
+        expect(synced).toStrictEqual([
+            { startSec: 0, text: 'Line Zero' },
+            { startSec: 10, text: 'Line One' },
+            { startSec: 20, text: 'Line Two' }
+        ]);
+
+        const unsyncedRaw: readonly LyricLineDto[] = [
+            { Start: null, Text: 'Verse 1' },
+            { Start: Number.NaN, Text: 'Chorus' },
+            { Text: '' }
+        ];
+        const unsynced = normalizeLyrics(unsyncedRaw);
+
+        expect(unsynced).toStrictEqual([
+            { startSec: null, text: 'Verse 1' },
+            { startSec: null, text: 'Chorus' }
+        ]);
+    });
+
+    test('resolves 3-line karaoke windows via binary search and falls back cleanly for static/empty lyrics', () => {
+        expect(resolveActiveLyricsWindow([], 10)).toBeNull();
+
+        const singleStatic = normalizeLyrics([{ Text: 'Only line' }]);
+
+        expect(resolveActiveLyricsWindow(singleStatic, 0)).toStrictEqual({
+            active: 'Only line',
+            next: '',
+            previous: '',
+            synced: false
+        });
+
+        const multiStatic = normalizeLyrics([
+            { Text: 'First line' },
+            { Text: 'Second line' }
+        ]);
+
+        expect(resolveActiveLyricsWindow(multiStatic, 42)).toStrictEqual({
+            active: 'First line',
+            next: 'Second line',
+            previous: '',
+            synced: false
+        });
+
+        const mixed = normalizeLyrics([
+            { Start: null, Text: 'Header note' },
+            { Start: 50_000_000, Text: 'Alpha' },
+            { Start: 120_000_000, Text: 'Beta' },
+            { Start: 200_000_000, Text: 'Gamma' }
+        ]);
+
+        expect(resolveActiveLyricsWindow(mixed, 2)).toStrictEqual({
+            active: '',
+            next: 'Alpha',
+            previous: '',
+            synced: true
+        });
+        expect(resolveActiveLyricsWindow(mixed, 5)).toStrictEqual({
+            active: 'Alpha',
+            next: 'Beta',
+            previous: '',
+            synced: true
+        });
+        expect(resolveActiveLyricsWindow(mixed, 15)).toStrictEqual({
+            active: 'Beta',
+            next: 'Gamma',
+            previous: 'Alpha',
+            synced: true
+        });
+        expect(resolveActiveLyricsWindow(mixed, 25)).toStrictEqual({
+            active: 'Gamma',
+            next: '',
+            previous: 'Beta',
+            synced: true
+        });
+    });
+});
+
+describe('trickplay module', () => {
+    const SERVER = 'https://jellyfin.example';
+
+    const VARIANT_160: TrickplayInfo = {
+        Height: 90,
+        Interval: 10_000,
+        ThumbnailCount: 50,
+        TileHeight: 5,
+        TileWidth: 5,
+        Width: 160
+    };
+    const VARIANT_320: TrickplayInfo = {
+        Height: 180,
+        Interval: 10_000,
+        ThumbnailCount: 30,
+        TileHeight: 5,
+        TileWidth: 5,
+        Width: 320
+    };
+    const VARIANT_640: TrickplayInfo = {
+        Height: 360,
+        Interval: 10_000,
+        ThumbnailCount: 30,
+        TileHeight: 5,
+        TileWidth: 5,
+        Width: 640
+    };
+
+    const ITEM: JellyfinItem = {
+        Id: 'vid 1',
+        Trickplay: {
+            'ms-main': {
+                '160': VARIANT_160,
+                '320': VARIANT_320,
+                '640': VARIANT_640
+            }
+        }
+    };
+
+    test('returns null for missing item, metadata, server address, or invalid Trickplay variants', () => {
+        expect(resolveTrickplayPreview(null, 'ms-main', 10, SERVER)).toBeNull();
+        expect(resolveTrickplayPreview({}, 'ms-main', 10, SERVER)).toBeNull();
+        expect(
+            resolveTrickplayPreview({ Id: 'v1' }, 'ms-main', 10, SERVER)
+        ).toBeNull();
+        expect(resolveTrickplayPreview(ITEM, 'ms-main', 10, '   ')).toBeNull();
+        expect(
+            resolveTrickplayPreview(
+                { Id: 'v1', Trickplay: {} },
+                'ms-main',
+                10,
+                SERVER
+            )
+        ).toBeNull();
+        expect(
+            resolveTrickplayPreview(
+                {
+                    Id: 'v1',
+                    Trickplay: {
+                        'ms-bad': {
+                            bad: {
+                                Height: 0,
+                                Interval: 10_000,
+                                ThumbnailCount: 10,
+                                TileHeight: 5,
+                                TileWidth: 5,
+                                Width: 320
+                            }
+                        }
+                    }
+                },
+                'ms-bad',
+                10,
+                SERVER
+            )
+        ).toBeNull();
+    });
+
+    test('selects ~320px variant, computes multi-tile sprite offsets, clamps boundaries, and falls back across media sources', () => {
+        const atZero = resolveTrickplayPreview(
+            ITEM,
+            'ms-main',
+            -5,
+            SERVER,
+            'tok-1'
+        );
+
+        expect(atZero).toStrictEqual({
+            height: 180,
+            offsetX: 0,
+            offsetY: 0,
+            tileIndex: 0,
+            timestampSec: 0,
+            url: 'https://jellyfin.example/Videos/vid%201/Trickplay/320/0.jpg?mediaSourceId=ms-main&api_key=tok-1',
+            width: 320
+        });
+        expect(Object.isFrozen(atZero)).toBe(true);
+
+        const atNan = resolveTrickplayPreview(ITEM, null, Number.NaN, SERVER);
+
+        expect(atNan?.timestampSec).toBe(0);
+        expect(atNan?.tileIndex).toBe(0);
+        expect(atNan?.url).toBe(
+            'https://jellyfin.example/Videos/vid%201/Trickplay/320/0.jpg?mediaSourceId=ms-main'
+        );
+
+        const tileZeroMid = resolveTrickplayPreview(
+            ITEM,
+            'ms-missing',
+            75,
+            SERVER
+        );
+
+        expect(tileZeroMid).toStrictEqual({
+            height: 180,
+            offsetX: 640,
+            offsetY: 180,
+            tileIndex: 0,
+            timestampSec: 75,
+            url: 'https://jellyfin.example/Videos/vid%201/Trickplay/320/0.jpg?mediaSourceId=ms-main',
+            width: 320
+        });
+
+        const tileOne = resolveTrickplayPreview(ITEM, 'ms-main', 272, SERVER);
+
+        expect(tileOne).toStrictEqual({
+            height: 180,
+            offsetX: 640,
+            offsetY: 0,
+            tileIndex: 1,
+            timestampSec: 272,
+            url: 'https://jellyfin.example/Videos/vid%201/Trickplay/320/1.jpg?mediaSourceId=ms-main',
+            width: 320
+        });
+
+        const clampedEnd = resolveTrickplayPreview(
+            ITEM,
+            'ms-main',
+            9_999,
+            SERVER
+        );
+
+        expect(clampedEnd).toStrictEqual({
+            height: 180,
+            offsetX: 1280,
+            offsetY: 0,
+            tileIndex: 1,
+            timestampSec: 9_999,
+            url: 'https://jellyfin.example/Videos/vid%201/Trickplay/320/1.jpg?mediaSourceId=ms-main',
+            width: 320
+        });
+    });
+});

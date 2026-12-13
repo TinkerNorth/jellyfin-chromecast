@@ -185,7 +185,8 @@ export function buildMediaLoadSpec(
 
     return Object.freeze({
         activeTrackIds: resolveInitialActiveTrackIds(
-            streamInfo.subtitleStreamIndex
+            streamInfo.subtitleStreamIndex,
+            streamInfo.tracks
         ),
         autoplay: true,
         contentId: streamInfo.url,

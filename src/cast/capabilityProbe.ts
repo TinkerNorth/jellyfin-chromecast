@@ -11,7 +11,10 @@ export type CanDisplayTypeFn = (
 
 export interface RawDeviceCapabilities {
     readonly displaySupported: boolean;
+    readonly dolbyAtmosSupported?: boolean;
+    readonly dvSupported?: boolean;
     readonly hdrSupported: boolean;
+    readonly hiResAudioSupported?: boolean;
 }
 
 export interface Resolution {
@@ -37,8 +40,11 @@ export interface DeviceCapabilitiesSnapshot {
     readonly ac3Supported: boolean;
     readonly audioCodecs: readonly string[];
     readonly displaySupported: boolean;
+    readonly dtsSupported: boolean;
+    readonly dvSupported: boolean;
     readonly eac3Supported: boolean;
     readonly hdrSupported: boolean;
+    readonly hiResAudioSupported: boolean;
     readonly hlsFmp4AudioCodecs: readonly string[];
     readonly hlsFmp4VideoCodecs: readonly VideoCodec[];
     readonly hlsTsAudioCodecs: readonly string[];
@@ -46,6 +52,7 @@ export interface DeviceCapabilitiesSnapshot {
     readonly maxDefaultBitrate: number;
     readonly mp4AudioCodecs: readonly string[];
     readonly mp4VideoCodecs: readonly VideoCodec[];
+    readonly surroundSupported: boolean;
     readonly videoCodecs: readonly ProbedVideoCodec[];
     readonly webmAudioCodecs: readonly string[];
     readonly webmVideoCodecs: readonly VideoCodec[];
@@ -61,17 +68,15 @@ const ALL_VIDEO_CODECS: readonly VideoCodec[] = [
 
 const MP4_VIDEO_CODEC_ORDER: readonly VideoCodec[] = ['av1', 'hevc', 'h264'];
 const WEBM_VIDEO_CODEC_ORDER: readonly VideoCodec[] = ['av1', 'vp9', 'vp8'];
-const SUPPORTED_AUDIO_CODECS: readonly string[] = [
+const SUPPORTED_AUDIO_CODECS: readonly string[] = Object.freeze([
     'opus',
     'vorbis',
     'mp3',
     'aac',
     'flac',
     'wav'
-];
-const WEBM_AUDIO_CODECS: readonly string[] = ['vorbis', 'opus'];
-const HLS_FMP4_AUDIO_CODECS: readonly string[] = ['aac'];
-const HLS_TS_AUDIO_CODECS: readonly string[] = ['aac', 'mp3'];
+]);
+const WEBM_AUDIO_CODECS: readonly string[] = Object.freeze(['vorbis', 'opus']);
 
 const CODEC_MIME_TYPE: Readonly<Record<VideoCodec, string>> = {
     av1: 'video/webm',
@@ -416,6 +421,7 @@ function probeMaxResolution(
  * Probe supported SDR, HDR, HLG, and Dolby Vision video ranges for a codec profile.
  * @param canDisplayType - Cast media support predicate.
  * @param hdrSupported - Whether device + display report HDR support.
+ * @param allowDolbyVision - Whether Dolby Vision ranges should be probed.
  * @param codec - Video codec.
  * @param profile - Codec profile name.
  * @param level - Codec level.
@@ -424,6 +430,7 @@ function probeMaxResolution(
 function probeVideoRanges(
     canDisplayType: CanDisplayTypeFn,
     hdrSupported: boolean,
+    allowDolbyVision: boolean,
     codec: VideoCodec,
     profile: string,
     level: number
@@ -445,23 +452,23 @@ function probeVideoRanges(
                 ranges.add('HLG');
             }
 
-            const doviLevel = lookupDoviLevel(level, HEVC_DOVI_TIERS);
+            if (allowDolbyVision) {
+                const doviLevel = lookupDoviLevel(level, HEVC_DOVI_TIERS);
 
-            if (canDisplayType(mimeType, `dvhe.05.${doviLevel}`)) {
-                ranges.add('DOVI');
-            }
+                if (canDisplayType(mimeType, `dvhe.05.${doviLevel}`)) {
+                    ranges.add('DOVI');
+                }
 
-            if (canDisplayType(mimeType, `dvhe.08.${doviLevel}`)) {
-                ranges.add('DOVIWithSDR');
-                ranges.add('DOVIWithHLG');
-                ranges.add('DOVIWithHDR10');
+                if (canDisplayType(mimeType, `dvhe.08.${doviLevel}`)) {
+                    ranges.add('DOVIWithSDR');
+                    ranges.add('DOVIWithHLG');
+                    ranges.add('DOVIWithHDR10');
+                }
             }
 
             break;
         }
         case 'av1': {
-            const doviLevel = lookupDoviLevel(level, AV1_DOVI_TIERS);
-
             if (canDisplayType(mimeType, `${tenBitCodec}.110.09.16.09.0`)) {
                 ranges.add('HDR10');
                 ranges.add('HDR10Plus');
@@ -471,11 +478,15 @@ function probeVideoRanges(
                 ranges.add('HLG');
             }
 
-            if (canDisplayType(mimeType, `dav1.10.${doviLevel}`)) {
-                ranges.add('DOVI');
-                ranges.add('DOVIWithSDR');
-                ranges.add('DOVIWithHLG');
-                ranges.add('DOVIWithHDR10');
+            if (allowDolbyVision) {
+                const doviLevel = lookupDoviLevel(level, AV1_DOVI_TIERS);
+
+                if (canDisplayType(mimeType, `dav1.10.${doviLevel}`)) {
+                    ranges.add('DOVI');
+                    ranges.add('DOVIWithSDR');
+                    ranges.add('DOVIWithHLG');
+                    ranges.add('DOVIWithHDR10');
+                }
             }
 
             break;
@@ -488,7 +499,7 @@ function probeVideoRanges(
             break;
         }
         case 'h264': {
-            if (normalized !== 'high') {
+            if (normalized !== 'high' || !allowDolbyVision) {
                 break;
             }
 
@@ -544,11 +555,50 @@ export function probeDeviceCapabilities(
 ): DeviceCapabilitiesSnapshot {
     const ac3Supported = canDisplayType('audio/mp4', 'ac-3');
     const eac3Supported = canDisplayType('audio/mp4', 'ec-3');
-    const mp4AudioCodecs = Object.freeze([
+    const dtsSupported =
+        canDisplayType('audio/mp4', 'dtsc') ||
+        canDisplayType('audio/mp4', 'dts+');
+    const opusInMp4Supported = canDisplayType('audio/mp4', 'opus');
+    const flacInMp4Supported = canDisplayType('audio/mp4', 'flac');
+    const alacSupported = canDisplayType('audio/mp4', 'alac');
+    const surroundSupported =
+        Boolean(rawCaps.dolbyAtmosSupported) ||
+        eac3Supported ||
+        ac3Supported ||
+        dtsSupported;
+    const hiResAudioSupported = Boolean(rawCaps.hiResAudioSupported);
+    const dvSupported = Boolean(rawCaps.dvSupported);
+    const allowDolbyVision = rawCaps.dvSupported ?? rawCaps.hdrSupported;
+
+    const audioCodecs = Object.freeze([
+        ...SUPPORTED_AUDIO_CODECS,
+        ...(alacSupported ? ['alac'] : []),
+        ...(eac3Supported ? ['eac3'] : []),
+        ...(ac3Supported ? ['ac3'] : []),
+        ...(dtsSupported ? ['dts'] : [])
+    ]);
+    const hlsFmp4AudioCodecs = Object.freeze([
+        'aac',
+        ...(eac3Supported ? ['eac3'] : []),
+        ...(ac3Supported ? ['ac3'] : []),
+        ...(opusInMp4Supported ? ['opus'] : []),
+        ...(flacInMp4Supported ? ['flac'] : [])
+    ]);
+    const hlsTsAudioCodecs = Object.freeze([
         'aac',
         'mp3',
         ...(eac3Supported ? ['eac3'] : []),
         ...(ac3Supported ? ['ac3'] : [])
+    ]);
+    const mp4AudioCodecs = Object.freeze([
+        'aac',
+        'mp3',
+        ...(eac3Supported ? ['eac3'] : []),
+        ...(ac3Supported ? ['ac3'] : []),
+        ...(opusInMp4Supported ? ['opus'] : []),
+        ...(flacInMp4Supported ? ['flac'] : []),
+        ...(alacSupported ? ['alac'] : []),
+        ...(dtsSupported ? ['dts'] : [])
     ]);
 
     const mp4VideoCodecs = Object.freeze(
@@ -603,6 +653,7 @@ export function probeDeviceCapabilities(
                 const ranges = probeVideoRanges(
                     canDisplayType,
                     rawCaps.hdrSupported,
+                    allowDolbyVision,
                     codec,
                     profile,
                     maxLevel
@@ -631,13 +682,16 @@ export function probeDeviceCapabilities(
 
     return Object.freeze({
         ac3Supported,
-        audioCodecs: SUPPORTED_AUDIO_CODECS,
+        audioCodecs,
         displaySupported: rawCaps.displaySupported,
+        dtsSupported,
+        dvSupported,
         eac3Supported,
         hdrSupported: rawCaps.hdrSupported,
-        hlsFmp4AudioCodecs: HLS_FMP4_AUDIO_CODECS,
+        hiResAudioSupported,
+        hlsFmp4AudioCodecs,
         hlsFmp4VideoCodecs: mp4VideoCodecs,
-        hlsTsAudioCodecs: HLS_TS_AUDIO_CODECS,
+        hlsTsAudioCodecs,
         hlsTsVideoCodecs,
         maxDefaultBitrate: resolveDefaultMaxBitrate(
             rawCaps.displaySupported,
@@ -645,6 +699,7 @@ export function probeDeviceCapabilities(
         ),
         mp4AudioCodecs,
         mp4VideoCodecs,
+        surroundSupported,
         videoCodecs: frozenVideoCodecs,
         webmAudioCodecs: WEBM_AUDIO_CODECS,
         webmVideoCodecs

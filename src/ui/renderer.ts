@@ -1,8 +1,9 @@
-import type { CriticVerdict } from '../domain/formatting';
+import type { CriticVerdict, PlaybackStatsSummary } from '../domain/formatting';
 import type { ReceiverViewModel } from '../domain/state';
 
 export interface DomRenderer {
     readonly dispose: () => void;
+    readonly getSubtitleCanvas: () => HTMLCanvasElement;
     readonly preloadImage: (
         url: string | null,
         signal?: AbortSignal
@@ -17,12 +18,29 @@ interface RenderCache {
     detailLogoCss: string | undefined;
     detailPosterCss: string | undefined;
     displayName: string | undefined;
+    errorToast: string | undefined;
+    errorToastVisible: boolean | undefined;
     genres: string | undefined;
     loadingBackdropCss: string | undefined;
     loadingSubtitle: string | undefined;
     loadingTitle: string | undefined;
+    mediaBadges: readonly string[] | undefined;
+    mediaBadgesVisible: boolean | undefined;
     miscInfo: string | undefined;
     mode: ReceiverViewModel['mode'] | undefined;
+    musicAlbum: string | undefined;
+    musicArtist: string | undefined;
+    musicBackdropCss: string | undefined;
+    musicBadge: string | undefined;
+    musicBadgeVisible: boolean | undefined;
+    musicCoverCss: string | undefined;
+    musicDuration: string | undefined;
+    musicLyricActive: string | undefined;
+    musicLyricNext: string | undefined;
+    musicLyricPrev: string | undefined;
+    musicPosition: string | undefined;
+    musicProgress: number | undefined;
+    musicTitle: string | undefined;
     overview: string | undefined;
     playedCountText: string | undefined;
     playedOkVisible: boolean | undefined;
@@ -30,38 +48,79 @@ interface RenderCache {
     playerBackdropCss: string | undefined;
     progressPercentage: number | undefined;
     progressVisible: boolean | undefined;
+    segmentToast: string | undefined;
+    segmentToastVisible: boolean | undefined;
     starRating: string | undefined;
     starVisible: boolean | undefined;
     statsText: string | undefined;
     statsVisible: boolean | undefined;
+    trickplayBgCss: string | undefined;
+    trickplayHeight: string | undefined;
+    trickplayPosition: string | undefined;
+    trickplayVisible: boolean | undefined;
+    trickplayWidth: string | undefined;
+    upNextCountdown: string | undefined;
+    upNextSubtitle: string | undefined;
+    upNextThumbCss: string | undefined;
+    upNextTitle: string | undefined;
+    upNextVisible: boolean | undefined;
+    waitingActiveLayer: 0 | 1 | undefined;
     waitingBackdropCss: string | undefined;
+    waitingClock: string | undefined;
     waitingDescription: string | undefined;
+    waitingLabel: string | undefined;
+    waitingLabelVisible: boolean | undefined;
 }
 
 type BackgroundCacheKey =
     | 'detailLogoCss'
     | 'detailPosterCss'
     | 'loadingBackdropCss'
-    | 'waitingBackdropCss';
+    | 'musicBackdropCss'
+    | 'musicCoverCss'
+    | 'upNextThumbCss';
 
 type TextCacheKey =
     | 'criticRating'
     | 'displayName'
+    | 'errorToast'
     | 'genres'
     | 'loadingSubtitle'
     | 'loadingTitle'
     | 'miscInfo'
+    | 'musicAlbum'
+    | 'musicArtist'
+    | 'musicBadge'
+    | 'musicDuration'
+    | 'musicLyricActive'
+    | 'musicLyricNext'
+    | 'musicLyricPrev'
+    | 'musicPosition'
+    | 'musicTitle'
     | 'overview'
     | 'playedCountText'
+    | 'segmentToast'
     | 'starRating'
     | 'statsText'
-    | 'waitingDescription';
+    | 'upNextCountdown'
+    | 'upNextSubtitle'
+    | 'upNextTitle'
+    | 'waitingClock'
+    | 'waitingDescription'
+    | 'waitingLabel';
 
 type VisibilityCacheKey =
+    | 'errorToastVisible'
+    | 'mediaBadgesVisible'
+    | 'musicBadgeVisible'
     | 'playedOkVisible'
     | 'playedValueVisible'
     | 'progressVisible'
-    | 'statsVisible';
+    | 'segmentToastVisible'
+    | 'statsVisible'
+    | 'trickplayVisible'
+    | 'upNextVisible'
+    | 'waitingLabelVisible';
 
 /**
  * Create an empty per-field render cache for DOM diffing.
@@ -75,12 +134,29 @@ function createRenderCache(): RenderCache {
         detailLogoCss: undefined,
         detailPosterCss: undefined,
         displayName: undefined,
+        errorToast: undefined,
+        errorToastVisible: undefined,
         genres: undefined,
         loadingBackdropCss: undefined,
         loadingSubtitle: undefined,
         loadingTitle: undefined,
+        mediaBadges: undefined,
+        mediaBadgesVisible: undefined,
         miscInfo: undefined,
         mode: undefined,
+        musicAlbum: undefined,
+        musicArtist: undefined,
+        musicBackdropCss: undefined,
+        musicBadge: undefined,
+        musicBadgeVisible: undefined,
+        musicCoverCss: undefined,
+        musicDuration: undefined,
+        musicLyricActive: undefined,
+        musicLyricNext: undefined,
+        musicLyricPrev: undefined,
+        musicPosition: undefined,
+        musicProgress: undefined,
+        musicTitle: undefined,
         overview: undefined,
         playedCountText: undefined,
         playedOkVisible: undefined,
@@ -88,12 +164,28 @@ function createRenderCache(): RenderCache {
         playerBackdropCss: undefined,
         progressPercentage: undefined,
         progressVisible: undefined,
+        segmentToast: undefined,
+        segmentToastVisible: undefined,
         starRating: undefined,
         starVisible: undefined,
         statsText: undefined,
         statsVisible: undefined,
+        trickplayBgCss: undefined,
+        trickplayHeight: undefined,
+        trickplayPosition: undefined,
+        trickplayVisible: undefined,
+        trickplayWidth: undefined,
+        upNextCountdown: undefined,
+        upNextSubtitle: undefined,
+        upNextThumbCss: undefined,
+        upNextTitle: undefined,
+        upNextVisible: undefined,
+        waitingActiveLayer: undefined,
         waitingBackdropCss: undefined,
-        waitingDescription: undefined
+        waitingClock: undefined,
+        waitingDescription: undefined,
+        waitingLabel: undefined,
+        waitingLabelVisible: undefined
     };
 }
 
@@ -107,6 +199,27 @@ function requireElement(doc: Document, selector: string): HTMLElement {
     const element = doc.querySelector<HTMLElement>(selector);
 
     if (!element) {
+        throw new ReferenceError(`Missing required DOM element: ${selector}`);
+    }
+
+    return element;
+}
+
+/**
+ * Resolve a required HTMLElement matching a concrete DOM constructor or throw.
+ * @param doc - Target Document.
+ * @param selector - CSS selector string.
+ * @param ctor - Expected HTMLElement subclass constructor.
+ * @returns Matched element instance.
+ */
+function requireTypedElement<T extends HTMLElement>(
+    doc: Document,
+    selector: string,
+    ctor: abstract new (...args: never[]) => T
+): T {
+    const element = doc.querySelector(selector);
+
+    if (!(element instanceof ctor)) {
         throw new ReferenceError(`Missing required DOM element: ${selector}`);
     }
 
@@ -143,12 +256,42 @@ export function formatSafeCssUrl(url: string | null): string {
 }
 
 /**
- * Set or clear an element's CSS backgroundImage safely via formatSafeCssUrl.
- * @param element - Target HTMLElement.
- * @param url - Image URL or null to clear.
+ * Compare two readonly string lists for exact element-by-element equality.
+ * @param previous - Previously rendered string list or undefined.
+ * @param next - Incoming string list.
+ * @returns True when both lists have the exact same length and items.
  */
-function setBackgroundImage(element: HTMLElement, url: string | null): void {
-    element.style.backgroundImage = formatSafeCssUrl(url);
+function areStringListsEqual(
+    previous: readonly string[] | undefined,
+    next: readonly string[]
+): boolean {
+    if (previous?.length !== next.length) {
+        return false;
+    }
+
+    for (let i = 0; i < previous.length; i += 1) {
+        if (previous[i] !== next[i]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * Format multi-line playback telemetry diagnostics for the stats overlay.
+ * @param stats - Active PlaybackStatsSummary.
+ * @returns Multi-line formatted telemetry string.
+ */
+function formatStatsOverlay(stats: PlaybackStatsSummary): string {
+    return [
+        `Play Method: ${stats.playMethod}`,
+        `Video: ${stats.videoCodec} • ${stats.hdrRange} • ${stats.resolution}`,
+        `Audio: ${stats.audioCodec} • ${stats.container}`,
+        `Bitrate: ${stats.bitrateMbps} (Live: ${stats.liveBitrateMbps})`,
+        `Frames: Dropped ${stats.droppedFrames} • Stalls ${stats.stalls}`,
+        `Subtitle: ${stats.subtitle}`
+    ].join('\n');
 }
 
 /**
@@ -226,25 +369,59 @@ export function createDomRenderer(
         detailImage: requireElement(doc, '.detailImage'),
         detailLogo: requireElement(doc, '.detailLogo'),
         displayName: requireElement(doc, '.displayName'),
+        errorToast: requireElement(doc, '#error-toast'),
         genres: requireElement(doc, '.genres'),
         loadingBackdrop: requireElement(doc, '#loading-backdrop'),
         loadingSubtitle: requireElement(doc, '#loading-subtitle'),
         loadingTitle: requireElement(doc, '#loading-title'),
+        mediaBadges: requireElement(doc, '#media-badges'),
         miscInfo: requireElement(doc, '#miscInfo'),
+        musicAlbum: requireElement(doc, '#music-album'),
+        musicArtist: requireElement(doc, '#music-artist'),
+        musicBackdrop: requireElement(doc, '#music-backdrop'),
+        musicBadge: requireElement(doc, '#music-badge'),
+        musicCover: requireElement(doc, '#music-cover'),
+        musicDuration: requireElement(doc, '#music-duration'),
+        musicLyricActive: requireElement(doc, '#music-lyric-active'),
+        musicLyricNext: requireElement(doc, '#music-lyric-next'),
+        musicLyricPrev: requireElement(doc, '#music-lyric-prev'),
+        musicPosition: requireElement(doc, '#music-position'),
+        musicProgress: requireTypedElement(
+            doc,
+            '#music-progress',
+            HTMLProgressElement
+        ),
+        musicTitle: requireElement(doc, '#music-title'),
         overview: requireElement(doc, '.overview'),
         playedOk: requireElement(doc, '#played-indicator-ok'),
         playedValue: requireElement(doc, '#played-indicator-value'),
-        progressBar: requireElement(
+        progressBar: requireTypedElement(
             doc,
-            '.itemProgressBar'
-        ) as HTMLProgressElement,
+            '.itemProgressBar',
+            HTMLProgressElement
+        ),
         progressContainer: requireElement(doc, '.detailImageProgressContainer'),
+        segmentToast: requireElement(doc, '#segment-toast'),
         starRating: requireElement(doc, '#star-rating'),
         starRatingValue: requireElement(doc, '#star-rating-value'),
         statsOverlay: requireElement(doc, '#stats-overlay'),
+        subtitleCanvas: requireTypedElement(
+            doc,
+            '#subtitle-canvas',
+            HTMLCanvasElement
+        ),
+        trickplayPreview: requireElement(doc, '#trickplay-preview'),
+        upNextCountdown: requireElement(doc, '#up-next-countdown'),
+        upNextOverlay: requireElement(doc, '#up-next-overlay'),
+        upNextSubtitle: requireElement(doc, '#up-next-subtitle'),
+        upNextThumb: requireElement(doc, '#up-next-thumb'),
+        upNextTitle: requireElement(doc, '#up-next-title'),
         videoPlayer: requireElement(doc, '#video-player'),
         waitingBackdrop: requireElement(doc, '#waiting-container-backdrop'),
-        waitingDescription: requireElement(doc, '#waiting-description')
+        waitingBackdropAlt: requireElement(doc, '#waiting-backdrop-alt'),
+        waitingClock: requireElement(doc, '#waiting-clock'),
+        waitingDescription: requireElement(doc, '#waiting-description'),
+        waitingLabel: requireElement(doc, '#waiting-label')
     };
 
     let cache = createRenderCache();
@@ -268,7 +445,7 @@ export function createDomRenderer(
         const cssUrl = formatSafeCssUrl(url);
 
         if (cache[key] !== cssUrl) {
-            setBackgroundImage(element, url);
+            element.style.backgroundImage = cssUrl;
             cache[key] = cssUrl;
         }
     };
@@ -284,17 +461,128 @@ export function createDomRenderer(
         }
     };
 
+    const clearWaitingBackdrops = (): void => {
+        if (
+            cache.waitingBackdropCss !== '' ||
+            cache.waitingActiveLayer !== undefined
+        ) {
+            elements.waitingBackdrop.style.backgroundImage = '';
+            elements.waitingBackdropAlt.style.backgroundImage = '';
+            elements.waitingBackdrop.classList.remove('backdropActive');
+            elements.waitingBackdropAlt.classList.remove('backdropActive');
+            cache.waitingActiveLayer = undefined;
+            cache.waitingBackdropCss = '';
+        }
+    };
+
+    const renderWaitingBackdrop = (url: string | null): void => {
+        const cssUrl = formatSafeCssUrl(url);
+
+        if (!cssUrl) {
+            clearWaitingBackdrops();
+
+            return;
+        }
+
+        if (cache.waitingBackdropCss === cssUrl) {
+            return;
+        }
+
+        const nextLayer: 0 | 1 = cache.waitingActiveLayer === 0 ? 1 : 0;
+        const incoming =
+            nextLayer === 0
+                ? elements.waitingBackdrop
+                : elements.waitingBackdropAlt;
+        const outgoing =
+            nextLayer === 0
+                ? elements.waitingBackdropAlt
+                : elements.waitingBackdrop;
+
+        incoming.style.backgroundImage = cssUrl;
+        incoming.classList.add('backdropActive');
+        outgoing.classList.remove('backdropActive');
+        cache.waitingActiveLayer = nextLayer;
+        cache.waitingBackdropCss = cssUrl;
+    };
+
+    const renderDetailsBackdrop = (url: string | null): void => {
+        const cssUrl = formatSafeCssUrl(url);
+
+        if (!cssUrl) {
+            clearWaitingBackdrops();
+
+            return;
+        }
+
+        if (
+            cache.waitingActiveLayer !== 0 ||
+            cache.waitingBackdropCss !== cssUrl
+        ) {
+            elements.waitingBackdrop.style.backgroundImage = cssUrl;
+            elements.waitingBackdrop.classList.add('backdropActive');
+            elements.waitingBackdropAlt.classList.remove('backdropActive');
+            cache.waitingActiveLayer = 0;
+            cache.waitingBackdropCss = cssUrl;
+        }
+    };
+
+    const applyTrickplayStyle = (
+        bgCss: string,
+        position: string,
+        width: string,
+        height: string
+    ): void => {
+        if (cache.trickplayBgCss !== bgCss) {
+            elements.trickplayPreview.style.backgroundImage = bgCss;
+            cache.trickplayBgCss = bgCss;
+        }
+
+        if (cache.trickplayPosition !== position) {
+            elements.trickplayPreview.style.backgroundPosition = position;
+            cache.trickplayPosition = position;
+        }
+
+        if (cache.trickplayWidth !== width) {
+            elements.trickplayPreview.style.width = width;
+            cache.trickplayWidth = width;
+        }
+
+        if (cache.trickplayHeight !== height) {
+            elements.trickplayPreview.style.height = height;
+            cache.trickplayHeight = height;
+        }
+    };
+
     return Object.freeze({
         dispose: (): void => {
             doc.body.className = 'waiting';
-            setBackgroundImage(elements.waitingBackdrop, null);
-            setBackgroundImage(elements.detailImage, null);
-            setBackgroundImage(elements.detailLogo, null);
-            setBackgroundImage(elements.loadingBackdrop, null);
-            elements.videoPlayer.style.removeProperty('--background-image');
+            elements.waitingBackdrop.style.backgroundImage = '';
+            elements.waitingBackdropAlt.style.backgroundImage = '';
+            elements.waitingBackdrop.classList.remove('backdropActive');
+            elements.waitingBackdropAlt.classList.remove('backdropActive');
+            elements.waitingClock.textContent = '';
+            elements.waitingLabel.textContent = '';
+            setVisible(elements.waitingLabel, false);
             elements.waitingDescription.textContent = '';
+            elements.loadingBackdrop.style.backgroundImage = '';
             elements.loadingTitle.textContent = '';
             elements.loadingSubtitle.textContent = '';
+            elements.videoPlayer.style.removeProperty('--background-image');
+            elements.musicBackdrop.style.backgroundImage = '';
+            elements.musicCover.style.backgroundImage = '';
+            elements.musicTitle.textContent = '';
+            elements.musicArtist.textContent = '';
+            elements.musicAlbum.textContent = '';
+            elements.musicBadge.textContent = '';
+            setVisible(elements.musicBadge, false);
+            elements.musicPosition.textContent = '';
+            elements.musicDuration.textContent = '';
+            elements.musicProgress.value = 0;
+            elements.musicLyricPrev.textContent = '';
+            elements.musicLyricActive.textContent = '';
+            elements.musicLyricNext.textContent = '';
+            elements.detailImage.style.backgroundImage = '';
+            elements.detailLogo.style.backgroundImage = '';
             elements.displayName.textContent = '';
             elements.miscInfo.textContent = '';
             elements.genres.textContent = '';
@@ -311,10 +599,27 @@ export function createDomRenderer(
             setVisible(elements.playedValue, false);
             setVisible(elements.progressContainer, false);
             elements.progressBar.value = 0;
+            elements.mediaBadges.replaceChildren();
+            setVisible(elements.mediaBadges, false);
+            elements.segmentToast.textContent = '';
+            setVisible(elements.segmentToast, false);
+            elements.errorToast.textContent = '';
+            setVisible(elements.errorToast, false);
+            elements.trickplayPreview.style.backgroundImage = '';
+            elements.trickplayPreview.style.backgroundPosition = '';
+            elements.trickplayPreview.style.width = '';
+            elements.trickplayPreview.style.height = '';
+            setVisible(elements.trickplayPreview, false);
+            elements.upNextThumb.style.backgroundImage = '';
+            elements.upNextCountdown.textContent = '';
+            elements.upNextTitle.textContent = '';
+            elements.upNextSubtitle.textContent = '';
+            setVisible(elements.upNextOverlay, false);
             elements.statsOverlay.textContent = '';
             setVisible(elements.statsOverlay, false);
             cache = createRenderCache();
         },
+        getSubtitleCanvas: (): HTMLCanvasElement => elements.subtitleCanvas,
         preloadImage: (
             url: string | null,
             signal?: AbortSignal
@@ -349,10 +654,21 @@ export function createDomRenderer(
             }
 
             if (viewModel.mode === 'waiting') {
-                setBackground(
-                    'waitingBackdropCss',
-                    elements.waitingBackdrop,
-                    viewModel.waiting.imageUrl
+                renderWaitingBackdrop(viewModel.waiting.imageUrl);
+                setText(
+                    'waitingClock',
+                    elements.waitingClock,
+                    viewModel.ambientClock
+                );
+                setText(
+                    'waitingLabel',
+                    elements.waitingLabel,
+                    viewModel.waiting.label
+                );
+                setVisibility(
+                    'waitingLabelVisible',
+                    elements.waitingLabel,
+                    viewModel.waiting.label.length > 0
                 );
                 setText(
                     'waitingDescription',
@@ -379,15 +695,69 @@ export function createDomRenderer(
                 );
             }
 
+            if (viewModel.music) {
+                const { music } = viewModel;
+                const clampedProgress = Number.isFinite(music.progressPercent)
+                    ? Math.max(0, Math.min(100, music.progressPercent))
+                    : 0;
+
+                setBackground(
+                    'musicBackdropCss',
+                    elements.musicBackdrop,
+                    music.artworkUrl
+                );
+                setBackground(
+                    'musicCoverCss',
+                    elements.musicCover,
+                    music.artworkUrl
+                );
+                setText('musicTitle', elements.musicTitle, music.title);
+                setText('musicArtist', elements.musicArtist, music.artist);
+                setText('musicAlbum', elements.musicAlbum, music.album);
+                setText('musicBadge', elements.musicBadge, music.audioBadge);
+                setVisibility(
+                    'musicBadgeVisible',
+                    elements.musicBadge,
+                    music.audioBadge.length > 0
+                );
+                setText(
+                    'musicPosition',
+                    elements.musicPosition,
+                    music.positionLabel
+                );
+                setText(
+                    'musicDuration',
+                    elements.musicDuration,
+                    music.durationLabel
+                );
+
+                if (cache.musicProgress !== clampedProgress) {
+                    elements.musicProgress.value = clampedProgress;
+                    cache.musicProgress = clampedProgress;
+                }
+
+                setText(
+                    'musicLyricPrev',
+                    elements.musicLyricPrev,
+                    music.lyrics?.previous ?? ''
+                );
+                setText(
+                    'musicLyricActive',
+                    elements.musicLyricActive,
+                    music.lyrics?.active ?? ''
+                );
+                setText(
+                    'musicLyricNext',
+                    elements.musicLyricNext,
+                    music.lyrics?.next ?? ''
+                );
+            }
+
             if (viewModel.details) {
                 const { details } = viewModel;
 
                 if (viewModel.mode === 'details') {
-                    setBackground(
-                        'waitingBackdropCss',
-                        elements.waitingBackdrop,
-                        details.backdropUrl
-                    );
+                    renderDetailsBackdrop(details.backdropUrl);
                 }
 
                 setBackground(
@@ -509,11 +879,105 @@ export function createDomRenderer(
                 }
             }
 
-            if (viewModel.stats) {
-                const { stats } = viewModel;
-                const statsText = `${stats.playMethod} • ${stats.videoCodec} ${stats.resolution} • ${stats.audioCodec} • ${stats.container} • ${stats.bitrateMbps} • Sub: ${stats.subtitle}`;
+            if (
+                !areStringListsEqual(cache.mediaBadges, viewModel.mediaBadges)
+            ) {
+                elements.mediaBadges.replaceChildren();
 
-                setText('statsText', elements.statsOverlay, statsText);
+                for (const badge of viewModel.mediaBadges) {
+                    const pill = doc.createElement('span');
+
+                    pill.className = 'mediaBadge';
+                    pill.textContent = badge;
+                    elements.mediaBadges.append(pill);
+                }
+
+                cache.mediaBadges = [...viewModel.mediaBadges];
+                setVisibility(
+                    'mediaBadgesVisible',
+                    elements.mediaBadges,
+                    viewModel.mediaBadges.length > 0
+                );
+            }
+
+            const segmentToastText = viewModel.segmentToast ?? '';
+
+            setText('segmentToast', elements.segmentToast, segmentToastText);
+            setVisibility(
+                'segmentToastVisible',
+                elements.segmentToast,
+                segmentToastText.length > 0
+            );
+
+            const errorToastText = viewModel.errorBanner ?? '';
+
+            setText('errorToast', elements.errorToast, errorToastText);
+            setVisibility(
+                'errorToastVisible',
+                elements.errorToast,
+                errorToastText.length > 0
+            );
+
+            const { trickplay } = viewModel;
+            const trickplayCss = trickplay
+                ? formatSafeCssUrl(trickplay.url)
+                : '';
+
+            if (trickplay && trickplayCss) {
+                applyTrickplayStyle(
+                    trickplayCss,
+                    `${-trickplay.offsetX}px ${-trickplay.offsetY}px`,
+                    `${trickplay.width}px`,
+                    `${trickplay.height}px`
+                );
+                setVisibility(
+                    'trickplayVisible',
+                    elements.trickplayPreview,
+                    true
+                );
+            } else {
+                applyTrickplayStyle('', '', '', '');
+                setVisibility(
+                    'trickplayVisible',
+                    elements.trickplayPreview,
+                    false
+                );
+            }
+
+            if (viewModel.upNext) {
+                const { upNext } = viewModel;
+
+                setBackground(
+                    'upNextThumbCss',
+                    elements.upNextThumb,
+                    upNext.artworkUrl
+                );
+                setText(
+                    'upNextCountdown',
+                    elements.upNextCountdown,
+                    `Up Next in ${upNext.countdownSec}s`
+                );
+                setText('upNextTitle', elements.upNextTitle, upNext.title);
+                setText(
+                    'upNextSubtitle',
+                    elements.upNextSubtitle,
+                    upNext.subtitle
+                );
+                setVisibility('upNextVisible', elements.upNextOverlay, true);
+            } else {
+                setBackground('upNextThumbCss', elements.upNextThumb, null);
+                setText('upNextCountdown', elements.upNextCountdown, '');
+                setText('upNextTitle', elements.upNextTitle, '');
+                setText('upNextSubtitle', elements.upNextSubtitle, '');
+                setVisibility('upNextVisible', elements.upNextOverlay, false);
+            }
+
+            if (viewModel.stats) {
+                setText(
+                    'statsText',
+                    elements.statsOverlay,
+                    formatStatsOverlay(viewModel.stats)
+                );
                 setVisibility('statsVisible', elements.statsOverlay, true);
             } else {
                 setText('statsText', elements.statsOverlay, '');
