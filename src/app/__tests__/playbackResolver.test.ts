@@ -3,6 +3,8 @@ import { probeDeviceCapabilities } from '../../cast/capabilityProbe';
 import type { CapabilityOverrides } from '../../domain/recovery';
 import {
     createJellyfinClient,
+    JellyfinHttpError,
+    JellyfinTimeoutError,
     type JellyfinClient
 } from '../../jellyfin/client';
 import type {
@@ -14,8 +16,10 @@ import type {
 } from '../../jellyfin/types';
 import {
     BITRATE_CACHE_TTL_MS,
+    classifyFetchFailure,
     createBitrateResolver,
     isAbortError,
+    raceWithAbort,
     resolvePlaybackForItem
 } from '../playbackResolver';
 
@@ -89,6 +93,74 @@ describe('isAbortError', () => {
         expect(isAbortError(new Error('Network failure'))).toBe(false);
         expect(isAbortError('Aborted')).toBe(false);
         expect(isAbortError(null)).toBe(false);
+    });
+});
+
+describe('classifyFetchFailure and raceWithAbort', () => {
+    test('classifies timeout, HTTP, TypeError, and generic fallback failures immutably', () => {
+        const timeout = classifyFetchFailure(
+            new JellyfinTimeoutError('https://jf.example/Items', 15_000),
+            'ItemResolutionFailed',
+            false
+        );
+
+        expect(Object.isFrozen(timeout)).toBe(true);
+        expect(timeout).toStrictEqual({
+            errorCode: 'ConnectionTimedOut',
+            isConnectionError: true,
+            isTimeout: true
+        });
+
+        const http = classifyFetchFailure(
+            new JellyfinHttpError(
+                401,
+                'https://jf.example/Items',
+                'Unauthorized'
+            ),
+            'ConnectionFailed',
+            true
+        );
+
+        expect(Object.isFrozen(http)).toBe(true);
+        expect(http).toStrictEqual({
+            errorCode: 'ConnectionFailed',
+            httpStatus: 401,
+            isConnectionError: false
+        });
+
+        const netErr = classifyFetchFailure(
+            new TypeError('Failed to fetch'),
+            'ShuffleFailed',
+            false
+        );
+
+        expect(Object.isFrozen(netErr)).toBe(true);
+        expect(netErr).toStrictEqual({
+            errorCode: 'ShuffleFailed',
+            isConnectionError: true
+        });
+
+        expect(
+            classifyFetchFailure(new Error('boom'), 'InstantMixFailed', false)
+        ).toStrictEqual({
+            errorCode: 'InstantMixFailed',
+            isConnectionError: false
+        });
+        expect(
+            classifyFetchFailure('unknown-error', 'ConnectionFailed', true)
+        ).toStrictEqual({
+            errorCode: 'ConnectionFailed',
+            isConnectionError: true
+        });
+    });
+
+    test('raceWithAbort rejects immediately when passed an already-aborted signal', async () => {
+        const controller = new AbortController();
+
+        controller.abort();
+        await expect(
+            raceWithAbort(Promise.resolve('ok'), controller.signal)
+        ).rejects.toMatchObject({ name: 'AbortError' });
     });
 });
 
@@ -531,6 +603,100 @@ describe('resolvePlaybackForItem', () => {
         ).toStrictEqual({
             errorCode: 'ConnectionFailed',
             generation: 4,
+            isConnectionError: true,
+            type: 'PlaybackResolutionFailed'
+        });
+
+        const timeoutClient = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.reject(
+                    new JellyfinTimeoutError(
+                        'https://jf.example/PlaybackInfo',
+                        15_000
+                    )
+                )
+            )
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: timeoutClient,
+                generation: 5,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abort.signal,
+                skipItemLookup: true
+            })
+        ).toStrictEqual({
+            errorCode: 'ConnectionTimedOut',
+            generation: 5,
+            isConnectionError: true,
+            isTimeout: true,
+            type: 'PlaybackResolutionFailed'
+        });
+
+        const httpClient = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.reject(
+                    new JellyfinHttpError(
+                        502,
+                        'https://jf.example/PlaybackInfo',
+                        'Bad Gateway'
+                    )
+                )
+            )
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: httpClient,
+                generation: 6,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abort.signal,
+                skipItemLookup: true
+            })
+        ).toStrictEqual({
+            errorCode: 'ConnectionFailed',
+            generation: 6,
+            httpStatus: 502,
+            isConnectionError: false,
+            type: 'PlaybackResolutionFailed'
+        });
+
+        const typeErrorClient = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.reject(new TypeError('Failed to fetch'))
+            )
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client: typeErrorClient,
+                generation: 7,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abort.signal,
+                skipItemLookup: true
+            })
+        ).toStrictEqual({
+            errorCode: 'ConnectionFailed',
+            generation: 7,
             isConnectionError: true,
             type: 'PlaybackResolutionFailed'
         });

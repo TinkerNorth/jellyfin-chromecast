@@ -1,5 +1,6 @@
 import { resolveDeliveredStream } from '../deliveredStream';
 import { getStreamByIndex, ticksToSeconds } from '../mediaSource';
+import { formatResolutionFailureBanner } from '../networkDiagnostics';
 import {
     advanceQueue,
     createEmptyQueue,
@@ -82,7 +83,8 @@ function buildExhaustedFailureResult(
     const session = state.session;
     const effects: ReceiverEffect[] = [
         { type: 'StopTranscoderPing' },
-        { type: 'ClearClientSubtitle' }
+        { type: 'ClearClientSubtitle' },
+        { type: 'ClearTrickplayCache' }
     ];
 
     if (session.playMethod === 'Transcode' && session.playSessionId) {
@@ -112,6 +114,7 @@ function buildExhaustedFailureResult(
             session: patchPlaybackSession(session, {
                 isChangingStream: false
             }),
+            trickplayBlobUrl: null,
             trickplayPreview: null,
             trickplayVisibleUntilMs: 0,
             upNextCountdownSec: null
@@ -216,6 +219,26 @@ export function handleLyricsLoaded(
 }
 
 /**
+ * Store the resolved object URL for the active Trickplay tile once fetched via authenticated binary request.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming TrickplayTileLoaded event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleTrickplayTileLoaded(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'TrickplayTileLoaded' }>
+): ReduceResult {
+    if (state.trickplayPreview?.url !== event.sourceUrl) {
+        return transition(state);
+    }
+
+    return transition({
+        ...state,
+        trickplayBlobUrl: event.blobUrl
+    });
+}
+
+/**
  * Cache a prefetched next queue item's PlaybackInfo and MediaLoadSpec for gapless transitions.
  * @param state - Current ReceiverState.
  * @param event - Incoming NextItemPrefetched event.
@@ -311,28 +334,54 @@ export function handlePlaybackResolutionFailed(
         return transition(state);
     }
 
+    const effects: ReceiverEffect[] = [
+        { type: 'StopTranscoderPing' },
+        { type: 'ClearClientSubtitle' },
+        { type: 'ClearTrickplayCache' }
+    ];
+
+    if (
+        state.session.playMethod === 'Transcode' &&
+        state.session.playSessionId
+    ) {
+        effects.push({
+            playSessionId: state.session.playSessionId,
+            type: 'StopActiveEncodings'
+        });
+    }
+
     const nextSession = patchPlaybackSession(state.session, {
         isChangingStream: false
+    });
+    const errorBanner = formatResolutionFailureBanner({
+        errorCode: event.errorCode,
+        httpStatus: event.httpStatus,
+        isConnectionError: event.isConnectionError,
+        isTimeout: event.isTimeout,
+        serverAddress: state.auth?.serverAddress
+    });
+
+    effects.push({
+        message: event.isConnectionError
+            ? { message: errorBanner, type: 'connectionerror' }
+            : {
+                  message: event.errorCode,
+                  type: 'playbackerror'
+              },
+        type: 'BroadcastBus'
     });
 
     return transition(
         {
             ...state,
+            ...createClearedPlaybackFields(),
+            errorBanner,
+            loadGeneration: state.loadGeneration + 1,
             pendingItem: null,
             phase: 'idle',
             session: nextSession
         },
-        [
-            {
-                message: event.isConnectionError
-                    ? { message: '', type: 'connectionerror' }
-                    : {
-                          message: event.errorCode,
-                          type: 'playbackerror'
-                      },
-                type: 'BroadcastBus'
-            }
-        ]
+        effects
     );
 }
 
@@ -742,6 +791,7 @@ export function handleMediaFinished(
 
             effects.push(
                 { type: 'ClearClientSubtitle' },
+                { type: 'ClearTrickplayCache' },
                 {
                     generation,
                     item: step.item,
@@ -767,6 +817,7 @@ export function handleMediaFinished(
 
         effects.push(
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
             { type: 'StartBackdropRotation' }
         );
 
@@ -785,7 +836,10 @@ export function handleMediaFinished(
         );
     }
 
-    effects.push({ type: 'ClearClientSubtitle' });
+    effects.push(
+        { type: 'ClearClientSubtitle' },
+        { type: 'ClearTrickplayCache' }
+    );
 
     const hasNext = getNextQueueItem(state.queue, state.repeatMode);
 

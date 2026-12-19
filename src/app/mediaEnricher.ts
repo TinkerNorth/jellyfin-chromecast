@@ -16,12 +16,16 @@ import type { CanvasSubtitleRenderer } from '../subtitles/canvasSubtitleRenderer
 import { parsePgsSup } from '../subtitles/pgsParser';
 import {
     type BitrateResolver,
+    createAbortError,
     raceWithAbort,
     resolvePlaybackForItem
 } from './playbackResolver';
 
+export const PREFERENCES_WAIT_TIMEOUT_MS = 3_000;
+
 export interface MediaEnricherDependencies {
     readonly bitrateResolver: BitrateResolver;
+    readonly createObjectUrl?: (blob: Blob) => string;
     readonly dispatch: (event: ReceiverEvent) => void;
     readonly getCapabilities: () => DeviceCapabilitiesSnapshot;
     readonly getCapabilityOverrides: () => CapabilityOverrides;
@@ -29,16 +33,20 @@ export interface MediaEnricherDependencies {
     readonly getCurrentTimeSec: () => number;
     readonly getMaxBitrateOverride: () => number | null;
     readonly isDisposed: () => boolean;
+    readonly preferencesWaitTimeoutMs?: number;
+    readonly revokeObjectUrl?: (url: string) => void;
     readonly subtitleRenderer: CanvasSubtitleRenderer;
 }
 
 export interface MediaEnricher {
     readonly cancelPlaybackEnrichments: () => void;
     readonly clearClientSubtitle: () => void;
+    readonly clearTrickplayCache: () => void;
     readonly dispose: () => void;
     readonly fetchLyrics: (itemId: string) => Promise<void>;
     readonly fetchMediaSegments: (itemId: string) => Promise<void>;
     readonly fetchPreferences: () => Promise<void>;
+    readonly fetchTrickplayTile: (url: string) => Promise<void>;
     readonly loadClientSubtitle: (
         format: ClientSubtitleFormat,
         url: string
@@ -78,6 +86,17 @@ function replaceAbort(current: AbortController | null): AbortController {
 export function createMediaEnricher(
     deps: MediaEnricherDependencies
 ): MediaEnricher {
+    const createObjectUrl =
+        deps.createObjectUrl ??
+        ((blob: Blob): string => URL.createObjectURL(blob));
+    const preferencesWaitTimeoutMs =
+        deps.preferencesWaitTimeoutMs ?? PREFERENCES_WAIT_TIMEOUT_MS;
+    const revokeObjectUrl =
+        deps.revokeObjectUrl ??
+        ((url: string): void => {
+            URL.revokeObjectURL(url);
+        });
+    const trickplayCache = new Map<string, string>();
     let inFlightPreferences: Promise<void> | null = null;
     let inFlightPrefetchItemId: string | null = null;
     let lyricsAbort: AbortController | null = null;
@@ -85,6 +104,7 @@ export function createMediaEnricher(
     let prefetchAbort: AbortController | null = null;
     let segmentsAbort: AbortController | null = null;
     let subtitleAbort: AbortController | null = null;
+    let trickplayAbort: AbortController | null = null;
 
     /**
      * Fetch user DisplayPreferences from Jellyfin and dispatch PreferencesLoaded.
@@ -136,15 +156,31 @@ export function createMediaEnricher(
     }
 
     /**
-     * Await any in-flight DisplayPreferences fetch so initial playback honors saved user overrides.
+     * Await any in-flight DisplayPreferences fetch up to preferencesWaitTimeoutMs so initial playback honors saved overrides without hanging.
      * @param signal - Optional caller AbortSignal to cancel waiting if the load is superseded.
      */
     async function waitForPreferences(signal?: AbortSignal): Promise<void> {
+        if (signal?.aborted) {
+            throw createAbortError();
+        }
+
         if (!inFlightPreferences) {
             return;
         }
 
-        await raceWithAbort(inFlightPreferences, signal);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutPromise = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, preferencesWaitTimeoutMs);
+        });
+
+        try {
+            await raceWithAbort(
+                Promise.race([inFlightPreferences, timeoutPromise]),
+                signal
+            );
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /**
@@ -348,6 +384,76 @@ export function createMediaEnricher(
     }
 
     /**
+     * Fetch a Trickplay tile image via authenticated binary request, caching its blob URL per playback session.
+     * @param url - Authenticated Jellyfin Trickplay tile URL without query-string API keys.
+     */
+    async function fetchTrickplayTile(url: string): Promise<void> {
+        if (deps.isDisposed() || !url) {
+            return;
+        }
+
+        const cached = trickplayCache.get(url);
+
+        if (cached !== undefined) {
+            trickplayAbort?.abort();
+            trickplayAbort = null;
+            deps.dispatch({
+                blobUrl: cached,
+                sourceUrl: url,
+                type: 'TrickplayTileLoaded'
+            });
+
+            return;
+        }
+
+        const client = deps.getClient();
+
+        if (!client) {
+            return;
+        }
+
+        trickplayAbort = replaceAbort(trickplayAbort);
+
+        const { signal } = trickplayAbort;
+
+        try {
+            const bytes = await client.fetchBinary(url, signal);
+
+            if (isAborted(signal) || deps.isDisposed()) {
+                return;
+            }
+
+            const blob = new Blob([new Uint8Array(bytes)], {
+                type: 'image/jpeg'
+            });
+            const blobUrl = createObjectUrl(blob);
+
+            trickplayCache.set(url, blobUrl);
+            deps.dispatch({
+                blobUrl,
+                sourceUrl: url,
+                type: 'TrickplayTileLoaded'
+            });
+        } catch {
+            return;
+        }
+    }
+
+    /**
+     * Abort any in-flight Trickplay tile request and revoke every cached object URL.
+     */
+    function clearTrickplayCache(): void {
+        trickplayAbort?.abort();
+        trickplayAbort = null;
+
+        for (const blobUrl of trickplayCache.values()) {
+            revokeObjectUrl(blobUrl);
+        }
+
+        trickplayCache.clear();
+    }
+
+    /**
      * Abort any in-flight subtitle download and clear the active client subtitle canvas.
      */
     function clearClientSubtitle(): void {
@@ -378,16 +484,19 @@ export function createMediaEnricher(
         preferencesAbort?.abort();
         preferencesAbort = null;
         cancelPlaybackEnrichments();
+        clearTrickplayCache();
         deps.subtitleRenderer.dispose();
     }
 
     return Object.freeze({
         cancelPlaybackEnrichments,
         clearClientSubtitle,
+        clearTrickplayCache,
         dispose,
         fetchLyrics,
         fetchMediaSegments,
         fetchPreferences,
+        fetchTrickplayTile,
         loadClientSubtitle,
         prefetchNextItem,
         waitForPreferences

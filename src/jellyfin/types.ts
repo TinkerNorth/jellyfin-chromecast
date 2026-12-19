@@ -299,3 +299,27 @@ export interface ItemsQuery {
     readonly recursive?: boolean;
     readonly sortBy?: readonly string[];
 }
+
+export interface PublicSystemInfo {
+    readonly Id?: string;
+    readonly LocalAddress?: string;
+    readonly ProductName?: string;
+    readonly ServerName?: string;
+    readonly StartupWizardCompleted?: boolean | null;
+    readonly Version?: string;
+}
+
+export interface QuickConnectResult {
+    readonly AppName?: string;
+    readonly AppVersion?: string;
+    readonly Authenticated?: boolean;
+    readonly Code?: string;
+    readonly DateAdded?: string;
+    readonly DeviceId?: string;
+    readonly DeviceName?: string;
+    readonly Secret?: string;
+}
+
+export interface QuickConnectAuthRequest {
+    readonly Secret: string;
+}

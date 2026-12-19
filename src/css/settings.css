@@ -159,7 +159,7 @@ body {
 
 .modeToggle {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(3, 1fr);
     gap: 8px;
     padding: 4px;
     border-radius: 12px;
@@ -327,6 +327,106 @@ body {
     color: #849bb5;
 }
 
+.helperBox {
+    margin-top: 18px;
+    padding: 16px;
+    border-radius: 12px;
+    border: 1px solid rgb(245 158 11 / 45%);
+    background: rgb(42 28 10 / 70%);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.helperTitle {
+    margin: 0;
+    font-size: 0.96rem;
+    font-weight: 600;
+    color: #fde68a;
+}
+
+.codeBlock {
+    margin: 0;
+    padding: 12px 14px;
+    border-radius: 10px;
+    border: 1px solid rgb(255 255 255 / 12%);
+    background: #090d16;
+    color: #dbeafe;
+    font-family:
+        ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    overflow-x: auto;
+    white-space: pre;
+}
+
+.quickConnectBox {
+    padding: 16px;
+    border-radius: 12px;
+    border: 1px solid rgb(0 164 220 / 40%);
+    background: rgb(10 30 44 / 72%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    text-align: center;
+}
+
+.quickConnectCode {
+    padding: 6px 14px;
+    border-radius: 10px;
+    border: 1px solid rgb(255 255 255 / 12%);
+    background: rgb(9 13 22 / 80%);
+    color: #fff;
+    font-family:
+        ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 2rem;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+}
+
+.reachabilityList {
+    list-style: none;
+    margin: 18px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.reachabilityItem {
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid rgb(255 255 255 / 14%);
+    background: rgb(18 26 40 / 88%);
+    font-size: 0.88rem;
+    line-height: 1.45;
+}
+
+.reachabilityOk {
+    border-color: rgb(34 197 94 / 45%);
+    background: rgb(16 42 28 / 75%);
+    color: #bbf7d0;
+}
+
+.reachabilityWarn {
+    border-color: rgb(245 158 11 / 50%);
+    background: rgb(46 32 12 / 78%);
+    color: #fde68a;
+}
+
+.reachabilityError {
+    border-color: rgb(239 68 68 / 50%);
+    background: rgb(48 16 20 / 82%);
+    color: #fecaca;
+}
+
+.reachabilityInfo {
+    border-color: rgb(0 164 220 / 45%);
+    background: rgb(10 34 48 / 78%);
+    color: #bae6fd;
+}
+
 #server-setup-section .sectionHeader {
     margin-bottom: 14px;
 }
@@ -376,6 +476,10 @@ body {
 
     .card {
         padding: 18px;
+    }
+
+    .modeToggle {
+        grid-template-columns: 1fr;
     }
 
     .sectionHeader {

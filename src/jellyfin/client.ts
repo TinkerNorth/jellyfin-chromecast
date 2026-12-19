@@ -42,6 +42,14 @@ const BITRATE_TEST_INITIAL_BYTES = 500_000;
 const BITRATE_TEST_MIN_CEILING_BYTES = 1_000_000;
 const BITRATE_TEST_TIMEOUT_MS = 5_000;
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+export const OPTIONAL_REQUEST_TIMEOUT_MS = 3_000;
+
+export interface JellyfinClientOptions {
+    readonly optionalRequestTimeoutMs?: number;
+    readonly requestTimeoutMs?: number;
+}
+
 /**
  * Encode a UTF-8 device name to base64 for stable Jellyfin device IDs.
  * @param value - Plain UTF-8 device name.
@@ -283,6 +291,77 @@ export class JellyfinHttpError extends Error {
     }
 }
 
+/**
+ * Error thrown when a Jellyfin server request exceeds its timeout budget.
+ */
+export class JellyfinTimeoutError extends Error {
+    public readonly timeoutMs: number;
+    public readonly url: string;
+
+    /**
+     * Construct a JellyfinTimeoutError.
+     * @param url - Request URL that timed out.
+     * @param timeoutMs - Timeout duration in milliseconds.
+     */
+    constructor(url: string, timeoutMs: number) {
+        super(`Jellyfin request timed out after ${timeoutMs}ms: ${url}`);
+        this.name = 'JellyfinTimeoutError';
+        this.timeoutMs = timeoutMs;
+        this.url = url;
+    }
+}
+
+/**
+ * Create an AbortSignal bounded by a timeout and optionally linked to an external AbortSignal.
+ * @param timeoutMs - Timeout budget in milliseconds.
+ * @param externalSignal - Optional caller AbortSignal whose cancellation propagates immediately.
+ * @returns Frozen handle exposing the combined signal, timeout predicate, and cleanup callback.
+ */
+export function createTimeoutSignal(
+    timeoutMs: number,
+    externalSignal?: AbortSignal
+): Readonly<{
+    cleanup: () => void;
+    didTimeout: () => boolean;
+    signal: AbortSignal;
+}> {
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const onExternalAbort = (): void => {
+        clearTimeout(timer);
+        controller.abort();
+    };
+
+    if (externalSignal?.aborted) {
+        controller.abort();
+    } else {
+        timer = setTimeout(() => {
+            timedOut = true;
+            externalSignal?.removeEventListener('abort', onExternalAbort);
+            controller.abort();
+        }, timeoutMs);
+
+        if (externalSignal) {
+            externalSignal.addEventListener('abort', onExternalAbort, {
+                once: true
+            });
+        }
+    }
+
+    const cleanup = (): void => {
+        clearTimeout(timer);
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+    };
+
+    return Object.freeze({
+        cleanup,
+        didTimeout: (): boolean => timedOut,
+        signal: controller.signal
+    });
+}
+
 export interface JellyfinClient {
     readonly auth: JellyfinAuthContext;
     readonly detectBitrate: (
@@ -376,14 +455,113 @@ export interface JellyfinClient {
  * @param auth - Jellyfin server URL, token, and device identity.
  * @param fetchFn - Fetch implementation (defaults to globalThis.fetch).
  * @param nowMs - Monotonic/wall clock function for bitrate timing.
+ * @param options - Optional request timeout configuration overrides.
  * @returns Immutable JellyfinClient instance.
  */
 export function createJellyfinClient(
     auth: JellyfinAuthContext,
     fetchFn: FetchFn = (input, init): Promise<Response> => fetch(input, init),
-    nowMs: () => number = (): number => Date.now()
+    nowMs: () => number = (): number => Date.now(),
+    options?: JellyfinClientOptions
 ): JellyfinClient {
     const authHeader = buildAuthorizationHeader(auth);
+    const requestTimeoutMs =
+        options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const optionalRequestTimeoutMs =
+        options?.optionalRequestTimeoutMs ?? OPTIONAL_REQUEST_TIMEOUT_MS;
+
+    /**
+     * Execute an async HTTP operation under a unified timeout covering both fetch and body reads.
+     * @param url - Resolved request URL for timeout diagnostics.
+     * @param timeoutMs - Timeout budget in milliseconds.
+     * @param signal - Optional caller AbortSignal.
+     * @param keepalive - When true, bypasses the timeout timer and forwards signal directly.
+     * @param task - Async operation receiving the active AbortSignal.
+     * @returns Resolved value of the task.
+     */
+    async function runWithTimeout<T>(
+        url: string,
+        timeoutMs: number,
+        signal: AbortSignal | undefined,
+        keepalive: boolean,
+        task: (activeSignal: AbortSignal | undefined) => Promise<T>
+    ): Promise<T> {
+        if (keepalive) {
+            return task(signal);
+        }
+
+        const timeout = createTimeoutSignal(timeoutMs, signal);
+        const listeners: (() => void)[] = [];
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+            const onAbort = (): void => {
+                if (timeout.didTimeout()) {
+                    reject(new JellyfinTimeoutError(url, timeoutMs));
+                }
+            };
+
+            timeout.signal.addEventListener('abort', onAbort, { once: true });
+            listeners.push(onAbort);
+        });
+
+        try {
+            return await Promise.race([task(timeout.signal), timeoutPromise]);
+        } catch (error: unknown) {
+            if (timeout.didTimeout()) {
+                throw new JellyfinTimeoutError(url, timeoutMs);
+            }
+
+            throw error;
+        } finally {
+            for (const listener of listeners) {
+                timeout.signal.removeEventListener('abort', listener);
+            }
+
+            timeout.cleanup();
+        }
+    }
+
+    /**
+     * Send an authenticated request and validate its HTTP status code.
+     * @param method - HTTP verb.
+     * @param url - Resolved Jellyfin endpoint URL.
+     * @param body - Optional JSON-serializable payload.
+     * @param activeSignal - Optional active AbortSignal.
+     * @param keepalive - Keep request alive during page unload/shutdown.
+     * @returns Verified Response object.
+     */
+    async function sendAuthorizedRequest(
+        method: 'DELETE' | 'GET' | 'POST',
+        url: string,
+        body: unknown,
+        activeSignal: AbortSignal | undefined,
+        keepalive: boolean
+    ): Promise<Response> {
+        const headers: Record<string, string> = {
+            Authorization: authHeader
+        };
+
+        if (body !== undefined) {
+            headers['Content-Type'] = 'application/json';
+        }
+
+        const response = await fetchFn(url, {
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+            headers,
+            ...(keepalive ? { keepalive: true } : {}),
+            method,
+            signal: activeSignal
+        });
+
+        if (!response.ok) {
+            throw new JellyfinHttpError(
+                response.status,
+                url,
+                response.statusText
+            );
+        }
+
+        return response;
+    }
 
     /**
      * Perform an authenticated request and validate the HTTP status.
@@ -402,79 +580,100 @@ export function createJellyfinClient(
         keepalive = false
     ): Promise<Response> {
         const url = buildServerUrl(auth.serverAddress, path);
-        const headers: Record<string, string> = {
-            Authorization: authHeader
-        };
 
-        if (body !== undefined) {
-            headers['Content-Type'] = 'application/json';
-        }
-
-        const response = await fetchFn(url, {
-            body: body !== undefined ? JSON.stringify(body) : undefined,
-            headers,
-            ...(keepalive ? { keepalive: true } : {}),
-            method,
-            signal
-        });
-
-        if (!response.ok) {
-            throw new JellyfinHttpError(
-                response.status,
-                url,
-                response.statusText
-            );
-        }
-
-        return response;
+        return runWithTimeout(
+            url,
+            requestTimeoutMs,
+            signal,
+            keepalive,
+            (activeSignal) =>
+                sendAuthorizedRequest(
+                    method,
+                    url,
+                    body,
+                    activeSignal,
+                    keepalive
+                )
+        );
     }
 
     /**
-     * Perform an authenticated request and decode its JSON body.
+     * Perform an authenticated request and decode its JSON body within a single timeout budget.
      * @param method - HTTP verb.
      * @param path - Relative Jellyfin endpoint path.
      * @param body - Optional JSON-serializable payload.
      * @param signal - Optional AbortSignal.
+     * @param timeoutMs - Timeout budget in milliseconds.
      * @returns Parsed response body.
      */
     async function requestJson<T>(
         method: 'GET' | 'POST',
         path: string,
         body?: unknown,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        timeoutMs = requestTimeoutMs
     ): Promise<T> {
-        const response = await request(method, path, body, signal);
+        const url = buildServerUrl(auth.serverAddress, path);
 
-        return (await response.json()) as T;
+        return runWithTimeout(
+            url,
+            timeoutMs,
+            signal,
+            false,
+            async (activeSignal): Promise<T> => {
+                const response = await sendAuthorizedRequest(
+                    method,
+                    url,
+                    body,
+                    activeSignal,
+                    false
+                );
+
+                return (await response.json()) as T;
+            }
+        );
     }
 
     /**
-     * Fetch a subtitle or media resource, attaching Authorization only for same-server URLs.
+     * Fetch and decode a subtitle or media resource within a single timeout, attaching Authorization only for same-server URLs.
      * @param url - Absolute or server-relative resource URL.
      * @param signal - Optional AbortSignal.
-     * @returns Verified Response object.
+     * @param readBody - Body decoder invoked on the verified Response.
+     * @returns Decoded resource payload.
      */
-    async function fetchResource(
+    async function fetchResource<T>(
         url: string,
-        signal?: AbortSignal
-    ): Promise<Response> {
+        signal: AbortSignal | undefined,
+        readBody: (response: Response) => Promise<T>
+    ): Promise<T> {
         const resolvedUrl = resolveResourceUrl(auth.serverAddress, url);
         const sameOrigin = isSameServerOrigin(auth.serverAddress, resolvedUrl);
-        const response = await fetchFn(resolvedUrl, {
-            ...(sameOrigin ? { headers: { Authorization: authHeader } } : {}),
-            method: 'GET',
-            signal
-        });
 
-        if (!response.ok) {
-            throw new JellyfinHttpError(
-                response.status,
-                resolvedUrl,
-                response.statusText
-            );
-        }
+        return runWithTimeout(
+            resolvedUrl,
+            requestTimeoutMs,
+            signal,
+            false,
+            async (activeSignal): Promise<T> => {
+                const response = await fetchFn(resolvedUrl, {
+                    ...(sameOrigin
+                        ? { headers: { Authorization: authHeader } }
+                        : {}),
+                    method: 'GET',
+                    signal: activeSignal
+                });
 
-        return response;
+                if (!response.ok) {
+                    throw new JellyfinHttpError(
+                        response.status,
+                        resolvedUrl,
+                        response.statusText
+                    );
+                }
+
+                return readBody(response);
+            }
+        );
     }
 
     /**
@@ -487,44 +686,33 @@ export function createJellyfinClient(
         byteSize: number,
         signal?: AbortSignal
     ): Promise<number> {
-        const timeoutController = new AbortController();
-        const timer = setTimeout(() => {
-            timeoutController.abort();
-        }, BITRATE_TEST_TIMEOUT_MS);
-
-        const onExternalAbort = (): void => {
-            timeoutController.abort();
-        };
-
-        if (signal) {
-            if (signal.aborted) {
-                timeoutController.abort();
-            } else {
-                signal.addEventListener('abort', onExternalAbort, {
-                    once: true
-                });
-            }
-        }
-
         const startMs = nowMs();
+        const url = buildServerUrl(
+            auth.serverAddress,
+            `Playback/BitrateTest?size=${byteSize}`
+        );
 
-        try {
-            const response = await request(
-                'GET',
-                `Playback/BitrateTest?size=${byteSize}`,
-                undefined,
-                timeoutController.signal
-            );
+        await runWithTimeout(
+            url,
+            BITRATE_TEST_TIMEOUT_MS,
+            signal,
+            false,
+            async (activeSignal): Promise<void> => {
+                const response = await sendAuthorizedRequest(
+                    'GET',
+                    url,
+                    undefined,
+                    activeSignal,
+                    false
+                );
 
-            await response.arrayBuffer();
+                await response.arrayBuffer();
+            }
+        );
 
-            const elapsedSeconds = Math.max((nowMs() - startMs) / 1000, 0.001);
+        const elapsedSeconds = Math.max((nowMs() - startMs) / 1000, 0.001);
 
-            return Math.round((byteSize / elapsedSeconds) * 8);
-        } finally {
-            clearTimeout(timer);
-            signal?.removeEventListener('abort', onExternalAbort);
-        }
+        return Math.round((byteSize / elapsedSeconds) * 8);
     }
 
     /**
@@ -564,22 +752,14 @@ export function createJellyfinClient(
             signal?: AbortSignal,
             maxBitrateCeiling?: number
         ): Promise<number> => detectBitrate(signal, maxBitrateCeiling),
-        fetchBinary: async (
-            url: string,
-            signal?: AbortSignal
-        ): Promise<Uint8Array> => {
-            const response = await fetchResource(url, signal);
-
-            return new Uint8Array(await response.arrayBuffer());
-        },
-        fetchText: async (
-            url: string,
-            signal?: AbortSignal
-        ): Promise<string> => {
-            const response = await fetchResource(url, signal);
-
-            return response.text();
-        },
+        fetchBinary: (url: string, signal?: AbortSignal): Promise<Uint8Array> =>
+            fetchResource(
+                url,
+                signal,
+                async (response) => new Uint8Array(await response.arrayBuffer())
+            ),
+        fetchText: (url: string, signal?: AbortSignal): Promise<string> =>
+            fetchResource(url, signal, (response) => response.text()),
         getAudioLyrics: async (
             itemId: string,
             signal?: AbortSignal
@@ -589,7 +769,8 @@ export function createJellyfinClient(
                     'GET',
                     `Audio/${encodeURIComponent(itemId)}/Lyrics`,
                     undefined,
-                    signal
+                    signal,
+                    optionalRequestTimeoutMs
                 );
             } catch (error: unknown) {
                 if (
@@ -614,7 +795,8 @@ export function createJellyfinClient(
                     'GET',
                     `DisplayPreferences/${encodeURIComponent(id)}?client=${encodeURIComponent(clientName)}`,
                     undefined,
-                    signal
+                    signal,
+                    optionalRequestTimeoutMs
                 );
             } catch (error: unknown) {
                 if (
@@ -694,7 +876,8 @@ export function createJellyfinClient(
                     'GET',
                     `MediaSegments/${encodeURIComponent(itemId)}`,
                     undefined,
-                    signal
+                    signal,
+                    optionalRequestTimeoutMs
                 );
             } catch (error: unknown) {
                 if (
@@ -726,7 +909,8 @@ export function createJellyfinClient(
                 'GET',
                 `UserItems/Resume?Limit=${limit}&Fields=MediaSources,Chapters&ImageTypes=Backdrop&MediaTypes=Video`,
                 undefined,
-                signal
+                signal,
+                optionalRequestTimeoutMs
             ),
         openLiveStream: (
             body: OpenLiveStreamRequest,

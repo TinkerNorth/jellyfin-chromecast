@@ -44,15 +44,13 @@ function selectTrickplayVariant(
  * @param mediaSourceId - Active MediaSourceId key inside item.Trickplay.
  * @param timeSec - Target seek timestamp in seconds.
  * @param serverAddress - Jellyfin server base URL.
- * @param accessToken - Optional Jellyfin API token appended for authenticated CSS sprite fetches.
  * @returns Frozen TrickplayTilePreview or null when unavailable.
  */
 export function resolveTrickplayPreview(
     item: JellyfinItem | null,
     mediaSourceId: string | null,
     timeSec: number,
-    serverAddress: string,
-    accessToken = ''
+    serverAddress: string
 ): TrickplayTilePreview | null {
     if (!item?.Id || !item.Trickplay || !serverAddress.trim()) {
         return null;
@@ -90,11 +88,6 @@ export function resolveTrickplayPreview(
     const row = Math.floor(offsetInTile / info.TileWidth);
 
     const params = new URLSearchParams({ mediaSourceId: resolvedSourceId });
-
-    if (accessToken) {
-        params.set('api_key', accessToken);
-    }
-
     const url = buildServerUrl(
         serverAddress,
         `Videos/${encodeURIComponent(item.Id)}/Trickplay/${info.Width}/${tileIndex}.jpg?${params.toString()}`

@@ -713,13 +713,7 @@ describe('trickplay module', () => {
     });
 
     test('selects ~320px variant, computes multi-tile sprite offsets, clamps boundaries, and falls back across media sources', () => {
-        const atZero = resolveTrickplayPreview(
-            ITEM,
-            'ms-main',
-            -5,
-            SERVER,
-            'tok-1'
-        );
+        const atZero = resolveTrickplayPreview(ITEM, 'ms-main', -5, SERVER);
 
         expect(atZero).toStrictEqual({
             height: 180,
@@ -727,9 +721,10 @@ describe('trickplay module', () => {
             offsetY: 0,
             tileIndex: 0,
             timestampSec: 0,
-            url: 'https://jellyfin.example/Videos/vid%201/Trickplay/320/0.jpg?mediaSourceId=ms-main&api_key=tok-1',
+            url: 'https://jellyfin.example/Videos/vid%201/Trickplay/320/0.jpg?mediaSourceId=ms-main',
             width: 320
         });
+        expect(atZero?.url).not.toContain('api_key');
         expect(Object.isFrozen(atZero)).toBe(true);
 
         const atNan = resolveTrickplayPreview(ITEM, null, Number.NaN, SERVER);

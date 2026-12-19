@@ -337,7 +337,8 @@ export function handleShutdownRequested(
     const effects: ReceiverEffect[] = [
         { type: 'StopBackdropRotation' },
         { type: 'StopTranscoderPing' },
-        { type: 'ClearClientSubtitle' }
+        { type: 'ClearClientSubtitle' },
+        { type: 'ClearTrickplayCache' }
     ];
 
     if (state.session.itemId) {

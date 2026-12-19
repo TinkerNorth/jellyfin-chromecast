@@ -3,6 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { buildConsoleInstallSnippet } from '../../domain/networkDiagnostics';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
     RECEIVER_PREFERENCES_CLIENT,
@@ -1147,7 +1148,6 @@ describe('mountSettingsApp', () => {
     });
 
     test('admin server setup installs, promotes to default, removes, handles errors/disposal, and hides gracefully on failure', async () => {
-        // 1. Admin connects with password when server has no Cast receivers -> install -> remove -> POST error -> dispose mid-request
         let serverConfigBody: Record<string, unknown> = {
             CastReceiverApplications: [],
             ServerName: 'Homelab'
@@ -1214,7 +1214,6 @@ describe('mountSettingsApp', () => {
             fetchFn
         });
 
-        // Clicking install/remove before connecting is a no-op
         getTypedEl('#install-receiver-button', HTMLButtonElement).click();
         getTypedEl('#remove-receiver-button', HTMLButtonElement).click();
         expect(postedConfigs).toHaveLength(0);
@@ -1239,7 +1238,6 @@ describe('mountSettingsApp', () => {
             getEl('#remove-receiver-button').classList.contains('d-none')
         ).toBe(true);
 
-        // One-click install
         getTypedEl('#install-receiver-button', HTMLButtonElement).click();
         await flushAsync();
 
@@ -1257,7 +1255,6 @@ describe('mountSettingsApp', () => {
             getEl('#remove-receiver-button').classList.contains('d-none')
         ).toBe(false);
 
-        // Remove receiver
         getTypedEl('#remove-receiver-button', HTMLButtonElement).click();
         await flushAsync();
 
@@ -1266,7 +1263,6 @@ describe('mountSettingsApp', () => {
             'not registered on this server yet'
         );
 
-        // Error on POST surfaces banner without breaking UI
         failPostConfig = true;
         getTypedEl('#install-receiver-button', HTMLButtonElement).click();
         await flushAsync();
@@ -1275,14 +1271,12 @@ describe('mountSettingsApp', () => {
         );
         failPostConfig = false;
 
-        // Dispose while POST is in flight ignores late 204 cleanly
         deferPost = createDeferredResponse();
         getTypedEl('#install-receiver-button', HTMLButtonElement).click();
         app.dispose();
         deferPost.resolve(new Response(null, { status: 204 }));
         await flushAsync();
 
-        // 2. Admin token connect where TinkerNorth is installed second -> shows "Move TinkerNorth to First"
         mountSettingsDom();
 
         const app2 = mountSettingsApp({
@@ -1333,7 +1327,6 @@ describe('mountSettingsApp', () => {
         ).toBe(false);
         app2.dispose();
 
-        // 3. Admin config GET non-ok, non-record JSON, or network throw keeps server-setup-section cleanly hidden
         for (const mode of ['http-500', 'non-record', 'throw'] as const) {
             mountSettingsDom();
 
@@ -1385,5 +1378,1927 @@ describe('mountSettingsApp', () => {
             ).toBe(true);
             appFail.dispose();
         }
+    });
+
+    test('settings.html declares strict referrer and CSP meta tags with zero inline scripts or styles', () => {
+        const headMatch = /<head[^>]*>([\s\S]*?)<\/head>/i.exec(SETTINGS_HTML);
+
+        expect(headMatch?.[1]).toBeDefined();
+
+        const headHtml = headMatch?.[1] ?? '';
+
+        expect(headHtml).toContain(
+            '<meta name="referrer" content="no-referrer" />'
+        );
+        expect(headHtml).toContain('http-equiv="Content-Security-Policy"');
+        expect(headHtml).toContain("default-src 'none'");
+        expect(headHtml).toContain("form-action 'none'");
+        expect(headHtml.indexOf('Content-Security-Policy')).toBeLessThan(
+            headHtml.indexOf('<script')
+        );
+        expect(SETTINGS_HTML).not.toMatch(/\sstyle\s*=/i);
+
+        const scriptTags = [
+            ...SETTINGS_HTML.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)
+        ];
+
+        expect(scriptTags).toHaveLength(1);
+        expect(scriptTags[0]?.[1]).toContain('src="./settings.ts"');
+        expect(scriptTags[0]?.[2]?.trim()).toBe('');
+    });
+
+    test('blocks mixed-content HTTP requests on HTTPS page and handles console snippet copy flows', async () => {
+        const expectedSnippet = buildConsoleInstallSnippet(
+            TINKERNORTH_CAST_APP_ID,
+            TINKERNORTH_CAST_APP_NAME
+        );
+        const fetchMock = vi.fn<FetchFn>();
+        const copyMock = vi.fn<(text: string) => Promise<void>>(() =>
+            Promise.resolve()
+        );
+        const app = mountSettingsApp({
+            clientVersion: '4.1.0',
+            copyText: copyMock,
+            doc: document,
+            fetchFn: fetchMock,
+            pageProtocol: 'https:'
+        });
+
+        expect(getEl('#console-snippet-code').textContent).toBe(
+            expectedSnippet
+        );
+        expect(
+            getEl('#mixed-content-helper').classList.contains('d-none')
+        ).toBe(true);
+
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'http://192.168.1.50:8096';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(
+            getEl('#mixed-content-helper').classList.contains('d-none')
+        ).toBe(false);
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+        expect(getEl('#status-banner').textContent).toContain('http://');
+
+        getTypedEl('#copy-snippet-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(copyMock).toHaveBeenCalledWith(expectedSnippet);
+        expect(getEl('#status-banner').textContent).toBe(
+            'Copied Jellyfin Web Console snippet to clipboard.'
+        );
+        expect(
+            getEl('#status-banner').classList.contains('statusSuccess')
+        ).toBe(true);
+
+        copyMock.mockRejectedValueOnce(new Error('denied'));
+        getTypedEl('#copy-snippet-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Unable to copy automatically. Select and copy the snippet manually.'
+        );
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'not-a-url';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        expect(
+            getEl('#mixed-content-helper').classList.contains('d-none')
+        ).toBe(true);
+
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'http://192.168.1.50:8096';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        expect(
+            getEl('#mixed-content-helper').classList.contains('d-none')
+        ).toBe(false);
+
+        let resolvePendingCopy: () => void = () => undefined;
+
+        copyMock.mockImplementationOnce(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolvePendingCopy = resolve;
+                })
+        );
+        getTypedEl('#copy-snippet-button', HTMLButtonElement).click();
+        app.dispose();
+        resolvePendingCopy();
+        await flushAsync();
+        expect(
+            getEl('#mixed-content-helper').classList.contains('d-none')
+        ).toBe(true);
+
+        mountSettingsDom();
+
+        const writeTextSpy = vi.fn<(text: string) => Promise<void>>(() =>
+            Promise.resolve()
+        );
+        const originalClipboard = Object.getOwnPropertyDescriptor(
+            window.navigator,
+            'clipboard'
+        );
+
+        Object.defineProperty(window.navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: writeTextSpy }
+        });
+
+        try {
+            const appDefaultCopy = mountSettingsApp({
+                clientVersion: '4.1.0',
+                doc: document,
+                fetchFn: fetchMock
+            });
+
+            getTypedEl('#copy-snippet-button', HTMLButtonElement).click();
+            await flushAsync();
+            expect(writeTextSpy).toHaveBeenCalledWith(expectedSnippet);
+            expect(getEl('#status-banner').textContent).toBe(
+                'Copied Jellyfin Web Console snippet to clipboard.'
+            );
+            appDefaultCopy.dispose();
+
+            mountSettingsDom();
+            Object.defineProperty(window.navigator, 'clipboard', {
+                configurable: true,
+                value: undefined
+            });
+
+            const appNoClipboard = mountSettingsApp({
+                clientVersion: '4.1.0',
+                doc: document,
+                fetchFn: fetchMock
+            });
+
+            getTypedEl('#copy-snippet-button', HTMLButtonElement).click();
+            await flushAsync();
+            expect(getEl('#status-banner').textContent).toBe(
+                'Unable to copy automatically. Select and copy the snippet manually.'
+            );
+            appNoClipboard.dispose();
+        } finally {
+            if (originalClipboard) {
+                Object.defineProperty(
+                    window.navigator,
+                    'clipboard',
+                    originalClipboard
+                );
+            } else {
+                Reflect.deleteProperty(window.navigator, 'clipboard');
+            }
+        }
+
+        mountSettingsDom();
+
+        const defaultViewSpy = vi
+            .spyOn(document, 'defaultView', 'get')
+            .mockReturnValue(null);
+        const appDetached = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#copy-snippet-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Unable to copy automatically. Select and copy the snippet manually.'
+        );
+        appDetached.dispose();
+        defaultViewSpy.mockRestore();
+    });
+
+    test('completes Quick Connect happy path for admin and non-admin with logout on save and disconnect', async () => {
+        const requests: {
+            body: string | undefined;
+            headers: HeadersInit | undefined;
+            method: string | undefined;
+            url: string;
+        }[] = [];
+        let pollAttempts = 0;
+        let authAsAdmin = true;
+
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            requests.push({
+                body: typeof init?.body === 'string' ? init.body : undefined,
+                headers: init?.headers,
+                method: init?.method,
+                url
+            });
+
+            if (url.endsWith('/QuickConnect/Enabled')) {
+                return Promise.resolve(jsonResponse(true));
+            }
+
+            if (url.endsWith('/QuickConnect/Initiate')) {
+                return Promise.resolve(
+                    jsonResponse({ Code: '654321', Secret: 'qc-secret-1' })
+                );
+            }
+
+            if (url.includes('/QuickConnect/Connect?secret=qc-secret-1')) {
+                pollAttempts += 1;
+
+                if (pollAttempts === 1) {
+                    return Promise.resolve(
+                        jsonResponse({ Authenticated: false })
+                    );
+                }
+
+                if (pollAttempts === 2) {
+                    return Promise.resolve(jsonResponse(null));
+                }
+
+                return Promise.resolve(jsonResponse({ Authenticated: true }));
+            }
+
+            if (url.endsWith('/Users/AuthenticateWithQuickConnect')) {
+                return Promise.resolve(
+                    jsonResponse(
+                        authAsAdmin
+                            ? {
+                                  AccessToken: 'token-qc-admin',
+                                  User: {
+                                      Id: 'qc-admin-1',
+                                      Name: 'QC Admin',
+                                      Policy: { IsAdministrator: true }
+                                  }
+                              }
+                            : {
+                                  AccessToken: 'token-qc-user',
+                                  User: { Id: 'qc-user-2' }
+                              }
+                    )
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'POST'
+            ) {
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            if (url.endsWith('/System/Configuration')) {
+                return Promise.resolve(
+                    jsonResponse({
+                        CastReceiverApplications: [
+                            {
+                                Id: TINKERNORTH_CAST_APP_ID,
+                                Name: TINKERNORTH_CAST_APP_NAME
+                            }
+                        ]
+                    })
+                );
+            }
+
+            if (url.endsWith('/Sessions/Logout')) {
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: fetchMock,
+            pollIntervalMs: 1,
+            quickConnectTimeoutMs: 5_000
+        });
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        expect(app.getState().authMode).toBe('quickconnect');
+        expect(getEl('#quickconnect-fields').classList.contains('d-none')).toBe(
+            false
+        );
+        expect(getEl('#password-fields').classList.contains('d-none')).toBe(
+            true
+        );
+        expect(getEl('#token-fields').classList.contains('d-none')).toBe(true);
+        expect(
+            getEl('#auth-mode-quickconnect').getAttribute('aria-pressed')
+        ).toBe('true');
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(app.getState().connected).toBe(true);
+        });
+
+        expect(
+            getEl('#quickconnect-code-box').classList.contains('d-none')
+        ).toBe(true);
+        expect(getEl('#quickconnect-code').textContent).toBe('');
+        expect(getEl('#connection-summary').textContent).toBe(
+            'Connected as QC Admin on https://jf.local'
+        );
+        expect(
+            getEl('#server-setup-section').classList.contains('d-none')
+        ).toBe(false);
+
+        const enabledReq = requests.find((r) =>
+            r.url.endsWith('/QuickConnect/Enabled')
+        );
+        const initReq = requests.find((r) =>
+            r.url.endsWith('/QuickConnect/Initiate')
+        );
+        const pollReq = requests.find((r) =>
+            r.url.includes('/QuickConnect/Connect?secret=qc-secret-1')
+        );
+        const exchangeReq = requests.find((r) =>
+            r.url.endsWith('/Users/AuthenticateWithQuickConnect')
+        );
+
+        expect(enabledReq?.headers).toBeUndefined();
+        expect(initReq?.method).toBe('POST');
+        expect(
+            (initReq?.headers as Record<string, string>)['Authorization']
+        ).toContain('MediaBrowser ');
+        expect(pollReq?.headers).toBeUndefined();
+        expect(exchangeReq?.body).toBe(
+            JSON.stringify({ Secret: 'qc-secret-1' })
+        );
+
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(app.getState().connected).toBe(false);
+        expect(getEl('#status-banner').textContent).toBe(
+            'Preferences saved to Jellyfin and temporary session signed out.'
+        );
+        expect(
+            requests.filter((r) => r.url.endsWith('/Sessions/Logout'))
+        ).toHaveLength(1);
+
+        authAsAdmin = false;
+        pollAttempts = 2;
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(app.getState().connected).toBe(true);
+        });
+
+        expect(getEl('#connection-summary').textContent).toBe(
+            'Connected as Jellyfin User on https://jf.local'
+        );
+        expect(
+            getEl('#server-setup-section').classList.contains('d-none')
+        ).toBe(true);
+
+        getTypedEl('#disconnect-button', HTMLButtonElement).click();
+        await flushAsync();
+
+        expect(app.getState().connected).toBe(false);
+        expect(
+            requests.filter((r) => r.url.endsWith('/Sessions/Logout'))
+        ).toHaveLength(2);
+        app.dispose();
+    });
+
+    test('handles Quick Connect edge cases including 405 GET fallback, errors, timeouts, and cancellation', async () => {
+        let scenario = 'enabled-false';
+        let sawInitiateGet = false;
+
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/QuickConnect/Enabled')) {
+                if (scenario === 'enabled-false') {
+                    return Promise.resolve(jsonResponse(false));
+                }
+
+                if (scenario === 'enabled-404') {
+                    return Promise.resolve(new Response(null, { status: 404 }));
+                }
+
+                if (scenario === 'enabled-401') {
+                    return Promise.resolve(new Response(null, { status: 401 }));
+                }
+
+                return Promise.resolve(jsonResponse(true));
+            }
+
+            if (url.endsWith('/QuickConnect/Initiate')) {
+                if (scenario === 'init-405-fallback') {
+                    if (init?.method === 'POST') {
+                        return Promise.resolve(
+                            new Response(null, { status: 405 })
+                        );
+                    }
+
+                    sawInitiateGet = true;
+
+                    return Promise.resolve(
+                        jsonResponse({ Code: '112233', Secret: 'qc-sec-405' })
+                    );
+                }
+
+                if (scenario === 'init-401') {
+                    return Promise.resolve(new Response(null, { status: 401 }));
+                }
+
+                if (scenario === 'init-500') {
+                    return Promise.resolve(new Response(null, { status: 500 }));
+                }
+
+                if (scenario === 'init-null') {
+                    return Promise.resolve(jsonResponse(null));
+                }
+
+                if (scenario === 'init-missing-code') {
+                    return Promise.resolve(
+                        jsonResponse({ Secret: 'qc-sec-only' })
+                    );
+                }
+
+                return Promise.resolve(
+                    jsonResponse({ Code: '445566', Secret: 'qc-sec-2' })
+                );
+            }
+
+            if (url.includes('/QuickConnect/Connect')) {
+                if (scenario === 'poll-404') {
+                    return Promise.resolve(new Response(null, { status: 404 }));
+                }
+
+                if (scenario === 'poll-401') {
+                    return Promise.resolve(new Response(null, { status: 401 }));
+                }
+
+                if (scenario === 'poll-500') {
+                    return Promise.resolve(new Response(null, { status: 500 }));
+                }
+
+                if (scenario === 'poll-timeout') {
+                    return Promise.resolve(
+                        jsonResponse({ Authenticated: false })
+                    );
+                }
+
+                return Promise.resolve(jsonResponse({ Authenticated: true }));
+            }
+
+            if (url.endsWith('/Users/AuthenticateWithQuickConnect')) {
+                if (scenario === 'exchange-500') {
+                    return Promise.resolve(new Response(null, { status: 500 }));
+                }
+
+                if (scenario === 'exchange-invalid') {
+                    return Promise.resolve(jsonResponse({ AccessToken: '' }));
+                }
+
+                return Promise.resolve(
+                    jsonResponse({
+                        AccessToken: 'token-qc-405',
+                        User: { Id: 'u-405', Name: 'Legacy108' }
+                    })
+                );
+            }
+
+            if (url.includes('/DisplayPreferences/usersettings')) {
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 204 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: fetchMock,
+            pollIntervalMs: 1,
+            quickConnectTimeoutMs: 5
+        });
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+
+        getTypedEl('#quickconnect-cancel-button', HTMLButtonElement).click();
+        expect(app.getState().busy).toBe(false);
+
+        const errorExpectations: readonly (readonly [string, string])[] = [
+            [
+                'enabled-false',
+                'Quick Connect is disabled or unsupported on this Jellyfin server.'
+            ],
+            [
+                'enabled-404',
+                'Quick Connect is disabled or unsupported on this Jellyfin server.'
+            ],
+            [
+                'enabled-401',
+                'Quick Connect is disabled or unsupported on this Jellyfin server.'
+            ],
+            ['init-401', 'Quick Connect is disabled on this Jellyfin server.'],
+            ['init-500', 'Jellyfin server returned HTTP 500.'],
+            [
+                'init-null',
+                'Unexpected Quick Connect response from Jellyfin server.'
+            ],
+            [
+                'init-missing-code',
+                'Unexpected Quick Connect response from Jellyfin server.'
+            ],
+            [
+                'poll-404',
+                'Quick Connect code expired or was rejected. Try again.'
+            ],
+            [
+                'poll-401',
+                'Quick Connect code expired or was rejected. Try again.'
+            ],
+            ['poll-500', 'Jellyfin server returned HTTP 500.'],
+            [
+                'poll-timeout',
+                'Quick Connect timed out waiting for approval. Try again.'
+            ],
+            ['exchange-500', 'Jellyfin server returned HTTP 500.'],
+            [
+                'exchange-invalid',
+                'Unexpected authentication response from Jellyfin server.'
+            ]
+        ];
+
+        for (const [nextScenario, expectedMessage] of errorExpectations) {
+            scenario = nextScenario;
+            getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+                new Event('submit', { cancelable: true })
+            );
+
+            await vi.waitFor(() => {
+                expect(app.getState().busy).toBe(false);
+            });
+
+            expect(getEl('#status-banner').textContent).toBe(expectedMessage);
+            expect(
+                getEl('#quickconnect-code-box').classList.contains('d-none')
+            ).toBe(true);
+        }
+
+        scenario = 'init-405-fallback';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(app.getState().connected).toBe(true);
+        });
+
+        expect(sawInitiateGet).toBe(true);
+        expect(getEl('#connection-summary').textContent).toBe(
+            'Connected as Legacy108 on https://jf.local'
+        );
+        app.dispose();
+
+        mountSettingsDom();
+
+        const cancelApp = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url) => {
+                if (url.endsWith('/QuickConnect/Enabled')) {
+                    return Promise.resolve(jsonResponse(true));
+                }
+
+                return Promise.resolve(
+                    jsonResponse({ Code: '998877', Secret: 'qc-sec-cancel' })
+                );
+            }),
+            pollIntervalMs: 60_000,
+            quickConnectTimeoutMs: 300_000
+        });
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(
+                getEl('#quickconnect-code-box').classList.contains('d-none')
+            ).toBe(false);
+        });
+
+        expect(getEl('#quickconnect-code').textContent).toBe('998877');
+        expect(getEl('#quickconnect-status').textContent).toBe(
+            'Approve this code in your Jellyfin app (User Settings -> Quick Connect)…'
+        );
+        expect(
+            getTypedEl('#quickconnect-cancel-button', HTMLButtonElement)
+                .disabled
+        ).toBe(false);
+        expect(cancelApp.getState().busy).toBe(true);
+
+        getTypedEl('#quickconnect-cancel-button', HTMLButtonElement).click();
+        await flushAsync();
+
+        expect(cancelApp.getState().busy).toBe(false);
+        expect(
+            getEl('#quickconnect-code-box').classList.contains('d-none')
+        ).toBe(true);
+        expect(getEl('#quickconnect-code').textContent).toBe('');
+        expect(getEl('#status-banner').textContent).toBe(
+            'Quick Connect cancelled.'
+        );
+        expect(getEl('#status-banner').classList.contains('statusInfo')).toBe(
+            true
+        );
+        cancelApp.dispose();
+
+        mountSettingsDom();
+
+        const deferredInit = createDeferredResponse();
+        const preAbortedApp = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url) => {
+                if (url.endsWith('/QuickConnect/Enabled')) {
+                    return Promise.resolve(jsonResponse(true));
+                }
+
+                return deferredInit.promise;
+            }),
+            pollIntervalMs: 10
+        });
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        preAbortedApp.dispose();
+        deferredInit.resolve(
+            jsonResponse({ Code: '000111', Secret: 'qc-sec-aborted' })
+        );
+        await flushAsync();
+        expect(
+            getEl('#quickconnect-code-box').classList.contains('d-none')
+        ).toBe(true);
+
+        mountSettingsDom();
+
+        const preAbortedSleepApp = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url) => {
+                if (url.endsWith('/QuickConnect/Enabled')) {
+                    return Promise.resolve(jsonResponse(true));
+                }
+
+                const initResponse = {
+                    json: (): Promise<unknown> => {
+                        queueMicrotask(() => {
+                            preAbortedSleepApp.dispose();
+                        });
+
+                        return Promise.resolve({
+                            Code: '000222',
+                            Secret: 'qc-sec-sleep-aborted'
+                        });
+                    },
+                    ok: true,
+                    status: 200
+                } as unknown as Response;
+
+                return Promise.resolve(initResponse);
+            }),
+            pollIntervalMs: 60_000
+        });
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(
+            getEl('#quickconnect-code-box').classList.contains('d-none')
+        ).toBe(true);
+    });
+
+    test('runs Cast reachability pre-check on demand across valid, warning, mixed-content, HTTP, network, timeout, and dispose cases', async () => {
+        let mode = 'https-ok';
+        let lastInit: RequestInit | undefined;
+
+        const fetchMock = vi.fn<FetchFn>((_url, init) => {
+            lastInit = init;
+
+            if (mode === 'https-ok') {
+                return Promise.resolve(
+                    jsonResponse({ ServerName: 'HomeJF', Version: '10.10.6' })
+                );
+            }
+
+            if (mode === 'minimal-info') {
+                return Promise.resolve(jsonResponse({ Id: 'jf-server-1' }));
+            }
+
+            if (mode === 'http-503') {
+                return Promise.resolve(new Response(null, { status: 503 }));
+            }
+
+            if (mode === 'non-record') {
+                return Promise.resolve(jsonResponse(null));
+            }
+
+            if (mode === 'network-error') {
+                return Promise.reject(new TypeError('Failed to fetch'));
+            }
+
+            return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener(
+                    'abort',
+                    () => {
+                        const err = new Error('Timed out');
+
+                        err.name = 'AbortError';
+                        reject(err);
+                    },
+                    { once: true }
+                );
+            });
+        });
+
+        const appHttps = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: fetchMock,
+            pageProtocol: 'https:',
+            requestTimeoutMs: 10
+        });
+
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'ftp://invalid';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(
+            getEl('#reachability-results').classList.contains('d-none')
+        ).toBe(false);
+        expect(
+            document.querySelectorAll(
+                '#reachability-results .reachabilityError'
+            )
+        ).toHaveLength(1);
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'http://192.168.1.50:8096';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(
+            getEl('#mixed-content-helper').classList.contains('d-none')
+        ).toBe(false);
+        expect(
+            document.querySelectorAll('#reachability-results .reachabilityInfo')
+        ).toHaveLength(1);
+        expect(
+            document.querySelectorAll(
+                '#reachability-results .reachabilityError'
+            )
+        ).toHaveLength(1);
+
+        mode = 'https-ok';
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'https://media.example.com';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        await flushAsync();
+
+        expect(lastInit?.headers).toBeUndefined();
+        expect(
+            getEl('#mixed-content-helper').classList.contains('d-none')
+        ).toBe(true);
+        expect(
+            getEl('#status-banner').classList.contains('statusSuccess')
+        ).toBe(true);
+        expect(
+            document.querySelectorAll('#reachability-results .reachabilityOk')
+        ).toHaveLength(2);
+        expect(getEl('#reachability-results').textContent).toContain(
+            'HomeJF 10.10.6'
+        );
+
+        mode = 'minimal-info';
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'https://jellyfin.local:8920';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        await flushAsync();
+
+        expect(getEl('#status-banner').classList.contains('statusInfo')).toBe(
+            true
+        );
+        expect(
+            document.querySelectorAll('#reachability-results .reachabilityWarn')
+        ).toHaveLength(1);
+        expect(getEl('#reachability-results').textContent).toContain(
+            'Jellyfin'
+        );
+
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'https://localhost:8920';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').classList.contains('statusInfo')).toBe(
+            true
+        );
+        expect(
+            document.querySelectorAll(
+                '#reachability-results .reachabilityError'
+            )
+        ).toHaveLength(1);
+
+        mode = 'http-503';
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'https://media.example.com';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toContain('HTTP 503');
+        expect(getEl('#reachability-results').textContent).toContain(
+            'HTTP 503'
+        );
+
+        mode = 'non-record';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Server responded, but did not return valid Jellyfin public system info.'
+        );
+
+        mode = 'network-error';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toContain(
+            'Unable to reach the Jellyfin server'
+        );
+
+        mode = 'timeout';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        await vi.waitFor(() => {
+            expect(appHttps.getState().busy).toBe(false);
+        });
+        expect(getEl('#status-banner').textContent).toBe(
+            'Timed out contacting the Jellyfin server. Check the URL and network access.'
+        );
+        expect(getEl('#reachability-results').textContent).toContain(
+            'Timed out contacting the Jellyfin server.'
+        );
+
+        appHttps.dispose();
+        expect(
+            getEl('#reachability-results').classList.contains('d-none')
+        ).toBe(true);
+        expect(getEl('#reachability-results').children).toHaveLength(0);
+
+        mountSettingsDom();
+
+        const httpApp = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>(() =>
+                Promise.resolve(
+                    jsonResponse({ ServerName: 'LanJF', Version: '10.10.0' })
+                )
+            ),
+            pageProtocol: 'http:'
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'http://192.168.1.50:8096';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').classList.contains('statusInfo')).toBe(
+            true
+        );
+        expect(
+            document.querySelectorAll('#reachability-results .reachabilityWarn')
+        ).toHaveLength(1);
+        expect(
+            document.querySelectorAll('#reachability-results .reachabilityInfo')
+        ).toHaveLength(1);
+        expect(
+            document.querySelectorAll('#reachability-results .reachabilityOk')
+        ).toHaveLength(1);
+        httpApp.dispose();
+
+        mountSettingsDom();
+
+        const deferredProbe = createDeferredResponse();
+        const busyProbeFetch = vi.fn<FetchFn>(() => deferredProbe.promise);
+        const appDisposeProbe = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: busyProbeFetch,
+            pageProtocol: 'https:'
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'https://media.example.com';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        getTypedEl(
+            '#check-reachability-button',
+            HTMLButtonElement
+        ).dispatchEvent(new Event('click'));
+        expect(busyProbeFetch).toHaveBeenCalledTimes(1);
+
+        appDisposeProbe.dispose();
+        deferredProbe.resolve(
+            jsonResponse({ ServerName: 'Late', Version: '10.10.0' })
+        );
+        await flushAsync();
+        expect(
+            getEl('#reachability-results').classList.contains('d-none')
+        ).toBe(true);
+
+        mountSettingsDom();
+
+        const deferredAbortProbe = createDeferredResponse();
+        const appAbortProbe = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>(() => deferredAbortProbe.promise),
+            pageProtocol: 'https:'
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'https://media.example.com';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+        appAbortProbe.dispose();
+
+        const abortErr = new Error('Aborted');
+
+        abortErr.name = 'AbortError';
+        deferredAbortProbe.reject(abortErr);
+        await flushAsync();
+        expect(
+            getEl('#reachability-results').classList.contains('d-none')
+        ).toBe(true);
+    });
+
+    test('maps requestTimeoutMs timeout during connect to a clear timeout banner', async () => {
+        const hangingFetch = vi.fn<FetchFn>((_url, init) => {
+            return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener(
+                    'abort',
+                    () => {
+                        const err = new Error('Timed out');
+
+                        err.name = 'AbortError';
+                        reject(err);
+                    },
+                    { once: true }
+                );
+            });
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: hangingFetch,
+            requestTimeoutMs: 10
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'token-timeout-1';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(app.getState().busy).toBe(false);
+        });
+
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+        expect(getEl('#status-banner').textContent).toBe(
+            'Timed out contacting the Jellyfin server. Check the URL and network access.'
+        );
+        app.dispose();
+    });
+
+    test('disables auth mode buttons while busy and blocks synthetic auth mode switching mid-flight', async () => {
+        const deferredPoll = createDeferredResponse();
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/QuickConnect/Enabled')) {
+                return Promise.resolve(jsonResponse(true));
+            }
+
+            if (url.endsWith('/QuickConnect/Initiate')) {
+                return Promise.resolve(
+                    jsonResponse({ Code: '314159', Secret: 'qc-busy-secret' })
+                );
+            }
+
+            if (url.includes('/QuickConnect/Connect?secret=qc-busy-secret')) {
+                init?.signal?.addEventListener(
+                    'abort',
+                    () => {
+                        const err = new Error('Aborted');
+
+                        err.name = 'AbortError';
+                        deferredPoll.reject(err);
+                    },
+                    { once: true }
+                );
+
+                return deferredPoll.promise;
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: fetchMock,
+            pollIntervalMs: 1,
+            quickConnectTimeoutMs: 60_000
+        });
+        const passwordBtn = getTypedEl(
+            '#auth-mode-password',
+            HTMLButtonElement
+        );
+        const quickConnectBtn = getTypedEl(
+            '#auth-mode-quickconnect',
+            HTMLButtonElement
+        );
+        const tokenBtn = getTypedEl('#auth-mode-token', HTMLButtonElement);
+
+        quickConnectBtn.click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(
+                getEl('#quickconnect-code-box').classList.contains('d-none')
+            ).toBe(false);
+        });
+
+        expect(app.getState().busy).toBe(true);
+        expect(passwordBtn.disabled).toBe(true);
+        expect(quickConnectBtn.disabled).toBe(true);
+        expect(tokenBtn.disabled).toBe(true);
+
+        passwordBtn.dispatchEvent(new Event('click'));
+        tokenBtn.dispatchEvent(new Event('click'));
+        quickConnectBtn.dispatchEvent(new Event('click'));
+
+        expect(app.getState().authMode).toBe('quickconnect');
+        expect(getEl('#quickconnect-fields').classList.contains('d-none')).toBe(
+            false
+        );
+        expect(
+            getEl('#quickconnect-code-box').classList.contains('d-none')
+        ).toBe(false);
+        expect(getEl('#password-fields').classList.contains('d-none')).toBe(
+            true
+        );
+        expect(getEl('#token-fields').classList.contains('d-none')).toBe(true);
+
+        getTypedEl('#quickconnect-cancel-button', HTMLButtonElement).click();
+        await flushAsync();
+
+        expect(app.getState().busy).toBe(false);
+        expect(passwordBtn.disabled).toBe(false);
+        expect(quickConnectBtn.disabled).toBe(false);
+        expect(tokenBtn.disabled).toBe(false);
+
+        tokenBtn.click();
+        expect(app.getState().authMode).toBe('token');
+        app.dispose();
+    });
+
+    test('logs out newly created temporary session when DisplayPreferences fails after password or Quick Connect auth', async () => {
+        const logoutHeaders: string[] = [];
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/AuthenticateByName')) {
+                return Promise.resolve(
+                    jsonResponse({
+                        AccessToken: 'orphan-pw-token',
+                        User: { Id: 'u-pw-orphan', Name: 'PwOrphan' }
+                    })
+                );
+            }
+
+            if (url.endsWith('/QuickConnect/Enabled')) {
+                return Promise.resolve(jsonResponse(true));
+            }
+
+            if (url.endsWith('/QuickConnect/Initiate')) {
+                return Promise.resolve(
+                    jsonResponse({ Code: '271828', Secret: 'qc-orphan-sec' })
+                );
+            }
+
+            if (url.includes('/QuickConnect/Connect?secret=qc-orphan-sec')) {
+                return Promise.resolve(jsonResponse({ Authenticated: true }));
+            }
+
+            if (url.endsWith('/Users/AuthenticateWithQuickConnect')) {
+                return Promise.resolve(
+                    jsonResponse({
+                        AccessToken: 'orphan-qc-token',
+                        User: { Id: 'u-qc-orphan', Name: 'QcOrphan' }
+                    })
+                );
+            }
+
+            if (url.includes('/DisplayPreferences/usersettings')) {
+                return Promise.resolve(new Response(null, { status: 500 }));
+            }
+
+            if (url.endsWith('/Sessions/Logout')) {
+                const headers = init?.headers as Record<string, string>;
+
+                logoutHeaders.push(headers['Authorization'] ?? '');
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: fetchMock,
+            pollIntervalMs: 1
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#username', HTMLInputElement).value = 'pworphan';
+        getTypedEl('#password', HTMLInputElement).value = 'secret';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(app.getState().connected).toBe(false);
+        expect(getEl('#status-banner').textContent).toBe(
+            'Jellyfin server returned HTTP 500.'
+        );
+        expect(logoutHeaders).toHaveLength(1);
+        expect(logoutHeaders[0]).toContain('Token="orphan-pw-token"');
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(app.getState().busy).toBe(false);
+        });
+
+        expect(app.getState().connected).toBe(false);
+        expect(getEl('#status-banner').textContent).toBe(
+            'Jellyfin server returned HTTP 500.'
+        );
+        expect(logoutHeaders).toHaveLength(2);
+        expect(logoutHeaders[1]).toContain('Token="orphan-qc-token"');
+        app.dispose();
+    });
+
+    test('logs out orphaned temporary session on cancel or dispose right after auth or while prefs/config load', async () => {
+        const cancelPrefsLogout: string[] = [];
+        const deferredPrefsCancel = createDeferredResponse();
+        let prefsCancelStarted = false;
+
+        const appCancelPrefs = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url, init) => {
+                if (url.endsWith('/QuickConnect/Enabled')) {
+                    return Promise.resolve(jsonResponse(true));
+                }
+
+                if (url.endsWith('/QuickConnect/Initiate')) {
+                    return Promise.resolve(
+                        jsonResponse({ Code: '123456', Secret: 'qc-cancel-1' })
+                    );
+                }
+
+                if (url.includes('/QuickConnect/Connect?secret=qc-cancel-1')) {
+                    return Promise.resolve(
+                        jsonResponse({ Authenticated: true })
+                    );
+                }
+
+                if (url.endsWith('/Users/AuthenticateWithQuickConnect')) {
+                    return Promise.resolve(
+                        jsonResponse({
+                            AccessToken: 'qc-cancel-prefs-tok',
+                            User: { Id: 'u-c-prefs', Name: 'QcCancelPrefs' }
+                        })
+                    );
+                }
+
+                if (url.includes('/DisplayPreferences/usersettings')) {
+                    prefsCancelStarted = true;
+
+                    return deferredPrefsCancel.promise;
+                }
+
+                if (url.endsWith('/Sessions/Logout')) {
+                    const headers = init?.headers as Record<string, string>;
+
+                    cancelPrefsLogout.push(headers['Authorization'] ?? '');
+
+                    return Promise.resolve(new Response(null, { status: 204 }));
+                }
+
+                return Promise.resolve(new Response(null, { status: 404 }));
+            }),
+            pollIntervalMs: 1
+        });
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(prefsCancelStarted).toBe(true);
+        });
+
+        getTypedEl('#quickconnect-cancel-button', HTMLButtonElement).click();
+        deferredPrefsCancel.resolve(jsonResponse({ CustomPrefs: {} }));
+        await flushAsync();
+
+        expect(appCancelPrefs.getState().connected).toBe(false);
+        expect(appCancelPrefs.getState().busy).toBe(false);
+        expect(cancelPrefsLogout).toHaveLength(1);
+        expect(cancelPrefsLogout[0]).toContain('Token="qc-cancel-prefs-tok"');
+        appCancelPrefs.dispose();
+
+        mountSettingsDom();
+
+        const disposePrefsLogout: string[] = [];
+        const deferredPrefsDispose = createDeferredResponse();
+        let prefsDisposeStarted = false;
+
+        const appDisposePrefs = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url, init) => {
+                if (url.endsWith('/Users/AuthenticateByName')) {
+                    return Promise.resolve(
+                        jsonResponse({
+                            AccessToken: 'pw-dispose-prefs-tok',
+                            User: { Id: 'u-d-prefs', Name: 'PwDisposePrefs' }
+                        })
+                    );
+                }
+
+                if (url.includes('/DisplayPreferences/usersettings')) {
+                    prefsDisposeStarted = true;
+
+                    return deferredPrefsDispose.promise;
+                }
+
+                if (url.endsWith('/Sessions/Logout')) {
+                    const headers = init?.headers as Record<string, string>;
+
+                    disposePrefsLogout.push(headers['Authorization'] ?? '');
+
+                    return Promise.resolve(new Response(null, { status: 204 }));
+                }
+
+                return Promise.resolve(new Response(null, { status: 404 }));
+            })
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#username', HTMLInputElement).value = 'pwdispose';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(prefsDisposeStarted).toBe(true);
+        });
+
+        appDisposePrefs.dispose();
+        deferredPrefsDispose.resolve(jsonResponse({ CustomPrefs: {} }));
+        await flushAsync();
+
+        expect(disposePrefsLogout).toHaveLength(1);
+        expect(disposePrefsLogout[0]).toContain('Token="pw-dispose-prefs-tok"');
+
+        mountSettingsDom();
+
+        const postAuthCancelLogout: string[] = [];
+        let prefsCalledAfterPostAuthCancel = false;
+        const appPostAuthCancel = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url, init) => {
+                if (url.endsWith('/Users/AuthenticateByName')) {
+                    const responseLike = {
+                        json: (): Promise<unknown> => {
+                            queueMicrotask(() => {
+                                getTypedEl(
+                                    '#quickconnect-cancel-button',
+                                    HTMLButtonElement
+                                ).click();
+                            });
+
+                            return Promise.resolve({
+                                AccessToken: 'pw-post-auth-cancel-tok',
+                                User: { Id: 'u-pac', Name: 'PostAuthCancel' }
+                            });
+                        },
+                        ok: true,
+                        status: 200
+                    } as unknown as Response;
+
+                    return Promise.resolve(responseLike);
+                }
+
+                if (url.includes('/DisplayPreferences/usersettings')) {
+                    prefsCalledAfterPostAuthCancel = true;
+
+                    return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+                }
+
+                if (url.endsWith('/Sessions/Logout')) {
+                    const headers = init?.headers as Record<string, string>;
+
+                    postAuthCancelLogout.push(headers['Authorization'] ?? '');
+
+                    return Promise.resolve(new Response(null, { status: 204 }));
+                }
+
+                return Promise.resolve(new Response(null, { status: 404 }));
+            })
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#username', HTMLInputElement).value = 'postauthcancel';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(prefsCalledAfterPostAuthCancel).toBe(false);
+        expect(postAuthCancelLogout).toHaveLength(1);
+        expect(postAuthCancelLogout[0]).toContain(
+            'Token="pw-post-auth-cancel-tok"'
+        );
+        appPostAuthCancel.dispose();
+
+        mountSettingsDom();
+
+        const postPromiseAllLogout: string[] = [];
+        const deferredAdminConfig = createDeferredResponse();
+        let adminConfigStarted = false;
+        const appPostPromiseAll = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url, init) => {
+                if (url.endsWith('/Users/AuthenticateByName')) {
+                    return Promise.resolve(
+                        jsonResponse({
+                            AccessToken: 'adm-post-all-orphan-tok',
+                            User: {
+                                Id: 'adm-orphan',
+                                Name: 'AdminOrphan',
+                                Policy: { IsAdministrator: true }
+                            }
+                        })
+                    );
+                }
+
+                if (url.includes('/DisplayPreferences/usersettings')) {
+                    return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+                }
+
+                if (url.endsWith('/System/Configuration')) {
+                    adminConfigStarted = true;
+
+                    return deferredAdminConfig.promise;
+                }
+
+                if (url.endsWith('/Sessions/Logout')) {
+                    const headers = init?.headers as Record<string, string>;
+
+                    postPromiseAllLogout.push(headers['Authorization'] ?? '');
+
+                    return Promise.resolve(new Response(null, { status: 204 }));
+                }
+
+                return Promise.resolve(new Response(null, { status: 404 }));
+            })
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#username', HTMLInputElement).value = 'adminorphan';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(adminConfigStarted).toBe(true);
+        });
+
+        appPostPromiseAll.dispose();
+
+        const abortError = new Error('Aborted');
+
+        abortError.name = 'AbortError';
+        deferredAdminConfig.reject(abortError);
+        await flushAsync();
+
+        expect(postPromiseAllLogout).toHaveLength(1);
+        expect(postPromiseAllLogout[0]).toContain(
+            'Token="adm-post-all-orphan-tok"'
+        );
+        expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
+            true
+        );
+    });
+
+    test('preserves previousSession on failed re-connect and logs out previousSession only after new connect succeeds', async () => {
+        const logoutHeaders: string[] = [];
+        let reconnectMode: 'fail-401' | 'fail-prefs' | 'first' | 'succeed' =
+            'first';
+
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/AuthenticateByName')) {
+                if (reconnectMode === 'first') {
+                    return Promise.resolve(
+                        jsonResponse({
+                            AccessToken: 'session-1-token',
+                            User: { Id: 'u-1', Name: 'FirstUser' }
+                        })
+                    );
+                }
+
+                if (reconnectMode === 'fail-401') {
+                    return Promise.resolve(new Response(null, { status: 401 }));
+                }
+
+                if (reconnectMode === 'fail-prefs') {
+                    return Promise.resolve(
+                        jsonResponse({
+                            AccessToken: 'session-2-failed-token',
+                            User: { Id: 'u-2', Name: 'FailedPrefsUser' }
+                        })
+                    );
+                }
+
+                return Promise.resolve(
+                    jsonResponse({
+                        AccessToken: 'session-3-good-token',
+                        User: { Id: 'u-3', Name: 'SecondUser' }
+                    })
+                );
+            }
+
+            if (url.includes('/DisplayPreferences/usersettings')) {
+                if (reconnectMode === 'fail-prefs') {
+                    return Promise.resolve(new Response(null, { status: 500 }));
+                }
+
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }
+
+            if (url.endsWith('/Sessions/Logout')) {
+                const headers = init?.headers as Record<string, string>;
+
+                logoutHeaders.push(headers['Authorization'] ?? '');
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#username', HTMLInputElement).value = 'firstuser';
+        getTypedEl('#password', HTMLInputElement).value = 'pw-1';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(app.getState().connected).toBe(true);
+        expect(getEl('#connection-summary').textContent).toBe(
+            'Connected as FirstUser on https://jf.local'
+        );
+        expect(logoutHeaders).toHaveLength(0);
+
+        reconnectMode = 'fail-401';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(app.getState().connected).toBe(true);
+        expect(getEl('#connection-summary').textContent).toBe(
+            'Connected as FirstUser on https://jf.local'
+        );
+        expect(logoutHeaders).toHaveLength(0);
+
+        reconnectMode = 'fail-prefs';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(app.getState().connected).toBe(true);
+        expect(getEl('#connection-summary').textContent).toBe(
+            'Connected as FirstUser on https://jf.local'
+        );
+        expect(logoutHeaders).toHaveLength(1);
+        expect(logoutHeaders[0]).toContain('Token="session-2-failed-token"');
+
+        reconnectMode = 'succeed';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(app.getState().connected).toBe(true);
+        expect(getEl('#connection-summary').textContent).toBe(
+            'Connected as SecondUser on https://jf.local'
+        );
+        expect(logoutHeaders).toHaveLength(2);
+        expect(logoutHeaders[1]).toContain('Token="session-1-token"');
+        app.dispose();
+    });
+
+    test('times out hanging response.json() bodies at requestTimeoutMs and handles invalid JSON cleanly', async () => {
+        let mode: 'hang-json' | 'invalid-json' = 'hang-json';
+        const fetchMock = vi.fn<FetchFn>(() => {
+            if (mode === 'hang-json') {
+                const hangingResponse = {
+                    json: (): Promise<unknown> =>
+                        new Promise<unknown>(() => undefined),
+                    ok: true,
+                    status: 200
+                } as unknown as Response;
+
+                return Promise.resolve(hangingResponse);
+            }
+
+            return Promise.resolve(new Response('not-json', { status: 200 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: fetchMock,
+            pageProtocol: 'https:',
+            requestTimeoutMs: 15
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'https://media.example.com';
+        getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+
+        await vi.waitFor(() => {
+            expect(app.getState().busy).toBe(false);
+        });
+
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+        expect(getEl('#status-banner').textContent).toBe(
+            'Timed out contacting the Jellyfin server. Check the URL and network access.'
+        );
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-hang-body';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(app.getState().busy).toBe(false);
+        });
+
+        expect(getEl('#status-banner').textContent).toBe(
+            'Timed out contacting the Jellyfin server. Check the URL and network access.'
+        );
+
+        mode = 'invalid-json';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+        expect(getEl('#status-banner').textContent).toContain(
+            'Unable to reach the Jellyfin server'
+        );
+        app.dispose();
+    });
+
+    test('clears activeAbort cleanly after save and server setup actions so cancel cannot clobber completed state', async () => {
+        const app = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url, init) => {
+                if (url.endsWith('/Users/Me')) {
+                    return Promise.resolve(
+                        jsonResponse({
+                            Id: 'adm-clean',
+                            Name: 'AdminClean',
+                            Policy: { IsAdministrator: true }
+                        })
+                    );
+                }
+
+                if (
+                    url.includes('/DisplayPreferences/usersettings') &&
+                    init?.method === 'GET'
+                ) {
+                    return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+                }
+
+                if (
+                    url.endsWith('/System/Configuration') &&
+                    init?.method === 'GET'
+                ) {
+                    return Promise.resolve(
+                        jsonResponse({ CastReceiverApplications: [] })
+                    );
+                }
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            })
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'adm-clean-tok';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Preferences saved to Jellyfin.'
+        );
+
+        getTypedEl('#quickconnect-cancel-button', HTMLButtonElement).click();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Preferences saved to Jellyfin.'
+        );
+
+        getTypedEl('#install-receiver-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toContain(
+            `Registered ${TINKERNORTH_CAST_APP_NAME}`
+        );
+
+        getTypedEl('#quickconnect-cancel-button', HTMLButtonElement).click();
+        expect(getEl('#status-banner').textContent).toContain(
+            `Registered ${TINKERNORTH_CAST_APP_NAME}`
+        );
+        app.dispose();
+
+        mountSettingsDom();
+
+        const deferredPrefs1 = createDeferredResponse();
+        const deferredLogout1 = createDeferredResponse();
+        const deferredTokenMe2 = createDeferredResponse();
+        let prefs1Started = false;
+        let logout1Started = false;
+
+        const supersededApp = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url) => {
+                if (url.endsWith('/QuickConnect/Enabled')) {
+                    return Promise.resolve(jsonResponse(true));
+                }
+
+                if (url.endsWith('/QuickConnect/Initiate')) {
+                    return Promise.resolve(
+                        jsonResponse({ Code: '909090', Secret: 'qc-sup-sec' })
+                    );
+                }
+
+                if (url.includes('/QuickConnect/Connect?secret=qc-sup-sec')) {
+                    return Promise.resolve(
+                        jsonResponse({ Authenticated: true })
+                    );
+                }
+
+                if (url.endsWith('/Users/AuthenticateWithQuickConnect')) {
+                    return Promise.resolve(
+                        jsonResponse({
+                            AccessToken: 'qc-superseded-tok',
+                            User: { Id: 'u-sup-1', Name: 'Sup1' }
+                        })
+                    );
+                }
+
+                if (
+                    url.includes('/DisplayPreferences/usersettings') &&
+                    !prefs1Started
+                ) {
+                    prefs1Started = true;
+
+                    return deferredPrefs1.promise;
+                }
+
+                if (url.endsWith('/Sessions/Logout')) {
+                    logout1Started = true;
+
+                    return deferredLogout1.promise;
+                }
+
+                if (url.endsWith('/Users/Me')) {
+                    return deferredTokenMe2.promise;
+                }
+
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }),
+            pollIntervalMs: 1
+        });
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(prefs1Started).toBe(true);
+        });
+
+        getTypedEl('#quickconnect-cancel-button', HTMLButtonElement).click();
+        deferredPrefs1.resolve(jsonResponse({ CustomPrefs: {} }));
+
+        await vi.waitFor(() => {
+            expect(logout1Started).toBe(true);
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#api-token', HTMLInputElement).value = 'superseded-tok-2';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        expect(supersededApp.getState().busy).toBe(true);
+
+        deferredLogout1.resolve(new Response(null, { status: 204 }));
+        await flushAsync();
+        expect(supersededApp.getState().busy).toBe(true);
+
+        deferredTokenMe2.resolve(jsonResponse({ Id: 'u-sup-2', Name: 'Sup2' }));
+        await flushAsync();
+        expect(supersededApp.getState().busy).toBe(false);
+        expect(supersededApp.getState().connected).toBe(true);
+        expect(getEl('#connection-summary').textContent).toBe(
+            'Connected as Sup2 on https://jf.local'
+        );
+        supersededApp.dispose();
+    });
+
+    test('uses injected nowMs for Quick Connect timeout and rejects empty or non-Jellyfin System/Info/Public payloads', async () => {
+        let fakeNow = 10_000;
+        let pollCalls = 0;
+
+        const qcApp = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url) => {
+                if (url.endsWith('/QuickConnect/Enabled')) {
+                    return Promise.resolve(jsonResponse(true));
+                }
+
+                if (url.endsWith('/QuickConnect/Initiate')) {
+                    return Promise.resolve(
+                        jsonResponse({ Code: '777888', Secret: 'qc-clock-sec' })
+                    );
+                }
+
+                pollCalls += 1;
+                fakeNow += 30_000;
+
+                return Promise.resolve(jsonResponse({ Authenticated: false }));
+            }),
+            nowMs: (): number => fakeNow,
+            pollIntervalMs: 1,
+            quickConnectTimeoutMs: 60_000
+        });
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(qcApp.getState().busy).toBe(false);
+        });
+
+        expect(pollCalls).toBe(2);
+        expect(getEl('#status-banner').textContent).toBe(
+            'Quick Connect timed out waiting for approval. Try again.'
+        );
+        qcApp.dispose();
+
+        mountSettingsDom();
+
+        let publicPayload: unknown = {};
+        const reachabilityApp = mountSettingsApp({
+            clientVersion: '4.1.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>(() =>
+                Promise.resolve(jsonResponse(publicPayload))
+            ),
+            pageProtocol: 'https:'
+        });
+
+        getTypedEl('#server-url', HTMLInputElement).value =
+            'https://media.example.com';
+
+        for (const invalidPayload of [
+            {},
+            { message: 'nginx welcome', ok: true },
+            { Id: '   ', ProductName: '', ServerName: '   ', Version: 123 }
+        ]) {
+            publicPayload = invalidPayload;
+            getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+            await flushAsync();
+
+            expect(
+                getEl('#status-banner').classList.contains('statusError')
+            ).toBe(true);
+            expect(getEl('#status-banner').textContent).toBe(
+                'Server responded, but did not return valid Jellyfin public system info.'
+            );
+            expect(getEl('#reachability-results').textContent).toContain(
+                'Server responded, but did not return valid Jellyfin public system info.'
+            );
+        }
+
+        for (const validPayload of [
+            { ProductName: 'Jellyfin Server' },
+            { Version: '10.10.6' }
+        ]) {
+            publicPayload = validPayload;
+            getTypedEl('#check-reachability-button', HTMLButtonElement).click();
+            await flushAsync();
+
+            expect(
+                getEl('#status-banner').classList.contains('statusSuccess')
+            ).toBe(true);
+            expect(
+                document.querySelectorAll(
+                    '#reachability-results .reachabilityOk'
+                )
+            ).toHaveLength(2);
+        }
+
+        reachabilityApp.dispose();
     });
 });

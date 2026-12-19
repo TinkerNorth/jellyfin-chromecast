@@ -2531,4 +2531,769 @@ describe('createReceiver end-to-end integration', () => {
         runtime.emitTimeUpdate(47);
         expect(receiver.getState().telemetry).toBeNull();
     });
+
+    test('fetches Trickplay tiles with Authorization header (no api_key query param), renders blob URL, and revokes on stop', async () => {
+        const trickplayMovie: JellyfinItem = {
+            ...MOVIE_A,
+            Trickplay: {
+                'src-tp': {
+                    '320': {
+                        Height: 180,
+                        Interval: 10_000,
+                        ThumbnailCount: 50,
+                        TileHeight: 5,
+                        TileWidth: 5,
+                        Width: 320
+                    }
+                }
+            }
+        };
+        const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+        const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            recordedCalls.push({
+                headers: (init?.headers ?? {}) as Record<string, string>,
+                keepalive: init?.keepalive,
+                method: init?.method ?? 'GET',
+                signal: init?.signal,
+                url
+            });
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(trickplayMovie));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-tp',
+                                Protocol: 'Http',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: true,
+                                SupportsDirectStream: true,
+                                SupportsTranscoding: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-tp'
+                    })
+                );
+            }
+
+            if (url.includes('/Videos/movie-a/Trickplay/320/0.jpg')) {
+                return Promise.resolve(
+                    new Response(jpegBytes, {
+                        headers: { 'Content-Type': 'image/jpeg' },
+                        status: 200
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.1.0',
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [trickplayMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-1',
+            command: 'Seek',
+            options: { position: 45 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const tileCall = recordedCalls.find((call) =>
+            call.url.includes('/Trickplay/320/0.jpg')
+        );
+
+        expect(tileCall).toBeDefined();
+        expect(tileCall?.url).toBe(
+            'https://jellyfin.example/Videos/movie-a/Trickplay/320/0.jpg?mediaSourceId=src-tp'
+        );
+        expect(tileCall?.url).not.toContain('api_key');
+        expect(tileCall?.headers['Authorization']).toContain(
+            'Token="token-tp-1"'
+        );
+
+        const trickplayEl = document.getElementById('trickplay-preview');
+
+        expect(trickplayEl?.classList.contains('d-none')).toBe(false);
+        expect(trickplayEl?.style.backgroundImage).toMatch(/^url\("blob:/);
+        expect(trickplayEl?.style.backgroundPosition).toBe('-1280px 0px');
+
+        const blobUrl = receiver.getState().trickplayBlobUrl;
+
+        expect(blobUrl).toMatch(/^blob:/);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-1',
+            command: 'Stop',
+            options: {},
+            serverAddress: 'https://jellyfin.example'
+        });
+        expect(revokeSpy).toHaveBeenCalledWith(blobUrl);
+        expect(trickplayEl?.classList.contains('d-none')).toBe(true);
+    });
+
+    test('surfaces actionable TV error banners for localhost, HTTP 401, Shuffle, and InstantMix failures', async () => {
+        let mode: 'http401' | 'mixFail' | 'networkLocalhost' | 'shuffleFail' =
+            'networkLocalhost';
+
+        const fetchFn = vi.fn((url: string) => {
+            if (url.includes('/DisplayPreferences')) {
+                return Promise.resolve(jsonOk({}));
+            }
+
+            if (mode === 'networkLocalhost') {
+                return Promise.reject(new TypeError('Failed to fetch'));
+            }
+
+            if (mode === 'http401') {
+                return Promise.resolve(
+                    new Response('Unauthorized', {
+                        status: 401,
+                        statusText: 'Unauthorized'
+                    })
+                );
+            }
+
+            if (mode === 'shuffleFail' && url.includes('/Items?')) {
+                return Promise.reject(new TypeError('Failed to fetch'));
+            }
+
+            if (mode === 'mixFail' && url.includes('/InstantMix')) {
+                return Promise.resolve(
+                    new Response('Server Error', {
+                        status: 500,
+                        statusText: 'Internal Server Error'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.1.0',
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-diag-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [{ Id: 'ep-1', Type: 'Episode' }] },
+            serverAddress: 'http://localhost:8096'
+        });
+        await flushAsync();
+
+        expect(document.getElementById('error-toast')?.textContent).toBe(
+            'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.'
+        );
+        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+            message:
+                'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.',
+            type: 'connectionerror'
+        });
+
+        mode = 'http401';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-diag-2',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(document.getElementById('error-toast')?.textContent).toBe(
+            'Jellyfin rejected authentication (HTTP 401). Reconnect in your Jellyfin app.'
+        );
+        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+            message: 'ConnectionFailed',
+            type: 'playbackerror'
+        });
+
+        mode = 'shuffleFail';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-diag-2',
+            command: 'Shuffle',
+            options: { items: [{ Id: 'art-1', Type: 'MusicArtist' }] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(document.getElementById('error-toast')?.textContent).toBe(
+            'HTTPS connection to Jellyfin failed. Verify a publicly trusted certificate (not self-signed) and CORS.'
+        );
+        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+            message:
+                'HTTPS connection to Jellyfin failed. Verify a publicly trusted certificate (not self-signed) and CORS.',
+            type: 'connectionerror'
+        });
+
+        mode = 'mixFail';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-diag-2',
+            command: 'InstantMix',
+            options: { items: [{ Id: 'alb-1', Type: 'MusicAlbum' }] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(document.getElementById('error-toast')?.textContent).toBe(
+            'Jellyfin server error (HTTP 500). Check your server logs.'
+        );
+        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+            message: 'InstantMixFailed',
+            type: 'playbackerror'
+        });
+    });
+
+    test('preserves Trickplay blob URL across same-item reloads and revokes blobs while cancelling enrichments on item switch, native CAF stop, MediaFinished, and exhausted error', async () => {
+        const trickplayMovie: JellyfinItem = {
+            ...MOVIE_A,
+            Trickplay: {
+                'src-tp-prog': {
+                    '320': {
+                        Height: 180,
+                        Interval: 10_000,
+                        ThumbnailCount: 50,
+                        TileHeight: 5,
+                        TileWidth: 5,
+                        Width: 320
+                    }
+                }
+            }
+        };
+        const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+        const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+        let hangReloadPlaybackInfo = false;
+        let hangSegments = false;
+        let lastReloadSignal: AbortSignal | undefined;
+        let lastSegmentsSignal: AbortSignal | undefined;
+        let playbackSessionCount = 0;
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(trickplayMovie));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/MediaSegments/movie-a') && hangSegments) {
+                lastSegmentsSignal = init?.signal ?? undefined;
+
+                return new Promise<Response>((_resolve, reject) => {
+                    init?.signal?.addEventListener(
+                        'abort',
+                        () => {
+                            reject(new DOMException('Aborted', 'AbortError'));
+                        },
+                        { once: true }
+                    );
+                });
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                if (hangReloadPlaybackInfo) {
+                    lastReloadSignal = init?.signal ?? undefined;
+
+                    return new Promise<Response>((_resolve, reject) => {
+                        init?.signal?.addEventListener(
+                            'abort',
+                            () => {
+                                reject(
+                                    new DOMException('Aborted', 'AbortError')
+                                );
+                            },
+                            { once: true }
+                        );
+                    });
+                }
+
+                playbackSessionCount += 1;
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                DefaultAudioStreamIndex: 1,
+                                Id: 'src-tp-prog',
+                                MediaStreams: [
+                                    { Codec: 'h264', Index: 0, Type: 'Video' },
+                                    { Codec: 'aac', Index: 1, Type: 'Audio' },
+                                    { Codec: 'aac', Index: 2, Type: 'Audio' }
+                                ],
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: false,
+                                SupportsDirectStream: false,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'http',
+                                TranscodingUrl: '/videos/movie-a/stream.mp4'
+                            }
+                        ],
+                        PlaySessionId: `ps-tp-prog-${playbackSessionCount}`
+                    })
+                );
+            }
+
+            if (url.includes('/Items/movie-b/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-b',
+                                Protocol: 'Http',
+                                RunTimeTicks: 42_000_000_000,
+                                SupportsDirectPlay: true,
+                                SupportsDirectStream: true,
+                                SupportsTranscoding: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-movie-b'
+                    })
+                );
+            }
+
+            if (url.includes('/Videos/movie-a/Trickplay/320/0.jpg')) {
+                return Promise.resolve(
+                    new Response(jpegBytes, {
+                        headers: { 'Content-Type': 'image/jpeg' },
+                        status: 200
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.1.1',
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [trickplayMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'Seek',
+            options: { position: 45 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const firstBlobUrl = receiver.getState().trickplayBlobUrl;
+        const trickplayEl = document.getElementById('trickplay-preview');
+
+        expect(firstBlobUrl).toMatch(/^blob:/);
+        expect(revokeSpy).not.toHaveBeenCalled();
+        expect(trickplayEl?.classList.contains('d-none')).toBe(false);
+        expect(trickplayEl?.style.backgroundImage).toBe(
+            `url("${firstBlobUrl ?? ''}")`
+        );
+
+        now += 500;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'SetAudioStreamIndex',
+            options: { index: 2 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(revokeSpy).not.toHaveBeenCalled();
+        expect(receiver.getState().trickplayBlobUrl).toBe(firstBlobUrl);
+        expect(trickplayEl?.classList.contains('d-none')).toBe(false);
+        expect(trickplayEl?.style.backgroundImage).toBe(
+            `url("${firstBlobUrl ?? ''}")`
+        );
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_B] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(revokeSpy).toHaveBeenCalledWith(firstBlobUrl);
+        expect(receiver.getState().trickplayBlobUrl).toBeNull();
+        expect(trickplayEl?.classList.contains('d-none')).toBe(true);
+
+        revokeSpy.mockClear();
+        hangSegments = true;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [trickplayMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const segmentsSignalBeforeNativeStop = lastSegmentsSignal;
+
+        expect(segmentsSignalBeforeNativeStop?.aborted).toBe(false);
+
+        hangReloadPlaybackInfo = true;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'Seek',
+            options: { position: 45 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const secondBlobUrl = receiver.getState().trickplayBlobUrl;
+        const reloadSignalBeforeNativeStop = lastReloadSignal;
+
+        expect(secondBlobUrl).toMatch(/^blob:/);
+        expect(reloadSignalBeforeNativeStop?.aborted).toBe(false);
+
+        runtime.triggerStopInterceptor();
+        expect(receiver.getState().phase).toBe('idle');
+        expect(revokeSpy).toHaveBeenCalledWith(secondBlobUrl);
+        expect(reloadSignalBeforeNativeStop?.aborted).toBe(true);
+        expect(segmentsSignalBeforeNativeStop?.aborted).toBe(true);
+
+        revokeSpy.mockClear();
+        hangReloadPlaybackInfo = false;
+        hangSegments = true;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [trickplayMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const segmentsSignalBeforeEos = lastSegmentsSignal;
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'Seek',
+            options: { position: 45 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const thirdBlobUrl = receiver.getState().trickplayBlobUrl;
+        const segmentsSignalAfterReload = lastSegmentsSignal;
+
+        expect(thirdBlobUrl).toMatch(/^blob:/);
+        expect(segmentsSignalBeforeEos?.aborted).toBe(true);
+        expect(segmentsSignalAfterReload?.aborted).toBe(false);
+
+        runtime.emitMediaFinished('END_OF_STREAM');
+        expect(receiver.getState().phase).toBe('idle');
+        expect(revokeSpy).toHaveBeenCalledWith(thirdBlobUrl);
+        expect(segmentsSignalAfterReload?.aborted).toBe(true);
+
+        revokeSpy.mockClear();
+        hangSegments = true;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [trickplayMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-tp-reload',
+            command: 'Seek',
+            options: { position: 45 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const fourthBlobUrl = receiver.getState().trickplayBlobUrl;
+        const segmentsSignalBeforeError = lastSegmentsSignal;
+
+        expect(fourthBlobUrl).toMatch(/^blob:/);
+        expect(segmentsSignalBeforeError?.aborted).toBe(false);
+
+        runtime.emitError(false, 'FATAL_DECODE');
+        expect(receiver.getState().phase).toBe('idle');
+        expect(revokeSpy).toHaveBeenCalledWith(fourthBlobUrl);
+        expect(segmentsSignalBeforeError?.aborted).toBe(true);
+    });
+
+    test('stops transcoder pings and ActiveEncodings on failed transcode reload, and clears client subtitles and overlays on LoadFailed', async () => {
+        vi.useFakeTimers();
+
+        const trickplayAssMovie: JellyfinItem = {
+            ...MOVIE_A,
+            Trickplay: {
+                'src-tx-ass': {
+                    '320': {
+                        Height: 180,
+                        Interval: 10_000,
+                        ThumbnailCount: 50,
+                        TileHeight: 5,
+                        TileWidth: 5,
+                        Width: 320
+                    }
+                }
+            }
+        };
+        const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+        const sampleAss = [
+            '[Script Info]',
+            'PlayResX: 1920',
+            'PlayResY: 1080',
+            '[V4+ Styles]',
+            'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+            'Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1',
+            '[Events]',
+            'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+            'Dialogue: 0,0:00:01.00,0:00:30.00,Default,,0,0,0,,Line'
+        ].join('\n');
+        const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+        const subtitleRenderer = {
+            clear: vi.fn(),
+            dispose: vi.fn(),
+            renderAtTime: vi.fn(),
+            setAssTrack: vi.fn(),
+            setPgsTrack: vi.fn()
+        };
+        let failPlaybackInfo = false;
+        let playbackSessionIndex = 0;
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            recordedCalls.push({
+                headers: (init?.headers ?? {}) as Record<string, string>,
+                keepalive: init?.keepalive,
+                method: init?.method ?? 'GET',
+                signal: init?.signal,
+                url
+            });
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(trickplayAssMovie));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                if (failPlaybackInfo) {
+                    return Promise.resolve(
+                        new Response('Server Error', {
+                            status: 500,
+                            statusText: 'Internal Server Error'
+                        })
+                    );
+                }
+
+                playbackSessionIndex += 1;
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                DefaultAudioStreamIndex: 1,
+                                DefaultSubtitleStreamIndex: 5,
+                                Id: 'src-tx-ass',
+                                MediaStreams: [
+                                    { Codec: 'h264', Index: 0, Type: 'Video' },
+                                    { Codec: 'aac', Index: 1, Type: 'Audio' },
+                                    { Codec: 'aac', Index: 2, Type: 'Audio' },
+                                    {
+                                        Codec: 'ass',
+                                        DeliveryMethod: 'External',
+                                        DeliveryUrl: '/subs/en.ass',
+                                        Index: 5,
+                                        Type: 'Subtitle'
+                                    }
+                                ],
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: false,
+                                SupportsDirectStream: false,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl: '/videos/movie-a/main.m3u8'
+                            }
+                        ],
+                        PlaySessionId: `ps-tx-cleanup-${playbackSessionIndex}`
+                    })
+                );
+            }
+
+            if (url.endsWith('/subs/en.ass')) {
+                return Promise.resolve(
+                    new Response(sampleAss, { status: 200 })
+                );
+            }
+
+            if (url.includes('/Videos/movie-a/Trickplay/320/0.jpg')) {
+                return Promise.resolve(
+                    new Response(jpegBytes, {
+                        headers: { 'Content-Type': 'image/jpeg' },
+                        status: 200
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.1.1',
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true),
+            subtitleRenderer
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-cleanup',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [trickplayAssMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(receiver.getState().phase).toBe('playing');
+        expect(subtitleRenderer.setAssTrack).toHaveBeenCalledTimes(1);
+
+        now += 6_000;
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        const pingsBeforeFail = recordedCalls.filter((c) =>
+            c.url.includes('/Sessions/Playing/Ping')
+        ).length;
+
+        expect(pingsBeforeFail).toBe(1);
+
+        failPlaybackInfo = true;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-cleanup',
+            command: 'SetAudioStreamIndex',
+            options: { index: 2 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(receiver.getState().phase).toBe('idle');
+        expect(
+            recordedCalls.some(
+                (c) =>
+                    c.method === 'DELETE' &&
+                    c.url.includes('ActiveEncodings') &&
+                    c.url.includes('playSessionId=ps-tx-cleanup-1')
+            )
+        ).toBe(true);
+        expect(subtitleRenderer.clear).toHaveBeenCalledTimes(1);
+
+        now += 20_000;
+        await vi.advanceTimersByTimeAsync(10_000);
+
+        const pingsAfterFail = recordedCalls.filter((c) =>
+            c.url.includes('/Sessions/Playing/Ping')
+        ).length;
+
+        expect(pingsAfterFail).toBe(pingsBeforeFail);
+
+        failPlaybackInfo = false;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-cleanup',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [trickplayAssMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-cleanup',
+            command: 'Seek',
+            options: { position: 45 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        const blobBeforeLoadFail = receiver.getState().trickplayBlobUrl;
+
+        expect(blobBeforeLoadFail).toMatch(/^blob:/);
+
+        subtitleRenderer.clear.mockClear();
+        revokeSpy.mockClear();
+        runtime.loadError = new Error('CAF load rejected');
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-cleanup',
+            command: 'SetAudioStreamIndex',
+            options: { index: 2 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(receiver.getState().phase).toBe('idle');
+        expect(receiver.getState().trickplayBlobUrl).toBeNull();
+        expect(receiver.getState().trickplayPreview).toBeNull();
+        expect(subtitleRenderer.clear).toHaveBeenCalledTimes(1);
+        expect(revokeSpy).toHaveBeenCalledWith(blobBeforeLoadFail);
+        expect(
+            document
+                .getElementById('trickplay-preview')
+                ?.classList.contains('d-none')
+        ).toBe(true);
+        expect(document.getElementById('error-toast')?.textContent).toBe(
+            'Playback failed (LoadFailed)'
+        );
+    });
 });

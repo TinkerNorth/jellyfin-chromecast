@@ -14,7 +14,11 @@ import {
     type CapabilityOverrides
 } from '../domain/recovery';
 import type { PlayOptions, ReceiverEvent } from '../domain/state';
-import type { JellyfinClient } from '../jellyfin/client';
+import {
+    JellyfinHttpError,
+    JellyfinTimeoutError,
+    type JellyfinClient
+} from '../jellyfin/client';
 import type { JellyfinItem, PlaybackInfoRequest } from '../jellyfin/types';
 
 export const BITRATE_CACHE_TTL_MS = 600_000;
@@ -46,11 +50,59 @@ export interface PlaybackResolutionParams {
     readonly skipItemLookup: boolean;
 }
 
+export interface FetchFailureClassification {
+    readonly errorCode: string;
+    readonly httpStatus?: number;
+    readonly isConnectionError: boolean;
+    readonly isTimeout?: boolean;
+}
+
+/**
+ * Classify an async Jellyfin fetch failure into a structured PlaybackResolutionFailed payload.
+ * @param error - Unknown caught error from a Jellyfin client request.
+ * @param fallbackErrorCode - Error code used when the failure is not a request timeout.
+ * @param defaultConnectionError - Fallback connection-error flag for unrecognized Error instances.
+ * @returns Frozen FetchFailureClassification preserving timeout, HTTP status, and transport flags.
+ */
+export function classifyFetchFailure(
+    error: unknown,
+    fallbackErrorCode: string,
+    defaultConnectionError: boolean
+): FetchFailureClassification {
+    if (error instanceof JellyfinTimeoutError) {
+        return Object.freeze({
+            errorCode: 'ConnectionTimedOut',
+            isConnectionError: true,
+            isTimeout: true
+        });
+    }
+
+    if (error instanceof JellyfinHttpError) {
+        return Object.freeze({
+            errorCode: fallbackErrorCode,
+            httpStatus: error.status,
+            isConnectionError: false
+        });
+    }
+
+    if (error instanceof TypeError) {
+        return Object.freeze({
+            errorCode: fallbackErrorCode,
+            isConnectionError: true
+        });
+    }
+
+    return Object.freeze({
+        errorCode: fallbackErrorCode,
+        isConnectionError: defaultConnectionError
+    });
+}
+
 /**
  * Create a standardized AbortError instance for cancelled async operations.
  * @returns Error with name set to AbortError.
  */
-function createAbortError(): Error {
+export function createAbortError(): Error {
     const error = new Error('Aborted');
 
     error.name = 'AbortError';
@@ -83,6 +135,10 @@ export async function raceWithAbort<T>(
 ): Promise<T> {
     if (!signal) {
         return promise;
+    }
+
+    if (signal.aborted) {
+        throw createAbortError();
     }
 
     const listeners: (() => void)[] = [];
@@ -350,10 +406,11 @@ export async function resolvePlaybackForItem(
             return null;
         }
 
+        const failure = classifyFetchFailure(error, 'ConnectionFailed', true);
+
         return Object.freeze({
-            errorCode: 'ConnectionFailed',
+            ...failure,
             generation: params.generation,
-            isConnectionError: true,
             type: 'PlaybackResolutionFailed'
         });
     }

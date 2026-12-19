@@ -30,7 +30,8 @@ import {
     handlePlayerPaused,
     handlePlayerPlaying,
     handlePlayerTimeUpdate,
-    handlePlayItemsResolved
+    handlePlayItemsResolved,
+    handleTrickplayTileLoaded
 } from './reducer/playerEvents';
 import {
     handleAuthenticate,
@@ -124,6 +125,8 @@ export function reduceReceiver(
             return handleMediaSegmentsLoaded(state, event);
         case 'LyricsLoaded':
             return handleLyricsLoaded(state, event);
+        case 'TrickplayTileLoaded':
+            return handleTrickplayTileLoaded(state, event);
         case 'NextItemPrefetched':
             return handleNextItemPrefetched(state, event);
         case 'PlayItemsResolved':

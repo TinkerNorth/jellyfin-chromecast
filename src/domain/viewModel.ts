@@ -157,8 +157,13 @@ export function deriveViewModel(
             ? state.segmentToast.label
             : null;
     const trickplay =
-        state.trickplayPreview && nowMs <= state.trickplayVisibleUntilMs
-            ? state.trickplayPreview
+        state.trickplayPreview &&
+        state.trickplayBlobUrl &&
+        nowMs <= state.trickplayVisibleUntilMs
+            ? Object.freeze({
+                  ...state.trickplayPreview,
+                  url: state.trickplayBlobUrl
+              })
             : null;
 
     return Object.freeze({

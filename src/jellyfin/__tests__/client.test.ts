@@ -5,9 +5,13 @@ import {
     buildItemsQueryParams,
     buildServerUrl,
     createJellyfinClient,
+    createTimeoutSignal,
+    DEFAULT_REQUEST_TIMEOUT_MS,
     encodeDeviceId,
     isSameServerOrigin,
     JellyfinHttpError,
+    JellyfinTimeoutError,
+    OPTIONAL_REQUEST_TIMEOUT_MS,
     resolveDeviceIdentity,
     type JellyfinAuthContext
 } from '../client';
@@ -78,6 +82,58 @@ function getRequestHeader(
     }
 
     return undefined;
+}
+
+/**
+ * Verify that an in-flight client call receives a linked AbortSignal that aborts when the caller aborts.
+ * @param invoke - Callback invoking a JellyfinClient method with the provided AbortSignal.
+ * @returns Promise resolving after abort propagation and cleanup are verified.
+ */
+async function assertLinkedAbortSignal(
+    invoke: (
+        client: ReturnType<typeof createJellyfinClient>,
+        signal: AbortSignal
+    ) => Promise<unknown>
+): Promise<void> {
+    const controller = new AbortController();
+    let capturedSignal: AbortSignal | undefined;
+    const pendingFetch = vi.fn(
+        (_url: string, init?: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+                capturedSignal = init?.signal ?? undefined;
+                init?.signal?.addEventListener(
+                    'abort',
+                    () => {
+                        reject(new DOMException('CallerAbort', 'AbortError'));
+                    },
+                    { once: true }
+                );
+            })
+    );
+    const client = createJellyfinClient(AUTH, pendingFetch);
+    const pending = invoke(client, controller.signal);
+
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    expect(capturedSignal).not.toBe(controller.signal);
+    expect(capturedSignal?.aborted).toBe(false);
+    controller.abort();
+    expect(capturedSignal?.aborted).toBe(true);
+    await expect(pending).rejects.toThrow('CallerAbort');
+}
+
+/**
+ * Await a promise expected to reject and return the thrown value without using Promise.prototype.catch.
+ * @param promise - Promise expected to reject.
+ * @returns Captured rejection value, or undefined if the promise unexpectedly resolved.
+ */
+async function captureRejection(promise: Promise<unknown>): Promise<unknown> {
+    try {
+        await promise;
+
+        return undefined;
+    } catch (error: unknown) {
+        return error;
+    }
 }
 
 afterEach(() => {
@@ -420,11 +476,21 @@ describe('createJellyfinClient', () => {
         expect(calls[14]?.init?.keepalive).toBe(true);
 
         for (const call of calls) {
-            expect(call.init?.signal).toBe(controller.signal);
+            if (call.init?.keepalive) {
+                expect(call.init.signal).toBe(controller.signal);
+            } else {
+                expect(call.init?.signal).toBeInstanceOf(AbortSignal);
+                expect(call.init?.signal).not.toBe(controller.signal);
+            }
+
             expect(getRequestHeader(call.init, 'Authorization')).toContain(
                 'MediaBrowser '
             );
         }
+
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.getItem('movie-1', signal)
+        );
     });
 
     test('uses default globalThis.fetch and Date.now clock when optional arguments are omitted', async () => {
@@ -631,7 +697,6 @@ describe('createJellyfinClient', () => {
         inFlight.abort();
         await expect(inFlightPromise).rejects.toThrow('ExternalAbort');
 
-        // 3. Internal 5-second timeout abort
         vi.useFakeTimers();
 
         const hangingFetch = vi.fn(
@@ -648,10 +713,12 @@ describe('createJellyfinClient', () => {
         );
         const timeoutClient = createJellyfinClient(AUTH, hangingFetch);
         const timeoutPromise = timeoutClient.detectBitrate();
-        const expectation = expect(timeoutPromise).rejects.toThrow('TimedOut');
+        const expectation =
+            expect(timeoutPromise).rejects.toThrow(JellyfinTimeoutError);
 
         await vi.advanceTimersByTimeAsync(5_000);
         await expectation;
+        expect(vi.getTimerCount()).toBe(0);
     });
 
     test('fetches media segments and falls back to empty Items on 404/405 while rethrowing other errors', async () => {
@@ -727,9 +794,13 @@ describe('createJellyfinClient', () => {
             'https://jellyfin.example/MediaSegments/ep%2F1%3Fv%3D2'
         );
         expect(calls[0]?.init?.method).toBe('GET');
-        expect(calls[0]?.init?.signal).toBe(controller.signal);
+        expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
+        expect(calls[0]?.init?.signal).not.toBe(controller.signal);
         expect(getRequestHeader(calls[0]?.init, 'Authorization')).toContain(
             'MediaBrowser '
+        );
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.getMediaSegments('ep-abort', signal)
         );
 
         const missing404 = await client.getMediaSegments(
@@ -757,22 +828,44 @@ describe('createJellyfinClient', () => {
         const lyricsPayload: LyricResponseDto = {
             Lyrics: [{ Start: 12_000_000, Text: 'Hello world' }]
         };
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
         const mockFetch = vi
-            .fn()
-            .mockResolvedValueOnce(jsonResponse(lyricsPayload))
-            .mockResolvedValueOnce(
-                new Response('Not Found', {
-                    status: 404,
-                    statusText: 'Not Found'
-                })
-            )
-            .mockResolvedValueOnce(
-                new Response('Forbidden', {
-                    status: 403,
-                    statusText: 'Forbidden'
-                })
-            )
-            .mockRejectedValueOnce(new TypeError('Offline'));
+            .fn((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(lyricsPayload));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(lyricsPayload));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Not Found', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Forbidden', {
+                        status: 403,
+                        statusText: 'Forbidden'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.reject(new TypeError('Offline'));
+            });
         const client = createJellyfinClient(AUTH, mockFetch);
         const controller = new AbortController();
 
@@ -782,13 +875,14 @@ describe('createJellyfinClient', () => {
         );
 
         expect(lyrics).toStrictEqual(lyricsPayload);
-        expect(mockFetch).toHaveBeenNthCalledWith(
-            1,
-            'https://jellyfin.example/Audio/track%2F9/Lyrics',
-            expect.objectContaining({
-                method: 'GET',
-                signal: controller.signal
-            })
+        expect(calls[0]?.url).toBe(
+            'https://jellyfin.example/Audio/track%2F9/Lyrics'
+        );
+        expect(calls[0]?.init?.method).toBe('GET');
+        expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
+        expect(calls[0]?.init?.signal).not.toBe(controller.signal);
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.getAudioLyrics('track-abort', signal)
         );
 
         expect(await client.getAudioLyrics('track-missing')).toBeNull();
@@ -873,7 +967,15 @@ describe('createJellyfinClient', () => {
             'https://jellyfin.example/DisplayPreferences/user%2Fsettings?client=tinkernorth%20cast'
         );
         expect(calls[0]?.init?.method).toBe('GET');
-        expect(calls[0]?.init?.signal).toBe(controller.signal);
+        expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
+        expect(calls[0]?.init?.signal).not.toBe(controller.signal);
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.getDisplayPreferences(
+                'tinkernorth-cast',
+                'usersettings',
+                signal
+            )
+        );
 
         expect(
             await client.getDisplayPreferences(
@@ -906,7 +1008,16 @@ describe('createJellyfinClient', () => {
         expect(getRequestHeader(calls[4]?.init, 'Authorization')).toContain(
             'MediaBrowser '
         );
-        expect(calls[4]?.init?.signal).toBe(controller.signal);
+        expect(calls[4]?.init?.signal).toBeInstanceOf(AbortSignal);
+        expect(calls[4]?.init?.signal).not.toBe(controller.signal);
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.updateDisplayPreferences(
+                'tinkernorth-cast',
+                'usersettings',
+                prefsDto,
+                signal
+            )
+        );
 
         await expect(
             client.updateDisplayPreferences(
@@ -936,9 +1047,13 @@ describe('createJellyfinClient', () => {
             'https://jellyfin.example/UserItems/Resume?Limit=8&Fields=MediaSources,Chapters&ImageTypes=Backdrop&MediaTypes=Video'
         );
         expect(calls[0]?.init?.method).toBe('GET');
-        expect(calls[0]?.init?.signal).toBe(controller.signal);
+        expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
+        expect(calls[0]?.init?.signal).not.toBe(controller.signal);
         expect(getRequestHeader(calls[0]?.init, 'Authorization')).toContain(
             'MediaBrowser '
+        );
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.getResumeItems(8, signal)
         );
     });
 
@@ -1023,7 +1138,14 @@ describe('createJellyfinClient', () => {
         expect(getRequestHeader(calls[0]?.init, 'Authorization')).toContain(
             'MediaBrowser '
         );
-        expect(calls[0]?.init?.signal).toBe(controller.signal);
+        expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
+        expect(calls[0]?.init?.signal).not.toBe(controller.signal);
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.fetchBinary('/Videos/1/Subtitles/2/Stream.sup', signal)
+        );
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.fetchText('/Videos/1/Subtitles/3/Stream.ass', signal)
+        );
 
         // 2. Absolute same-origin & same-base-path .sup -> Authorization attached
         const absoluteSameBin = await client.fetchBinary(
@@ -1089,5 +1211,439 @@ describe('createJellyfinClient', () => {
         ).rejects.toThrow(
             'Jellyfin request failed (502 Bad Gateway): https://cdn.other.example/broken.ass'
         );
+    });
+});
+
+describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () => {
+    test('constructs JellyfinTimeoutError with url, timeoutMs, name, and formatted message', () => {
+        const error = new JellyfinTimeoutError(
+            'https://jellyfin.example/Items/1',
+            15_000
+        );
+
+        expect(error).toBeInstanceOf(Error);
+        expect(error.name).toBe('JellyfinTimeoutError');
+        expect(error.url).toBe('https://jellyfin.example/Items/1');
+        expect(error.timeoutMs).toBe(15_000);
+        expect(error.message).toBe(
+            'Jellyfin request timed out after 15000ms: https://jellyfin.example/Items/1'
+        );
+    });
+
+    test('createTimeoutSignal handles pre-aborted signals, mid-flight aborts, timeouts, and cleanup cleanly', async () => {
+        vi.useFakeTimers();
+
+        const preAborted = new AbortController();
+
+        preAborted.abort();
+
+        const preHandle = createTimeoutSignal(1_000, preAborted.signal);
+
+        expect(preHandle.signal.aborted).toBe(true);
+        expect(preHandle.didTimeout()).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(Object.isFrozen(preHandle)).toBe(true);
+        preHandle.cleanup();
+
+        const external = new AbortController();
+        const linkedHandle = createTimeoutSignal(1_000, external.signal);
+
+        expect(linkedHandle.signal.aborted).toBe(false);
+        expect(vi.getTimerCount()).toBe(1);
+        external.abort();
+        expect(linkedHandle.signal.aborted).toBe(true);
+        expect(linkedHandle.didTimeout()).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+        linkedHandle.cleanup();
+
+        const cleanedExternal = new AbortController();
+        const cleanedHandle = createTimeoutSignal(
+            1_000,
+            cleanedExternal.signal
+        );
+
+        cleanedHandle.cleanup();
+        expect(vi.getTimerCount()).toBe(0);
+        cleanedExternal.abort();
+        expect(cleanedHandle.signal.aborted).toBe(false);
+        expect(cleanedHandle.didTimeout()).toBe(false);
+
+        const timeoutExternal = new AbortController();
+        const removeListenerSpy = vi.spyOn(
+            timeoutExternal.signal,
+            'removeEventListener'
+        );
+        const linkedTimeoutHandle = createTimeoutSignal(
+            250,
+            timeoutExternal.signal
+        );
+
+        await vi.advanceTimersByTimeAsync(249);
+        expect(linkedTimeoutHandle.signal.aborted).toBe(false);
+        expect(linkedTimeoutHandle.didTimeout()).toBe(false);
+        expect(removeListenerSpy).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(linkedTimeoutHandle.signal.aborted).toBe(true);
+        expect(linkedTimeoutHandle.didTimeout()).toBe(true);
+        expect(removeListenerSpy).toHaveBeenCalledTimes(1);
+        expect(removeListenerSpy).toHaveBeenCalledWith(
+            'abort',
+            expect.any(Function)
+        );
+        linkedTimeoutHandle.cleanup();
+
+        const timeoutHandle = createTimeoutSignal(250);
+
+        await vi.advanceTimersByTimeAsync(249);
+        expect(timeoutHandle.signal.aborted).toBe(false);
+        expect(timeoutHandle.didTimeout()).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(timeoutHandle.signal.aborted).toBe(true);
+        expect(timeoutHandle.didTimeout()).toBe(true);
+        timeoutHandle.cleanup();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    test('times out critical requests at default and custom requestTimeoutMs with JellyfinTimeoutError', async () => {
+        vi.useFakeTimers();
+
+        const hangingFetch = vi.fn(
+            (_url: string, init?: RequestInit) =>
+                new Promise<Response>((_resolve, reject) => {
+                    init?.signal?.addEventListener(
+                        'abort',
+                        () => {
+                            reject(new DOMException('Aborted', 'AbortError'));
+                        },
+                        { once: true }
+                    );
+                })
+        );
+        const defaultClient = createJellyfinClient(
+            AUTH,
+            hangingFetch,
+            () => 0,
+            {}
+        );
+        const defaultRejection = captureRejection(
+            defaultClient.getItem('slow-movie')
+        );
+
+        await vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS - 1);
+        expect(vi.getTimerCount()).toBe(1);
+        await vi.advanceTimersByTimeAsync(1);
+
+        const defaultError = await defaultRejection;
+
+        expect(defaultError).toBeInstanceOf(JellyfinTimeoutError);
+        expect((defaultError as JellyfinTimeoutError).timeoutMs).toBe(
+            DEFAULT_REQUEST_TIMEOUT_MS
+        );
+        expect((defaultError as JellyfinTimeoutError).url).toBe(
+            'https://jellyfin.example/Items/slow-movie'
+        );
+        expect(vi.getTimerCount()).toBe(0);
+
+        const customClient = createJellyfinClient(AUTH, hangingFetch, () => 0, {
+            requestTimeoutMs: 750
+        });
+        const customRejection = captureRejection(customClient.getCurrentUser());
+
+        await vi.advanceTimersByTimeAsync(750);
+
+        const customError = await customRejection;
+
+        expect(customError).toBeInstanceOf(JellyfinTimeoutError);
+        expect((customError as JellyfinTimeoutError).timeoutMs).toBe(750);
+        expect((customError as JellyfinTimeoutError).url).toBe(
+            'https://jellyfin.example/Users/Me'
+        );
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    test('times out optional enrichment endpoints at optionalRequestTimeoutMs', async () => {
+        vi.useFakeTimers();
+
+        const hangingFetch = vi.fn(
+            (_url: string, init?: RequestInit) =>
+                new Promise<Response>((_resolve, reject) => {
+                    init?.signal?.addEventListener(
+                        'abort',
+                        () => {
+                            reject(new DOMException('Aborted', 'AbortError'));
+                        },
+                        { once: true }
+                    );
+                })
+        );
+        const defaultClient = createJellyfinClient(AUTH, hangingFetch);
+        const defaultOptionalCalls: readonly {
+            readonly expectedUrl: string;
+            readonly rejection: Promise<unknown>;
+        }[] = [
+            {
+                expectedUrl:
+                    'https://jellyfin.example/DisplayPreferences/usersettings?client=tinkernorth-cast',
+                rejection: captureRejection(
+                    defaultClient.getDisplayPreferences(
+                        'tinkernorth-cast',
+                        'usersettings'
+                    )
+                )
+            },
+            {
+                expectedUrl: 'https://jellyfin.example/MediaSegments/ep-1',
+                rejection: captureRejection(
+                    defaultClient.getMediaSegments('ep-1')
+                )
+            },
+            {
+                expectedUrl: 'https://jellyfin.example/Audio/track-1/Lyrics',
+                rejection: captureRejection(
+                    defaultClient.getAudioLyrics('track-1')
+                )
+            },
+            {
+                expectedUrl:
+                    'https://jellyfin.example/UserItems/Resume?Limit=5&Fields=MediaSources,Chapters&ImageTypes=Backdrop&MediaTypes=Video',
+                rejection: captureRejection(defaultClient.getResumeItems(5))
+            }
+        ];
+
+        await vi.advanceTimersByTimeAsync(OPTIONAL_REQUEST_TIMEOUT_MS - 1);
+        expect(vi.getTimerCount()).toBe(4);
+        await vi.advanceTimersByTimeAsync(1);
+
+        const caughtErrors = await Promise.all(
+            defaultOptionalCalls.map((entry) => entry.rejection)
+        );
+
+        for (const [idx, entry] of defaultOptionalCalls.entries()) {
+            const caught = caughtErrors[idx];
+
+            expect(caught).toBeInstanceOf(JellyfinTimeoutError);
+            expect((caught as JellyfinTimeoutError).timeoutMs).toBe(
+                OPTIONAL_REQUEST_TIMEOUT_MS
+            );
+            expect((caught as JellyfinTimeoutError).url).toBe(
+                entry.expectedUrl
+            );
+        }
+
+        expect(vi.getTimerCount()).toBe(0);
+
+        const customClient = createJellyfinClient(AUTH, hangingFetch, () => 0, {
+            optionalRequestTimeoutMs: 400
+        });
+        const customRejection = captureRejection(
+            customClient.getMediaSegments('ep-custom')
+        );
+
+        await vi.advanceTimersByTimeAsync(400);
+
+        const customError = await customRejection;
+
+        expect(customError).toBeInstanceOf(JellyfinTimeoutError);
+        expect((customError as JellyfinTimeoutError).timeoutMs).toBe(400);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    test('times out fetchBinary and fetchText with JellyfinTimeoutError and propagates caller aborts', async () => {
+        vi.useFakeTimers();
+
+        const hangingFetch = vi.fn(
+            (_url: string, init?: RequestInit) =>
+                new Promise<Response>((_resolve, reject) => {
+                    init?.signal?.addEventListener(
+                        'abort',
+                        () => {
+                            reject(new DOMException('Aborted', 'AbortError'));
+                        },
+                        { once: true }
+                    );
+                })
+        );
+        const client = createJellyfinClient(AUTH, hangingFetch, () => 0, {
+            requestTimeoutMs: 600
+        });
+        const binRejection = captureRejection(
+            client.fetchBinary('/Videos/1/Subtitles/2/Stream.sup')
+        );
+        const textRejection = captureRejection(
+            client.fetchText('https://cdn.other.example/sub.ass')
+        );
+
+        await vi.advanceTimersByTimeAsync(600);
+
+        const [binError, textError] = await Promise.all([
+            binRejection,
+            textRejection
+        ]);
+
+        expect(binError).toBeInstanceOf(JellyfinTimeoutError);
+        expect((binError as JellyfinTimeoutError).timeoutMs).toBe(600);
+        expect((binError as JellyfinTimeoutError).url).toBe(
+            'https://jellyfin.example/Videos/1/Subtitles/2/Stream.sup'
+        );
+
+        expect(textError).toBeInstanceOf(JellyfinTimeoutError);
+        expect((textError as JellyfinTimeoutError).timeoutMs).toBe(600);
+        expect((textError as JellyfinTimeoutError).url).toBe(
+            'https://cdn.other.example/sub.ass'
+        );
+        expect(vi.getTimerCount()).toBe(0);
+
+        const preAborted = new AbortController();
+
+        preAborted.abort();
+
+        const preAbortFetch = vi.fn((_url: string, init?: RequestInit) => {
+            expect(init?.signal?.aborted).toBe(true);
+
+            return Promise.reject(new DOMException('PreAborted', 'AbortError'));
+        });
+        const preAbortClient = createJellyfinClient(AUTH, preAbortFetch);
+
+        await expect(
+            preAbortClient.fetchBinary('/sub.sup', preAborted.signal)
+        ).rejects.toThrow('PreAborted');
+        await expect(
+            preAbortClient.getItem('movie-1', preAborted.signal)
+        ).rejects.toThrow('PreAborted');
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    test('keepalive requests pass caller signal directly without arming a timeout timer', async () => {
+        vi.useFakeTimers();
+
+        const controller = new AbortController();
+        let capturedSignal: AbortSignal | undefined;
+        let resolveFetch: ((res: Response) => void) | undefined;
+        const slowKeepaliveFetch = vi.fn((_url: string, init?: RequestInit) => {
+            capturedSignal = init?.signal ?? undefined;
+
+            return new Promise<Response>((resolve) => {
+                resolveFetch = resolve;
+            });
+        });
+        const client = createJellyfinClient(AUTH, slowKeepaliveFetch, () => 0, {
+            requestTimeoutMs: 500
+        });
+        const pending = client.reportPlaybackStopped(
+            EMPTY_PROGRESS,
+            controller.signal,
+            true
+        );
+
+        expect(capturedSignal).toBe(controller.signal);
+        expect(vi.getTimerCount()).toBe(0);
+
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(controller.signal.aborted).toBe(false);
+
+        resolveFetch?.(new Response(null, { status: 204 }));
+        await pending;
+    });
+
+    test('times out when response headers arrive immediately but body reads stall across detectBitrate, getItem, fetchBinary, and fetchText', async () => {
+        vi.useFakeTimers();
+
+        const capturedSignals: (AbortSignal | undefined)[] = [];
+        const stalledBodyFetch = vi.fn((url: string, init?: RequestInit) => {
+            const requestSignal = init?.signal ?? undefined;
+
+            capturedSignals.push(requestSignal);
+
+            const propagateSignalAbort = url.includes('/Items/slow-json');
+            const bodyStream = new ReadableStream<Uint8Array>({
+                start(controller): void {
+                    if (propagateSignalAbort) {
+                        requestSignal?.addEventListener(
+                            'abort',
+                            () => {
+                                controller.error(
+                                    new DOMException(
+                                        'BodyAborted',
+                                        'AbortError'
+                                    )
+                                );
+                            },
+                            { once: true }
+                        );
+                    }
+                }
+            });
+
+            return Promise.resolve(
+                new Response(bodyStream, {
+                    headers: { 'Content-Type': 'application/octet-stream' },
+                    status: 200
+                })
+            );
+        });
+        const client = createJellyfinClient(AUTH, stalledBodyFetch, () => 0, {
+            requestTimeoutMs: 700
+        });
+
+        const itemRejection = captureRejection(client.getItem('slow-json'));
+        const binaryRejection = captureRejection(
+            client.fetchBinary('/Videos/1/Subtitles/2/Stream.sup')
+        );
+        const textRejection = captureRejection(
+            client.fetchText('https://cdn.other.example/sub.ass')
+        );
+        const bitrateRejection = captureRejection(client.detectBitrate());
+
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(capturedSignals).toHaveLength(4);
+        expect(capturedSignals.every((s) => s?.aborted === false)).toBe(true);
+
+        await vi.advanceTimersByTimeAsync(699);
+        expect(capturedSignals.every((s) => s?.aborted === false)).toBe(true);
+
+        await vi.advanceTimersByTimeAsync(1);
+
+        const [itemError, binaryError, textError] = await Promise.all([
+            itemRejection,
+            binaryRejection,
+            textRejection
+        ]);
+
+        expect(itemError).toBeInstanceOf(JellyfinTimeoutError);
+        expect((itemError as JellyfinTimeoutError).timeoutMs).toBe(700);
+        expect((itemError as JellyfinTimeoutError).url).toBe(
+            'https://jellyfin.example/Items/slow-json'
+        );
+        expect(binaryError).toBeInstanceOf(JellyfinTimeoutError);
+        expect((binaryError as JellyfinTimeoutError).timeoutMs).toBe(700);
+        expect((binaryError as JellyfinTimeoutError).url).toBe(
+            'https://jellyfin.example/Videos/1/Subtitles/2/Stream.sup'
+        );
+        expect(textError).toBeInstanceOf(JellyfinTimeoutError);
+        expect((textError as JellyfinTimeoutError).timeoutMs).toBe(700);
+        expect((textError as JellyfinTimeoutError).url).toBe(
+            'https://cdn.other.example/sub.ass'
+        );
+        expect(capturedSignals[0]?.aborted).toBe(true);
+        expect(capturedSignals[1]?.aborted).toBe(true);
+        expect(capturedSignals[2]?.aborted).toBe(true);
+        expect(capturedSignals[3]?.aborted).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(4_299);
+        expect(capturedSignals[3]?.aborted).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+
+        const bitrateError = await bitrateRejection;
+
+        expect(bitrateError).toBeInstanceOf(JellyfinTimeoutError);
+        expect((bitrateError as JellyfinTimeoutError).timeoutMs).toBe(5_000);
+        expect((bitrateError as JellyfinTimeoutError).url).toBe(
+            'https://jellyfin.example/Playback/BitrateTest?size=500000'
+        );
+        expect(capturedSignals[3]?.aborted).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
     });
 });

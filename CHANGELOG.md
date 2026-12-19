@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added pure network and Cast reachability diagnostics (`src/domain/networkDiagnostics.ts`) plus structured fetch-failure classification (`src/app/playbackResolver.ts`, `src/app/receiver.ts`, `src/domain/reducer/playerEvents.ts`) so TV `#error-toast` banners and sender `connectionerror` messages surface actionable guidance for connection failures, timeouts, HTTP 401/403/5xx responses, `localhost` loopback addresses, `.local`/local-only hostnames (Chromecast's hardcoded `8.8.8.8` DNS), and HTTPS/TLS/CORS issues.
+- Added passwordless **Quick Connect** authentication (`QuickConnect/Enabled`, `QuickConnect/Initiate`, `QuickConnect/Connect` polling, and `Users/AuthenticateWithQuickConnect` with automatic `Sessions/Logout` after saving or disconnecting) to `/settings.html` (`src/ui/settingsApp.ts`).
+- Added an on-demand **Check Cast Reachability** pre-check (`GET /System/Info/Public` plus URL, loopback, local-hostname DNS, HTTPS/mixed-content, and CORS diagnostics) and proactive HTTPS→HTTP mixed-content detection with a 1-click-copyable Jellyfin Web Console snippet to `/settings.html`.
+
+### Changed
+
+- Added bounded per-request HTTP timeouts in `createJellyfinClient()` (`src/jellyfin/client.ts`) and `/settings.html` via `createTimeoutSignal()` and `JellyfinTimeoutError` (`15 s` for critical API/resource requests, `3 s` for optional enrichments such as `DisplayPreferences`, `MediaSegments`, `Lyrics`, and `Resume` items, and `5 s` for `Playback/BitrateTest` probes), leaving `keepalive: true` shutdown flushes unencumbered.
+- Bounded `mediaEnricher.waitForPreferences()` (`src/app/mediaEnricher.ts`) to a `3 s` timeout ceiling (`PREFERENCES_WAIT_TIMEOUT_MS`) so a stalled `DisplayPreferences` request can never hang playback startup.
+
+### Security
+
+- Switched Jellyfin Trickplay seek previews to header-authenticated binary fetches (`client.fetchBinary()` in `src/app/mediaEnricher.ts`) rendered from session-managed `blob:` object URLs with automatic `URL.revokeObjectURL()` cleanup on track switch, stop, or disposal, removing `?api_key=` from Trickplay URLs (`src/domain/trickplay.ts`).
+- Added strict `<meta name="referrer" content="no-referrer">` and `<meta http-equiv="Content-Security-Policy">` hardening to both `src/index.html` and `src/settings.html`.
+
 ## [4.0.4] - 2026-12-13
 
 ### Fixed

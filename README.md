@@ -38,7 +38,7 @@ _Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Sprin
 | Music casting                            | Basic audio screen                         | Dedicated Music Now Playing view + synced 3-line LRC lyrics                              |
 | Per-user receiver preferences            | None                                       | Persisted in Jellyfin `DisplayPreferences` via `/settings.html`                          |
 | Runtime npm dependencies                 | `@jellyfin/sdk` + `axios` (~220 kB)        | **0** runtime dependencies (~35 kB gzipped)                                              |
-| Test coverage & CI gates                 | Minimal                                    | 100% Vitest V8 coverage across 35 modules + 7 Chromium E2E suites                        |
+| Test coverage & CI gates                 | Minimal                                    | 100% Vitest V8 coverage across 36 modules + Playwright Chromium E2E                      |
 
 ## Quick Setup (Hosted TinkerNorth Receiver)
 
@@ -54,12 +54,14 @@ All existing official Jellyfin apps (Web, Android, iOS, Swiftfin, Findroid) work
 ### Method 1: 1-Click Server Setup (Recommended for HTTPS Servers)
 
 1. Open **[`https://jellyfin-cast.tinkernorth.com/settings.html`](https://jellyfin-cast.tinkernorth.com/settings.html)** in your browser.
-2. Enter your Jellyfin server URL (must use `https://` due to browser mixed-content rules) and sign in with a **Jellyfin Administrator** account.
-3. Click **Install Receiver (B6A716E6)** in the **Server Cast Receiver Setup** card. This registers TinkerNorth first in your server's `CastReceiverApplications` list immediately with no XML editing and no server restart.
-4. Optionally adjust your personal playback defaults (Intro/Recap auto-skip, HDR/Surround toggles, bitrate cap, codec badges) and click **Save to Jellyfin** (password logins are signed out automatically).
-5. On your phone or web browser, go to **User Settings -> Playback -> Google Cast version** and select **TinkerNorth** (or refresh if it is now the first default).
+2. Enter your Jellyfin server URL (must use `https://` due to browser mixed-content rules) and optionally click **Check Cast Reachability** to test `GET /System/Info/Public`, CORS, URL/DNS compatibility, and HTTPS readiness before signing in.
+    - If you enter a plain `http://` LAN URL, the companion proactively detects browser mixed-content blocking and surfaces a 1-click-copyable Jellyfin Web Console snippet (see Method 2 below).
+3. Sign in with a **Jellyfin Administrator** account using **Username & Password**, passwordless **Quick Connect** (approve the generated code in your Jellyfin app), or a user **Access Token**.
+4. Click **Install Receiver (B6A716E6)** in the **Server Cast Receiver Setup** card. This registers TinkerNorth first in your server's `CastReceiverApplications` list immediately with no XML editing and no server restart.
+5. Optionally adjust your personal playback defaults (Intro/Recap auto-skip, HDR/Surround toggles, bitrate cap, codec badges) and click **Save to Jellyfin** — temporary password and Quick Connect sessions are signed out automatically via `Sessions/Logout`.
+6. On your phone or web browser, go to **User Settings -> Playback -> Google Cast version** and select **TinkerNorth** (or refresh if it is now the first default).
 
-> **Privacy note:** `/settings.html` is a static client-side page with zero analytics or tracking. All API calls go directly from your browser to your Jellyfin server.
+> **Privacy note:** `/settings.html` is a static client-side page with zero analytics or tracking, strict Content-Security-Policy and `no-referrer` meta hardening, and direct browser-to-Jellyfin requests only.
 
 ### Method 2: Zero-Restart Console One-Liner (Works on HTTP and HTTPS)
 
@@ -97,7 +99,7 @@ Add the entry to `<CastReceiverApplications>` in your Jellyfin server's `config/
 
 ### Per-User Settings for Non-Admin Users
 
-Any user on your Jellyfin server can visit [`https://jellyfin-cast.tinkernorth.com/settings.html`](https://jellyfin-cast.tinkernorth.com/settings.html) at any time to customize their own Cast preferences (auto-skip intros/recaps, HDR/Dolby Vision, surround sound, client-side ASS/PGS subtitles, maximum bitrate cap, codec badges, telemetry HUD, and 24-hour ambient clock). Non-admin accounts only see their personal preferences, stored directly inside Jellyfin under `DisplayPreferences/usersettings?client=tinkernorth-cast`.
+Any user on your Jellyfin server can visit [`https://jellyfin-cast.tinkernorth.com/settings.html`](https://jellyfin-cast.tinkernorth.com/settings.html) at any time and sign in with **Username & Password**, **Quick Connect**, or an **Access Token** to customize their own Cast preferences (auto-skip intros/recaps, HDR/Dolby Vision, surround sound, client-side ASS/PGS subtitles, maximum bitrate cap, codec badges, telemetry HUD, and 24-hour ambient clock). Non-admin accounts only see their personal preferences, stored directly inside Jellyfin under `DisplayPreferences/usersettings?client=tinkernorth-cast`, and password or Quick Connect sessions are signed out automatically after saving.
 
 ### Self-Hosting Your Own Receiver
 
@@ -105,14 +107,40 @@ Any user on your Jellyfin server can visit [`https://jellyfin-cast.tinkernorth.c
 2. Serve `dist/` over HTTPS (Google Cast requires a valid TLS certificate).
 3. Register a Custom Receiver in the [Google Cast SDK Developer Console](https://cast.google.com/publish/) pointing to your HTTPS URL, and add your generated Application ID to Jellyfin's `CastReceiverApplications`.
 
+## Local Network, HTTPS & Reverse-Proxy CORS
+
+### Does Jellyfin Need Internet Exposure?
+
+**No.** Your Jellyfin server does not need to be exposed to the internet and requires zero open router ports. All Jellyfin API calls, artwork, Trickplay tiles, subtitles, and media streams flow directly between your Chromecast and your Jellyfin server over your local network. Only Cast App ID resolution, loading the static receiver bundle (`https://jellyfin-cast.tinkernorth.com/`), and Google's CAF v3 SDK (`www.gstatic.com`) require outbound internet access from the Chromecast.
+
+### Running Local-Only Trusted HTTPS (Zero Open Ports)
+
+Google Cast devices reject **self-signed or private-CA certificates** and use **hardcoded Google DNS (`8.8.8.8` / `8.8.4.4`)**, so router-only hostnames such as `.local`, `.lan`, or `.home` fail to resolve on Chromecast. To run trusted HTTPS strictly on your LAN with zero port forwarding:
+
+1. Point a DNS `A` record on a domain you own (for example `jellyfin.home.example.com`) to your server's **private LAN IP** (for example `192.168.1.50`). Chromecast resolves the name via `8.8.8.8`, while all traffic stays on your private LAN.
+2. Terminate TLS in a local reverse proxy (Caddy, Nginx, Traefik, or HAProxy) using a **Let's Encrypt DNS-01 challenge** via your DNS provider's API so certificates renew automatically with no inbound ports (`80`/`443`) exposed.
+3. Connect your Jellyfin apps and cast using `https://jellyfin.home.example.com` rather than `localhost` or `.local` hostnames.
+
+> **Tip:** Run **Check Cast Reachability** on `/settings.html` to verify URL, loopback, `.local` DNS, HTTPS, and CORS status up front. During playback, the TV `#error-toast` also reports actionable diagnostics for timeouts, HTTP `401`/`403`/`5xx` errors, `localhost`, `.local` DNS, and TLS/CORS failures.
+
+### Reverse-Proxy CORS Headers (HLS Header Auth)
+
+The receiver authenticates Jellyfin REST requests, HLS manifests/segments, subtitles, and Trickplay tiles with `Authorization: MediaBrowser ...` headers instead of `?api_key=` query parameters. Jellyfin's built-in CORS middleware handles these cross-origin requests automatically when proxied cleanly, but if your reverse proxy overrides CORS or intercepts `OPTIONS` preflights, ensure it configures:
+
+- `Access-Control-Allow-Origin` allowing `https://jellyfin-cast.tinkernorth.com` (or `*` when credentials/cookies are not used)
+- `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS`
+- `Access-Control-Allow-Headers: Authorization, Range, Content-Type`
+- Immediate `204 No Content` responses to `OPTIONS` preflight requests
+- `Access-Control-Max-Age: 86400` to cache preflights and avoid per-segment HLS `OPTIONS` round-trips
+
 ## Highlights
 
-- **Zero runtime npm dependencies (~35 kB gzipped):** Custom `fetch`-based Jellyfin client with strict origin+base-path `MediaBrowser` `Authorization` headers, `keepalive` shutdown reporting, and native `AbortSignal` cancellation.
+- **Zero runtime npm dependencies (~35 kB gzipped):** Custom `fetch`-based Jellyfin client with strict origin+base-path `MediaBrowser` `Authorization` headers, bounded per-request timeouts (`15 s` critical / `3 s` optional enrichments), `keepalive` shutdown reporting, and native `AbortSignal` cancellation.
 - **Surround, HDR & Client-Side Subtitle Engine:** Probes CAF `EventType.READY` EDID flags (`IS_HDR_SUPPORTED`, `IS_DV_SUPPORTED`, `IS_DOLBY_ATMOS_SUPPORTED`, `HI_RES_AUDIO_SUPPORTED`), prioritizes 5.1/7.1 `eac3`/`ac3` over `aac`, and renders Blu-ray PGS (`.sup`) and styled ASS/SSA tracks directly on a `<canvas>` overlay on demand.
-- **Smart Player Intelligence & Surgical Recovery:** Tuned Shaka MSE buffers (`bufferingGoal: 20`, `bufferBehind: 10`) sized cleanly for 1 GB RAM Chromecast Ultra devices, 15-second buffering stall watchdog, multi-step downgrade recovery, Media Segments Intro/Recap auto-skip, background next-episode prefetching with Up Next countdown, Trickplay sprite seek previews, and native CAF `QueueManager` sync.
+- **Smart Player Intelligence & Surgical Recovery:** Tuned Shaka MSE buffers (`bufferingGoal: 20`, `bufferBehind: 10`) sized cleanly for 1 GB RAM Chromecast Ultra devices, 15-second buffering stall watchdog, multi-step downgrade recovery, actionable TV `#error-toast` network diagnostics, Media Segments Intro/Recap auto-skip, background next-episode prefetching with Up Next countdown, header-authenticated Trickplay `blob:` seek previews, and native CAF `QueueManager` sync.
 - **Modern TV UX, Music Mode & Ambient Idle Screen:** Glassmorphic `Source → Stream` codec badges, 7-line live telemetry HUD (`ToggleStats` showing Source, Stream, and TV Output), branded loading overlay, dedicated Music Now Playing view with blurred cover art and 3-line synchronized lyrics, and dual-layer Ken Burns Continue Watching ambient idle screen.
 - **Explicit Immutable FSM Core:** Pure `(state, event) -> { state, effects }` transitions under `src/domain/`, memoized DOM diffing, strict dependency injection, zero `window.*` globals, and zero circular imports.
-- **Zero-Suppression Engineering:** ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, automated zero-suppression checks across source/tests/scripts/workflows, 100% V8 coverage across all 35 runtime modules, 7 Playwright Chromium E2E suites, CodeQL, OSV-Scanner, Gitleaks, and SHA-pinned GitHub Actions.
+- **Zero-Suppression Engineering:** ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, automated zero-suppression checks across source/tests/scripts/workflows, 100% V8 coverage across all 36 runtime modules, Playwright Chromium E2E suites, CodeQL, OSV-Scanner, Gitleaks, and SHA-pinned GitHub Actions.
 
 ## Development
 

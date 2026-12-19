@@ -23,7 +23,10 @@ import type {
     PlaybackInfoResponse
 } from '../../jellyfin/types';
 import type { CanvasSubtitleRenderer } from '../../subtitles/canvasSubtitleRenderer';
-import { createMediaEnricher } from '../mediaEnricher';
+import {
+    createMediaEnricher,
+    PREFERENCES_WAIT_TIMEOUT_MS
+} from '../mediaEnricher';
 import { createBitrateResolver } from '../playbackResolver';
 
 const AUTH = Object.freeze({
@@ -228,6 +231,9 @@ describe('mediaEnricher', () => {
         await unauthenticated.fetchPreferences();
         await unauthenticated.fetchMediaSegments('item-1');
         await unauthenticated.fetchLyrics('song-1');
+        await unauthenticated.fetchTrickplayTile(
+            'https://jf.example/Videos/1/Trickplay/320/0.jpg'
+        );
         await unauthenticated.prefetchNextItem(NEXT_EPISODE);
         await unauthenticated.loadClientSubtitle('pgs', '/subs/1.sup');
         expect(events).toHaveLength(0);
@@ -249,6 +255,9 @@ describe('mediaEnricher', () => {
         await disposedEnricher.fetchPreferences();
         await disposedEnricher.fetchMediaSegments('item-1');
         await disposedEnricher.fetchLyrics('song-1');
+        await disposedEnricher.fetchTrickplayTile(
+            'https://jf.example/Videos/1/Trickplay/320/0.jpg'
+        );
         await disposedEnricher.prefetchNextItem(NEXT_EPISODE);
         await disposedEnricher.loadClientSubtitle('ass', '/subs/1.ass');
         expect(client.getDisplayPreferences).not.toHaveBeenCalled();
@@ -269,6 +278,7 @@ describe('mediaEnricher', () => {
 
         await activeEnricher.fetchMediaSegments('');
         await activeEnricher.fetchLyrics('');
+        await activeEnricher.fetchTrickplayTile('');
         await activeEnricher.prefetchNextItem({ Name: 'No ID' });
         await activeEnricher.loadClientSubtitle('pgs', '');
         expect(events).toHaveLength(0);
@@ -778,5 +788,255 @@ describe('mediaEnricher', () => {
         resolveAss?.(SAMPLE_ASS);
         await disposedAss;
         expect(subtitleRenderer.setAssTrack).toHaveBeenCalledTimes(1);
+    });
+
+    test('bounds waitForPreferences with timeout, respects pre-aborted and live signals, and clears timers cleanly', async () => {
+        expect(PREFERENCES_WAIT_TIMEOUT_MS).toBe(3_000);
+
+        vi.useFakeTimers();
+
+        try {
+            const events: ReceiverEvent[] = [];
+            const subtitleRenderer = createMockSubtitleRenderer();
+            const bitrateResolver = createBitrateResolver(
+                () => 40_000_000,
+                () => 10_000
+            );
+            let resolvePrefs:
+                ((dto: DisplayPreferencesDto | null) => void) | undefined;
+
+            const client = createMockClient({
+                getDisplayPreferences: vi.fn(
+                    () =>
+                        new Promise<DisplayPreferencesDto | null>((resolve) => {
+                            resolvePrefs = resolve;
+                        })
+                )
+            });
+
+            const enricher = createMediaEnricher({
+                bitrateResolver,
+                dispatch: (e) => {
+                    events.push(e);
+                },
+                getCapabilities: () => CAPS,
+                getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+                getClient: () => client,
+                getCurrentTimeSec: () => 0,
+                getMaxBitrateOverride: () => null,
+                isDisposed: () => false,
+                preferencesWaitTimeoutMs: 500,
+                subtitleRenderer
+            });
+
+            const idlePreAborted = new AbortController();
+
+            idlePreAborted.abort();
+            await expect(
+                enricher.waitForPreferences(idlePreAborted.signal)
+            ).rejects.toMatchObject({ name: 'AbortError' });
+            expect(vi.getTimerCount()).toBe(0);
+
+            const inFlight = enricher.fetchPreferences();
+
+            const preAborted = new AbortController();
+
+            preAborted.abort();
+            await expect(
+                enricher.waitForPreferences(preAborted.signal)
+            ).rejects.toMatchObject({ name: 'AbortError' });
+            expect(vi.getTimerCount()).toBe(0);
+
+            const liveAbort = new AbortController();
+            const abortedWait = enricher.waitForPreferences(liveAbort.signal);
+
+            expect(vi.getTimerCount()).toBe(1);
+            liveAbort.abort();
+            await expect(abortedWait).rejects.toMatchObject({
+                name: 'AbortError'
+            });
+            expect(vi.getTimerCount()).toBe(0);
+
+            let timedOutResolved = false;
+            const boundedWait = (async (): Promise<void> => {
+                await enricher.waitForPreferences();
+                timedOutResolved = true;
+            })();
+
+            expect(vi.getTimerCount()).toBe(1);
+            await vi.advanceTimersByTimeAsync(499);
+            expect(timedOutResolved).toBe(false);
+
+            await vi.advanceTimersByTimeAsync(1);
+            await boundedWait;
+            expect(timedOutResolved).toBe(true);
+            expect(vi.getTimerCount()).toBe(0);
+
+            const resolvedEarlyWait = enricher.waitForPreferences();
+
+            expect(vi.getTimerCount()).toBe(1);
+            resolvePrefs?.({ CustomPrefs: { ambientClock24h: 'true' } });
+            await Promise.all([inFlight, resolvedEarlyWait]);
+            expect(vi.getTimerCount()).toBe(0);
+            expect(events).toHaveLength(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    test('fetches Trickplay tiles via fetchBinary, caches blob URLs, aborts stale fetches, and revokes on cancel/dispose', async () => {
+        const events: ReceiverEvent[] = [];
+        const subtitleRenderer = createMockSubtitleRenderer();
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        let disposed = false;
+        let mode: 'error' | 'ok' | 'slow' = 'ok';
+        let resolveSlow: ((bytes: Uint8Array) => void) | undefined;
+        let nextBlobIndex = 0;
+
+        const createdBlobs: Blob[] = [];
+        const revokedUrls: string[] = [];
+        const createObjectUrl = vi.fn((blob: Blob): string => {
+            createdBlobs.push(blob);
+            nextBlobIndex += 1;
+
+            return `blob:https://jf.example/tile-${nextBlobIndex}`;
+        });
+        const revokeObjectUrl = vi.fn((url: string): void => {
+            revokedUrls.push(url);
+        });
+
+        const tile0Url =
+            'https://jf.example/Videos/m-1/Trickplay/320/0.jpg?mediaSourceId=ms-1';
+        const tile1Url =
+            'https://jf.example/Videos/m-1/Trickplay/320/1.jpg?mediaSourceId=ms-1';
+        const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+
+        const client = createMockClient({
+            fetchBinary: vi.fn(() => {
+                if (mode === 'ok') {
+                    return Promise.resolve(jpegBytes);
+                }
+
+                if (mode === 'slow') {
+                    return new Promise<Uint8Array>((resolve) => {
+                        resolveSlow = resolve;
+                    });
+                }
+
+                return Promise.reject(new Error('trickplay 404'));
+            })
+        });
+
+        const enricher = createMediaEnricher({
+            bitrateResolver,
+            createObjectUrl,
+            dispatch: (e) => {
+                events.push(e);
+            },
+            getCapabilities: () => CAPS,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getClient: () => client,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => null,
+            isDisposed: () => disposed,
+            revokeObjectUrl,
+            subtitleRenderer
+        });
+
+        await enricher.fetchTrickplayTile(tile0Url);
+        expect(client.fetchBinary).toHaveBeenCalledTimes(1);
+        expect(createdBlobs[0]?.type).toBe('image/jpeg');
+        expect(events[0]).toStrictEqual({
+            blobUrl: 'blob:https://jf.example/tile-1',
+            sourceUrl: tile0Url,
+            type: 'TrickplayTileLoaded'
+        });
+
+        await enricher.fetchTrickplayTile(tile0Url);
+        expect(client.fetchBinary).toHaveBeenCalledTimes(1);
+        expect(createObjectUrl).toHaveBeenCalledTimes(1);
+        expect(events[1]).toStrictEqual({
+            blobUrl: 'blob:https://jf.example/tile-1',
+            sourceUrl: tile0Url,
+            type: 'TrickplayTileLoaded'
+        });
+
+        enricher.cancelPlaybackEnrichments();
+        expect(revokedUrls).toStrictEqual([]);
+
+        mode = 'error';
+        await enricher.fetchTrickplayTile(tile1Url);
+        expect(events).toHaveLength(2);
+
+        mode = 'slow';
+
+        const supersededTile1 = enricher.fetchTrickplayTile(tile1Url);
+
+        await enricher.fetchTrickplayTile(tile0Url);
+        expect(events[2]).toStrictEqual({
+            blobUrl: 'blob:https://jf.example/tile-1',
+            sourceUrl: tile0Url,
+            type: 'TrickplayTileLoaded'
+        });
+        resolveSlow?.(jpegBytes);
+        await supersededTile1;
+        expect(events).toHaveLength(3);
+        expect(createObjectUrl).toHaveBeenCalledTimes(1);
+
+        const abortedTile = enricher.fetchTrickplayTile(tile1Url);
+
+        enricher.clearTrickplayCache();
+        expect(revokedUrls).toStrictEqual(['blob:https://jf.example/tile-1']);
+        resolveSlow?.(jpegBytes);
+        await abortedTile;
+        expect(events).toHaveLength(3);
+        expect(createObjectUrl).toHaveBeenCalledTimes(1);
+
+        const disposedTile = enricher.fetchTrickplayTile(tile1Url);
+
+        await flushMicrotasks();
+        disposed = true;
+        resolveSlow?.(jpegBytes);
+        await disposedTile;
+        expect(events).toHaveLength(3);
+
+        disposed = false;
+        mode = 'ok';
+        await enricher.fetchTrickplayTile(tile0Url);
+        expect(client.fetchBinary).toHaveBeenCalledTimes(6);
+        expect(createObjectUrl).toHaveBeenCalledTimes(2);
+
+        enricher.dispose();
+        expect(revokedUrls).toStrictEqual([
+            'blob:https://jf.example/tile-1',
+            'blob:https://jf.example/tile-2'
+        ]);
+
+        const defaultUrlEvents: ReceiverEvent[] = [];
+        const defaultEnricher = createMediaEnricher({
+            bitrateResolver,
+            dispatch: (e) => {
+                defaultUrlEvents.push(e);
+            },
+            getCapabilities: () => CAPS,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getClient: () => client,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => null,
+            isDisposed: () => false,
+            subtitleRenderer
+        });
+
+        await defaultEnricher.fetchTrickplayTile(tile0Url);
+        expect(defaultUrlEvents[0]?.type).toBe('TrickplayTileLoaded');
+
+        if (defaultUrlEvents[0]?.type === 'TrickplayTileLoaded') {
+            expect(defaultUrlEvents[0].blobUrl.startsWith('blob:')).toBe(true);
+        }
+
+        defaultEnricher.dispose();
     });
 });

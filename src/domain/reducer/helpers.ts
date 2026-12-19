@@ -59,6 +59,7 @@ export function createClearedPlaybackFields(): Pick<
     | 'segmentToast'
     | 'skippedSegmentIds'
     | 'telemetry'
+    | 'trickplayBlobUrl'
     | 'trickplayPreview'
     | 'trickplayVisibleUntilMs'
     | 'upNextCountdownSec'
@@ -74,6 +75,7 @@ export function createClearedPlaybackFields(): Pick<
         segmentToast: null,
         skippedSegmentIds: Object.freeze([]),
         telemetry: null,
+        trickplayBlobUrl: null,
         trickplayPreview: null,
         trickplayVisibleUntilMs: 0,
         upNextCountdownSec: null
@@ -204,6 +206,11 @@ export function commitPlaybackLoad(
     const isSameItem = Boolean(
         prev.itemId && nextSession.itemId && prev.itemId === nextSession.itemId
     );
+
+    if (!isSameItem) {
+        effects.push({ type: 'ClearTrickplayCache' });
+    }
+
     const defaultSubtitleStream =
         nextSession.subtitleStreamIndex != null &&
         nextSession.subtitleStreamIndex >= 0
@@ -279,6 +286,7 @@ export function commitPlaybackLoad(
             session: nextSession,
             skippedSegmentIds: Object.freeze([]),
             telemetry: null,
+            trickplayBlobUrl: isSameItem ? state.trickplayBlobUrl : null,
             trickplayPreview: isSameItem ? state.trickplayPreview : null,
             trickplayVisibleUntilMs: isSameItem
                 ? state.trickplayVisibleUntilMs
