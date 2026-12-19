@@ -1381,30 +1381,35 @@ describe('mountSettingsApp', () => {
     });
 
     test('settings.html declares strict referrer and CSP meta tags with zero inline scripts or styles', () => {
-        const headMatch = /<head[^>]*>([\s\S]*?)<\/head>/i.exec(SETTINGS_HTML);
-
-        expect(headMatch?.[1]).toBeDefined();
-
-        const headHtml = headMatch?.[1] ?? '';
-
-        expect(headHtml).toContain(
-            '<meta name="referrer" content="no-referrer" />'
+        const parsedDoc = new DOMParser().parseFromString(
+            SETTINGS_HTML,
+            'text/html'
         );
-        expect(headHtml).toContain('http-equiv="Content-Security-Policy"');
-        expect(headHtml).toContain("default-src 'none'");
-        expect(headHtml).toContain("form-action 'none'");
-        expect(headHtml.indexOf('Content-Security-Policy')).toBeLessThan(
-            headHtml.indexOf('<script')
+        const headChildren = Array.from(parsedDoc.head.children);
+        const referrerMeta = parsedDoc.head.querySelector(
+            'meta[name="referrer"]'
         );
-        expect(SETTINGS_HTML).not.toMatch(/\sstyle\s*=/i);
+        const cspMeta = parsedDoc.head.querySelector(
+            'meta[http-equiv="Content-Security-Policy"]'
+        );
+        const scriptEls = Array.from(parsedDoc.querySelectorAll('script'));
+        const cspIndex = cspMeta ? headChildren.indexOf(cspMeta) : -1;
+        const firstScriptIndex = scriptEls[0]
+            ? headChildren.indexOf(scriptEls[0])
+            : -1;
+        const cspContent = cspMeta?.getAttribute('content') ?? '';
 
-        const scriptTags = [
-            ...SETTINGS_HTML.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)
-        ];
-
-        expect(scriptTags).toHaveLength(1);
-        expect(scriptTags[0]?.[1]).toContain('src="./settings.ts"');
-        expect(scriptTags[0]?.[2]?.trim()).toBe('');
+        expect(referrerMeta?.getAttribute('content')).toBe('no-referrer');
+        expect(cspContent).toContain("default-src 'none'");
+        expect(cspContent).toContain("script-src 'self'");
+        expect(cspContent).toContain("style-src 'self'");
+        expect(cspContent).toContain("form-action 'none'");
+        expect(cspIndex).toBeGreaterThanOrEqual(0);
+        expect(firstScriptIndex).toBeGreaterThan(cspIndex);
+        expect(parsedDoc.querySelectorAll('[style]')).toHaveLength(0);
+        expect(scriptEls).toHaveLength(1);
+        expect(scriptEls[0]?.getAttribute('src')).toBe('./settings.ts');
+        expect(scriptEls[0]?.textContent.trim()).toBe('');
     });
 
     test('blocks mixed-content HTTP requests on HTTPS page and handles console snippet copy flows', async () => {

@@ -1348,6 +1348,7 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 server.close(() => {
                     resolve();
                 });
+                server.closeAllConnections();
             }),
         receiverUrl: `${baseUrl}/receiver/`,
         requests,

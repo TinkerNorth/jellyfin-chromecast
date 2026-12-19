@@ -188,6 +188,20 @@ export function isMixedContentBlocked(
 }
 
 /**
+ * Encode a string as a safe single-quoted JavaScript string literal, escaping all non-allowlisted characters.
+ * @param value - Raw string value to embed in a generated JavaScript snippet.
+ * @returns Escaped single-quoted JavaScript string literal.
+ */
+function formatJsStringLiteral(value: string): string {
+    const escaped = value.replace(
+        /[^0-9A-Za-z ._-]/g,
+        (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+    );
+
+    return `'${escaped}'`;
+}
+
+/**
  * Build the zero-restart Jellyfin Web browser Console snippet for registering a Cast receiver.
  * @param appId - Google Cast Receiver Application ID.
  * @param appName - Display name for the Cast receiver entry in Jellyfin.
@@ -197,9 +211,9 @@ export function buildConsoleInstallSnippet(
     appId: string,
     appName: string
 ): string {
-    const idLiteral = JSON.stringify(appId);
-    const upperIdLiteral = JSON.stringify(appId.toUpperCase());
-    const nameLiteral = JSON.stringify(appName);
+    const idLiteral = formatJsStringLiteral(appId);
+    const upperIdLiteral = formatJsStringLiteral(appId.toUpperCase());
+    const nameLiteral = formatJsStringLiteral(appName);
 
     return [
         'ApiClient.getServerConfiguration().then((cfg) => {',

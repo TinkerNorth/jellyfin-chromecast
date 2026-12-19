@@ -343,17 +343,17 @@ describe('isMixedContentBlocked', () => {
 });
 
 describe('buildConsoleInstallSnippet', () => {
-    test('builds exact README Method 2 snippet and escapes inputs via JSON.stringify', () => {
+    test('builds exact README Method 2 snippet and safely Unicode-escapes non-allowlisted characters', () => {
         const snippet = buildConsoleInstallSnippet('B6A716E6', 'TinkerNorth');
 
         expect(snippet).toBe(
             [
                 'ApiClient.getServerConfiguration().then((cfg) => {',
                 '    const others = (cfg.CastReceiverApplications || []).filter(',
-                '        (app) => String(app?.Id ?? \'\').toUpperCase() !== "B6A716E6"',
+                "        (app) => String(app?.Id ?? '').toUpperCase() !== 'B6A716E6'",
                 '    );',
                 '    cfg.CastReceiverApplications = [',
-                '        { Id: "B6A716E6", Name: "TinkerNorth" },',
+                "        { Id: 'B6A716E6', Name: 'TinkerNorth' },",
                 '        ...others',
                 '    ];',
                 '    return ApiClient.updateServerConfiguration(cfg);',
@@ -363,15 +363,16 @@ describe('buildConsoleInstallSnippet', () => {
 
         const escaped = buildConsoleInstallSnippet(
             'b6a716e6',
-            'Custom "TV" \\ Cast'
+            "Custom 'TV' </script> \u2028"
         );
 
         expect(escaped).toContain(
-            '(app) => String(app?.Id ?? \'\').toUpperCase() !== "B6A716E6"'
+            "(app) => String(app?.Id ?? '').toUpperCase() !== 'B6A716E6'"
         );
         expect(escaped).toContain(
-            '{ Id: "b6a716e6", Name: "Custom \\"TV\\" \\\\ Cast" },'
+            "{ Id: 'b6a716e6', Name: 'Custom \\u0027TV\\u0027 \\u003c\\u002fscript\\u003e \\u2028' },"
         );
+        expect(escaped).not.toContain('</script>');
     });
 });
 
