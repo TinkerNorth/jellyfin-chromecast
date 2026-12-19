@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-19
+
 ### Added
 
 - Added pure network and Cast reachability diagnostics (`src/domain/networkDiagnostics.ts`) plus structured fetch-failure classification (`src/app/playbackResolver.ts`, `src/app/receiver.ts`, `src/domain/reducer/playerEvents.ts`) so TV `#error-toast` banners and sender `connectionerror` messages surface actionable guidance for connection failures, timeouts, HTTP 401/403/5xx responses, `localhost` loopback addresses, `.local`/local-only hostnames (Chromecast's hardcoded `8.8.8.8` DNS), and HTTPS/TLS/CORS issues.
