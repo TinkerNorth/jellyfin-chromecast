@@ -40,6 +40,7 @@ import { resolveRequestedItems, resolveShuffleItems } from './itemResolution';
 import { createMediaEnricher } from './mediaEnricher';
 import { createOverlayResolver } from './overlayResolver';
 import {
+    classifyFetchFailure,
     createBitrateResolver,
     isAbortError,
     resolvePlaybackForItem
@@ -318,6 +319,9 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             case 'FetchPreferences':
                 void mediaEnricher.fetchPreferences();
                 break;
+            case 'FetchTrickplayTile':
+                void mediaEnricher.fetchTrickplayTile(effect.url);
+                break;
             case 'FetchMediaSegments':
                 void mediaEnricher.fetchMediaSegments(effect.itemId);
                 break;
@@ -335,6 +339,9 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 break;
             case 'ClearClientSubtitle':
                 mediaEnricher.clearClientSubtitle();
+                break;
+            case 'ClearTrickplayCache':
+                mediaEnricher.clearTrickplayCache();
                 break;
             case 'SetAutoResumeDuration':
                 deps.castRuntime.setAutoResumeDuration(effect.seconds);
@@ -432,9 +439,12 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                             if (playNow) {
                                 dispatch({
-                                    errorCode: 'ItemResolutionFailed',
+                                    ...classifyFetchFailure(
+                                        error,
+                                        'ItemResolutionFailed',
+                                        false
+                                    ),
                                     generation: effect.generation,
-                                    isConnectionError: false,
                                     type: 'PlaybackResolutionFailed'
                                 });
                             }
@@ -468,9 +478,12 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                         } catch (error) {
                             if (!isAbortError(error) && !disposed) {
                                 dispatch({
-                                    errorCode: 'ShuffleFailed',
+                                    ...classifyFetchFailure(
+                                        error,
+                                        'ShuffleFailed',
+                                        false
+                                    ),
                                     generation: effect.generation,
-                                    isConnectionError: false,
                                     type: 'PlaybackResolutionFailed'
                                 });
                             }
@@ -503,9 +516,12 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                         } catch (error) {
                             if (!isAbortError(error) && !disposed) {
                                 dispatch({
-                                    errorCode: 'InstantMixFailed',
+                                    ...classifyFetchFailure(
+                                        error,
+                                        'InstantMixFailed',
+                                        false
+                                    ),
                                     generation: effect.generation,
-                                    isConnectionError: false,
                                     type: 'PlaybackResolutionFailed'
                                 });
                             }
@@ -733,6 +749,9 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         }
 
         if (prevState.phase !== 'idle' && state.phase === 'idle') {
+            activeLoadAbort?.abort();
+            activeLoadAbort = null;
+            mediaEnricher.cancelPlaybackEnrichments();
             overlayResolver.refreshClock();
         }
 

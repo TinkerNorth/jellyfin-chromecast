@@ -190,6 +190,31 @@ describe('formatSafeCssUrl', () => {
         expect(formatSafeCssUrl('data:image/svg+xml,<svg/>')).toBe('');
         expect(formatSafeCssUrl('file:///etc/passwd')).toBe('');
         expect(formatSafeCssUrl('ftp://jf.local/poster.jpg')).toBe('');
+        expect(formatSafeCssUrl('blob:https://jf.local/tile-0')).toBe('');
+        expect(formatSafeCssUrl('blob:null/tile-0')).toBe('');
+    });
+
+    test('permits blob: object URLs only when allowBlob is true while still blocking unsafe schemes', () => {
+        expect(formatSafeCssUrl('blob:https://jf.local/tile-0', true)).toBe(
+            'url("blob:https://jf.local/tile-0")'
+        );
+        expect(
+            formatSafeCssUrl('blob:http://192.168.1.5:8096/tile-0', true)
+        ).toBe('url("blob:http://192.168.1.5:8096/tile-0")');
+        expect(formatSafeCssUrl('blob:null/tile-1', true)).toBe(
+            'url("blob:null/tile-1")'
+        );
+        expect(
+            formatSafeCssUrl(
+                'blob:nodedata:cba750b0-3817-4b7a-b3ee-e6647b0e0b97',
+                true
+            )
+        ).toBe('url("blob:nodedata:cba750b0-3817-4b7a-b3ee-e6647b0e0b97")');
+        expect(formatSafeCssUrl('blob:javascript:alert(1)', true)).toBe('');
+        expect(formatSafeCssUrl('blob:data:text/html,<svg/>', true)).toBe('');
+        expect(formatSafeCssUrl('javascript:alert(1)', true)).toBe('');
+        expect(formatSafeCssUrl('data:image/jpeg;base64,AAAA', true)).toBe('');
+        expect(formatSafeCssUrl('file:///etc/passwd', true)).toBe('');
     });
 
     test('encodes special characters and escapes backslashes so CSS url("...") cannot be broken', () => {
@@ -1229,5 +1254,36 @@ describe('createDomRenderer', () => {
         expect(abortedImg?.getAttribute('src')).toBe('');
         abortedImg?.dispatchEvent(new Event('error'));
         expect(await abortPromise).toBeNull();
+    });
+
+    test('renders blob: URLs exclusively for #trickplay-preview and blocks blob: URLs on backdrops and artwork', () => {
+        const renderer = createDomRenderer(document, true);
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            playerBackdropUrl: 'blob:https://jf.local/blocked-backdrop',
+            trickplay: {
+                ...BASE_TRICKPLAY,
+                url: 'blob:https://jf.local/tile-0'
+            },
+            upNext: {
+                ...BASE_UP_NEXT,
+                artworkUrl: 'blob:https://jf.local/blocked-thumb'
+            }
+        });
+
+        const trickplay = getElement('#trickplay-preview');
+
+        expect(trickplay.classList.contains('d-none')).toBe(false);
+        expect(trickplay.style.backgroundImage).toBe(
+            'url("blob:https://jf.local/tile-0")'
+        );
+        expect(
+            getElement('#video-player').style.getPropertyValue(
+                '--background-image'
+            )
+        ).toBe('');
+        expect(getElement('#up-next-thumb').style.backgroundImage).toBe('');
     });
 });

@@ -143,7 +143,8 @@ export function handleStopRequested(
 ): ReduceResult {
     const effects: ReceiverEffect[] = [
         { type: 'StopTranscoderPing' },
-        { type: 'ClearClientSubtitle' }
+        { type: 'ClearClientSubtitle' },
+        { type: 'ClearTrickplayCache' }
     ];
 
     if (
@@ -260,16 +261,23 @@ export function handleSeekRequested(
         state.session.item,
         state.session.mediaSourceId,
         positionSec,
-        state.auth?.serverAddress ?? '',
-        state.auth?.accessToken ?? ''
+        state.auth?.serverAddress ?? ''
     );
+    const nextTrickplayBlobUrl =
+        preview && state.trickplayPreview?.url === preview.url
+            ? state.trickplayBlobUrl
+            : null;
     const nextState: ReceiverState = {
         ...state,
+        trickplayBlobUrl: nextTrickplayBlobUrl,
         trickplayPreview: preview,
         trickplayVisibleUntilMs: preview
             ? nowMs + TRICKPLAY_VISIBLE_DURATION_MS
             : 0
     };
+    const trickplayEffects: readonly ReceiverEffect[] = preview
+        ? [{ type: 'FetchTrickplayTile', url: preview.url }]
+        : [];
 
     if (state.session.canClientSeek) {
         const { params, senderData } = buildProgressPair(
@@ -288,16 +296,21 @@ export function handleSeekRequested(
                 reportToServer: true,
                 senderData,
                 type: 'ReportProgress'
-            }
+            },
+            ...trickplayEffects
         ]);
     }
 
-    return beginStreamReload(
+    const reload = beginStreamReload(
         nextState,
         buildReloadOptions(state.session, {
             startPositionTicks: targetTicks
         })
     );
+
+    return preview
+        ? transition(reload.state, [...reload.effects, ...trickplayEffects])
+        : reload;
 }
 
 /**

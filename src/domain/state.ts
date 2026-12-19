@@ -128,6 +128,7 @@ export interface ReceiverState {
     readonly statsVisible: boolean;
     readonly subtitleAppearance: SubtitleAppearance | null;
     readonly telemetry: PlaybackTelemetry | null;
+    readonly trickplayBlobUrl: string | null;
     readonly trickplayPreview: TrickplayTilePreview | null;
     readonly trickplayVisibleUntilMs: number;
     readonly upNextCountdownSec: number | null;
@@ -187,7 +188,9 @@ export type ReceiverEvent =
     | Readonly<{
           errorCode: string;
           generation: number;
+          httpStatus?: number;
           isConnectionError: boolean;
+          isTimeout?: boolean;
           type: 'PlaybackResolutionFailed';
       }>
     | Readonly<{
@@ -283,6 +286,11 @@ export type ReceiverEvent =
           type: 'TelemetryUpdated';
       }>
     | Readonly<{ type: 'ToggleStatsRequested' }>
+    | Readonly<{
+          blobUrl: string;
+          sourceUrl: string;
+          type: 'TrickplayTileLoaded';
+      }>
     | Readonly<{ type: 'UnpauseRequested' }>
     | Readonly<{ command: string; type: 'UnsupportedCommand' }>
     | Readonly<{
@@ -302,9 +310,14 @@ export type ReceiverEffect =
       }>
     | Readonly<{ message: BusMessage; type: 'BroadcastBus' }>
     | Readonly<{ type: 'ClearClientSubtitle' }>
+    | Readonly<{ type: 'ClearTrickplayCache' }>
     | Readonly<{ itemId: string; type: 'FetchLyrics' }>
     | Readonly<{ itemId: string; type: 'FetchMediaSegments' }>
     | Readonly<{ type: 'FetchPreferences' }>
+    | Readonly<{
+          type: 'FetchTrickplayTile';
+          url: string;
+      }>
     | Readonly<{
           format: 'ass' | 'pgs';
           url: string;
@@ -476,6 +489,7 @@ export function createInitialState(): ReceiverState {
         statsVisible: false,
         subtitleAppearance: null,
         telemetry: null,
+        trickplayBlobUrl: null,
         trickplayPreview: null,
         trickplayVisibleUntilMs: 0,
         upNextCountdownSec: null,

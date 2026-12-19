@@ -227,12 +227,18 @@ function requireTypedElement<T extends HTMLElement>(
     return element;
 }
 
+const SAFE_BLOB_URL_RE = /^blob:(?:https?:\/\/|null\/|nodedata:[0-9a-f-]+$)/i;
+
 /**
- * Format an image URL into a safe CSS url("...") value restricted to http/https.
+ * Format an image URL into a safe CSS url("...") value restricted to http/https (and optionally blob:).
  * @param url - Raw image URL or null.
+ * @param allowBlob - When true, also permit browser blob: object URLs (used for authenticated Trickplay tiles).
  * @returns Escaped CSS url("...") value, or empty string when invalid or disallowed.
  */
-export function formatSafeCssUrl(url: string | null): string {
+export function formatSafeCssUrl(
+    url: string | null,
+    allowBlob = false
+): string {
     const trimmed = url?.trim();
 
     if (!trimmed) {
@@ -247,7 +253,14 @@ export function formatSafeCssUrl(url: string | null): string {
         return '';
     }
 
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    const allowedProtocol =
+        parsed.protocol === 'http:' ||
+        parsed.protocol === 'https:' ||
+        (allowBlob &&
+            parsed.protocol === 'blob:' &&
+            SAFE_BLOB_URL_RE.test(parsed.href));
+
+    if (!allowedProtocol) {
         return '';
     }
 
@@ -924,7 +937,7 @@ export function createDomRenderer(
 
             const { trickplay } = viewModel;
             const trickplayCss = trickplay
-                ? formatSafeCssUrl(trickplay.url)
+                ? formatSafeCssUrl(trickplay.url, true)
                 : '';
 
             if (trickplay && trickplayCss) {

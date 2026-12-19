@@ -687,10 +687,22 @@ describe('reduceReceiver FSM', () => {
             460
         );
 
-        expect(connFail.effects[0]).toStrictEqual({
-            message: { message: '', type: 'connectionerror' },
-            type: 'BroadcastBus'
-        });
+        expect(connFail.state.errorBanner).toBe(
+            'HTTPS connection to Jellyfin failed. Verify a publicly trusted certificate (not self-signed) and CORS.'
+        );
+        expect(connFail.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
+            {
+                message: {
+                    message:
+                        'HTTPS connection to Jellyfin failed. Verify a publicly trusted certificate (not self-signed) and CORS.',
+                    type: 'connectionerror'
+                },
+                type: 'BroadcastBus'
+            }
+        ]);
 
         let active = playingState(MOVIE_A, DIRECT_SOURCE, 'ps-solo', [MOVIE_A]);
 
@@ -780,6 +792,9 @@ describe('reduceReceiver FSM', () => {
         expect(eosIdle.state.phase).toBe('idle');
         expect(eosIdle.state.overlayIntent).toBe('waiting');
         expect(
+            eosIdle.effects.some((e) => e.type === 'ClearTrickplayCache')
+        ).toBe(true);
+        expect(
             eosIdle.effects.some((e) => e.type === 'StartBackdropRotation')
         ).toBe(true);
 
@@ -795,6 +810,11 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(stoppedWithNext.state.session.playNextItemBool).toBe(true);
+        expect(
+            stoppedWithNext.effects.some(
+                (e) => e.type === 'ClearTrickplayCache'
+            )
+        ).toBe(true);
 
         const bd = reduceReceiver(
             eosIdle.state,
@@ -917,7 +937,7 @@ describe('reduceReceiver FSM', () => {
         expect(activeShutdown.state.queue.items).toStrictEqual([]);
         expect(activeShutdown.state.session.itemId).toBeNull();
         expect(activeShutdown.state.loadGeneration).toBe(preShutdownGen + 1);
-        expect(activeShutdown.effects).toHaveLength(5);
+        expect(activeShutdown.effects).toHaveLength(6);
         expect(activeShutdown.effects[0]).toStrictEqual({
             type: 'StopBackdropRotation'
         });
@@ -927,7 +947,10 @@ describe('reduceReceiver FSM', () => {
         expect(activeShutdown.effects[2]).toStrictEqual({
             type: 'ClearClientSubtitle'
         });
-        expect(activeShutdown.effects[3]).toMatchObject({
+        expect(activeShutdown.effects[3]).toStrictEqual({
+            type: 'ClearTrickplayCache'
+        });
+        expect(activeShutdown.effects[4]).toMatchObject({
             keepalive: true,
             params: {
                 IsPaused: false,
@@ -937,7 +960,7 @@ describe('reduceReceiver FSM', () => {
             },
             type: 'ReportStopped'
         });
-        expect(activeShutdown.effects[4]).toStrictEqual({
+        expect(activeShutdown.effects[5]).toStrictEqual({
             keepalive: true,
             playSessionId: 'ps-prog-shutdown',
             type: 'StopActiveEncodings'
@@ -970,12 +993,12 @@ describe('reduceReceiver FSM', () => {
             3_100
         );
 
-        expect(pausedShutdown.effects[3]).toMatchObject({
+        expect(pausedShutdown.effects[4]).toMatchObject({
             keepalive: true,
             params: { IsPaused: true, PositionTicks: 400_000_000 },
             type: 'ReportStopped'
         });
-        expect(pausedShutdown.effects[4]).toStrictEqual({
+        expect(pausedShutdown.effects[5]).toStrictEqual({
             keepalive: true,
             playSessionId: 'ps-dp-shut',
             type: 'StopActiveEncodings'
@@ -992,6 +1015,7 @@ describe('reduceReceiver FSM', () => {
             'StopBackdropRotation',
             'StopTranscoderPing',
             'ClearClientSubtitle',
+            'ClearTrickplayCache',
             'ReportStopped'
         ]);
 
@@ -1023,7 +1047,8 @@ describe('reduceReceiver FSM', () => {
         expect(idleShutdown.effects).toStrictEqual([
             { type: 'StopBackdropRotation' },
             { type: 'StopTranscoderPing' },
-            { type: 'ClearClientSubtitle' }
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' }
         ]);
 
         const resolving = reduceReceiver(
@@ -1049,7 +1074,8 @@ describe('reduceReceiver FSM', () => {
         expect(resolvingShutdown.effects).toStrictEqual([
             { type: 'StopBackdropRotation' },
             { type: 'StopTranscoderPing' },
-            { type: 'ClearClientSubtitle' }
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' }
         ]);
     });
 
@@ -1239,6 +1265,7 @@ describe('reduceReceiver FSM', () => {
         expect(nativeCafStop.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
             { playSessionId: 'ps-prog2', type: 'StopActiveEncodings' }
         ]);
 
@@ -1362,6 +1389,7 @@ describe('reduceReceiver FSM', () => {
         expect(idleError.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
             {
                 message: { message: 'PlaybackError', type: 'playbackerror' },
                 type: 'BroadcastBus'
@@ -1686,6 +1714,7 @@ describe('reduceReceiver FSM', () => {
         expect(directFallbackFailed.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
             {
                 message: { message: 'PlaybackError', type: 'playbackerror' },
                 type: 'BroadcastBus'
@@ -1707,8 +1736,14 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(activePlaybackFail.state.phase).toBe('idle');
+        expect(activePlaybackFail.state.loadGeneration).toBe(
+            fallbackFromDirectWithMeta.state.loadGeneration + 1
+        );
         expect(activePlaybackFail.state.session.isChangingStream).toBe(false);
         expect(activePlaybackFail.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
             {
                 message: {
                     message: 'NoCompatibleStream',
@@ -2691,7 +2726,7 @@ describe('reduceReceiver FSM', () => {
         ]);
     });
 
-    test('computes Trickplay previews on SeekRequested and preserves preview on same-item reload', () => {
+    test('computes header-auth Trickplay previews on SeekRequested, caches blob URL within tile, and preserves preview on same-item reload', () => {
         const trickplayMovie: JellyfinItem = {
             ...MOVIE_A,
             Trickplay: {
@@ -2709,6 +2744,10 @@ describe('reduceReceiver FSM', () => {
         };
 
         const active = playingState(trickplayMovie, DIRECT_SOURCE, 'ps-tp');
+        const tile0Url =
+            'https://jellyfin.example/Videos/movie-a/Trickplay/320/0.jpg?mediaSourceId=src-direct';
+        const tile1Url =
+            'https://jellyfin.example/Videos/movie-a/Trickplay/320/1.jpg?mediaSourceId=src-direct';
         const seeked = reduceReceiver(
             active,
             {
@@ -2719,19 +2758,86 @@ describe('reduceReceiver FSM', () => {
             5_000
         );
 
+        expect(seeked.state.trickplayBlobUrl).toBeNull();
         expect(seeked.state.trickplayPreview).toStrictEqual({
             height: 180,
             offsetX: 1280,
             offsetY: 0,
             tileIndex: 0,
             timestampSec: 45,
-            url: 'https://jellyfin.example/Videos/movie-a/Trickplay/320/0.jpg?mediaSourceId=src-direct&api_key=token-1',
+            url: tile0Url,
             width: 320
         });
         expect(seeked.state.trickplayVisibleUntilMs).toBe(8_000);
+        expect(seeked.effects).toContainEqual({
+            type: 'FetchTrickplayTile',
+            url: tile0Url
+        });
+
+        const staleTile = reduceReceiver(
+            seeked.state,
+            {
+                blobUrl: 'blob:https://jellyfin.example/stale',
+                sourceUrl: tile1Url,
+                type: 'TrickplayTileLoaded'
+            },
+            5_020
+        );
+
+        expect(staleTile.state.trickplayBlobUrl).toBeNull();
+
+        const loadedTile0 = reduceReceiver(
+            seeked.state,
+            {
+                blobUrl: 'blob:https://jellyfin.example/tile-0',
+                sourceUrl: tile0Url,
+                type: 'TrickplayTileLoaded'
+            },
+            5_040
+        );
+
+        expect(loadedTile0.state.trickplayBlobUrl).toBe(
+            'blob:https://jellyfin.example/tile-0'
+        );
+
+        const sameTileSeek = reduceReceiver(
+            loadedTile0.state,
+            {
+                currentMediaTimeSec: 45,
+                positionTicks: 550_000_000,
+                type: 'SeekRequested'
+            },
+            5_060
+        );
+
+        expect(sameTileSeek.state.trickplayBlobUrl).toBe(
+            'blob:https://jellyfin.example/tile-0'
+        );
+        expect(sameTileSeek.state.trickplayPreview?.url).toBe(tile0Url);
+        expect(sameTileSeek.effects).toContainEqual({
+            type: 'FetchTrickplayTile',
+            url: tile0Url
+        });
+
+        const nextTileSeek = reduceReceiver(
+            sameTileSeek.state,
+            {
+                currentMediaTimeSec: 55,
+                positionTicks: 2_600_000_000,
+                type: 'SeekRequested'
+            },
+            5_080
+        );
+
+        expect(nextTileSeek.state.trickplayBlobUrl).toBeNull();
+        expect(nextTileSeek.state.trickplayPreview?.url).toBe(tile1Url);
+        expect(nextTileSeek.effects).toContainEqual({
+            type: 'FetchTrickplayTile',
+            url: tile1Url
+        });
 
         const noAuthSeek = reduceReceiver(
-            { ...active, auth: null },
+            { ...loadedTile0.state, auth: null },
             {
                 currentMediaTimeSec: 10,
                 positionTicks: 450_000_000,
@@ -2740,8 +2846,23 @@ describe('reduceReceiver FSM', () => {
             5_100
         );
 
+        expect(noAuthSeek.state.trickplayBlobUrl).toBeNull();
         expect(noAuthSeek.state.trickplayPreview).toBeNull();
         expect(noAuthSeek.state.trickplayVisibleUntilMs).toBe(0);
+        expect(
+            noAuthSeek.effects.some((e) => e.type === 'FetchTrickplayTile')
+        ).toBe(false);
+
+        const stopped = reduceReceiver(
+            loadedTile0.state,
+            { fromNativeCaf: false, type: 'StopRequested' },
+            5_200
+        );
+
+        expect(stopped.state.trickplayBlobUrl).toBeNull();
+        expect(stopped.effects).toContainEqual({
+            type: 'ClearTrickplayCache'
+        });
 
         const progressiveWithTp: MediaSourceInfo = {
             ...TRANSCODE_SOURCE,
@@ -2766,9 +2887,22 @@ describe('reduceReceiver FSM', () => {
 
         expect(progSeeked.state.trickplayPreview?.timestampSec).toBe(45);
         expect(progSeeked.state.trickplayVisibleUntilMs).toBe(9_000);
+        expect(progSeeked.effects.at(-1)).toStrictEqual({
+            type: 'FetchTrickplayTile',
+            url: tile0Url
+        });
 
-        const progReloadReady = reduceReceiver(
+        const progTileLoaded = reduceReceiver(
             progSeeked.state,
+            {
+                blobUrl: 'blob:https://jellyfin.example/prog-tile-0',
+                sourceUrl: tile0Url,
+                type: 'TrickplayTileLoaded'
+            },
+            6_050
+        );
+        const progReloadReady = reduceReceiver(
+            progTileLoaded.state,
             {
                 currentMediaTimeSec: 10,
                 generation: progSeeked.state.loadGeneration,
@@ -2791,8 +2925,286 @@ describe('reduceReceiver FSM', () => {
             6_100
         );
 
+        expect(progReloadReady.state.trickplayBlobUrl).toBe(
+            'blob:https://jellyfin.example/prog-tile-0'
+        );
         expect(progReloadReady.state.trickplayPreview?.timestampSec).toBe(45);
         expect(progReloadReady.state.trickplayVisibleUntilMs).toBe(9_000);
+        expect(
+            progReloadReady.effects.some(
+                (e) => e.type === 'ClearTrickplayCache'
+            )
+        ).toBe(false);
+
+        const diffItemReady = reduceReceiver(
+            progReloadReady.state,
+            {
+                currentMediaTimeSec: 10,
+                generation: progReloadReady.state.loadGeneration,
+                item: MOVIE_B,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-movie-b',
+                    MOVIE_B,
+                    buildStreamInfo(
+                        MOVIE_B,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            6_200
+        );
+
+        expect(diffItemReady.state.trickplayBlobUrl).toBeNull();
+        expect(diffItemReady.state.trickplayPreview).toBeNull();
+        expect(diffItemReady.effects).toContainEqual({
+            type: 'ClearTrickplayCache'
+        });
+    });
+
+    test('formats actionable errorBanner and BroadcastBus payloads on PlaybackResolutionFailed', () => {
+        const loopbackAuth = reduceReceiver(
+            createInitialState(),
+            {
+                auth: {
+                    ...AUTH,
+                    serverAddress: 'http://localhost:8096'
+                },
+                type: 'Authenticate'
+            },
+            1_000
+        ).state;
+        const loopbackPlay = reduceReceiver(
+            loopbackAuth,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            1_100
+        ).state;
+        const loopbackFail = reduceReceiver(
+            loopbackPlay,
+            {
+                errorCode: 'ConnectionFailed',
+                generation: loopbackPlay.loadGeneration,
+                isConnectionError: true,
+                type: 'PlaybackResolutionFailed'
+            },
+            1_200
+        );
+
+        expect(loopbackFail.state.errorBanner).toBe(
+            'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.'
+        );
+        expect(loopbackFail.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
+            {
+                message: {
+                    message:
+                        'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.',
+                    type: 'connectionerror'
+                },
+                type: 'BroadcastBus'
+            }
+        ]);
+
+        const timeoutFail = reduceReceiver(
+            {
+                ...loopbackPlay,
+                auth: AUTH
+            },
+            {
+                errorCode: 'ConnectionTimedOut',
+                generation: loopbackPlay.loadGeneration,
+                isConnectionError: true,
+                isTimeout: true,
+                type: 'PlaybackResolutionFailed'
+            },
+            1_300
+        );
+
+        expect(timeoutFail.state.errorBanner).toBe(
+            'Timed out connecting to Jellyfin. Verify the server is reachable from your Chromecast.'
+        );
+        expect(timeoutFail.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
+            {
+                message: {
+                    message:
+                        'Timed out connecting to Jellyfin. Verify the server is reachable from your Chromecast.',
+                    type: 'connectionerror'
+                },
+                type: 'BroadcastBus'
+            }
+        ]);
+
+        const httpAuthFail = reduceReceiver(
+            {
+                ...loopbackPlay,
+                auth: AUTH
+            },
+            {
+                errorCode: 'ConnectionFailed',
+                generation: loopbackPlay.loadGeneration,
+                httpStatus: 401,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            },
+            1_400
+        );
+
+        expect(httpAuthFail.state.errorBanner).toBe(
+            'Jellyfin rejected authentication (HTTP 401). Reconnect in your Jellyfin app.'
+        );
+        expect(httpAuthFail.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
+            {
+                message: {
+                    message: 'ConnectionFailed',
+                    type: 'playbackerror'
+                },
+                type: 'BroadcastBus'
+            }
+        ]);
+
+        const codeFail = reduceReceiver(
+            {
+                ...loopbackPlay,
+                auth: null
+            },
+            {
+                errorCode: 'NoCompatibleStream',
+                generation: loopbackPlay.loadGeneration,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            },
+            1_500
+        );
+
+        expect(codeFail.state.errorBanner).toBe(
+            'Playback failed (NoCompatibleStream)'
+        );
+        expect(codeFail.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
+            {
+                message: {
+                    message: 'NoCompatibleStream',
+                    type: 'playbackerror'
+                },
+                type: 'BroadcastBus'
+            }
+        ]);
+
+        const activeTxReload = reduceReceiver(
+            playingState(MOVIE_A, TRANSCODE_SOURCE, 'ps-tx-fail'),
+            {
+                currentMediaTimeSec: 45,
+                index: 2,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            1_600
+        ).state;
+        const activeTxFail = reduceReceiver(
+            {
+                ...activeTxReload,
+                segmentToast: Object.freeze({
+                    expiresAtMs: 5_000,
+                    label: 'Skipped Intro'
+                }),
+                trickplayBlobUrl: 'blob:https://jellyfin.example/tile-0',
+                trickplayPreview: Object.freeze({
+                    height: 180,
+                    offsetX: 0,
+                    offsetY: 0,
+                    tileIndex: 0,
+                    timestampSec: 45,
+                    url: 'https://jellyfin.example/Videos/movie-a/Trickplay/320/0.jpg',
+                    width: 320
+                }),
+                trickplayVisibleUntilMs: 5_000,
+                upNextCountdownSec: 12
+            },
+            {
+                errorCode: 'LoadFailed',
+                generation: activeTxReload.loadGeneration,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            },
+            1_700
+        );
+
+        expect(activeTxFail.state.phase).toBe('idle');
+        expect(activeTxFail.state.loadGeneration).toBe(
+            activeTxReload.loadGeneration + 1
+        );
+        expect(activeTxFail.state.errorBanner).toBe(
+            'Playback failed (LoadFailed)'
+        );
+        expect(activeTxFail.state.trickplayBlobUrl).toBeNull();
+        expect(activeTxFail.state.trickplayPreview).toBeNull();
+        expect(activeTxFail.state.trickplayVisibleUntilMs).toBe(0);
+        expect(activeTxFail.state.segmentToast).toBeNull();
+        expect(activeTxFail.state.upNextCountdownSec).toBeNull();
+        expect(activeTxFail.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
+            { playSessionId: 'ps-tx-fail', type: 'StopActiveEncodings' },
+            {
+                message: {
+                    message: 'LoadFailed',
+                    type: 'playbackerror'
+                },
+                type: 'BroadcastBus'
+            }
+        ]);
+
+        const txNoSessionReload = reduceReceiver(
+            playingState(MOVIE_A, TRANSCODE_SOURCE, ''),
+            {
+                currentMediaTimeSec: 10,
+                index: 1,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            1_800
+        ).state;
+        const txNoSessionFail = reduceReceiver(
+            txNoSessionReload,
+            {
+                errorCode: 'LoadFailed',
+                generation: txNoSessionReload.loadGeneration,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            },
+            1_900
+        );
+
+        expect(txNoSessionFail.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearTrickplayCache' },
+            {
+                message: {
+                    message: 'LoadFailed',
+                    type: 'playbackerror'
+                },
+                type: 'BroadcastBus'
+            }
+        ]);
     });
 
     test('walks full surgical PlayerError recovery and PlaybackStalled nudge-then-recover sequence', () => {
@@ -2946,6 +3358,9 @@ describe('reduceReceiver FSM', () => {
         expect(exhausted.state.errorBanner).toBe('Playback failed (905)');
         expect(exhausted.effects).toContainEqual({
             type: 'ClearClientSubtitle'
+        });
+        expect(exhausted.effects).toContainEqual({
+            type: 'ClearTrickplayCache'
         });
 
         const hdrRangeAv1Source: MediaSourceInfo = {

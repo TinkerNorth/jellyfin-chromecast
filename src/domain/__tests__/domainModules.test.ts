@@ -1840,6 +1840,7 @@ describe('reporting, formatting, and viewModel modules', () => {
             url: 'https://jellyfin.example/Videos/m-4k/Trickplay/320/0.jpg',
             width: 320
         };
+        const trickplayBlobUrl = 'blob:https://jellyfin.example/tile-0';
         const richVideoState = {
             ...initial,
             auth,
@@ -1848,10 +1849,18 @@ describe('reporting, formatting, and viewModel modules', () => {
             queue: createQueue([MOVIE, nextEpisodeWithPoster], 0),
             segmentToast: { expiresAtMs: 8_000, label: 'Skipped Intro' },
             session: dovi4kSession,
+            trickplayBlobUrl,
             trickplayPreview: trickplaySample,
             trickplayVisibleUntilMs: 9_000,
             upNextCountdownSec: 12
         };
+
+        expect(
+            deriveViewModel(
+                { ...richVideoState, trickplayBlobUrl: null },
+                7_500
+            ).trickplay
+        ).toBeNull();
 
         const activeOverlaysVm = deriveViewModel(richVideoState, 7_500);
 
@@ -1863,7 +1872,11 @@ describe('reporting, formatting, and viewModel modules', () => {
             'Direct Stream'
         ]);
         expect(activeOverlaysVm.segmentToast).toBe('Skipped Intro');
-        expect(activeOverlaysVm.trickplay).toStrictEqual(trickplaySample);
+        expect(activeOverlaysVm.trickplay).toStrictEqual({
+            ...trickplaySample,
+            url: trickplayBlobUrl
+        });
+        expect(Object.isFrozen(activeOverlaysVm.trickplay)).toBe(true);
         expect(activeOverlaysVm.upNext).toStrictEqual({
             artworkUrl:
                 'https://jellyfin.example/Items/ep-2/Images/Primary/0?tag=ep2-poster',

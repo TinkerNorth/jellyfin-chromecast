@@ -3,6 +3,11 @@
     <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="referrer" content="no-referrer" />
+        <meta
+            http-equiv="Content-Security-Policy"
+            content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http: https:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'"
+        />
         <title>Jellyfin Cast Receiver Settings - TinkerNorth</title>
         <link rel="icon" href="./favicon.ico" />
         <script type="module" src="./settings.ts"></script>
@@ -66,6 +71,14 @@
                             Username &amp; Password
                         </button>
                         <button
+                            id="auth-mode-quickconnect"
+                            class="modeButton"
+                            type="button"
+                            aria-pressed="false"
+                        >
+                            Quick Connect
+                        </button>
+                        <button
                             id="auth-mode-token"
                             class="modeButton"
                             type="button"
@@ -100,6 +113,34 @@
                         </div>
                     </div>
 
+                    <div id="quickconnect-fields" class="formStack d-none">
+                        <p class="privacyNote">
+                            Enter your server URL and click Connect to generate
+                            a Quick Connect code to approve in your Jellyfin
+                            app.
+                        </p>
+                        <div
+                            id="quickconnect-code-box"
+                            class="quickConnectBox d-none"
+                        >
+                            <span class="fieldLabel">Quick Connect Code</span>
+                            <div
+                                id="quickconnect-code"
+                                class="quickConnectCode"
+                            ></div>
+                            <p id="quickconnect-status" class="privacyNote"></p>
+                            <div class="buttonRow">
+                                <button
+                                    id="quickconnect-cancel-button"
+                                    class="secondaryButton"
+                                    type="button"
+                                >
+                                    Cancel Quick Connect
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
                     <div id="token-fields" class="formStack d-none">
                         <div class="fieldGroup">
                             <label class="fieldLabel" for="api-token">
@@ -116,6 +157,13 @@
 
                     <div class="buttonRow">
                         <button
+                            id="check-reachability-button"
+                            class="secondaryButton"
+                            type="button"
+                        >
+                            Check Cast Reachability
+                        </button>
+                        <button
                             id="connect-button"
                             class="primaryButton"
                             type="submit"
@@ -126,10 +174,38 @@
 
                     <p class="privacyNote">
                         Requests go directly from your browser to your Jellyfin
-                        server. Password logins are automatically signed out
-                        after saving.
+                        server. Password and Quick Connect logins are
+                        automatically signed out after saving.
                     </p>
                 </form>
+
+                <ul
+                    id="reachability-results"
+                    class="reachabilityList d-none"
+                    aria-live="polite"
+                ></ul>
+
+                <div id="mixed-content-helper" class="helperBox d-none">
+                    <h3 class="helperTitle">
+                        HTTPS Page Cannot Fetch HTTP LAN Server
+                    </h3>
+                    <p class="privacyNote">
+                        Browsers block HTTPS pages from contacting plain http://
+                        LAN servers (mixed-content security). Open your Jellyfin
+                        Web app as an administrator, open the browser Developer
+                        Console, and run this one-liner instead:
+                    </p>
+                    <pre id="console-snippet-code" class="codeBlock"></pre>
+                    <div class="buttonRow">
+                        <button
+                            id="copy-snippet-button"
+                            class="secondaryButton"
+                            type="button"
+                        >
+                            Copy Console Snippet
+                        </button>
+                    </div>
+                </div>
             </section>
 
             <section

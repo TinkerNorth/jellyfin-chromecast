@@ -6,7 +6,24 @@ import {
     type ServerResponse
 } from 'node:http';
 import { extname, join, resolve as resolvePath } from 'node:path';
-import { expect, test } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
+
+interface CspViolationEntry {
+    readonly blockedURI: string;
+    readonly effectiveDirective: string;
+    readonly violatedDirective: string;
+}
+
+interface BrowserDiagnosticsHandle {
+    readonly consoleErrors: readonly string[];
+    readonly getCspViolations: () => Promise<readonly CspViolationEntry[]>;
+    readonly pageErrors: readonly string[];
+}
+
+interface DocumentSecurityMeta {
+    readonly csp: string;
+    readonly referrer: string;
+}
 
 interface RecordedApiRequest {
     readonly authorization: string | undefined;
@@ -56,6 +73,7 @@ interface E2eBridge {
 
 declare global {
     interface Window {
+        __cspViolations?: CspViolationEntry[];
         __testCast?: E2eBridge;
         __xss?: boolean;
     }
@@ -473,16 +491,105 @@ function readBody(req: IncomingMessage): Promise<string> {
 }
 
 /**
+ * Attach real-Chromium listeners capturing CSP violations, uncaught page errors, and console errors.
+ * @param page - Playwright Page instance before initial navigation.
+ * @returns Handle providing recorded errors and an async CSP violation reader.
+ */
+async function attachBrowserDiagnostics(
+    page: Page
+): Promise<BrowserDiagnosticsHandle> {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+
+    await page.addInitScript(() => {
+        const violations: CspViolationEntry[] = [];
+
+        window.__cspViolations = violations;
+        document.addEventListener(
+            'securitypolicyviolation',
+            (event) => {
+                violations.push({
+                    blockedURI: event.blockedURI,
+                    effectiveDirective: event.effectiveDirective,
+                    violatedDirective: event.violatedDirective
+                });
+            },
+            true
+        );
+    });
+
+    page.on('pageerror', (error) => {
+        pageErrors.push(error.message);
+    });
+    page.on('console', (message) => {
+        if (message.type() === 'error') {
+            consoleErrors.push(message.text());
+        }
+    });
+
+    return {
+        consoleErrors,
+        getCspViolations: (): Promise<readonly CspViolationEntry[]> =>
+            page.evaluate(() => window.__cspViolations ?? []),
+        pageErrors
+    };
+}
+
+/**
+ * Assert that a happy-path page recorded zero CSP violations, zero uncaught page errors, and zero console errors.
+ * @param diagnostics - Active BrowserDiagnosticsHandle for the Playwright page.
+ */
+async function expectZeroBrowserErrors(
+    diagnostics: BrowserDiagnosticsHandle
+): Promise<void> {
+    expect(await diagnostics.getCspViolations()).toStrictEqual([]);
+    expect(diagnostics.pageErrors).toStrictEqual([]);
+    expect(diagnostics.consoleErrors).toStrictEqual([]);
+}
+
+/**
+ * Read the served referrer policy and Content-Security-Policy meta tag contents from the live document.
+ * @param page - Playwright Page instance after navigation.
+ * @returns Served CSP and referrer meta attribute values.
+ */
+function readDocumentSecurityMeta(page: Page): Promise<DocumentSecurityMeta> {
+    return page.evaluate(() => ({
+        csp:
+            document
+                .querySelector('meta[http-equiv="Content-Security-Policy"]')
+                ?.getAttribute('content') ?? '',
+        referrer:
+            document
+                .querySelector('meta[name="referrer"]')
+                ?.getAttribute('content') ?? ''
+    }));
+}
+
+/**
+ * Send a JSON response with an explicit HTTP status code and permissive CORS headers.
+ * @param res - Node ServerResponse.
+ * @param statusCode - HTTP status code.
+ * @param payload - Serializable payload.
+ */
+function sendStatusJson(
+    res: ServerResponse,
+    statusCode: number,
+    payload: unknown
+): void {
+    res.writeHead(statusCode, {
+        'Access-Control-Allow-Origin': '*',
+        'Content-Type': 'application/json'
+    });
+    res.end(JSON.stringify(payload));
+}
+
+/**
  * Send a JSON response on a Node ServerResponse.
  * @param res - Node ServerResponse.
  * @param payload - Serializable payload.
  */
 function sendJson(res: ServerResponse, payload: unknown): void {
-    res.writeHead(200, {
-        'Access-Control-Allow-Origin': '*',
-        'Content-Type': 'application/json'
-    });
-    res.end(JSON.stringify(payload));
+    sendStatusJson(res, 200, payload);
 }
 
 /**
@@ -523,6 +630,7 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
     const requests: RecordedApiRequest[] = [];
     const savedPreferences: unknown[] = [];
     const savedServerConfigs: unknown[] = [];
+    let quickConnectPolls = 0;
     const server: Server = createServer((req, res) => {
         void (async (): Promise<void> => {
             const url = req.url ?? '/';
@@ -601,11 +709,23 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
-            if (
-                method === 'GET' &&
-                (pathname.includes('/Images/') ||
-                    pathname.includes('/Trickplay/'))
-            ) {
+            if (method === 'GET' && pathname.includes('/Images/')) {
+                res.writeHead(200, {
+                    'Access-Control-Allow-Origin': '*',
+                    'Content-Type': 'image/png'
+                });
+                res.end(TRANSPARENT_PIXEL_PNG);
+
+                return;
+            }
+
+            if (method === 'GET' && pathname.includes('/Trickplay/')) {
+                requests.push({
+                    authorization: req.headers.authorization,
+                    body: null,
+                    method,
+                    url
+                });
                 res.writeHead(200, {
                     'Access-Control-Allow-Origin': '*',
                     'Content-Type': 'image/png'
@@ -655,6 +775,112 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
             ) {
                 savedPreferences.push(parsedBody);
                 sendNoContent(res);
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/System/Info/Public') {
+                sendJson(res, {
+                    Id: 'srv-e2e',
+                    LocalAddress: 'http://127.0.0.1:8096',
+                    ProductName: 'Jellyfin Server',
+                    ServerName: 'E2E Home Server',
+                    Version: '10.10.7'
+                });
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/QuickConnect/Enabled') {
+                sendJson(res, true);
+
+                return;
+            }
+
+            if (
+                method === 'POST' &&
+                pathname === '/api/QuickConnect/Initiate'
+            ) {
+                const auth = req.headers.authorization ?? '';
+
+                if (
+                    !auth.startsWith('MediaBrowser ') ||
+                    !auth.includes('DeviceId=')
+                ) {
+                    sendStatusJson(res, 401, {
+                        error: 'Missing DeviceId authorization'
+                    });
+
+                    return;
+                }
+
+                sendJson(res, {
+                    Authenticated: false,
+                    Code: '842917',
+                    Secret: 'qc-secret-e2e'
+                });
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/QuickConnect/Connect') {
+                const parsedUrl = new URL(url, 'http://127.0.0.1');
+
+                if (parsedUrl.searchParams.get('secret') !== 'qc-secret-e2e') {
+                    sendStatusJson(res, 404, {
+                        error: 'Unknown Quick Connect secret'
+                    });
+
+                    return;
+                }
+
+                quickConnectPolls += 1;
+                sendJson(res, {
+                    Authenticated: quickConnectPolls >= 2,
+                    Code: '842917',
+                    Secret: 'qc-secret-e2e'
+                });
+
+                return;
+            }
+
+            if (
+                method === 'POST' &&
+                pathname === '/api/Users/AuthenticateWithQuickConnect'
+            ) {
+                const auth = req.headers.authorization ?? '';
+                const secret =
+                    isRecord(parsedBody) &&
+                    typeof parsedBody['Secret'] === 'string'
+                        ? parsedBody['Secret']
+                        : '';
+
+                if (
+                    !auth.startsWith('MediaBrowser ') ||
+                    !auth.includes('DeviceId=') ||
+                    secret !== 'qc-secret-e2e'
+                ) {
+                    sendStatusJson(res, 400, {
+                        error: 'Invalid Quick Connect authentication request'
+                    });
+
+                    return;
+                }
+
+                sendJson(res, {
+                    AccessToken: 'token-qc-e2e',
+                    User: {
+                        Id: 'u-qc',
+                        Name: 'Alex',
+                        Policy: { IsAdministrator: false }
+                    }
+                });
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/Items/auth-fail-item') {
+                sendStatusJson(res, 401, { error: 'Unauthorized' });
 
                 return;
             }
@@ -1122,6 +1348,7 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 server.close(() => {
                     resolve();
                 });
+                server.closeAllConnections();
             }),
         receiverUrl: `${baseUrl}/receiver/`,
         requests,
@@ -1135,6 +1362,7 @@ test('compiled dist/ bundle keeps player visible across movie switch, uses auth 
     page
 }) => {
     const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
     const externalRequests: string[] = [];
 
     page.on('request', (req) => {
@@ -1147,6 +1375,15 @@ test('compiled dist/ bundle keeps player visible across movie switch, uses auth 
         await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
 
         expect(externalRequests).toStrictEqual([]);
+
+        const securityMeta = await readDocumentSecurityMeta(page);
+
+        expect(securityMeta.referrer).toBe('no-referrer');
+        expect(securityMeta.csp).toContain("default-src 'self'");
+        expect(securityMeta.csp).toContain(
+            "img-src 'self' http: https: data: blob:"
+        );
+        expect(securityMeta.csp).toContain("object-src 'none'");
 
         const initialHit = await page.evaluate(() => {
             const topEl = document.elementFromPoint(640, 360);
@@ -1266,6 +1503,8 @@ test('compiled dist/ bundle keeps player visible across movie switch, uses auth 
 
         expect(detailsCheck.xssExecuted).toBe(false);
         expect(detailsCheck.title).toContain('Safe Title');
+
+        await expectZeroBrowserErrors(diagnostics);
     } finally {
         await server.close();
     }
@@ -1275,6 +1514,7 @@ test('rapid PlayNow(A) followed by PlayNow(B) cancels A and loads only B with pl
     page
 }) => {
     const server = await startTestServer(250);
+    const diagnostics = await attachBrowserDiagnostics(page);
 
     try {
         await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
@@ -1313,6 +1553,8 @@ test('rapid PlayNow(A) followed by PlayNow(B) cancels A and loads only B with pl
         expect(result.loadedId).toBe('movie-b');
         expect(result.bodyClass).toBe('playback');
         expect(result.topId).toBe('video-player');
+
+        await expectZeroBrowserErrors(diagnostics);
     } finally {
         await server.close();
     }
@@ -1322,6 +1564,7 @@ test('scopes CAF auth headers strictly by origin+basePath, uses SVG spinner, and
     page
 }) => {
     const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
 
     try {
         await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
@@ -1386,6 +1629,8 @@ test('scopes CAF auth headers strictly by origin+basePath, uses SVG spinner, and
                     r.url.includes('playSessionId=ps-e2e-a')
             )
         ).toBe(true);
+
+        await expectZeroBrowserErrors(diagnostics);
     } finally {
         await server.close();
     }
@@ -1395,6 +1640,7 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
     page
 }) => {
     const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
 
     try {
         await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
@@ -1621,6 +1867,22 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
             });
         }, server.apiBaseUrl);
 
+        await expect(page.locator('#trickplay-preview')).not.toHaveClass(
+            /d-none/
+        );
+
+        const trickplayReq = server.requests.find(
+            (r) => r.method === 'GET' && r.url.includes('/Trickplay/')
+        );
+
+        expect(trickplayReq).toBeDefined();
+        expect(trickplayReq?.url).toContain(
+            '/Videos/ep-1/Trickplay/320/0.jpg?mediaSourceId=src-ep-1'
+        );
+        expect(trickplayReq?.url).not.toContain('api_key');
+        expect(trickplayReq?.authorization).toMatch(/^MediaBrowser /);
+        expect(trickplayReq?.authorization).toContain('Token="e2e-token"');
+
         const trickplayCheck = await page.evaluate(() => {
             const preview = document.getElementById('trickplay-preview');
 
@@ -1635,8 +1897,8 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
         });
 
         expect(trickplayCheck.visible).toBe(true);
-        expect(trickplayCheck.backgroundImage).toContain(
-            '/Videos/ep-1/Trickplay/320/0.jpg?mediaSourceId=src-ep-1&api_key=e2e-token'
+        expect(trickplayCheck.backgroundImage).toMatch(
+            /^url\("blob:http:\/\/127\.0\.0\.1:/
         );
         expect(trickplayCheck.width).toBe('320px');
         expect(trickplayCheck.height).toBe('180px');
@@ -1709,6 +1971,8 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
                     r.url.startsWith('/api/Items/ep-2/PlaybackInfo')
             ).length
         ).toBe(ep2PlaybackCountBeforeEnd);
+
+        await expectZeroBrowserErrors(diagnostics);
     } finally {
         await server.close();
     }
@@ -1718,6 +1982,7 @@ test('v4.0.0 music now playing: FLAC badge, synchronized LRC lyrics, and TinkerN
     page
 }) => {
     const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
 
     try {
         await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
@@ -1829,6 +2094,8 @@ test('v4.0.0 music now playing: FLAC badge, synchronized LRC lyrics, and TinkerN
         expect(statsText).toContain('Dropped 1 / 600');
         expect(statsText).toContain('Stalls 0');
         expect(statsText).toContain('3840\u00d72160');
+
+        await expectZeroBrowserErrors(diagnostics);
     } finally {
         await server.close();
     }
@@ -1838,6 +2105,7 @@ test('v4.0.0 hosted settings companion page authenticates, loads preferences, pe
     page
 }) => {
     const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
     const externalRequests: string[] = [];
 
     page.on('request', (req) => {
@@ -1850,6 +2118,14 @@ test('v4.0.0 hosted settings companion page authenticates, loads preferences, pe
         await page.goto(server.settingsUrl, { waitUntil: 'networkidle' });
 
         expect(externalRequests).toStrictEqual([]);
+
+        const securityMeta = await readDocumentSecurityMeta(page);
+
+        expect(securityMeta.referrer).toBe('no-referrer');
+        expect(securityMeta.csp).toContain("default-src 'none'");
+        expect(securityMeta.csp).toContain("script-src 'self'");
+        expect(securityMeta.csp).toContain("object-src 'none'");
+
         await expect(page.locator('#preferences-section')).toBeHidden();
 
         await page.fill('#server-url', server.apiBaseUrl);
@@ -1925,6 +2201,8 @@ test('v4.0.0 hosted settings companion page authenticates, loads preferences, pe
         expect(savedCustomPrefs?.['showUpNext']).toBe('true');
         expect(logoutReq).toBeDefined();
         expect(logoutReq?.authorization).toContain('Token="settings-tok"');
+
+        await expectZeroBrowserErrors(diagnostics);
     } finally {
         await server.close();
     }
@@ -1934,6 +2212,7 @@ test('v4.0.3 transcode transparency: shows Source → Stream codec badges and 3-
     page
 }) => {
     const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
 
     try {
         await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
@@ -1989,6 +2268,194 @@ test('v4.0.3 transcode transparency: shows Source → Stream codec badges and 3-
             'Bitrate: 65.4 → 36.0 Mbps (Live: 35.0 Mbps)'
         );
         expect(view.statsText).toContain('TV Output: 3840×2160 •');
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('TV error toast surfaces actionable diagnostics for HTTP 401, localhost, and local hostnames', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    await page.route('http://jellyfin.local:8096/**', async (route) => {
+        await route.abort('namenotresolved');
+    });
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        const errorToast = page.locator('#error-toast');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 20_000_000,
+                options: { items: [{ Id: 'auth-fail-item', Type: 'Movie' }] },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await expect(errorToast).toHaveText(
+            'Jellyfin rejected authentication (HTTP 401). Reconnect in your Jellyfin app.'
+        );
+        await expect(errorToast).not.toHaveClass(/d-none/);
+
+        await page.evaluate(() => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 20_000_000,
+                options: { items: [{ Id: 'movie-a', Type: 'Movie' }] },
+                receiverName: 'Living Room TV',
+                serverAddress: 'http://localhost:1'
+            });
+        });
+
+        await expect(errorToast).toHaveText(
+            'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.'
+        );
+        await expect(errorToast).not.toHaveClass(/d-none/);
+
+        await page.evaluate(() => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 20_000_000,
+                options: { items: [{ Id: 'movie-a', Type: 'Movie' }] },
+                receiverName: 'Living Room TV',
+                serverAddress: 'http://jellyfin.local:8096'
+            });
+        });
+
+        await expect(errorToast).toHaveText(
+            'Cannot resolve local hostname from Chromecast (uses Google DNS 8.8.8.8). Use a LAN IP or public domain.'
+        );
+        await expect(errorToast).not.toHaveClass(/d-none/);
+
+        expect(await diagnostics.getCspViolations()).toStrictEqual([]);
+        expect(diagnostics.pageErrors).toStrictEqual([]);
+    } finally {
+        await server.close();
+    }
+});
+
+test('hosted settings companion page runs Cast reachability pre-check, completes Quick Connect approval, saves preferences, and auto-logs out', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+    const externalRequests: string[] = [];
+
+    page.on('request', (req) => {
+        if (!req.url().startsWith('http://127.0.0.1:')) {
+            externalRequests.push(req.url());
+        }
+    });
+
+    try {
+        await page.goto(server.settingsUrl, { waitUntil: 'networkidle' });
+
+        expect(externalRequests).toStrictEqual([]);
+
+        const securityMeta = await readDocumentSecurityMeta(page);
+
+        expect(securityMeta.referrer).toBe('no-referrer');
+        expect(securityMeta.csp).toContain("default-src 'none'");
+        expect(securityMeta.csp).toContain("script-src 'self'");
+        expect(securityMeta.csp).toContain("object-src 'none'");
+
+        await page.fill('#server-url', server.apiBaseUrl);
+        await page.click('#check-reachability-button');
+
+        const reachabilityResults = page.locator('#reachability-results');
+
+        await expect(reachabilityResults).toBeVisible();
+        await expect(reachabilityResults).toContainText(
+            'E2E Home Server 10.10.7'
+        );
+
+        const publicInfoReq = server.requests.find(
+            (r) => r.method === 'GET' && r.url === '/api/System/Info/Public'
+        );
+
+        expect(publicInfoReq).toBeDefined();
+        expect(publicInfoReq?.authorization).toBeUndefined();
+
+        await page.click('#auth-mode-quickconnect');
+        await page.click('#connect-button');
+
+        await expect(page.locator('#quickconnect-code-box')).toBeVisible();
+        await expect(page.locator('#quickconnect-code')).toHaveText('842917');
+
+        await expect(page.locator('#preferences-section')).toBeVisible({
+            timeout: 15_000
+        });
+        await expect(page.locator('#connection-summary')).toContainText(
+            'Connected as Alex'
+        );
+        await expect(page.locator('#quickconnect-code-box')).toBeHidden();
+        await expect(page.locator('#server-setup-section')).toBeHidden();
+
+        const initReq = server.requests.find(
+            (r) => r.method === 'POST' && r.url === '/api/QuickConnect/Initiate'
+        );
+        const pollReqs = server.requests.filter(
+            (r) =>
+                r.method === 'GET' &&
+                r.url === '/api/QuickConnect/Connect?secret=qc-secret-e2e'
+        );
+        const authQcReq = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url === '/api/Users/AuthenticateWithQuickConnect'
+        );
+
+        expect(initReq?.authorization).toMatch(/^MediaBrowser /);
+        expect(initReq?.authorization).toContain('DeviceId=');
+        expect(pollReqs).toHaveLength(2);
+        expect(authQcReq?.authorization).toMatch(/^MediaBrowser /);
+        expect(authQcReq?.authorization).toContain('DeviceId=');
+        expect(authQcReq?.body).toStrictEqual({ Secret: 'qc-secret-e2e' });
+
+        await expect(page.locator('#pref-show-up-next')).toBeChecked();
+        await page.uncheck('#pref-show-up-next');
+        await page.click('#save-button');
+
+        await expect(page.locator('#status-banner')).toContainText(
+            'Preferences saved to Jellyfin and temporary session signed out.'
+        );
+        await expect(page.locator('#preferences-section')).toBeHidden();
+
+        const saveReq = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url.startsWith(
+                    '/api/DisplayPreferences/usersettings?client=tinkernorth-cast'
+                )
+        );
+        const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
+        const savedCustomPrefs =
+            saveBody && isRecord(saveBody['CustomPrefs'])
+                ? saveBody['CustomPrefs']
+                : null;
+        const logoutReq = server.requests.find(
+            (r) => r.method === 'POST' && r.url === '/api/Sessions/Logout'
+        );
+
+        expect(saveReq).toBeDefined();
+        expect(server.savedPreferences).toHaveLength(1);
+        expect(savedCustomPrefs?.['showUpNext']).toBe('false');
+        expect(logoutReq).toBeDefined();
+        expect(logoutReq?.authorization).toContain('Token="token-qc-e2e"');
+        expect(externalRequests).toStrictEqual([]);
+
+        await expectZeroBrowserErrors(diagnostics);
     } finally {
         await server.close();
     }
