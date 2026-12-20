@@ -1,3 +1,8 @@
+import {
+    extractHlsVariantUrl,
+    MIN_HLS_PREWARM_START_SEC,
+    selectHlsResumePrewarmSegment
+} from '../domain/hlsPrewarm';
 import type {
     ClientCapabilitiesPayload,
     DisplayPreferencesDto,
@@ -52,6 +57,7 @@ const FONT_EXTENSION_RE = /\.(?:otf|ttc|ttf|woff2?)$/i;
 const FONT_MIME_RE = /font|truetype|opentype/i;
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+export const HLS_PREWARM_SEGMENT_TIMEOUT_MS = 25_000;
 export const OPTIONAL_REQUEST_TIMEOUT_MS = 3_000;
 
 export interface ImageUrlOptions {
@@ -735,6 +741,101 @@ function parseCastSession(
     });
 }
 
+/**
+ * Normalize a Jellyfin GUID string by removing hyphens and lowercasing for format-agnostic comparison.
+ * @param value - Raw Jellyfin GUID or user ID string.
+ * @returns Lowercase hyphen-stripped identifier.
+ */
+function normalizeGuid(value: string): string {
+    return value.replace(/-/g, '').toLowerCase();
+}
+
+/**
+ * Filter and parse raw Jellyfin /Sessions entries into immutable Chromecast session summaries.
+ * @param sessions - Unknown decoded JSON payload from Jellyfin GET /Sessions.
+ * @param allowReadOnly - When true, retains Chromecast sessions whose SupportsRemoteControl is false.
+ * @param requiredUserId - Optional Jellyfin UserId that must match entry.UserId (normalized GUID) for multi-user privacy.
+ * @returns Frozen list of matching JellyfinSessionSummary entries.
+ */
+function filterCastSessions(
+    sessions: unknown,
+    allowReadOnly: boolean,
+    requiredUserId?: string
+): readonly JellyfinSessionSummary[] {
+    if (!Array.isArray(sessions)) {
+        return Object.freeze([]);
+    }
+
+    const normalizedRequiredUserId =
+        requiredUserId !== undefined ? normalizeGuid(requiredUserId) : null;
+    const parsed: JellyfinSessionSummary[] = [];
+
+    for (const entry of sessions) {
+        if (!isRecord(entry)) {
+            continue;
+        }
+
+        const clientName = readNonEmptyString(entry['Client']);
+
+        if (!clientName?.toLowerCase().includes('chromecast')) {
+            continue;
+        }
+
+        if (!allowReadOnly && entry['SupportsRemoteControl'] === false) {
+            continue;
+        }
+
+        if (normalizedRequiredUserId !== null) {
+            const entryUserId = readNonEmptyString(entry['UserId']);
+
+            if (
+                !entryUserId ||
+                normalizeGuid(entryUserId) !== normalizedRequiredUserId
+            ) {
+                continue;
+            }
+        }
+
+        parsed.push(parseCastSession(entry, clientName));
+    }
+
+    return Object.freeze(parsed);
+}
+
+/**
+ * Merge primary controllable Chromecast sessions with user-scoped fallback sessions, deduplicating by session Id.
+ * @param primary - Controllable Chromecast sessions returned by the primary query.
+ * @param fallback - User-scoped Chromecast sessions (including read-only) returned by the fallback query.
+ * @returns Frozen deduplicated list preserving primary sessions first.
+ */
+function mergeCastSessions(
+    primary: readonly JellyfinSessionSummary[],
+    fallback: readonly JellyfinSessionSummary[]
+): readonly JellyfinSessionSummary[] {
+    if (fallback.length === 0) {
+        return primary;
+    }
+
+    const seenIds = new Set<string>();
+    const merged: JellyfinSessionSummary[] = [];
+
+    for (const session of [...primary, ...fallback]) {
+        const sessionId = session.Id;
+
+        if (sessionId) {
+            if (seenIds.has(sessionId)) {
+                continue;
+            }
+
+            seenIds.add(sessionId);
+        }
+
+        merged.push(session);
+    }
+
+    return Object.freeze(merged);
+}
+
 export interface JellyfinClient {
     readonly auth: JellyfinAuthContext;
     readonly closeLiveStream: (
@@ -816,6 +917,11 @@ export interface JellyfinClient {
         capabilities: ClientCapabilitiesPayload,
         signal?: AbortSignal
     ) => Promise<void>;
+    readonly prewarmHlsResume: (
+        masterUrl: string,
+        startPositionSec: number,
+        signal?: AbortSignal
+    ) => Promise<boolean>;
     readonly reportPlaybackProgress: (
         payload: PlaybackProgressPayload,
         signal?: AbortSignal
@@ -1151,6 +1257,119 @@ export function createJellyfinClient(
     }
 
     /**
+     * Fetch a same-origin HLS playlist as text under the standard request timeout with Authorization attached.
+     * @param url - Verified same-origin HLS playlist URL.
+     * @param signal - Optional caller AbortSignal.
+     * @returns Raw playlist text.
+     */
+    async function fetchPrewarmPlaylist(
+        url: string,
+        signal: AbortSignal | undefined
+    ): Promise<string> {
+        return runWithTimeout(
+            url,
+            requestTimeoutMs,
+            signal,
+            false,
+            async (activeSignal): Promise<string> => {
+                const response = await sendAuthorizedRequest(
+                    'GET',
+                    url,
+                    undefined,
+                    activeSignal,
+                    false
+                );
+
+                return response.text();
+            }
+        );
+    }
+
+    /**
+     * Pre-warm Jellyfin's FFmpeg fMP4 HLS transcoder near a resume timestamp using a 1-byte Range request.
+     * Never throws so pre-warm failures fall through gracefully to normal CAF playback.
+     * @param masterUrl - Absolute HLS master playlist URL on the authenticated Jellyfin server.
+     * @param startPositionSec - Target resume position in seconds.
+     * @param signal - Optional caller AbortSignal.
+     * @returns True when the pre-warm segment request succeeded (HTTP 2xx), false otherwise.
+     */
+    async function prewarmHlsResume(
+        masterUrl: string,
+        startPositionSec: number,
+        signal?: AbortSignal
+    ): Promise<boolean> {
+        if (
+            signal?.aborted ||
+            !Number.isFinite(startPositionSec) ||
+            startPositionSec < MIN_HLS_PREWARM_START_SEC ||
+            !isSameServerOrigin(auth.serverAddress, masterUrl)
+        ) {
+            return false;
+        }
+
+        try {
+            const masterPlaylist = await fetchPrewarmPlaylist(
+                masterUrl,
+                signal
+            );
+            const variantUrl = extractHlsVariantUrl(masterPlaylist, masterUrl);
+
+            if (
+                !variantUrl ||
+                !isSameServerOrigin(auth.serverAddress, variantUrl)
+            ) {
+                return false;
+            }
+
+            const mediaPlaylist = await fetchPrewarmPlaylist(
+                variantUrl,
+                signal
+            );
+            const segmentUrl = selectHlsResumePrewarmSegment(
+                mediaPlaylist,
+                variantUrl,
+                startPositionSec
+            );
+
+            if (
+                !segmentUrl ||
+                !isSameServerOrigin(auth.serverAddress, segmentUrl)
+            ) {
+                return false;
+            }
+
+            return await runWithTimeout(
+                segmentUrl,
+                HLS_PREWARM_SEGMENT_TIMEOUT_MS,
+                signal,
+                false,
+                async (activeSignal): Promise<boolean> => {
+                    const response = await fetchFn(segmentUrl, {
+                        headers: {
+                            Authorization: authHeader,
+                            Range: 'bytes=0-0'
+                        },
+                        method: 'GET',
+                        signal: activeSignal
+                    });
+
+                    if (response.body) {
+                        try {
+                            await response.body.cancel();
+                        } catch {
+                            // Ignore body cancellation errors once headers have arrived.
+                        }
+                    }
+
+                    return response.ok;
+                }
+            );
+        } catch {
+            return false;
+        }
+    }
+
+    /**
      * Fetch resumable video items for Continue Watching ambient rotation.
      * @param limit - Maximum number of items to return.
      * @param signal - Optional AbortSignal.
@@ -1205,41 +1424,47 @@ export function createJellyfinClient(
             userId?: string | null
         ): Promise<readonly JellyfinSessionSummary[]> => {
             const trimmedUserId = userId?.trim();
-            const path = trimmedUserId
+            const primaryPath = trimmedUserId
                 ? `Sessions?activeWithinSeconds=960&controllableByUserId=${encodeURIComponent(trimmedUserId)}`
                 : 'Sessions?activeWithinSeconds=960';
-            const sessions = await requestJson<unknown>(
-                'GET',
-                path,
-                undefined,
-                signal
+            const primarySessions = filterCastSessions(
+                await requestJson<unknown>(
+                    'GET',
+                    primaryPath,
+                    undefined,
+                    signal
+                ),
+                false
             );
 
-            if (!Array.isArray(sessions)) {
-                return Object.freeze([]);
+            if (!trimmedUserId || signal?.aborted) {
+                return primarySessions;
             }
 
-            const parsed: JellyfinSessionSummary[] = [];
+            let fallbackRaw: unknown;
 
-            for (const entry of sessions) {
-                if (!isRecord(entry)) {
-                    continue;
+            try {
+                fallbackRaw = await requestJson<unknown>(
+                    'GET',
+                    'Sessions?activeWithinSeconds=960',
+                    undefined,
+                    signal
+                );
+            } catch (error: unknown) {
+                if (signal?.aborted) {
+                    throw error;
                 }
 
-                const clientName = readNonEmptyString(entry['Client']);
-
-                if (
-                    !clientName ||
-                    !clientName.toLowerCase().includes('chromecast') ||
-                    entry['SupportsRemoteControl'] === false
-                ) {
-                    continue;
-                }
-
-                parsed.push(parseCastSession(entry, clientName));
+                return primarySessions;
             }
 
-            return Object.freeze(parsed);
+            const fallbackSessions = filterCastSessions(
+                fallbackRaw,
+                true,
+                trimmedUserId
+            );
+
+            return mergeCastSessions(primarySessions, fallbackSessions);
         },
         getAmbientItems: async (
             feedSource: AmbientFeedSource,
@@ -1509,6 +1734,7 @@ export function createJellyfinClient(
                 signal
             );
         },
+        prewarmHlsResume,
         reportPlaybackProgress: async (
             payload: PlaybackProgressPayload,
             signal?: AbortSignal

@@ -31,8 +31,11 @@ interface RecordedApiRequest {
     readonly authorization: string | undefined;
     readonly body: unknown;
     readonly method: string;
+    readonly range: string | undefined;
     readonly url: string;
 }
+
+type TestSessionsMode = 'default' | 'mixed-fallback' | 'readonly-fallback';
 
 interface RecordedPlaystateCommand {
     readonly command: string;
@@ -50,12 +53,14 @@ interface TestServerHandle {
     readonly close: () => Promise<void>;
     readonly playstateCommands: RecordedPlaystateCommand[];
     readonly receiverUrl: string;
+    readonly releasePrewarmSegment: () => void;
     readonly requests: RecordedApiRequest[];
     readonly rotateResumeItems: () => void;
     readonly savedPreferences: unknown[];
     readonly savedServerConfigs: unknown[];
     readonly sendWsJson: (payload: unknown) => void;
     readonly sessionCommands: RecordedSessionCommand[];
+    readonly setSessionsMode: (mode: TestSessionsMode) => void;
     readonly settingsUrl: string;
     readonly wsConnections: string[];
     readonly wsReceivedMessages: unknown[];
@@ -124,6 +129,8 @@ interface TestServerOptions {
     readonly customPrefs?: Readonly<Record<string, string>>;
     readonly delayMovieAMs?: number;
     readonly delayMovieStage4Ms?: number;
+    readonly holdPrewarmSegment?: boolean;
+    readonly sessionsMode?: TestSessionsMode;
 }
 
 interface ParsedStatsCard {
@@ -171,6 +178,24 @@ declare global {
         __xss?: boolean;
     }
 }
+
+const APP_VERSION: string = ((): string => {
+    const parsed: unknown = JSON.parse(
+        readFileSync(resolvePath(process.cwd(), 'package.json'), 'utf8')
+    );
+
+    if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        typeof (parsed as Readonly<Record<string, unknown>>)['version'] ===
+            'string'
+    ) {
+        return (parsed as Readonly<Record<string, string>>)['version'] ?? '';
+    }
+
+    return '0.0.0';
+})();
 
 const DIST_DIR = resolvePath(process.cwd(), 'dist');
 
@@ -1536,8 +1561,39 @@ function attachWebSocketHandler(
 }
 
 /**
+ * Build a deterministic Jellyfin-style fMP4 HLS media playlist with an init map and fixed-duration segments.
+ * @param segmentCount - Number of media segments to emit (0..segmentCount-1).
+ * @param segmentDurationSec - Duration in seconds for each #EXTINF entry.
+ * @param playSessionId - PlaySessionId query parameter appended to each segment URI.
+ * @returns Raw M3U8 media playlist text.
+ */
+function buildFmp4HlsMediaPlaylist(
+    segmentCount: number,
+    segmentDurationSec: number,
+    playSessionId: string
+): string {
+    const lines: string[] = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        `#EXT-X-TARGETDURATION:${Math.ceil(segmentDurationSec)}`,
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-PLAYLIST-TYPE:VOD',
+        `#EXT-X-MAP:URI="seg_-1.mp4?PlaySessionId=${playSessionId}"`
+    ];
+
+    for (let i = 0; i < segmentCount; i += 1) {
+        lines.push(`#EXTINF:${segmentDurationSec.toFixed(1)},`);
+        lines.push(`seg_${i}.mp4?PlaySessionId=${playSessionId}`);
+    }
+
+    lines.push('#EXT-X-ENDLIST');
+
+    return lines.join('\n');
+}
+
+/**
  * Start a local HTTP server serving compiled dist/ assets and mock Jellyfin API routes.
- * @param options - Optional delays and initial custom DisplayPreferences overrides.
+ * @param options - Optional delays, pre-warm gate, session mode, and initial custom DisplayPreferences overrides.
  * @returns Running TestServerHandle.
  */
 async function startTestServer(
@@ -1545,6 +1601,7 @@ async function startTestServer(
 ): Promise<TestServerHandle> {
     const delayMovieAMs = options.delayMovieAMs ?? 0;
     const delayMovieStage4Ms = options.delayMovieStage4Ms ?? 0;
+    const holdPrewarmSegment = options.holdPrewarmSegment ?? false;
     const playstateCommands: RecordedPlaystateCommand[] = [];
     const requests: RecordedApiRequest[] = [];
     const savedPreferences: unknown[] = [];
@@ -1559,6 +1616,27 @@ async function startTestServer(
             showCodecBadges: 'true',
             showUpNext: 'true'
         };
+    let currentSessionsMode: TestSessionsMode =
+        options.sessionsMode ?? 'default';
+    let prewarmSegmentReleased = !holdPrewarmSegment;
+    let resolvePrewarmSegmentGate: (() => void) | null = null;
+    const prewarmSegmentGate = new Promise<void>((resolve) => {
+        if (prewarmSegmentReleased) {
+            resolve();
+
+            return;
+        }
+
+        resolvePrewarmSegmentGate = resolve;
+    });
+    const releasePrewarmSegment = (): void => {
+        prewarmSegmentReleased = true;
+
+        if (resolvePrewarmSegmentGate) {
+            resolvePrewarmSegmentGate();
+            resolvePrewarmSegmentGate = null;
+        }
+    };
     let quickConnectPolls = 0;
     let resumeItemsReversed = false;
     const server: Server = createServer((req, res) => {
@@ -1654,6 +1732,7 @@ async function startTestServer(
                     authorization: req.headers.authorization,
                     body: null,
                     method,
+                    range: req.headers.range,
                     url
                 });
                 res.writeHead(200, {
@@ -1680,6 +1759,7 @@ async function startTestServer(
                 authorization: req.headers.authorization,
                 body: parsedBody,
                 method,
+                range: req.headers.range,
                 url
             });
 
@@ -1866,6 +1946,167 @@ async function startTestServer(
             }
 
             if (method === 'GET' && pathname === '/api/Sessions') {
+                const parsedUrl = new URL(url, 'http://127.0.0.1');
+                const controllableByUserId = parsedUrl.searchParams.get(
+                    'controllableByUserId'
+                );
+                const sampleMediaStreams = [
+                    {
+                        Codec: 'eac3',
+                        DisplayTitle: 'English 5.1 E-AC-3',
+                        Index: 1,
+                        IsDefault: true,
+                        Language: 'eng',
+                        Type: 'Audio'
+                    },
+                    {
+                        Codec: 'aac',
+                        DisplayTitle: 'Japanese 2.0 AAC',
+                        Index: 4,
+                        IsDefault: false,
+                        Language: 'jpn',
+                        Type: 'Audio'
+                    },
+                    {
+                        Codec: 'vtt',
+                        DisplayTitle: 'English (VTT)',
+                        Index: 2,
+                        IsDefault: true,
+                        Language: 'eng',
+                        Type: 'Subtitle'
+                    },
+                    {
+                        Codec: 'vtt',
+                        DisplayTitle: 'Deutsch (VTT)',
+                        Index: 3,
+                        IsDefault: false,
+                        Language: 'deu',
+                        Type: 'Subtitle'
+                    }
+                ];
+
+                if (
+                    currentSessionsMode === 'readonly-fallback' ||
+                    currentSessionsMode === 'mixed-fallback'
+                ) {
+                    const controllableUltraEntry = {
+                        ApplicationVersion: '4.5.1',
+                        Client: 'Chromecast',
+                        DeviceId: 'TGl2aW5nIFJvb20gVWx0cmE=',
+                        DeviceName: 'Living Room Ultra',
+                        Id: 'sess-cast-ultra',
+                        NowPlayingItem: {
+                            MediaStreams: sampleMediaStreams,
+                            Name: 'Interstellar',
+                            RunTimeTicks: 3_600_000_000,
+                            Type: 'Movie'
+                        },
+                        PlayState: {
+                            AudioStreamIndex: 1,
+                            IsPaused: false,
+                            PlayMethod: 'Transcode',
+                            PositionTicks: 600_000_000,
+                            SubtitleStreamIndex: 2
+                        },
+                        SupportsRemoteControl: true,
+                        TranscodingInfo: {
+                            TranscodeReasons: ['VideoRangeTypeNotSupported']
+                        },
+                        UserId: 'u-1',
+                        UserName: 'alice'
+                    };
+
+                    if (controllableByUserId) {
+                        sendJson(
+                            res,
+                            currentSessionsMode === 'mixed-fallback'
+                                ? [controllableUltraEntry]
+                                : []
+                        );
+
+                        return;
+                    }
+
+                    const fallbackEntries: Record<string, unknown>[] = [
+                        {
+                            ApplicationVersion: '4.5.1',
+                            Client: 'Chromecast',
+                            DeviceId: 'other-user-cast-ro',
+                            DeviceName: 'Guest Room TV',
+                            Id: 'sess-other-user-ro',
+                            NowPlayingItem: {
+                                Name: 'Private Film',
+                                RunTimeTicks: 54_000_000_000,
+                                Type: 'Movie'
+                            },
+                            PlayState: {
+                                IsPaused: false,
+                                PlayMethod: 'DirectPlay',
+                                PositionTicks: 1_200_000_000
+                            },
+                            SupportsRemoteControl: false,
+                            UserId: 'u-other',
+                            UserName: 'bob'
+                        },
+                        {
+                            ApplicationVersion: '4.5.1',
+                            Client: 'Chromecast',
+                            DeviceId: 'other-user-cast-ctrl',
+                            DeviceName: 'Bedroom TV',
+                            Id: 'sess-other-user-ctrl',
+                            SupportsRemoteControl: true,
+                            UserId: 'u-other',
+                            UserName: 'bob'
+                        },
+                        {
+                            Client: 'Jellyfin Web',
+                            DeviceId: 'web-browser-u1',
+                            DeviceName: 'Desktop Browser',
+                            Id: 'sess-web-u1',
+                            SupportsRemoteControl: true,
+                            UserId: 'u-1',
+                            UserName: 'alice'
+                        },
+                        {
+                            ApplicationVersion: '4.5.1',
+                            Client: 'Chromecast',
+                            DeviceId: 'RGVuIENocm9tZWNhc3Q=',
+                            DeviceName: 'Den Chromecast',
+                            Id: 'sess-own-ro',
+                            NowPlayingItem: {
+                                MediaStreams: sampleMediaStreams,
+                                Name: 'Blade Runner 2049',
+                                RunTimeTicks: 98_400_000_000,
+                                Type: 'Movie'
+                            },
+                            PlayState: {
+                                AudioStreamIndex: 1,
+                                IsPaused: false,
+                                PlayMethod: 'Transcode',
+                                PositionTicks: 11_955_430_000,
+                                SubtitleStreamIndex: 2
+                            },
+                            SupportsRemoteControl: false,
+                            TranscodingInfo: {
+                                TranscodeReasons: [
+                                    'VideoRangeTypeNotSupported',
+                                    'AudioCodecNotSupported'
+                                ]
+                            },
+                            UserId: 'U1',
+                            UserName: 'alice'
+                        }
+                    ];
+
+                    if (currentSessionsMode === 'mixed-fallback') {
+                        fallbackEntries.push(controllableUltraEntry);
+                    }
+
+                    sendJson(res, fallbackEntries);
+
+                    return;
+                }
+
                 sendJson(res, [
                     {
                         Client: 'Chromecast',
@@ -1873,40 +2114,7 @@ async function startTestServer(
                         DeviceName: 'Living Room Ultra',
                         Id: 'sess-cast-ultra',
                         NowPlayingItem: {
-                            MediaStreams: [
-                                {
-                                    Codec: 'eac3',
-                                    DisplayTitle: 'English 5.1 E-AC-3',
-                                    Index: 1,
-                                    IsDefault: true,
-                                    Language: 'eng',
-                                    Type: 'Audio'
-                                },
-                                {
-                                    Codec: 'aac',
-                                    DisplayTitle: 'Japanese 2.0 AAC',
-                                    Index: 4,
-                                    IsDefault: false,
-                                    Language: 'jpn',
-                                    Type: 'Audio'
-                                },
-                                {
-                                    Codec: 'vtt',
-                                    DisplayTitle: 'English (VTT)',
-                                    Index: 2,
-                                    IsDefault: true,
-                                    Language: 'eng',
-                                    Type: 'Subtitle'
-                                },
-                                {
-                                    Codec: 'vtt',
-                                    DisplayTitle: 'Deutsch (VTT)',
-                                    Index: 3,
-                                    IsDefault: false,
-                                    Language: 'deu',
-                                    Type: 'Subtitle'
-                                }
-                            ],
+                            MediaStreams: sampleMediaStreams,
                             Name: 'Interstellar',
                             RunTimeTicks: 3_600_000_000,
                             Type: 'Movie'
@@ -3124,6 +3332,174 @@ async function startTestServer(
                 return;
             }
 
+            if (pathname === '/api/Items/movie-hls-prewarm/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 24_000_000,
+                            Container: 'mkv',
+                            DefaultAudioStreamIndex: 1,
+                            DefaultSubtitleStreamIndex: null,
+                            Id: 'src-hls-prewarm',
+                            MediaStreams: [
+                                {
+                                    Codec: 'hevc',
+                                    Height: 2160,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    Width: 3840
+                                },
+                                {
+                                    Channels: 6,
+                                    Codec: 'truehd',
+                                    DisplayTitle: 'English TrueHD 5.1',
+                                    Index: 1,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                }
+                            ],
+                            RunTimeTicks: 36_000_000_000,
+                            SupportsDirectPlay: false,
+                            SupportsDirectStream: false,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl:
+                                '/videos/movie-hls-prewarm/master.m3u8?PlaySessionId=ps-e2e-hls-prewarm&SegmentContainer=mp4'
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-hls-prewarm'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-hls-prewarm') {
+                sendJson(res, {
+                    Id: 'movie-hls-prewarm',
+                    MediaType: 'Video',
+                    Name: 'HLS Resume Prewarm Feature',
+                    RunTimeTicks: 36_000_000_000,
+                    Type: 'Movie'
+                });
+
+                return;
+            }
+
+            if (
+                method === 'GET' &&
+                pathname === '/api/videos/movie-hls-prewarm/master.m3u8'
+            ) {
+                sendText(
+                    res,
+                    'application/vnd.apple.mpegurl; charset=utf-8',
+                    [
+                        '#EXTM3U',
+                        '#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160',
+                        'main.m3u8?PlaySessionId=ps-e2e-hls-prewarm'
+                    ].join('\n')
+                );
+
+                return;
+            }
+
+            if (
+                method === 'GET' &&
+                pathname === '/api/videos/movie-hls-prewarm/main.m3u8'
+            ) {
+                sendText(
+                    res,
+                    'application/vnd.apple.mpegurl; charset=utf-8',
+                    buildFmp4HlsMediaPlaylist(410, 3, 'ps-e2e-hls-prewarm')
+                );
+
+                return;
+            }
+
+            if (
+                method === 'GET' &&
+                pathname === '/api/videos/movie-hls-prewarm/seg_397.mp4'
+            ) {
+                if (!prewarmSegmentReleased) {
+                    await prewarmSegmentGate;
+                }
+
+                res.writeHead(206, {
+                    'Access-Control-Allow-Origin': '*',
+                    'Content-Length': '1',
+                    'Content-Range': 'bytes 0-0/1024',
+                    'Content-Type': 'video/mp4'
+                });
+                res.end(Buffer.from([0x00]));
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-hls-prewarm-500/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 22_000_000,
+                            Container: 'mkv',
+                            DefaultAudioStreamIndex: 1,
+                            DefaultSubtitleStreamIndex: null,
+                            Id: 'src-hls-prewarm-500',
+                            MediaStreams: [
+                                {
+                                    Codec: 'hevc',
+                                    Height: 2160,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    Width: 3840
+                                },
+                                {
+                                    Channels: 6,
+                                    Codec: 'truehd',
+                                    DisplayTitle: 'English TrueHD 5.1',
+                                    Index: 1,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                }
+                            ],
+                            RunTimeTicks: 36_000_000_000,
+                            SupportsDirectPlay: false,
+                            SupportsDirectStream: false,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl:
+                                '/videos/movie-hls-prewarm-500/master.m3u8?PlaySessionId=ps-e2e-hls-prewarm-500&SegmentContainer=mp4'
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-hls-prewarm-500'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-hls-prewarm-500') {
+                sendJson(res, {
+                    Id: 'movie-hls-prewarm-500',
+                    MediaType: 'Video',
+                    Name: 'HLS Resume Prewarm Fallback Feature',
+                    RunTimeTicks: 36_000_000_000,
+                    Type: 'Movie'
+                });
+
+                return;
+            }
+
+            if (
+                method === 'GET' &&
+                pathname === '/api/videos/movie-hls-prewarm-500/master.m3u8'
+            ) {
+                sendStatusJson(res, 500, {
+                    error: 'Simulated FFmpeg master playlist failure'
+                });
+
+                return;
+            }
+
             if (pathname === '/api/Items/xss-item') {
                 sendJson(res, {
                     Id: 'xss-item',
@@ -3164,6 +3540,8 @@ async function startTestServer(
         apiBaseUrl: `${baseUrl}/api`,
         close: (): Promise<void> =>
             new Promise((resolve) => {
+                releasePrewarmSegment();
+
                 for (const wsSocket of wsSockets) {
                     wsSocket.destroy();
                 }
@@ -3176,6 +3554,7 @@ async function startTestServer(
             }),
         playstateCommands,
         receiverUrl: `${baseUrl}/receiver/`,
+        releasePrewarmSegment,
         requests,
         rotateResumeItems: (): void => {
             resumeItemsReversed = !resumeItemsReversed;
@@ -3192,6 +3571,9 @@ async function startTestServer(
             }
         },
         sessionCommands,
+        setSessionsMode: (mode: TestSessionsMode): void => {
+            currentSessionsMode = mode;
+        },
         settingsUrl: `${baseUrl}/receiver/settings.html`,
         wsConnections,
         wsReceivedMessages
@@ -8860,6 +9242,502 @@ test('v4.5.0 companion /settings.html: controllableByUserId scoping, Live TV Rem
             page.locator('#pref-accent-swatch-aurora-amber')
         ).toHaveAttribute('aria-pressed', 'true');
         await expect(page.locator('#pref-show-ambient-date')).toBeChecked();
+
+        await expectZeroStoredAuthTokens(page);
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.5.1 WebSocket identity query parameters send percent-encoded ApiKey, deviceId, client=Chromecast, device=Google%20Cast (never +), and app version', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e+tok/en=1',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: { items: [{ Id: 'movie-b', Type: 'Movie' }] },
+                receiverName: null,
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                document.body.classList.contains('playback')
+        );
+        await expect.poll(() => server.wsConnections.length).toBe(1);
+
+        const defaultWsUrl = server.wsConnections[0] ?? '';
+        const encodedVersion = encodeURIComponent(APP_VERSION);
+
+        expect(defaultWsUrl).toBe(
+            `/api/socket?ApiKey=e2e%2Btok%2Fen%3D1&deviceId=phone-sender&client=Chromecast&device=Google%20Cast&version=${encodedVersion}`
+        );
+        expect(defaultWsUrl).not.toContain('+');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e+tok/en=2',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: { items: [{ Id: 'movie-b', Type: 'Movie' }] },
+                receiverName: "Emir's TV (4K)!",
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await expect.poll(() => server.wsConnections.length).toBe(2);
+
+        const namedWsUrl = server.wsConnections[1] ?? '';
+
+        expect(namedWsUrl).toBe(
+            `/api/socket?ApiKey=e2e%2Btok%2Fen%3D2&deviceId=RW1pcidzIFRWICg0Sykh&client=Chromecast&device=Emir%27s%20TV%20%284K%29%21&version=${encodedVersion}`
+        );
+        expect(namedWsUrl).not.toContain('+');
+
+        const rawQueryPairs = (namedWsUrl.split('?')[1] ?? '').split('&');
+
+        for (const pair of rawQueryPairs) {
+            expect(pair.split('=')[1] ?? '').toMatch(/^[A-Za-z0-9._~%-]+$/);
+        }
+
+        server.sendWsJson({ Data: 60, MessageType: 'ForceKeepAlive' });
+
+        await expect
+            .poll(() =>
+                server.wsReceivedMessages.some(
+                    (msg) => isRecord(msg) && msg['MessageType'] === 'KeepAlive'
+                )
+            )
+            .toBe(true);
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.5.1 single-FFmpeg fMP4 HLS resume pre-warm fetches master → main → segment[exactIndex - 1] with Range: bytes=0-0 before CAF load and fails open on HTTP 500', async ({
+    page
+}) => {
+    const server = await startTestServer({ holdPrewarmSegment: true });
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        // Start actively playing Movie B first to verify castRuntime.stop() silences prior audio and suppresses stale CAF events during pre-warm
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: { items: [{ Id: 'movie-b', Type: 'Movie' }] },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                window.__testCast?.getPlayerState() === 'PLAYING'
+        );
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [{ Id: 'movie-hls-prewarm', Type: 'Movie' }],
+                    startPositionTicks: 11_955_430_000
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await expect
+            .poll(() =>
+                server.requests.some(
+                    (r) =>
+                        r.method === 'GET' &&
+                        r.url ===
+                            '/api/videos/movie-hls-prewarm/seg_397.mp4?PlaySessionId=ps-e2e-hls-prewarm'
+                )
+            )
+            .toBe(true);
+
+        const prewarmState = await page.evaluate(() => {
+            const playerStateBeforeStaleEvents =
+                window.__testCast?.getPlayerState() ?? '';
+
+            // Emit stale dying-stream CAF callbacks during in-flight pre-warm
+            window.__testCast?.emitError('STALE_PRIOR_STREAM');
+            window.__testCast?.emitTimeUpdate(999);
+            window.__testCast?.emitBuffering();
+            window.__testCast?.emitMediaFinished('STOPPED');
+
+            return {
+                bodyHasError: document.body.classList.contains('error'),
+                loadCount: window.__testCast?.getLoadCalls().length ?? -1,
+                playerStateBeforeStaleEvents
+            };
+        });
+
+        expect(prewarmState).toStrictEqual({
+            bodyHasError: false,
+            loadCount: 1,
+            playerStateBeforeStaleEvents: 'IDLE'
+        });
+
+        const masterIndex = server.requests.findIndex(
+            (r) =>
+                r.method === 'GET' &&
+                r.url ===
+                    '/api/videos/movie-hls-prewarm/master.m3u8?PlaySessionId=ps-e2e-hls-prewarm&SegmentContainer=mp4'
+        );
+        const variantIndex = server.requests.findIndex(
+            (r) =>
+                r.method === 'GET' &&
+                r.url ===
+                    '/api/videos/movie-hls-prewarm/main.m3u8?PlaySessionId=ps-e2e-hls-prewarm'
+        );
+        const segmentIndex = server.requests.findIndex(
+            (r) =>
+                r.method === 'GET' &&
+                r.url ===
+                    '/api/videos/movie-hls-prewarm/seg_397.mp4?PlaySessionId=ps-e2e-hls-prewarm'
+        );
+
+        expect(masterIndex).toBeGreaterThanOrEqual(0);
+        expect(variantIndex).toBeGreaterThan(masterIndex);
+        expect(segmentIndex).toBeGreaterThan(variantIndex);
+
+        const masterReq = server.requests[masterIndex];
+        const variantReq = server.requests[variantIndex];
+        const segmentReq = server.requests[segmentIndex];
+
+        expect(masterReq?.authorization).toMatch(/^MediaBrowser /);
+        expect(variantReq?.authorization).toMatch(/^MediaBrowser /);
+        expect(segmentReq?.authorization).toMatch(/^MediaBrowser /);
+        expect(segmentReq?.range).toBe('bytes=0-0');
+        expect(
+            server.requests.some(
+                (r) =>
+                    r.url.includes('/movie-hls-prewarm/seg_0.mp4') ||
+                    r.url.includes('/movie-hls-prewarm/seg_398.mp4')
+            )
+        ).toBe(false);
+
+        server.releasePrewarmSegment();
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 2 &&
+                document.body.classList.contains('playback')
+        );
+
+        const firstLoad = await page.evaluate(() => {
+            const call = window.__testCast?.getLoadCalls()[1];
+
+            return {
+                currentTime: call?.currentTime ?? -1,
+                itemId: call?.media?.customData?.itemId ?? '',
+                playerState: window.__testCast?.getPlayerState() ?? ''
+            };
+        });
+
+        expect(firstLoad).toStrictEqual({
+            currentTime: 1195.543,
+            itemId: 'movie-hls-prewarm',
+            playerState: 'PLAYING'
+        });
+
+        await expectZeroBrowserErrors(diagnostics);
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [{ Id: 'movie-hls-prewarm-500', Type: 'Movie' }],
+                    startPositionTicks: 6_425_000_000
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 3 &&
+                document.body.classList.contains('playback')
+        );
+
+        const fallbackMasterReq = server.requests.find(
+            (r) =>
+                r.method === 'GET' &&
+                r.url ===
+                    '/api/videos/movie-hls-prewarm-500/master.m3u8?PlaySessionId=ps-e2e-hls-prewarm-500&SegmentContainer=mp4'
+        );
+
+        expect(fallbackMasterReq?.authorization).toMatch(/^MediaBrowser /);
+        expect(
+            server.requests.some(
+                (r) =>
+                    r.url.includes('/movie-hls-prewarm-500/main.m3u8') ||
+                    r.url.includes('/movie-hls-prewarm-500/seg_')
+            )
+        ).toBe(false);
+
+        const secondLoad = await page.evaluate(() => {
+            const call = window.__testCast?.getLoadCalls()[2];
+            const errorScreen = document.getElementById('error-screen');
+
+            return {
+                bodyHasError: document.body.classList.contains('error'),
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                currentTime: call?.currentTime ?? -1,
+                errorScreenDisplay: errorScreen
+                    ? getComputedStyle(errorScreen).display
+                    : '',
+                itemId: call?.media?.customData?.itemId ?? '',
+                playerState: window.__testCast?.getPlayerState() ?? ''
+            };
+        });
+
+        expect(secondLoad).toStrictEqual({
+            bodyHasError: false,
+            bodyHasPlayback: true,
+            currentTime: 642.5,
+            errorScreenDisplay: 'none',
+            itemId: 'movie-hls-prewarm-500',
+            playerState: 'PLAYING'
+        });
+
+        expect(await diagnostics.getCspViolations()).toStrictEqual([]);
+        expect(diagnostics.pageErrors).toStrictEqual([]);
+        expect(
+            diagnostics.consoleErrors.every((msg) => msg.includes('500'))
+        ).toBe(true);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.5.1 companion /settings.html read-only Chromecast session fallback under strict CSP, disabled remote controls with working Save, and switching to a controllable session', async ({
+    page
+}) => {
+    const server = await startTestServer({
+        customPrefs: {},
+        sessionsMode: 'readonly-fallback'
+    });
+    const diagnostics = await attachBrowserDiagnostics(page);
+    const externalRequests: string[] = [];
+
+    page.on('request', (req) => {
+        if (!req.url().startsWith('http://127.0.0.1:')) {
+            externalRequests.push(req.url());
+        }
+    });
+
+    try {
+        await page.goto(server.settingsUrl, { waitUntil: 'networkidle' });
+
+        expect(externalRequests).toStrictEqual([]);
+
+        const securityMeta = await readDocumentSecurityMeta(page);
+
+        expect(securityMeta.referrer).toBe('no-referrer');
+        expect(securityMeta.csp).toContain("default-src 'none'");
+        expect(securityMeta.csp).toContain("script-src 'self'");
+        expect(securityMeta.csp).toContain("style-src 'self'");
+
+        await page.fill('#server-url', server.apiBaseUrl);
+        await page.fill('#username', 'alice');
+        await page.fill('#password', 's3cr3t');
+        await page.check('#live-remote-toggle');
+        await page.click('#connect-button');
+
+        await expect(page.locator('#live-remote-card')).toBeVisible();
+        await expect(page.locator('#preferences-section')).toBeVisible();
+        await expectZeroStoredAuthTokens(page);
+
+        const sessionRequestUrls = server.requests
+            .filter(
+                (r) => r.method === 'GET' && r.url.startsWith('/api/Sessions?')
+            )
+            .map((r) => r.url);
+
+        expect(sessionRequestUrls).toStrictEqual([
+            '/api/Sessions?activeWithinSeconds=960&controllableByUserId=u-1',
+            '/api/Sessions?activeWithinSeconds=960'
+        ]);
+
+        const initialOptions = await page.evaluate(() => {
+            const select = document.getElementById('remote-session-select');
+
+            if (!(select instanceof HTMLSelectElement)) {
+                return [];
+            }
+
+            return Array.from(select.options).map((option) => ({
+                text: option.textContent.trim(),
+                value: option.value
+            }));
+        });
+
+        expect(initialOptions).toStrictEqual([
+            {
+                text: 'Den Chromecast (v4.5.1) — Read-only',
+                value: 'sess-own-ro'
+            }
+        ]);
+
+        await expect(page.locator('#remote-session-info')).toHaveText(
+            'Den Chromecast · v4.5.1 · Playing: Blade Runner 2049 [Transcode: VideoRangeTypeNotSupported, AudioCodecNotSupported]'
+        );
+
+        const readOnlyNotice = page.locator('#remote-readonly-notice');
+
+        await expect(readOnlyNotice).toBeVisible();
+        await expect(readOnlyNotice).not.toHaveClass(/\bd-none\b/);
+        await expect(readOnlyNotice).toContainText('Read-only live status');
+        await expect(readOnlyNotice).toContainText('Authorization');
+        await expect(readOnlyNotice).toContainText('/socket');
+        await expect(readOnlyNotice).toContainText('Save to Jellyfin');
+
+        const remoteControlSelectors = [
+            '#remote-prev-btn',
+            '#remote-back-btn',
+            '#remote-play-pause-btn',
+            '#remote-stop-btn',
+            '#remote-fwd-btn',
+            '#remote-next-btn',
+            '#remote-audio-select',
+            '#remote-subtitle-select',
+            '#remote-sub-offset-back-btn',
+            '#remote-sub-offset-reset-btn',
+            '#remote-sub-offset-fwd-btn',
+            '#remote-preview-btn',
+            '#remote-revert-preview-btn',
+            '#remote-reload-btn',
+            '#remote-stats-btn',
+            '#remote-sleep-select',
+            '#remote-sleep-apply-btn'
+        ];
+
+        for (const selector of remoteControlSelectors) {
+            await expect(page.locator(selector)).toBeDisabled();
+        }
+
+        await expect(page.locator('#remote-session-select')).toBeEnabled();
+        await expect(page.locator('#remote-refresh-btn')).toBeEnabled();
+        await expect(page.locator('#remote-create-profile-btn')).toBeEnabled();
+        await expect(page.locator('#save-button')).toBeEnabled();
+
+        await page.click('#pref-accent-swatch-aurora-amber');
+        await page.check('#pref-show-ambient-date');
+        await page.click('#save-button');
+
+        await expect(page.locator('#status-banner')).toHaveText(
+            'Preferences saved to Jellyfin.'
+        );
+        expect(server.savedPreferences).toHaveLength(1);
+        expect(server.sessionCommands).toStrictEqual([]);
+
+        const saveReq = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url.startsWith(
+                    '/api/DisplayPreferences/usersettings?client=tinkernorth-cast'
+                )
+        );
+        const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
+        const savedCustomPrefs =
+            saveBody && isRecord(saveBody['CustomPrefs'])
+                ? saveBody['CustomPrefs']
+                : null;
+
+        expect(savedCustomPrefs?.['customAccentHex']).toBe('#D08770');
+        expect(savedCustomPrefs?.['showAmbientDate']).toBe('true');
+
+        server.setSessionsMode('mixed-fallback');
+        await page.click('#remote-refresh-btn');
+
+        await expect
+            .poll(() =>
+                page.evaluate(() => {
+                    const select = document.getElementById(
+                        'remote-session-select'
+                    );
+
+                    if (!(select instanceof HTMLSelectElement)) {
+                        return [];
+                    }
+
+                    return Array.from(select.options).map((option) => ({
+                        text: option.textContent.trim(),
+                        value: option.value
+                    }));
+                })
+            )
+            .toStrictEqual([
+                {
+                    text: 'Living Room Ultra (v4.5.1)',
+                    value: 'sess-cast-ultra'
+                },
+                {
+                    text: 'Den Chromecast (v4.5.1) — Read-only',
+                    value: 'sess-own-ro'
+                }
+            ]);
+
+        await expect(page.locator('#remote-session-select')).toHaveValue(
+            'sess-own-ro'
+        );
+        await expect(readOnlyNotice).toBeVisible();
+
+        await page.selectOption('#remote-session-select', 'sess-cast-ultra');
+
+        await expect(readOnlyNotice).toBeHidden();
+        await expect(readOnlyNotice).toHaveClass(/\bd-none\b/);
+        await expect(page.locator('#remote-session-info')).toHaveText(
+            'Living Room Ultra · v4.5.1 · Playing: Interstellar [Transcode: VideoRangeTypeNotSupported]'
+        );
+
+        for (const selector of remoteControlSelectors) {
+            await expect(page.locator(selector)).toBeEnabled();
+        }
+
+        await page.click('#remote-play-pause-btn');
+        await expect.poll(() => server.playstateCommands.length).toBe(1);
+        expect(server.playstateCommands[0]).toStrictEqual({
+            command: 'PlayPause',
+            seekPositionTicks: null,
+            sessionId: 'sess-cast-ultra'
+        });
+
+        await page.selectOption('#remote-session-select', 'sess-own-ro');
+
+        await expect(readOnlyNotice).toBeVisible();
+
+        for (const selector of remoteControlSelectors) {
+            await expect(page.locator(selector)).toBeDisabled();
+        }
 
         await expectZeroStoredAuthTokens(page);
         await expectZeroBrowserErrors(diagnostics);

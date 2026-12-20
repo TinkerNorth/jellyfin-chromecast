@@ -60,6 +60,8 @@ const ALL_SETTINGS_KEYS: readonly SettingsMessageKey[] = [
     'remotePlayPauseButton',
     'remotePreviewButton',
     'remotePreviousButton',
+    'remoteReadOnlyNotice',
+    'remoteReadOnlyTag',
     'remoteRefreshButton',
     'remoteRevertPreviewButton',
     'remoteSleepApplyButton',
@@ -146,6 +148,12 @@ describe('settingsI18n module', () => {
         expect(ts('sectionBinge', 'en')).toBe('Binge, Segments & Audio');
         expect(ts('sectionAmbient', 'en')).toBe('Ambient & OLED');
         expect(ts('remotePreviewButton', 'en')).toBe('Push Preview to TV');
+        expect(ts('remoteReadOnlyTag', 'en')).toBe('Read-only');
+        expect(ts('remoteReadOnlyTag', 'de')).toBe('Nur Lesen');
+        expect(ts('remoteReadOnlyTag', 'es')).toBe('Solo lectura');
+        expect(ts('remoteReadOnlyTag', 'fr')).toBe('Lecture seule');
+        expect(ts('remoteReadOnlyNotice', 'en')).toContain('/socket');
+        expect(ts('remoteReadOnlyNotice', 'en')).toContain('Save to Jellyfin');
         expect(ts('remoteRevertPreviewButton', 'en')).toBe('Revert Preview');
         expect(ts('remoteApplySavedButton', 'en')).toBe('Apply Saved Now');
         expect(ts('remoteToggleStatsButton', 'en')).toBe('Toggle Nerd Stats');

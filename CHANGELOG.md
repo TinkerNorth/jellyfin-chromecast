@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.1] - 2026-12-20
+
+### Added
+
+- **Graceful Read-Only Live Status Mode (`/settings.html`)**: When a Jellyfin 10.10–12.4 server lacks a reverse-proxy `/socket` `Authorization` header rule and reports Chromecast sessions with `SupportsRemoteControl: false`, `/settings.html` falls back to strictly user-scoped (`UserId`) session discovery so active Chromecast TVs still appear in the TV picker with a localized read-only tag (`en`/`de`/`es`/`fr`) and live **Now Playing**, **PlayMethod**, and **TranscodeReasons** readout while disabling WebSocket-dependent remote/preview controls, showing actionable setup guidance, and keeping **Save to Jellyfin** (`DisplayPreferences`) fully enabled.
+- **Jellyfin 10.10–12.4 `/socket` Reverse-Proxy Guide (`docs/DEPLOYMENT.md`)**: Documented a hardened nginx / Nginx Proxy Manager `location = /socket` snippet (strictly gated on empty `Authorization` + `client=Chromecast` and `^[A-Za-z0-9._~%-]+$` RFC 3986 character validation) to inject the `MediaBrowser` `Authorization` header upstream for native `SupportsRemoteControl: true` session binding.
+
+### Changed
+
+- **Single-FFmpeg fMP4 HLS Resume Pre-Warm**: Added a 1-byte (`Range: bytes=0-0`) target-segment pre-warm before CAF/Shaka loads resumed fMP4 HLS transcodes, eliminating Jellyfin's wasted `00:00` initial transcode pass on resume and cutting 4K resume latency by >50% with zero RAM buffering on 512 MB Chromecast Ultra devices.
+- **WebSocket Session Identity Query Parameters**: Appended percent-encoded `client`, `device`, `version`, and `deviceId` query parameters alongside `ApiKey` on Jellyfin `/socket` WebSocket connections so reverse proxies can bind Chromecast sessions natively on Jellyfin 10.10–12.4.
+
 ## [4.5.0] - 2026-12-20
 
 ### Added

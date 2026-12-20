@@ -65,6 +65,12 @@ export interface JellyfinWebSocketClient {
     readonly isConnected: () => boolean;
 }
 
+export interface WebSocketIdentityParams {
+    readonly client?: string;
+    readonly device?: string;
+    readonly version?: string;
+}
+
 /**
  * Strip all trailing forward slashes from a pathname in linear time.
  * @param value - Input URL pathname string.
@@ -81,17 +87,33 @@ function stripTrailingSlashes(value: string): string {
 }
 
 /**
- * Build a Jellyfin WebSocket URL from an HTTP(S) server address and session credentials.
- * Maps https: to wss: and http: to ws:, preserves any base path, and rejects unsupported protocols.
+ * Percent-encode a query value strictly per RFC 3986 unreserved characters (A-Z, a-z, 0-9, '-', '.', '_', '~').
+ * Encodes !, ', (, ), and * on top of encodeURIComponent so every encoded value matches ^[A-Za-z0-9._~%-]+$.
+ * @param value - Raw query parameter value.
+ * @returns Strictly RFC 3986 percent-encoded string.
+ */
+function encodeRfc3986(value: string): string {
+    return encodeURIComponent(value).replace(
+        /[!'()*]/g,
+        (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+    );
+}
+
+/**
+ * Build a Jellyfin WebSocket URL from an HTTP(S) server address, session credentials, and optional device identity.
+ * Maps https: to wss: and http: to ws:, preserves any base path, strictly RFC 3986 percent-encodes query values,
+ * and rejects unsupported protocols.
  * @param serverAddress - Jellyfin server origin/base URL.
  * @param accessToken - Active Jellyfin API access token.
  * @param deviceId - Stable Jellyfin device identifier.
+ * @param identity - Optional client, device, and version identity parameters for reverse-proxy session binding.
  * @returns WebSocket endpoint URL, or empty string when inputs are invalid.
  */
 export function buildWebSocketUrl(
     serverAddress: string,
     accessToken: string,
-    deviceId: string
+    deviceId: string,
+    identity?: WebSocketIdentityParams
 ): string {
     const trimmedServer = serverAddress.trim();
     const trimmedToken = accessToken.trim();
@@ -120,12 +142,27 @@ export function buildWebSocketUrl(
     }
 
     const basePath = stripTrailingSlashes(parsed.pathname);
-    const params = new URLSearchParams({
-        ApiKey: trimmedToken,
-        deviceId: trimmedDeviceId
-    });
+    const queryParts: string[] = [
+        `ApiKey=${encodeRfc3986(trimmedToken)}`,
+        `deviceId=${encodeRfc3986(trimmedDeviceId)}`
+    ];
+    const trimmedClient = identity?.client?.trim();
+    const trimmedDevice = identity?.device?.trim();
+    const trimmedVersion = identity?.version?.trim();
 
-    return `${wsProtocol}//${parsed.host}${basePath}/socket?${params.toString()}`;
+    if (trimmedClient) {
+        queryParts.push(`client=${encodeRfc3986(trimmedClient)}`);
+    }
+
+    if (trimmedDevice) {
+        queryParts.push(`device=${encodeRfc3986(trimmedDevice)}`);
+    }
+
+    if (trimmedVersion) {
+        queryParts.push(`version=${encodeRfc3986(trimmedVersion)}`);
+    }
+
+    return `${wsProtocol}//${parsed.host}${basePath}/socket?${queryParts.join('&')}`;
 }
 
 /**
@@ -155,10 +192,10 @@ function extractMessageText(event: unknown): string | null {
 /**
  * Build a stable deduplication key for a Jellyfin authentication context.
  * @param auth - Jellyfin authentication context.
- * @returns Pipe-delimited identity key covering serverAddress, accessToken, and deviceId.
+ * @returns Pipe-delimited identity key covering serverAddress, accessToken, deviceId, deviceName, and clientVersion.
  */
 function buildAuthKey(auth: JellyfinAuthContext): string {
-    return `${auth.serverAddress.trim()}|${auth.accessToken.trim()}|${auth.deviceId.trim()}`;
+    return `${auth.serverAddress.trim()}|${auth.accessToken.trim()}|${auth.deviceId.trim()}|${auth.deviceName.trim()}|${auth.clientVersion.trim()}`;
 }
 
 interface ActiveSocket {
@@ -375,7 +412,12 @@ export function createJellyfinWebSocket(
         const url = buildWebSocketUrl(
             auth.serverAddress,
             auth.accessToken,
-            auth.deviceId
+            auth.deviceId,
+            {
+                client: 'Chromecast',
+                device: auth.deviceName,
+                version: auth.clientVersion
+            }
         );
 
         if (!url) {
