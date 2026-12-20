@@ -191,7 +191,7 @@ describe('buildWebSocketUrl', () => {
         expect(
             buildWebSocketUrl('https://jellyfin.example', 'token-1', 'device-1')
         ).toBe(
-            'wss://jellyfin.example/socket?api_key=token-1&deviceId=device-1'
+            'wss://jellyfin.example/socket?ApiKey=token-1&deviceId=device-1'
         );
         expect(
             buildWebSocketUrl(
@@ -200,7 +200,7 @@ describe('buildWebSocketUrl', () => {
                 'device-1'
             )
         ).toBe(
-            'wss://jellyfin.example/socket?api_key=token-1&deviceId=device-1'
+            'wss://jellyfin.example/socket?ApiKey=token-1&deviceId=device-1'
         );
         expect(
             buildWebSocketUrl(
@@ -209,7 +209,7 @@ describe('buildWebSocketUrl', () => {
                 'dev/1'
             )
         ).toBe(
-            'ws://192.168.1.50:8096/jellyfin/socket?api_key=token-2&deviceId=dev%2F1'
+            'ws://192.168.1.50:8096/jellyfin/socket?ApiKey=token-2&deviceId=dev%2F1'
         );
         expect(
             buildWebSocketUrl(
@@ -218,7 +218,7 @@ describe('buildWebSocketUrl', () => {
                 'dev/1'
             )
         ).toBe(
-            'ws://192.168.1.50:8096/jellyfin/socket?api_key=token-2&deviceId=dev%2F1'
+            'ws://192.168.1.50:8096/jellyfin/socket?ApiKey=token-2&deviceId=dev%2F1'
         );
         expect(
             buildWebSocketUrl(
@@ -227,7 +227,7 @@ describe('buildWebSocketUrl', () => {
                 'dev-3'
             )
         ).toBe(
-            'wss://[::1]:8920/sub/path/socket?api_key=token-3&deviceId=dev-3'
+            'wss://[::1]:8920/sub/path/socket?ApiKey=token-3&deviceId=dev-3'
         );
     });
 
@@ -281,7 +281,7 @@ describe('createJellyfinWebSocket', () => {
         client.connect(AUTH_A);
         expect(created).toHaveLength(1);
         expect(created[0]?.url).toBe(
-            'wss://jellyfin.example/socket?api_key=token-1&deviceId=device-1'
+            'wss://jellyfin.example/socket?ApiKey=token-1&deviceId=device-1'
         );
         expect(client.isConnected()).toBe(false);
 
@@ -320,7 +320,7 @@ describe('createJellyfinWebSocket', () => {
         expect(sockets[0]?.closeCalls).toBe(1);
         expect(sockets[0]?.totalListeners()).toBe(0);
         expect(sockets[1]?.url).toBe(
-            'ws://192.168.1.50:8096/jellyfin/socket?api_key=token-2&deviceId=device-2'
+            'ws://192.168.1.50:8096/jellyfin/socket?ApiKey=token-2&deviceId=device-2'
         );
 
         client.disconnect();

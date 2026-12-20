@@ -114,7 +114,7 @@ export function buildWebSocketUrl(
 
     const basePath = stripTrailingSlashes(parsed.pathname);
     const params = new URLSearchParams({
-        api_key: trimmedToken,
+        ApiKey: trimmedToken,
         deviceId: trimmedDeviceId
     });
 

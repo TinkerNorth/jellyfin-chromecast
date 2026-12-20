@@ -173,10 +173,10 @@ export function resolveHlsSegmentFormat(
 }
 
 /**
- * Resolve initial CAF LoadRequestData.activeTrackIds so disabled or client-rendered subtitles stay inactive on CAF.
+ * Resolve initial CAF LoadRequestData.activeTrackIds so disabled, HLS in-band, or client-rendered subtitles stay inactive until load completes.
  * @param subtitleStreamIndex - Selected subtitle stream index, or null/-1 when disabled.
- * @param tracks - Optional registered CAF subtitle tracks to validate track presence and exclude client-rendered tracks.
- * @returns Active track ID list (empty when subtitles are off or client-rendered).
+ * @param tracks - Optional registered CAF subtitle tracks to validate track presence and exclude non-sideloaded tracks.
+ * @returns Active track ID list (empty when subtitles are off, HLS in-band, or client-rendered).
  */
 export function resolveInitialActiveTrackIds(
     subtitleStreamIndex: number | null,
@@ -191,7 +191,7 @@ export function resolveInitialActiveTrackIds(
             (track) => track.trackId === subtitleStreamIndex
         );
 
-        if (!matched || matched.isClientRendered) {
+        if (!matched || matched.isClientRendered || matched.isHlsInband) {
             return Object.freeze([]);
         }
     }
@@ -373,7 +373,7 @@ export function buildStreamInfo(
                 );
             } else {
                 const downloadParams = new URLSearchParams({
-                    api_key: accessToken
+                    ApiKey: accessToken
                 });
 
                 photoUrl = buildServerUrl(
@@ -418,7 +418,7 @@ export function buildStreamInfo(
         const container = mediaSource.Container ?? (isAudio ? 'mp3' : 'mp4');
         const endpointPrefix = isAudio ? 'Audio' : 'Videos';
         const params = new URLSearchParams({
-            api_key: accessToken,
+            ApiKey: accessToken,
             MediaSourceId: mediaSource.Id ?? '',
             Static: 'true'
         });

@@ -2946,7 +2946,39 @@ test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, play
     const diagnostics = await attachBrowserDiagnostics(page);
 
     try {
+        await page.route(
+            'https://ajax.googleapis.com/ajax/libs/shaka-player/**',
+            async (route) => {
+                await route.fulfill({
+                    body: 'document.documentElement.dataset.shakaLoaded = "yes";',
+                    contentType: 'application/javascript; charset=utf-8',
+                    status: 200
+                });
+            }
+        );
         await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        const shakaCspAllowed = await page.evaluate(
+            () =>
+                new Promise<boolean>((resolve) => {
+                    const script = document.createElement('script');
+
+                    script.src =
+                        'https://ajax.googleapis.com/ajax/libs/shaka-player/4.15.0/shaka-player.compiled.js';
+                    script.onload = (): void => {
+                        resolve(
+                            document.documentElement.dataset['shakaLoaded'] ===
+                                'yes'
+                        );
+                    };
+                    script.onerror = (): void => {
+                        resolve(false);
+                    };
+                    document.head.appendChild(script);
+                })
+        );
+
+        expect(shakaCspAllowed).toBe(true);
 
         await page.evaluate((apiBaseUrl: string) => {
             window.__testCast?.sendLegacy({
@@ -2987,7 +3019,7 @@ test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, play
 
         await expect.poll(() => server.wsConnections.length).toBe(1);
         expect(server.wsConnections[0]).toContain('/api/socket?');
-        expect(server.wsConnections[0]).toContain('api_key=e2e-token');
+        expect(server.wsConnections[0]).toContain('ApiKey=e2e-token');
 
         server.sendWsJson({ Data: 60, MessageType: 'ForceKeepAlive' });
 

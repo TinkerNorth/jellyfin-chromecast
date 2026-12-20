@@ -927,9 +927,9 @@ describe('mediaSource and metadata modules', () => {
         expect(resolveInitialActiveTrackIds(10, advancedTracks)).toStrictEqual([
             10
         ]);
-        expect(resolveInitialActiveTrackIds(12, advancedTracks)).toStrictEqual([
-            12
-        ]);
+        expect(resolveInitialActiveTrackIds(12, advancedTracks)).toStrictEqual(
+            []
+        );
         expect(resolveInitialActiveTrackIds(16, advancedTracks)).toStrictEqual(
             []
         );
@@ -1177,7 +1177,7 @@ describe('mediaSource and metadata modules', () => {
         );
 
         expect(photoDownloadFallback.url).toBe(
-            'https://jellyfin.example/Items/photo-2/Download?api_key=tok'
+            'https://jellyfin.example/Items/photo-2/Download?ApiKey=tok'
         );
 
         const photoNoId = buildStreamInfo(

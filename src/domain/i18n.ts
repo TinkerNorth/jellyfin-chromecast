@@ -93,7 +93,9 @@ export function t(
     }
 
     return template.replace(/\{(\w+)\}/g, (match, name: string) => {
-        const value = Object.hasOwn(params, name) ? params[name] : undefined;
+        const value = Object.prototype.hasOwnProperty.call(params, name)
+            ? params[name]
+            : undefined;
 
         return value !== undefined ? String(value) : match;
     });

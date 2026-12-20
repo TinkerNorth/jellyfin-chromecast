@@ -31,11 +31,11 @@ export interface PlaybackCommitPayload {
 
 export const MEDIA_BADGES_DURATION_MS = 4_500;
 
-const MIN_PLAYBACK_RATE = 0.25;
-const MAX_PLAYBACK_RATE = 4.0;
+const MIN_PLAYBACK_RATE = 0.5;
+const MAX_PLAYBACK_RATE = 2.0;
 
 /**
- * Clamp a playback speed multiplier into the supported [0.25, 4.0] range.
+ * Clamp a playback speed multiplier into CAF's supported [0.5, 2.0] range.
  * @param rate - Candidate playback rate.
  * @returns Clamped finite playback rate, defaulting to 1 when non-finite.
  */

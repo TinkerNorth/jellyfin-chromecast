@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.1] - 2026-12-19
+
+### Fixed
+
+- Permitted `https://ajax.googleapis.com` in `script-src` on both `src/index.html` and `src/public/_headers` so Google Cast CAF v3's dynamic Shaka Player script loader (`//ajax.googleapis.com/ajax/libs/shaka-player/.../shaka-player.compiled.js`) is not blocked by Content-Security-Policy on real Cast devices (fixing immediate `905 LOAD_FAILED` playback errors on all HLS streams).
+- Excluded in-band HLS subtitle tracks (`isHlsInband`) from initial `LoadRequestData.activeTrackIds` (`src/domain/mediaSource.ts`) so CAF's load validator never rejects media loads with `INVALID_PARAMS` before Shaka discovers HLS in-band text tracks.
+- Replaced `Object.hasOwn` (Chrome 93+) with `Object.prototype.hasOwnProperty.call` in `src/domain/i18n.ts` and lowered Vite's build target to `chrome88` (`vite.config.ts`) for full compatibility with Chromecast Ultra (`Chrome/90.0.4430.225`).
+- Switched Jellyfin WebSocket (`/socket`) and DirectPlay stream/photo download query authentication from legacy `?api_key=` to `?ApiKey=` (`src/jellyfin/websocket.ts`, `src/domain/mediaSource.ts`) so Jellyfin 12+ servers with `EnableLegacyAuthorization=false` accept connections without `401`/`403` errors while remaining backward-compatible with Jellyfin 10.x.
+- Clamped playback speed multipliers to CAF v3's validated `[0.5, 2.0]` range (`src/domain/reducer/helpers.ts`, `src/cast/cafRuntime.ts`) so `LOAD` and `SET_PLAYBACK_RATE` requests are never rejected with `INVALID_PARAMS`.
+
 ## [4.2.0] - 2026-12-19
 
 ### Added

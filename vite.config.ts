@@ -13,7 +13,7 @@ export default defineConfig({
                 settings: resolve(import.meta.dirname, 'src/settings.html')
             }
         },
-        target: 'es2022'
+        target: 'chrome88'
     },
     cacheDir: '../node_modules/.vite',
     root: 'src',
