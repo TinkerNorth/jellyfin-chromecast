@@ -41,7 +41,9 @@ export interface PlaybackResolutionParams {
     readonly capabilityOverrides?: CapabilityOverrides;
     readonly client: JellyfinClient;
     readonly generation: number;
+    readonly getCapabilityOverrides?: () => CapabilityOverrides;
     readonly getCurrentTimeSec: () => number;
+    readonly getMaxBitrateOverride?: () => number | null;
     readonly isCurrentGeneration: () => boolean;
     readonly item: JellyfinItem;
     readonly maxBitrateOverride: number | null;
@@ -49,6 +51,7 @@ export interface PlaybackResolutionParams {
     readonly playbackRate?: number;
     readonly signal: AbortSignal;
     readonly skipItemLookup: boolean;
+    readonly waitForPreferences?: (signal?: AbortSignal) => Promise<void>;
 }
 
 export interface FetchFailureClassification {
@@ -251,6 +254,20 @@ export function createBitrateResolver(
 }
 
 /**
+ * Suppress unhandled promise rejections for background or concurrently started promises.
+ * @param promise - Promise whose rejection should not surface as unhandled.
+ */
+async function suppressUnhandledRejection(
+    promise: Promise<unknown>
+): Promise<void> {
+    try {
+        await promise;
+    } catch {
+        return;
+    }
+}
+
+/**
  * Resolve full item metadata, PlaybackInfo, and optional LiveStream for a queued item.
  * @param params - Playback resolution dependencies, options, and cancellation signal.
  * @returns Frozen PlaybackReady or PlaybackResolutionFailed event, or null when aborted/stale.
@@ -266,19 +283,65 @@ export async function resolvePlaybackForItem(
         params.signal.aborted || !params.isCurrentGeneration();
 
     try {
+        const hasInitialBitrateOverride =
+            params.maxBitrateOverride != null && params.maxBitrateOverride > 0;
         const itemPromise = params.skipItemLookup
             ? Promise.resolve(params.item)
             : params.client.getItem(params.item.Id, params.signal);
-        const bitratePromise = params.bitrateResolver.resolve({
-            allowRefresh: params.allowBitrateRefresh,
-            client: params.client,
-            maxBitrateOverride: params.maxBitrateOverride,
-            signal: params.signal
-        });
-        const [fullItem, maxBitrate] = await Promise.all([
-            itemPromise,
-            bitratePromise
-        ]);
+        const bitratePromise = hasInitialBitrateOverride
+            ? null
+            : params.bitrateResolver.resolve({
+                  allowRefresh: params.allowBitrateRefresh,
+                  client: params.client,
+                  maxBitrateOverride: null,
+                  signal: params.signal
+              });
+        const prefsPromise = params.waitForPreferences
+            ? params.waitForPreferences(params.signal)
+            : Promise.resolve();
+
+        void suppressUnhandledRejection(itemPromise);
+
+        if (bitratePromise !== null) {
+            void suppressUnhandledRejection(bitratePromise);
+        }
+
+        await prefsPromise;
+
+        if (isStale()) {
+            return null;
+        }
+
+        const resolvedOverrides = params.getCapabilityOverrides
+            ? params.getCapabilityOverrides()
+            : (params.capabilityOverrides ?? EMPTY_CAPABILITY_OVERRIDES);
+        const resolvedMaxBitrateOverride = params.getMaxBitrateOverride
+            ? params.getMaxBitrateOverride()
+            : params.maxBitrateOverride;
+        let effectiveMaxBitrate: number;
+        let fullItem: JellyfinItem;
+
+        if (
+            resolvedMaxBitrateOverride != null &&
+            resolvedMaxBitrateOverride > 0
+        ) {
+            fullItem = await itemPromise;
+            effectiveMaxBitrate = resolvedMaxBitrateOverride;
+        } else {
+            const activeBitratePromise =
+                bitratePromise ??
+                params.bitrateResolver.resolve({
+                    allowRefresh: params.allowBitrateRefresh,
+                    client: params.client,
+                    maxBitrateOverride: null,
+                    signal: params.signal
+                });
+
+            [fullItem, effectiveMaxBitrate] = await Promise.all([
+                itemPromise,
+                activeBitratePromise
+            ]);
+        }
 
         if (isStale()) {
             return null;
@@ -286,12 +349,12 @@ export async function resolvePlaybackForItem(
 
         const effectiveCapabilities = applyCapabilityOverrides(
             params.capabilities,
-            params.capabilityOverrides ?? EMPTY_CAPABILITY_OVERRIDES
+            resolvedOverrides
         );
         const deviceProfile = buildDeviceProfile(
             params.capabilities,
-            maxBitrate,
-            params.capabilityOverrides
+            effectiveMaxBitrate,
+            resolvedOverrides
         );
         const playbackRequest: PlaybackInfoRequest = {
             ...(params.options.audioStreamIndex != null
@@ -304,7 +367,7 @@ export async function resolvePlaybackForItem(
             ...(params.options.liveStreamId
                 ? { LiveStreamId: params.options.liveStreamId }
                 : {}),
-            MaxStreamingBitrate: maxBitrate,
+            MaxStreamingBitrate: effectiveMaxBitrate,
             ...(params.options.mediaSourceId
                 ? { MediaSourceId: params.options.mediaSourceId }
                 : {}),
@@ -356,7 +419,7 @@ export async function resolvePlaybackForItem(
                     AudioStreamIndex: params.options.audioStreamIndex ?? null,
                     DeviceProfile: deviceProfile,
                     ItemId: resolvedItemId,
-                    MaxStreamingBitrate: maxBitrate,
+                    MaxStreamingBitrate: effectiveMaxBitrate,
                     OpenToken: chosenSource.OpenToken,
                     PlaySessionId: playbackInfo.PlaySessionId,
                     StartTimeTicks: params.options.startPositionTicks ?? 0,

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.3] - 2026-12-20
+
+### Changed
+
+- **Parallel Cold-Start Playback Resolution (`src/app/playbackResolver.ts`, `src/app/receiver.ts`)**: Overlapped in-flight `DisplayPreferences` waiting with `getItem` and adaptive bitrate probing (`Promise.all`) before building `DeviceProfile` and requesting `PlaybackInfo`, eliminating a sequential HTTP round-trip on cold start while still applying saved capability and bitrate overrides.
+- **GPU-Composited 180 ms Stage 4 Loading Dissolve (`src/css/receiver.css`, `src/ui/renderer.ts`)**: Isolated `#loading-overlay` with `contain: layout style paint`, tightened the `stage4-dissolve-out` exit transition from `200ms` to `180ms` (`200ms` DOM unmount/texture cleanup), and scoped `will-change: opacity` exclusively to `.is-dissolving` so Chrome 90 promotes a GPU layer only during the dissolve and releases VRAM immediately afterward.
+
+### Fixed
+
+- **Native `<video id="video-player">` First-Frame Reveal (`src/cast/cafRuntime.ts`)**: Wired native `<video>` `loadeddata`, `playing`, and `requestVideoFrameCallback` hooks (with an 80 ms hardware-overlay fallback, instant 0 ms audio-only path, non-`IDLE`-blocking behavior, and deduplication against late CAF `EventType.PLAYING`), eliminating the 0.5–2 s audio-before-video gap at playback start and accelerating pause/rebuffer overlay dismissal.
+
 ## [4.5.2] - 2026-12-20
 
 ### Fixed

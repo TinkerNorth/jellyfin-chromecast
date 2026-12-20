@@ -1015,7 +1015,7 @@ describe('createDomRenderer', () => {
             'https://jf.local/load-poster.jpg'
         );
 
-        // Subsequent playback renders during the 200ms dissolve preserve textures until unmount
+        // Subsequent playback renders during the 180ms dissolve preserve textures until unmount
         renderer.render({
             ...BASE_VM,
             loading: null,
@@ -1024,7 +1024,10 @@ describe('createDomRenderer', () => {
         expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
         expect(backdrop.style.backgroundImage).toContain('load-bd.jpg');
 
-        vi.advanceTimersByTime(220);
+        vi.advanceTimersByTime(199);
+        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
+
+        vi.advanceTimersByTime(1);
         expect(loadingOverlay.classList.contains('is-dissolving')).toBe(false);
         expect(backdrop.style.backgroundImage).toBe('');
         expect(backdrop.classList.contains('is-pending')).toBe(true);

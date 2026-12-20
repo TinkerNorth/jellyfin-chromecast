@@ -303,7 +303,7 @@ const CUSTOM_ACCENT_PROPS: readonly string[] = Object.freeze([
 
 const WAITING_BACKDROP_CLEAR_DELAY_MS = 1300;
 const DETAILS_BACKDROP_CLEAR_DELAY_MS = 550;
-const LOADING_DISSOLVE_CLEAR_DELAY_MS = 220;
+const LOADING_DISSOLVE_CLEAR_DELAY_MS = 200;
 const MUSIC_BACKDROP_CLEAR_DELAY_MS = 650;
 const MUSIC_COVER_CLEAR_DELAY_MS = 450;
 const PHOTO_LAYER_CLEAR_DELAY_MS = 950;
@@ -1902,7 +1902,7 @@ function cancelLoadingDissolve(ctx: RendererContext): void {
 
 /**
  * Project the Stage 4 loading overlay (backdrop, aspect-adaptive poster card, badges, clearlogo, status).
- * Keeps textures intact during the 200ms loading -> playback dissolve, then unmounts and clears them.
+ * Keeps textures intact during the 180ms loading -> playback dissolve, then unmounts and clears them.
  * @param ctx - RendererContext.
  * @param viewModel - Active ReceiverViewModel.
  * @param prevMode - Body mode active prior to this render pass.
