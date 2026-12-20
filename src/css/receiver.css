@@ -3,7 +3,7 @@
     --tn-bg-0: #0f131b;
     --tn-bg-1: #151a24;
     --tn-bg-2: #1b2230;
-    --tn-surface: rgb(14 19 29 / 86%);
+    --tn-surface: rgb(14 19 29 / 92%);
     --tn-surface-solid: #111723;
     --tn-border: rgb(136 192 208 / 28%);
     --tn-border-strong: rgb(136 192 208 / 54%);
@@ -348,12 +348,22 @@ body.is-shutting-down::after {
     }
 }
 
+@keyframes stage-fade-in {
+    from {
+        opacity: 0;
+    }
+
+    to {
+        opacity: 1;
+    }
+}
+
 /* =========================================================================
    2. Video Player, Cast Theme & Subtitle Safe-Area Lift
    ========================================================================= */
 
 #video-player {
-    position: fixed;
+    position: absolute;
     inset: 0;
     z-index: 0;
     width: 100%;
@@ -372,7 +382,7 @@ cast-media-player {
 }
 
 #subtitle-canvas {
-    position: fixed;
+    position: absolute;
     inset: 0;
     z-index: 5;
     width: 100%;
@@ -380,7 +390,6 @@ cast-media-player {
     opacity: 1;
     visibility: visible;
     pointer-events: none;
-    transform: translateY(0);
     transition: transform 220ms var(--tn-ease-out);
 }
 
@@ -414,31 +423,33 @@ body.hud-bottom-active > #subtitle-canvas {
     position: absolute;
     top: 50%;
     left: 50%;
-    width: 158%;
-    height: 365%;
+    width: 170%;
+    height: 390%;
     transform: translate(-50%, -50%);
     border-radius: 9999px;
     pointer-events: none;
     z-index: 0;
     background:
         radial-gradient(
-            ellipse 44% 54% at 24% 48%,
-            rgb(170 92 195 / 36%) 0%,
-            rgb(170 92 195 / 14%) 46%,
-            transparent 74%
+            ellipse 30% 46% at 32% 49%,
+            rgb(170 92 195 / 32%) 0%,
+            rgb(170 92 195 / 18%) 34%,
+            rgb(170 92 195 / 6%) 64%,
+            transparent 94%
         ),
         radial-gradient(
-            ellipse 38% 46% at 46% 52%,
-            rgb(0 164 220 / 20%) 0%,
-            transparent 72%
+            ellipse 32% 44% at 49% 51%,
+            rgb(0 164 220 / 18%) 0%,
+            rgb(0 164 220 / 7%) 48%,
+            transparent 94%
         ),
         radial-gradient(
-            ellipse 46% 54% at 74% 50%,
-            rgb(136 192 208 / 32%) 0%,
-            rgb(143 188 187 / 15%) 48%,
-            transparent 74%
+            ellipse 30% 46% at 68% 50%,
+            rgb(136 192 208 / 28%) 0%,
+            rgb(143 188 187 / 15%) 38%,
+            rgb(136 192 208 / 5%) 68%,
+            transparent 94%
         );
-    filter: blur(18px);
 }
 
 .tn-brand-unit {
@@ -778,18 +789,16 @@ body[data-loader='dual-swap'] .tn-loader-swap {
 }
 
 /* =========================================================================
-   4. Stage 1-3 Boot Shell
+   4. Unified Stage 1-3 Boot & Branded Idle Shell
    ========================================================================= */
 
 #boot-stage {
     position: fixed;
     inset: 0;
-    z-index: 20;
+    z-index: 21;
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 5% 6%;
     isolation: isolate;
     background: linear-gradient(
         155deg,
@@ -801,8 +810,29 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     visibility: hidden;
     pointer-events: none;
     transition:
-        opacity 300ms ease-out,
-        visibility 0s linear 300ms;
+        opacity 420ms var(--tn-ease-out),
+        visibility 0s linear 420ms;
+}
+
+.waitingBrandedCenter {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 5% 6%;
+    isolation: isolate;
+    opacity: 1;
+    visibility: visible;
+}
+
+.waitingBrandedInner {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
 }
 
 .tn-boot-indicator-slot {
@@ -813,13 +843,21 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     display: flex;
     align-items: center;
     justify-content: center;
+    opacity: 1;
+    transition: opacity 320ms var(--tn-ease-out);
 }
 
-.tn-boot-status {
+.tn-status-slot {
     position: relative;
     z-index: 2;
     margin-top: clamp(10px, 1.35vw, 24px);
     height: clamp(24px, 2.4vw, 44px);
+    width: 100%;
+}
+
+.tn-boot-status {
+    position: absolute;
+    inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -829,10 +867,23 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     color: var(--tn-text-secondary);
     text-shadow: 0 1px 10px rgb(0 0 0 / 65%);
     white-space: nowrap;
+    opacity: 1;
+    visibility: visible;
+    transition:
+        opacity 220ms ease-out,
+        visibility 0s linear 0s;
+}
+
+.waitingReadyText {
+    opacity: 0;
+    visibility: hidden;
+    transition:
+        opacity 220ms ease-out,
+        visibility 0s linear 220ms;
 }
 
 /* =========================================================================
-   5. Waiting / Branded Idle & Ambient Screensaver
+   5. Waiting / Ambient Screensaver
    ========================================================================= */
 
 #waiting-container-backdrop,
@@ -869,45 +920,6 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     transition:
         opacity 420ms var(--tn-ease-out),
         visibility 0s linear 420ms;
-}
-
-.waitingBrandedCenter {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    padding: 5% 6%;
-    isolation: isolate;
-    background: linear-gradient(
-        155deg,
-        var(--tn-bg-1) 0%,
-        var(--tn-bg-2) 48%,
-        var(--tn-bg-0) 100%
-    );
-    opacity: 0;
-    visibility: hidden;
-    transition:
-        opacity 350ms ease-out,
-        visibility 0s linear 350ms;
-}
-
-.waitingBrandedInner {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-}
-
-.waitingReadyText {
-    position: relative;
-    z-index: 2;
-    font-size: clamp(18px, 1.75vw, 34px);
-    font-weight: 500;
-    letter-spacing: 0.015em;
-    color: var(--tn-text-secondary);
-    text-shadow: 0 2px 12px rgb(0 0 0 / 60%);
 }
 
 .waitingMeta {
@@ -1092,6 +1104,10 @@ body[data-loader='dual-swap'] .tn-loader-swap {
         transparent 100%
     );
     animation: skeleton-sweep 1.8s ease-in-out infinite;
+}
+
+#loading-poster-card.has-poster .skeletonSheen {
+    animation: none;
 }
 
 .skeletonMark {
@@ -1652,7 +1668,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     background-position: center;
     background-size: cover;
     background-repeat: no-repeat;
-    filter: blur(28px) brightness(0.36) saturate(1.2);
+    filter: blur(20px) brightness(0.36) saturate(1.2);
     transform: scale(1.08) translateZ(0);
 }
 
@@ -2106,7 +2122,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     background-position: center;
     background-size: cover;
     background-repeat: no-repeat;
-    filter: blur(32px) brightness(0.32) saturate(1.15);
+    filter: blur(20px) brightness(0.32) saturate(1.15);
     transform: scale(1.08) translateZ(0);
     opacity: 0;
     transition: opacity 900ms cubic-bezier(0.4, 0, 0.2, 1);
@@ -2154,7 +2170,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 14px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    backdrop-filter: blur(10px);
     box-shadow: 0 12px 32px rgb(0 0 0 / 52%);
 }
 
@@ -2263,7 +2278,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 20px;
     background: var(--tn-surface);
     border: 1px solid rgb(180 142 173 / 46%);
-    backdrop-filter: blur(12px);
     box-shadow: 0 24px 64px rgb(0 0 0 / 68%);
     display: flex;
     flex-direction: column;
@@ -2374,7 +2388,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 20px;
     background: var(--tn-surface);
     border: 1px solid rgb(191 97 106 / 44%);
-    backdrop-filter: blur(12px);
     box-shadow: 0 24px 64px rgb(0 0 0 / 68%);
     display: flex;
     flex-direction: column;
@@ -2772,7 +2785,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 16px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    backdrop-filter: blur(12px);
     box-shadow: 0 18px 44px rgb(0 0 0 / 64%);
 }
 
@@ -2908,7 +2920,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 18px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    backdrop-filter: blur(10px);
     box-shadow: 0 18px 46px rgb(0 0 0 / 65%);
     max-width: min(560px, 76vw);
 }
@@ -2983,9 +2994,8 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
             rgb(143 188 187 / 10%) 58%,
             transparent 86%
         ),
-        rgb(12 16 24 / 80%);
+        rgb(12 16 24 / 90%);
     box-shadow: 0 6px 22px rgb(0 0 0 / 48%);
-    backdrop-filter: blur(8px);
 }
 
 .cornerUnit {
@@ -3045,6 +3055,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     font-variant-numeric: tabular-nums;
     color: rgb(236 239 244 / 92%);
     text-shadow: 0 2px 14px rgb(0 0 0 / 68%);
+    animation: stage-fade-in 360ms var(--tn-ease-out);
 }
 
 .mediaBadges {
@@ -3100,7 +3111,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 14px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    backdrop-filter: blur(10px);
     color: var(--tn-text);
     font-family:
         ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -3188,7 +3198,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 9999px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    backdrop-filter: blur(8px);
     color: var(--tn-text);
     font-size: clamp(13px, 1.05vw, 20px);
     font-weight: 600;
@@ -3265,7 +3274,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 9999px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    backdrop-filter: blur(10px);
     color: var(--tn-text);
     font-size: clamp(14px, 1.18vw, 23px);
     font-weight: 500;
@@ -3363,7 +3371,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 9999px;
     background: var(--tn-surface);
     border: 1px solid rgb(136 192 208 / 54%);
-    backdrop-filter: blur(10px);
     color: var(--tn-text);
     font-size: clamp(15px, 1.25vw, 25px);
     font-weight: 600;
@@ -3464,7 +3471,6 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 14px;
     background: var(--tn-surface);
     border: 1px solid rgb(136 192 208 / 36%);
-    backdrop-filter: blur(12px);
     box-shadow: 0 20px 52px rgb(0 0 0 / 68%);
     opacity: 1;
     visibility: visible;
@@ -3517,11 +3523,49 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
 }
 
 /* =========================================================================
-   17. Mode Visibility Matrix (Layered GPU Transitions + 0 ms Video Hard Drop)
+   17. Mode Visibility Matrix (Zero-Idle-Layer Unmount + 0 ms Video Hard Drop)
    ========================================================================= */
 
+body:not(.boot, .waiting) > #boot-stage,
+body:not(.waiting) > #waiting-container-backdrop,
+body:not(.waiting) > #waiting-backdrop-alt,
+body:not(.waiting) > #waiting-container,
+body:not(.loading) > #loading-overlay,
+body:not(.details) > #details-backdrop-a,
+body:not(.details) > #details-backdrop-b,
+body:not(.details) > .detailContent,
+body:not(.music) > #music-overlay,
+body:not(.audiobook) > #audiobook-overlay,
+body:not(.photo) > #photo-stage,
+body:not(.syncplay_lobby) > #syncplay-lobby,
+body:not(.error) > #error-screen,
+body:not(.playback) > #subtitle-canvas,
+body:not(.playback) > #pause-hud,
+body:not(.playback) > #livetv-bar,
+body:not(.playback) > #rebuffer-scrim,
+body:not(.playback) > #segment-toast,
+body:not(.playback) > #trickplay-preview,
+body:not(.playback) > #up-next-overlay {
+    display: none;
+}
+
 body.boot > #boot-stage,
-body.waiting > #waiting-container,
+body.waiting.is-branded-idle > #boot-stage {
+    opacity: 1;
+    visibility: visible;
+    transition:
+        opacity 420ms var(--tn-ease-out),
+        visibility 0s linear 0s;
+}
+
+body.waiting:not(.is-branded-idle) > #waiting-container {
+    opacity: 1;
+    visibility: visible;
+    transition:
+        opacity 420ms var(--tn-ease-out),
+        visibility 0s linear 0s;
+}
+
 body.loading > #loading-overlay,
 body.details > .detailContent,
 body.music > #music-overlay,
@@ -3531,6 +3575,7 @@ body.syncplay_lobby > #syncplay-lobby,
 body.error > #error-screen {
     opacity: 1;
     visibility: visible;
+    animation: stage-fade-in 280ms var(--tn-ease-out);
     transition:
         opacity 340ms var(--tn-ease-out),
         visibility 0s linear 0s;
@@ -3538,6 +3583,7 @@ body.error > #error-screen {
 
 /* CRITICAL 0 ms HARD DROP when video playback starts */
 body.playback > #loading-overlay {
+    display: none;
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -3548,14 +3594,12 @@ body.waiting > #waiting-container-backdrop.backdropActive,
 body.waiting > #waiting-backdrop-alt.backdropActive {
     opacity: 1;
     visibility: visible;
-    will-change: opacity, transform;
     animation: ken-burns 28s ease-in-out infinite alternate;
     transition:
         opacity 1.2s ease-in-out,
         visibility 0s linear 0s;
 }
 
-body.details > #waiting-container-backdrop.backdropActive,
 body.details > #details-backdrop-a.backdropActive,
 body.details > #details-backdrop-b.backdropActive {
     opacity: 1;
@@ -3566,17 +3610,38 @@ body.details > #details-backdrop-b.backdropActive {
         visibility 0s linear 0s;
 }
 
-body.waiting.is-branded-idle .waitingBrandedCenter {
+body.waiting.is-branded-idle .tn-boot-indicator-slot {
+    opacity: 0;
+}
+
+body.waiting #boot-loader * {
+    animation-play-state: paused;
+}
+
+body.waiting.is-branded-idle .tn-boot-status:not(.waitingReadyText) {
+    opacity: 0;
+    visibility: hidden;
+    transition:
+        opacity 220ms ease-out,
+        visibility 0s linear 220ms;
+}
+
+body.waiting.is-branded-idle .waitingReadyText {
     opacity: 1;
     visibility: visible;
     transition:
-        opacity 350ms ease-out,
+        opacity 300ms ease-out 60ms,
         visibility 0s linear 0s;
+}
+
+body.waiting.is-branded-idle .waitingBrandedInner {
+    animation: oled-pixel-orbit 180s linear infinite;
 }
 
 body.waiting.is-branded-idle .waitingMeta {
     opacity: 0;
     visibility: hidden;
+    animation-play-state: paused;
 }
 
 /* Corner Lockup visibility rules (hidden on boot, branded idle, clean video, serene photo, dimmed pause) */
@@ -3634,12 +3699,10 @@ body.is-lite .syncPlayCard,
 body.is-lite #error-card,
 body.is-lite .photoCaptionLeft,
 body.is-lite .photoCaptionRight {
-    backdrop-filter: none;
     background: var(--tn-surface-solid);
 }
 
 body.is-lite .tn-lockup-centered::before {
-    filter: none;
     opacity: 0.72;
 }
 
@@ -3689,6 +3752,7 @@ body.is-dpad .upNextOverlay {
     .segmentToast,
     .upNextOverlay,
     .liveTvBar,
+    .waitingClock,
     .lyricActive.lyric-enter,
     .tn-loader-shimmer-bar,
     .tn-loader-ring,
@@ -3700,6 +3764,14 @@ body.is-dpad .upNextOverlay {
     .tn-loader-swap-ring,
     .tn-loader-swap-jf,
     .tn-loader-swap-tn,
+    body.waiting.is-branded-idle .waitingBrandedInner,
+    body.loading > #loading-overlay,
+    body.details > .detailContent,
+    body.music > #music-overlay,
+    body.audiobook > #audiobook-overlay,
+    body.photo > #photo-stage,
+    body.syncplay_lobby > #syncplay-lobby,
+    body.error > #error-screen,
     body.waiting .cornerAnchor,
     body.music .cornerAnchor,
     body.audiobook .cornerAnchor,

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.3.1] - 2026-12-20
+
+### Fixed
+
+- Unified `#boot-stage` and `#waiting-branded-center` into a single stationary Merged Dual-Brand Aura lockup (`src/index.html`, `src/css/receiver.css`) so transitioning from startup (`Starting up…` / `Checking TV capabilities…`) to Branded Idle (`Ready to cast`) keeps the logos at `0.00 px` vertical/horizontal delta with zero brightness dip or split-second double-logo ghosting while smoothly fading out the Nord Shimmer loader and crossfading the status copy in place.
+- Eliminated Chromecast Ultra (`Chrome/90`, 512 MB RAM) 4K HEVC playback OOM/GPU crashes by removing all `backdrop-filter: blur(...)` hardware-video-plane readback surfaces, replacing the `.tn-lockup-centered::before` `filter: blur(18px)` target with pure feathered radial gradients, unmounting all inactive full-screen stages with `display: none`, pausing hidden animations (`24 → 0` active animations and `0` GPU blur/hidden fixed layers during video playback), and restoring `position: absolute` on `#video-player` and `#subtitle-canvas`.
+
 ## [4.3.0] - 2026-12-20
 
 ### Added
