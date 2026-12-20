@@ -24,7 +24,10 @@ import {
     type CapabilityOverrides
 } from '../domain/recovery';
 import { reduceReceiver } from '../domain/reducer';
-import { computePositionTicks } from '../domain/reporting';
+import {
+    buildReportingParams,
+    computePositionTicks
+} from '../domain/reporting';
 import {
     createInitialState,
     type OverlayTimerId,
@@ -107,6 +110,7 @@ export interface ReceiverController {
 
 const ERROR_COUNTDOWN_TICK_MS = 1_000;
 const MAX_SYNC_PLAY_DELAY_MS = 10_000;
+const PAUSED_PROGRESS_HEARTBEAT_MS = 60_000;
 const SEEK_STEP_TICKS = secondsToTicks(30);
 const SYNC_PLAY_PENDING_THRESHOLD_MS = 250;
 const TRANSCODER_PING_MIN_GAP_MS = 5_000;
@@ -333,6 +337,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     let disposed = false;
     let errorCountdownTimer: ReturnType<typeof setInterval> | null = null;
     let lastTranscoderCheckInMs = 0;
+    let pausedProgressTimer: ReturnType<typeof setInterval> | null = null;
     let photoPrefetchController: AbortController | null = null;
     let shutdownDispatched = false;
     let stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1030,6 +1035,40 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
+     * Stop the periodic paused-session progress heartbeat timer.
+     */
+    function stopPausedProgressTimer(): void {
+        if (pausedProgressTimer !== null) {
+            clearInterval(pausedProgressTimer);
+            pausedProgressTimer = null;
+        }
+    }
+
+    /**
+     * Start a 60-second paused progress heartbeat so Jellyfin SessionManager keeps paused sessions active past its 5-minute sweep.
+     */
+    function startPausedProgressTimer(): void {
+        if (pausedProgressTimer !== null) {
+            return;
+        }
+
+        pausedProgressTimer = setInterval(() => {
+            withApiClient((client) => {
+                const params = buildReportingParams(
+                    state.session,
+                    state.currentMediaTimeSec,
+                    true,
+                    state.volume,
+                    state.repeatMode
+                );
+
+                lastTranscoderCheckInMs = nowMs();
+                void ignoreErrors(client.reportPlaybackProgress(params));
+            });
+        }, PAUSED_PROGRESS_HEARTBEAT_MS);
+    }
+
+    /**
      * Stop the transcoder keepalive ping interval timer.
      */
     function stopTranscoderPingTimer(): void {
@@ -1684,6 +1723,16 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         }
 
         if (
+            nextState.phase === 'paused' &&
+            nextState.session.itemId !== null &&
+            !nextState.session.isChangingStream
+        ) {
+            startPausedProgressTimer();
+        } else {
+            stopPausedProgressTimer();
+        }
+
+        if (
             prevState.session.itemId !== null &&
             prevState.session.itemId !== nextState.session.itemId
         ) {
@@ -1819,6 +1868,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         subtitleRenderer.setVideoAspectRatio?.(null);
         mediaEnricher.dispose();
         overlayResolver.stopAll();
+        stopPausedProgressTimer();
         stopTranscoderPingTimer();
         deps.castRuntime.setAuthHeaderProvider(null);
 

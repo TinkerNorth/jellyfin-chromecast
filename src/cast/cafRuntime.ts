@@ -27,7 +27,7 @@ const DEFAULT_BUFFERING_GOAL_SEC = 20;
 const DEFAULT_SEGMENT_RETRY_LIMIT = 3;
 const HIGH_BITRATE_BUFFER_BEHIND_SEC = 6;
 const HIGH_BITRATE_BUFFERING_GOAL_SEC = 12;
-const HIGH_BITRATE_THRESHOLD_BPS = 30_000_000;
+const HIGH_BITRATE_THRESHOLD_BPS = 15_000_000;
 const MAX_PLAYBACK_RATE = 2;
 const MIN_PLAYBACK_RATE = 0.5;
 
@@ -387,7 +387,7 @@ function resolveEstimatedBitrateBps(
 
 /**
  * Build resilient adaptive Shaka streaming buffer, retry, and ABR configuration for CAF playback.
- * @param highBitrate - True for high-bitrate 4K streams (>= 30 Mbps) requiring tighter MSE memory bounds.
+ * @param highBitrate - True for high-bitrate 4K/HD streams (>= 15 Mbps) requiring tighter MSE memory bounds.
  * @param autoResumeDurationSec - Active auto-resume threshold in seconds.
  * @param bandwidthHintBps - Positive measured bandwidth estimate in bps, or null.
  * @returns Read-only Shaka configuration record.

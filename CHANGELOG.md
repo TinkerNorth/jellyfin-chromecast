@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.3.2] - 2026-12-20
+
+### Changed
+
+- Split `src/domain/networkDiagnostics.ts` into a minimal shared address classifier plus TV-only (`src/domain/recoveryErrors.ts`) and Settings-only (`src/domain/settingsDiagnostics.ts`) modules, reducing the shared `preferences` chunk by 57.3% (`33.92 kB` → `14.48 kB`) and Companion Settings total JS by 29.5% (`58.24 kB` → `41.06 kB`) with zero cross-chunk leakage.
+- Removed unused legacy `src/img/banner.svg` and `src/img/logo.svg` assets and refreshed `README.md`, `docs/ARCHITECTURE.md`, `THIRD_PARTY.md`, and `docs/screenshots/*.png` for `v4.3`.
+
+### Fixed
+
+- Added a 60-second paused-session progress heartbeat (`POST /Sessions/Playing/Progress` with `IsPaused: true`) in `src/app/receiver.ts` so Jellyfin's 5-minute `SessionManager` inactivity sweep no longer marks long-paused Cast sessions as stopped while the receiver is still alive.
+- Lowered the Shaka high-bitrate MSE buffer threshold (`HIGH_BITRATE_THRESHOLD_BPS` in `src/cast/cafRuntime.ts`) from `30 Mbps` to `15 Mbps` so 15–29 Mbps 4K HEVC/H.264 streams stay inside the tighter `12 s` ahead / `6 s` behind MSE memory envelope on 512 MB Chromecast Ultra devices.
+
 ## [4.3.1] - 2026-12-20
 
 ### Fixed

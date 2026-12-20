@@ -6449,4 +6449,115 @@ describe('createReceiver end-to-end integration', () => {
         await vi.advanceTimersByTimeAsync(60_000);
         expect(receiver.getState().ambientClock).toBe(frozenUntypedClock);
     });
+
+    test('sends a 60-second paused progress heartbeat to keep Jellyfin sessions alive and stops on resume or dispose', async () => {
+        vi.useFakeTimers();
+
+        now = 50_000;
+
+        const progressBodies: Record<string, unknown>[] = [];
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-pause-hb',
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-pause-hb'
+                    })
+                );
+            }
+
+            if (url.includes('/Sessions/Playing/Progress')) {
+                const rawBody =
+                    typeof init?.body === 'string' ? init.body : '{}';
+
+                progressBodies.push(
+                    JSON.parse(rawBody) as Record<string, unknown>
+                );
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.3.2',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-hb',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('playing');
+
+        progressBodies.length = 0;
+
+        // Entering pause sends immediate playstatechange and arms the 60s heartbeat
+        runtime.emitPaused(42);
+        expect(receiver.getState().phase).toBe('paused');
+        expect(progressBodies).toHaveLength(1);
+        expect(progressBodies[0]?.['IsPaused']).toBe(true);
+
+        // Additional events while paused do not duplicate the interval timer
+        runtime.emitVolumeChanged(0.5, false);
+        expect(progressBodies).toHaveLength(2);
+
+        now += 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(progressBodies).toHaveLength(3);
+        expect(progressBodies[2]).toMatchObject({
+            IsPaused: true,
+            ItemId: MOVIE_A.Id,
+            PlaySessionId: 'ps-pause-hb',
+            PositionTicks: 420_000_000,
+            VolumeLevel: 50
+        });
+
+        now += 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(progressBodies).toHaveLength(4);
+        expect(progressBodies[3]?.['IsPaused']).toBe(true);
+
+        // Resuming stops the paused heartbeat immediately
+        runtime.emitPlaying(42);
+        expect(receiver.getState().phase).toBe('playing');
+        expect(progressBodies).toHaveLength(5);
+        expect(progressBodies[4]?.['IsPaused']).toBe(false);
+
+        now += 120_000;
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(progressBodies).toHaveLength(5);
+
+        // Pausing again and disposing tears down the heartbeat cleanly
+        runtime.emitPaused(90);
+        expect(progressBodies).toHaveLength(6);
+        receiver.dispose();
+
+        now += 120_000;
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(progressBodies).toHaveLength(6);
+    });
 });
