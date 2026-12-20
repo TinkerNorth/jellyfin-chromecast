@@ -9,7 +9,7 @@ import { t, type SupportedLocale } from '../domain/i18n';
 import type {
     RecoveryErrorKind,
     RecoveryErrorState
-} from '../domain/networkDiagnostics';
+} from '../domain/recoveryErrors';
 import type {
     OsdToastAccent,
     RebufferCapsuleViewModel,

@@ -10,8 +10,8 @@ import type {
     PhotoViewModel,
     PlaybackStatsSummary
 } from '../../domain/formatting';
-import type { RecoveryErrorState } from '../../domain/networkDiagnostics';
 import { LOADER_STYLE_IDS } from '../../domain/preferences';
+import type { RecoveryErrorState } from '../../domain/recoveryErrors';
 import type {
     DetailsViewModel,
     LoadingViewModel,

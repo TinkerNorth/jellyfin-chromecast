@@ -21,7 +21,6 @@ import type {
 import type { SupportedLocale } from './i18n';
 import type { ActiveLyricsWindow, SyncedLyricLine } from './lyrics';
 import type { MediaLoadSpec, SessionTransferState } from './metadata';
-import type { RecoveryErrorState } from './networkDiagnostics';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
     type LoaderStyleId,
@@ -30,6 +29,7 @@ import {
 import type { PlaybackQueue } from './queue';
 import { createEmptyQueue } from './queue';
 import { createInitialRecoveryState, type RecoveryState } from './recovery';
+import type { RecoveryErrorState } from './recoveryErrors';
 import type {
     PlaybackSession,
     ProgressThrottleState,
@@ -49,10 +49,7 @@ export type {
     PosterAspect,
     QueuePreviewItem
 } from './formatting';
-export type {
-    RecoveryErrorKind,
-    RecoveryErrorState
-} from './networkDiagnostics';
+export type { RecoveryErrorKind, RecoveryErrorState } from './recoveryErrors';
 
 export type BootStage =
     'checking_tv' | 'contacting_jellyfin' | 'ready' | 'starting';
