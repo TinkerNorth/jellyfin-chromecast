@@ -4181,6 +4181,8 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
         const preSdkFirstPaint = await page.evaluate(() => {
             const bootStage = document.getElementById('boot-stage');
             const bootStatus = document.getElementById('boot-status');
+            const lockups = document.querySelectorAll('.tn-lockup-centered');
+            const lockupRect = lockups[0]?.getBoundingClientRect();
 
             return {
                 bodyHasBoot: document.body.classList.contains('boot'),
@@ -4188,8 +4190,12 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                     ? getComputedStyle(bootStage).opacity
                     : '',
                 bootStatus: bootStatus?.textContent.trim() ?? '',
+                bootStatusTop: bootStatus?.getBoundingClientRect().top ?? -1,
                 hasCastStub: typeof window.__testCast !== 'undefined',
-                loader: document.body.dataset['loader'] ?? ''
+                loader: document.body.dataset['loader'] ?? '',
+                lockupCount: lockups.length,
+                lockupLeft: lockupRect?.left ?? -1,
+                lockupTop: lockupRect?.top ?? -1
             };
         });
 
@@ -4198,6 +4204,7 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
         expect(preSdkFirstPaint.loader).toBe('shimmer-nord');
         expect(preSdkFirstPaint.bootStatus).toBe('Starting up…');
         expect(preSdkFirstPaint.bootOpacity).toBe('1');
+        expect(preSdkFirstPaint.lockupCount).toBe(1);
 
         const unblockCafScript = releaseCafScript as (() => void) | null;
 
@@ -4210,8 +4217,41 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
 
         const holdingBeforeReady = await page.evaluate(() => {
             const bootStage = document.getElementById('boot-stage');
+            const lockupRect = document
+                .querySelector('.tn-lockup-centered')
+                ?.getBoundingClientRect();
+
+            let backdropBlurCount = 0;
+            let blurCount = 0;
+            let fixedHidden = 0;
+
+            for (const el of document.querySelectorAll('*')) {
+                if (el.getClientRects().length === 0) {
+                    continue;
+                }
+
+                const cs = getComputedStyle(el);
+
+                if (cs.filter.includes('blur')) {
+                    blurCount += 1;
+                }
+
+                if (cs.backdropFilter.includes('blur')) {
+                    backdropBlurCount += 1;
+                }
+
+                if (
+                    cs.position === 'fixed' &&
+                    cs.visibility === 'hidden' &&
+                    el.id !== 'boot-stage'
+                ) {
+                    fixedHidden += 1;
+                }
+            }
 
             return {
+                backdropBlurCount,
+                blurCount,
                 bodyHasBoot: document.body.classList.contains('boot'),
                 bootOpacity: bootStage
                     ? getComputedStyle(bootStage).opacity
@@ -4220,7 +4260,13 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                     document
                         .getElementById('boot-status')
                         ?.textContent.trim() ?? '',
-                loader: document.body.dataset['loader'] ?? ''
+                fixedHidden,
+                loader: document.body.dataset['loader'] ?? '',
+                lockupLeft: lockupRect?.left ?? -1,
+                lockupTop: lockupRect?.top ?? -1,
+                runningAnims: document
+                    .getAnimations()
+                    .filter((anim) => anim.playState === 'running').length
             };
         });
 
@@ -4228,6 +4274,18 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
         expect(holdingBeforeReady.loader).toBe('shimmer-nord');
         expect(holdingBeforeReady.bootStatus).toBe('Starting up…');
         expect(holdingBeforeReady.bootOpacity).toBe('1');
+        expect(holdingBeforeReady.blurCount).toBe(0);
+        expect(holdingBeforeReady.backdropBlurCount).toBe(0);
+        expect(holdingBeforeReady.fixedHidden).toBe(0);
+        expect(holdingBeforeReady.runningAnims).toBe(1);
+        expect(
+            Math.abs(holdingBeforeReady.lockupTop - preSdkFirstPaint.lockupTop)
+        ).toBeLessThanOrEqual(0.5);
+        expect(
+            Math.abs(
+                holdingBeforeReady.lockupLeft - preSdkFirstPaint.lockupLeft
+            )
+        ).toBeLessThanOrEqual(0.5);
 
         await maybeCaptureShot(page, '01-boot-stage1');
 
@@ -4237,34 +4295,56 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
 
         await page.waitForFunction(() => {
             const center = document.getElementById('waiting-branded-center');
+            const readyText = document.getElementById('waiting-ready-text');
 
             return (
                 document.body.classList.contains('waiting') &&
                 document.body.classList.contains('is-branded-idle') &&
                 center !== null &&
-                getComputedStyle(center).opacity === '1'
+                readyText !== null &&
+                getComputedStyle(center).opacity === '1' &&
+                getComputedStyle(readyText).opacity === '1'
             );
         });
 
         const brandedIdle = await page.evaluate(() => {
+            const bootStage = document.getElementById('boot-stage');
             const cornerLockup = document.getElementById('corner-lockup');
+            const lockups = document.querySelectorAll('.tn-lockup-centered');
+            const lockupRect = lockups[0]?.getBoundingClientRect();
+            const readyEl = document.getElementById('waiting-ready-text');
 
             return {
                 bodyClasses: document.body.className,
+                bootStageOpacity: bootStage
+                    ? getComputedStyle(bootStage).opacity
+                    : '',
                 cornerDisplay: cornerLockup
                     ? getComputedStyle(cornerLockup).display
                     : '',
-                readyText:
-                    document
-                        .getElementById('waiting-ready-text')
-                        ?.textContent.trim() ?? ''
+                lockupCount: lockups.length,
+                lockupLeft: lockupRect?.left ?? -1,
+                lockupTop: lockupRect?.top ?? -1,
+                readyText: readyEl?.textContent.trim() ?? '',
+                readyTextTop: readyEl?.getBoundingClientRect().top ?? -1
             };
         });
 
         expect(brandedIdle.bodyClasses).toContain('waiting');
         expect(brandedIdle.bodyClasses).toContain('is-branded-idle');
+        expect(brandedIdle.bootStageOpacity).toBe('1');
+        expect(brandedIdle.lockupCount).toBe(1);
         expect(brandedIdle.readyText).toBe('Ready to cast');
         expect(brandedIdle.cornerDisplay).toBe('none');
+        expect(
+            Math.abs(brandedIdle.lockupTop - holdingBeforeReady.lockupTop)
+        ).toBeLessThanOrEqual(1);
+        expect(
+            Math.abs(brandedIdle.lockupLeft - holdingBeforeReady.lockupLeft)
+        ).toBeLessThanOrEqual(1);
+        expect(
+            Math.abs(brandedIdle.readyTextTop - preSdkFirstPaint.bootStatusTop)
+        ).toBeLessThanOrEqual(1);
 
         await maybeCaptureShot(page, '02-branded-idle');
 
@@ -4459,20 +4539,56 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                 ? getComputedStyle(loadingOverlay)
                 : null;
 
+            let backdropBlurCount = 0;
+            let blurCount = 0;
+            let fixedHidden = 0;
+
+            for (const el of document.querySelectorAll('*')) {
+                if (el.getClientRects().length === 0) {
+                    continue;
+                }
+
+                const cs = getComputedStyle(el);
+
+                if (cs.filter.includes('blur')) {
+                    blurCount += 1;
+                }
+
+                if (cs.backdropFilter.includes('blur')) {
+                    backdropBlurCount += 1;
+                }
+
+                if (cs.position === 'fixed' && cs.visibility === 'hidden') {
+                    fixedHidden += 1;
+                }
+            }
+
             return {
+                backdropBlurCount,
+                blurCount,
                 bodyHasPlayback: document.body.classList.contains('playback'),
                 cornerDisplay: cornerLockup
                     ? getComputedStyle(cornerLockup).display
                     : '',
+                fixedHidden,
+                loadingDisplay: loadingStyle?.display ?? '',
                 loadingOpacity: loadingStyle?.opacity ?? '',
                 loadingTransitionDuration:
-                    loadingStyle?.transitionDuration ?? ''
+                    loadingStyle?.transitionDuration ?? '',
+                runningAnims: document
+                    .getAnimations()
+                    .filter((anim) => anim.playState === 'running').length
             };
         });
 
         expect(hardDrop.bodyHasPlayback).toBe(true);
+        expect(hardDrop.loadingDisplay).toBe('none');
         expect(hardDrop.loadingTransitionDuration).toBe('0s');
         expect(hardDrop.loadingOpacity).toBe('0');
+        expect(hardDrop.runningAnims).toBe(0);
+        expect(hardDrop.blurCount).toBe(0);
+        expect(hardDrop.backdropBlurCount).toBe(0);
+        expect(hardDrop.fixedHidden).toBe(0);
         expect(hardDrop.cornerDisplay).toBe('none');
 
         await page.evaluate((apiBaseUrl: string) => {

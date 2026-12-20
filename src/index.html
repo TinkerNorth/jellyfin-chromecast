@@ -33,6 +33,8 @@
                     Helvetica,
                     Arial,
                     sans-serif;
+                font-weight: 400;
+                line-height: 1.3;
             }
 
             .d-none {
@@ -71,6 +73,7 @@
             body.boot > #error-toast,
             body.boot > #trickplay-preview,
             body.boot > #up-next-overlay {
+                display: none;
                 opacity: 0;
                 visibility: hidden;
                 pointer-events: none;
@@ -79,12 +82,10 @@
             #boot-stage {
                 position: fixed;
                 inset: 0;
-                z-index: 20;
+                z-index: 21;
                 display: flex;
-                flex-direction: column;
                 align-items: center;
                 justify-content: center;
-                padding: 5% 6%;
                 isolation: isolate;
                 background: linear-gradient(
                     155deg,
@@ -100,6 +101,25 @@
             body.boot > #boot-stage {
                 opacity: 1;
                 visibility: visible;
+            }
+
+            .waitingBrandedCenter {
+                width: 100%;
+                height: 100%;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                padding: 5% 6%;
+                isolation: isolate;
+            }
+
+            .waitingBrandedInner {
+                width: 100%;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
             }
 
             .tn-lockup-centered {
@@ -120,31 +140,33 @@
                 position: absolute;
                 top: 50%;
                 left: 50%;
-                width: 158%;
-                height: 365%;
+                width: 170%;
+                height: 390%;
                 transform: translate(-50%, -50%);
                 border-radius: 9999px;
                 pointer-events: none;
                 z-index: 0;
                 background:
                     radial-gradient(
-                        ellipse 44% 54% at 24% 48%,
-                        rgb(170 92 195 / 36%) 0%,
-                        rgb(170 92 195 / 14%) 46%,
-                        transparent 74%
+                        ellipse 30% 46% at 32% 49%,
+                        rgb(170 92 195 / 32%) 0%,
+                        rgb(170 92 195 / 18%) 34%,
+                        rgb(170 92 195 / 6%) 64%,
+                        transparent 94%
                     ),
                     radial-gradient(
-                        ellipse 38% 46% at 46% 52%,
-                        rgb(0 164 220 / 20%) 0%,
-                        transparent 72%
+                        ellipse 32% 44% at 49% 51%,
+                        rgb(0 164 220 / 18%) 0%,
+                        rgb(0 164 220 / 7%) 48%,
+                        transparent 94%
                     ),
                     radial-gradient(
-                        ellipse 46% 54% at 74% 50%,
-                        rgb(136 192 208 / 32%) 0%,
-                        rgb(143 188 187 / 15%) 48%,
-                        transparent 74%
+                        ellipse 30% 46% at 68% 50%,
+                        rgb(136 192 208 / 28%) 0%,
+                        rgb(143 188 187 / 15%) 38%,
+                        rgb(136 192 208 / 5%) 68%,
+                        transparent 94%
                     );
-                filter: blur(18px);
             }
 
             .tn-brand-unit {
@@ -217,13 +239,20 @@
                 display: flex;
                 align-items: center;
                 justify-content: center;
+                opacity: 1;
             }
 
-            .tn-boot-status {
+            .tn-status-slot {
                 position: relative;
                 z-index: 2;
                 margin-top: clamp(10px, 1.35vw, 24px);
                 height: clamp(24px, 2.4vw, 44px);
+                width: 100%;
+            }
+
+            .tn-boot-status {
+                position: absolute;
+                inset: 0;
                 display: flex;
                 align-items: center;
                 justify-content: center;
@@ -233,6 +262,11 @@
                 color: rgb(216 222 233 / 86%);
                 text-shadow: 0 1px 10px rgb(0 0 0 / 65%);
                 white-space: nowrap;
+            }
+
+            .waitingReadyText {
+                opacity: 0;
+                visibility: hidden;
             }
 
             .tn-loader {
@@ -461,92 +495,13 @@
         <cast-media-player id="video-player"></cast-media-player>
         <canvas id="subtitle-canvas" width="1920" height="1080"></canvas>
 
-        <!-- Stage 1-3 Boot Shell (Instant First-Paint) -->
+        <!-- Unified Stage 1-3 Boot & Branded Idle Shell (Instant First-Paint, Zero-Jump Handoff) -->
         <div id="boot-stage">
-            <div class="tn-lockup-centered">
-                <div class="tn-brand-unit tn-brand-jf">
-                    <span class="tn-brand-glyph">
-                        <svg viewBox="0 0 512 512" aria-hidden="true">
-                            <use href="#icon-jellyfin"></use>
-                        </svg>
-                    </span>
-                    <span class="tn-brand-word-jf">Jellyfin</span>
-                </div>
-                <div class="tn-brand-unit tn-brand-tn">
-                    <span class="tn-brand-glyph">
-                        <svg viewBox="0 0 200 200" aria-hidden="true">
-                            <use href="#icon-tinkernorth"></use>
-                        </svg>
-                    </span>
-                    <span class="tn-brand-word-tn">TinkerNorth</span>
-                </div>
-            </div>
-            <div class="tn-boot-indicator-slot">
-                <div
-                    id="boot-loader"
-                    class="tn-loader tn-loader-boot"
-                    aria-hidden="true"
-                >
-                    <div class="tn-loader-shimmer">
-                        <div class="tn-loader-shimmer-bar"></div>
-                    </div>
-                    <svg class="tn-loader-ring" viewBox="0 0 36 36">
-                        <use href="#icon-loader-ring"></use>
-                    </svg>
-                    <div class="tn-loader-pulse">
-                        <span class="tn-loader-pulse-ring"></span>
-                        <span class="tn-loader-pulse-mark">
-                            <svg viewBox="0 0 200 200">
-                                <use href="#icon-tinkernorth"></use>
-                            </svg>
-                        </span>
-                    </div>
-                    <div class="tn-loader-relay">
-                        <span class="tn-loader-relay-jf">
-                            <svg viewBox="0 0 512 512">
-                                <use href="#icon-jellyfin"></use>
-                            </svg>
-                        </span>
-                        <span class="tn-loader-relay-bridge">
-                            <span class="tn-loader-relay-beam"></span>
-                        </span>
-                        <span class="tn-loader-relay-tn">
-                            <svg viewBox="0 0 200 200">
-                                <use href="#icon-tinkernorth"></use>
-                            </svg>
-                        </span>
-                    </div>
-                    <div class="tn-loader-swap">
-                        <svg class="tn-loader-swap-ring" viewBox="0 0 44 44">
-                            <use href="#icon-loader-swap-ring"></use>
-                        </svg>
-                        <span class="tn-loader-swap-jf">
-                            <svg viewBox="0 0 512 512">
-                                <use href="#icon-jellyfin"></use>
-                            </svg>
-                        </span>
-                        <span class="tn-loader-swap-tn">
-                            <svg viewBox="0 0 200 200">
-                                <use href="#icon-tinkernorth"></use>
-                            </svg>
-                        </span>
-                    </div>
-                </div>
-            </div>
-            <div id="boot-status" class="tn-boot-status" role="status">
-                Starting up…
-            </div>
-        </div>
-
-        <!-- Waiting / Ambient Screensaver -->
-        <div id="waiting-container-backdrop"></div>
-        <div id="waiting-backdrop-alt"></div>
-        <div id="waiting-container">
             <div
                 id="waiting-branded-center"
                 class="waitingContent waitingBrandedCenter"
             >
-                <div class="waitingBrandedInner oled-orbit">
+                <div class="waitingBrandedInner">
                     <div class="tn-lockup-centered">
                         <div class="tn-brand-unit tn-brand-jf">
                             <span class="tn-brand-glyph">
@@ -565,11 +520,84 @@
                             <span class="tn-brand-word-tn">TinkerNorth</span>
                         </div>
                     </div>
-                    <div id="waiting-ready-text" class="waitingReadyText">
-                        Ready to cast
+                    <div class="tn-boot-indicator-slot">
+                        <div
+                            id="boot-loader"
+                            class="tn-loader tn-loader-boot"
+                            aria-hidden="true"
+                        >
+                            <div class="tn-loader-shimmer">
+                                <div class="tn-loader-shimmer-bar"></div>
+                            </div>
+                            <svg class="tn-loader-ring" viewBox="0 0 36 36">
+                                <use href="#icon-loader-ring"></use>
+                            </svg>
+                            <div class="tn-loader-pulse">
+                                <span class="tn-loader-pulse-ring"></span>
+                                <span class="tn-loader-pulse-mark">
+                                    <svg viewBox="0 0 200 200">
+                                        <use href="#icon-tinkernorth"></use>
+                                    </svg>
+                                </span>
+                            </div>
+                            <div class="tn-loader-relay">
+                                <span class="tn-loader-relay-jf">
+                                    <svg viewBox="0 0 512 512">
+                                        <use href="#icon-jellyfin"></use>
+                                    </svg>
+                                </span>
+                                <span class="tn-loader-relay-bridge">
+                                    <span class="tn-loader-relay-beam"></span>
+                                </span>
+                                <span class="tn-loader-relay-tn">
+                                    <svg viewBox="0 0 200 200">
+                                        <use href="#icon-tinkernorth"></use>
+                                    </svg>
+                                </span>
+                            </div>
+                            <div class="tn-loader-swap">
+                                <svg
+                                    class="tn-loader-swap-ring"
+                                    viewBox="0 0 44 44"
+                                >
+                                    <use href="#icon-loader-swap-ring"></use>
+                                </svg>
+                                <span class="tn-loader-swap-jf">
+                                    <svg viewBox="0 0 512 512">
+                                        <use href="#icon-jellyfin"></use>
+                                    </svg>
+                                </span>
+                                <span class="tn-loader-swap-tn">
+                                    <svg viewBox="0 0 200 200">
+                                        <use href="#icon-tinkernorth"></use>
+                                    </svg>
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="tn-status-slot">
+                        <div
+                            id="boot-status"
+                            class="tn-boot-status"
+                            role="status"
+                        >
+                            Starting up…
+                        </div>
+                        <div
+                            id="waiting-ready-text"
+                            class="tn-boot-status waitingReadyText"
+                        >
+                            Ready to cast
+                        </div>
                     </div>
                 </div>
             </div>
+        </div>
+
+        <!-- Waiting / Ambient Screensaver -->
+        <div id="waiting-container-backdrop"></div>
+        <div id="waiting-backdrop-alt"></div>
+        <div id="waiting-container">
             <div id="waiting-meta" class="waitingMeta oled-orbit">
                 <div id="waiting-label" class="waitingLabel d-none"></div>
                 <div id="waiting-description" class="waitingDescription"></div>
