@@ -5,6 +5,11 @@ import { buildPlaybackStats } from '../formatting';
 import { buildStreamInfo } from '../mediaSource';
 import { buildMediaLoadSpec } from '../metadata';
 import { reduceReceiver } from '../reducer';
+import {
+    clampSubtitleOffsetMs,
+    MAX_SUBTITLE_OFFSET_MS,
+    MIN_SUBTITLE_OFFSET_MS
+} from '../reducer/helpers';
 import { createInitialState, type ReceiverState } from '../state';
 import { deriveViewModel } from '../viewModel';
 
@@ -7553,7 +7558,8 @@ describe('reduceReceiver FSM', () => {
             1_300
         );
 
-        expect(nextUnnamedChapter.state.osdToast?.label).toBe('0:30');
+        expect(nextUnnamedChapter.state.osdToast?.label).toBe('Next chapter');
+        expect(nextUnnamedChapter.state.osdToast?.detail).toBe('0:30');
 
         const prevUnnamedChapter = reduceReceiver(
             active,
@@ -7561,7 +7567,10 @@ describe('reduceReceiver FSM', () => {
             1_400
         );
 
-        expect(prevUnnamedChapter.state.osdToast?.label).toBe('0:00');
+        expect(prevUnnamedChapter.state.osdToast?.label).toBe(
+            'Previous chapter'
+        );
+        expect(prevUnnamedChapter.state.osdToast?.detail).toBe('0:00');
 
         const repeatOff = reduceReceiver(
             active,
@@ -9759,6 +9768,555 @@ describe('reduceReceiver FSM', () => {
         });
         expect(
             outroSkipped.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(false);
+    });
+
+    test('handles SetSubtitleOffsetRequested clamping, breadcrumbs, localized OSD toasts, lifecycle resets, and chapter Trickplay previews', () => {
+        expect(MIN_SUBTITLE_OFFSET_MS).toBe(-5_000);
+        expect(MAX_SUBTITLE_OFFSET_MS).toBe(5_000);
+        expect(clampSubtitleOffsetMs(Number.NaN)).toBe(0);
+        expect(clampSubtitleOffsetMs(Number.POSITIVE_INFINITY)).toBe(0);
+        expect(Object.is(clampSubtitleOffsetMs(-0.2), 0)).toBe(true);
+        expect(clampSubtitleOffsetMs(250.6)).toBe(251);
+        expect(clampSubtitleOffsetMs(9_999)).toBe(5_000);
+        expect(clampSubtitleOffsetMs(-9_999)).toBe(-5_000);
+
+        const clientSubSource: MediaSourceInfo = {
+            ...DIRECT_SOURCE,
+            DefaultSubtitleStreamIndex: 2,
+            MediaStreams: [
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.vtt',
+                    DisplayTitle: 'English (VTT)',
+                    Index: 2,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'Encode',
+                    DisplayTitle: 'English (Burn-in)',
+                    Index: 3,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'ass',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.ass',
+                    DisplayTitle: 'English (ASS)',
+                    Index: 4,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.sup',
+                    DisplayTitle: 'English (PGS)',
+                    Index: 5,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'Hls',
+                    DisplayTitle: 'English (HLS)',
+                    Index: 6,
+                    Type: 'Subtitle'
+                }
+            ]
+        };
+        const active = playingState(MOVIE_A, clientSubSource, 'ps-sync', [
+            MOVIE_A,
+            MOVIE_B
+        ]);
+
+        // playback_ready breadcrumb records ONLY playMethod (omits media title for viewing-history privacy)
+        expect(
+            active.breadcrumbs.find((entry) => entry.kind === 'playback_ready')
+        ).toMatchObject({
+            detail: 'DirectPlay',
+            kind: 'playback_ready'
+        });
+
+        // No-op when idle, non-video (photo/audiobook/audio), subtitles off, HLS in-band, burned-in, or client subtitles disabled
+        const idleState = createInitialState();
+        const noopIdle = reduceReceiver(
+            idleState,
+            { deltaMs: 500, type: 'SetSubtitleOffsetRequested' },
+            900
+        );
+
+        expect(noopIdle.state).toBe(idleState);
+        expect(noopIdle.effects).toStrictEqual([]);
+
+        const photoState: ReceiverState = {
+            ...active,
+            session: {
+                ...active.session,
+                item: { Id: 'photo-1', MediaType: 'Photo', Type: 'Photo' }
+            }
+        };
+        const noopPhoto = reduceReceiver(
+            photoState,
+            { deltaMs: 500, type: 'SetSubtitleOffsetRequested' },
+            910
+        );
+
+        expect(noopPhoto.state).toBe(photoState);
+        expect(noopPhoto.effects).toStrictEqual([]);
+
+        const audiobookState: ReceiverState = {
+            ...active,
+            session: {
+                ...active.session,
+                item: {
+                    Id: 'book-1',
+                    MediaType: 'Audio',
+                    Type: 'AudioBook'
+                }
+            }
+        };
+        const noopAudiobook = reduceReceiver(
+            audiobookState,
+            { deltaMs: 500, type: 'SetSubtitleOffsetRequested' },
+            920
+        );
+
+        expect(noopAudiobook.state).toBe(audiobookState);
+        expect(noopAudiobook.effects).toStrictEqual([]);
+
+        const audioState: ReceiverState = {
+            ...active,
+            session: {
+                ...active.session,
+                item: { Id: 'song-1', MediaType: 'Audio', Type: 'Audio' }
+            }
+        };
+        const noopAudio = reduceReceiver(
+            audioState,
+            { deltaMs: 500, type: 'SetSubtitleOffsetRequested' },
+            930
+        );
+
+        expect(noopAudio.state).toBe(audioState);
+        expect(noopAudio.effects).toStrictEqual([]);
+
+        // Video session with subtitles off, burned-in (Encode), HLS in-band, or disabled client subtitles cleanly no-ops
+        for (const nonClientSubIdx of [-1, null, 3, 6]) {
+            const subState: ReceiverState = {
+                ...active,
+                session: {
+                    ...active.session,
+                    subtitleStreamIndex: nonClientSubIdx
+                }
+            };
+            const noopSub = reduceReceiver(
+                subState,
+                { deltaMs: 500, type: 'SetSubtitleOffsetRequested' },
+                940
+            );
+
+            expect(noopSub.state).toBe(subState);
+            expect(noopSub.effects).toStrictEqual([]);
+        }
+
+        const disabledClientSubsState: ReceiverState = {
+            ...active,
+            preferences: {
+                ...active.preferences,
+                enableClientSubtitles: false
+            }
+        };
+        const noopDisabledClientSubs = reduceReceiver(
+            disabledClientSubsState,
+            { deltaMs: 500, type: 'SetSubtitleOffsetRequested' },
+            945
+        );
+
+        expect(noopDisabledClientSubs.state).toBe(disabledClientSubsState);
+        expect(noopDisabledClientSubs.effects).toStrictEqual([]);
+
+        // Also supports client-rendered ASS and PGS tracks (and video items missing MediaType / item metadata)
+        const assActive: ReceiverState = {
+            ...active,
+            session: {
+                ...active.session,
+                item: { Id: 'movie-no-mt', Type: 'Movie' },
+                subtitleStreamIndex: 4
+            }
+        };
+
+        expect(
+            reduceReceiver(
+                assActive,
+                { deltaMs: 250, type: 'SetSubtitleOffsetRequested' },
+                950
+            ).state.subtitleOffsetMs
+        ).toBe(250);
+
+        const pgsNullItemActive: ReceiverState = {
+            ...active,
+            session: {
+                ...active.session,
+                item: null,
+                subtitleStreamIndex: 5
+            }
+        };
+
+        expect(
+            reduceReceiver(
+                pgsNullItemActive,
+                { deltaMs: -250, type: 'SetSubtitleOffsetRequested' },
+                960
+            ).state.subtitleOffsetMs
+        ).toBe(-250);
+
+        // No-op when neither offsetMs nor deltaMs is finite
+        const noopEmpty = reduceReceiver(
+            active,
+            { type: 'SetSubtitleOffsetRequested' },
+            1_000
+        );
+
+        expect(noopEmpty.state).toBe(active);
+        expect(noopEmpty.effects).toStrictEqual([]);
+
+        const noopNonFinite = reduceReceiver(
+            active,
+            {
+                deltaMs: Number.NaN,
+                offsetMs: Number.POSITIVE_INFINITY,
+                type: 'SetSubtitleOffsetRequested'
+            },
+            1_010
+        );
+
+        expect(noopNonFinite.state).toBe(active);
+        expect(noopNonFinite.effects).toStrictEqual([]);
+
+        // Relative delta accumulation & clamping
+        const nudgePos = reduceReceiver(
+            active,
+            { deltaMs: 500, type: 'SetSubtitleOffsetRequested' },
+            1_100
+        );
+
+        expect(nudgePos.state.subtitleOffsetMs).toBe(500);
+        expect(nudgePos.state.osdToast).toStrictEqual({
+            accent: 'frost',
+            expiresAtMs: 3_600,
+            kind: 'subtitle',
+            label: 'Subtitle sync: +0.5s'
+        });
+        expect(nudgePos.effects).toStrictEqual([
+            { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
+        ]);
+        expect(
+            nudgePos.state.breadcrumbs[nudgePos.state.breadcrumbs.length - 1]
+        ).toStrictEqual({
+            detail: '+0.5s',
+            kind: 'subtitle_sync',
+            timestampMs: 1_100
+        });
+
+        const nudgeClampedHigh = reduceReceiver(
+            nudgePos.state,
+            { deltaMs: 9_000, type: 'SetSubtitleOffsetRequested' },
+            1_200
+        );
+
+        expect(nudgeClampedHigh.state.subtitleOffsetMs).toBe(5_000);
+        expect(nudgeClampedHigh.state.osdToast?.label).toBe(
+            'Subtitle sync: +5.0s'
+        );
+
+        // Absolute offsetMs takes precedence over deltaMs and localizes in German
+        const absGerman = reduceReceiver(
+            { ...nudgeClampedHigh.state, locale: 'de' },
+            {
+                deltaMs: 500,
+                offsetMs: -1_250,
+                type: 'SetSubtitleOffsetRequested'
+            },
+            1_300
+        );
+
+        expect(absGerman.state.subtitleOffsetMs).toBe(-1_250);
+        expect(absGerman.state.osdToast?.label).toBe('Untertitel-Sync: -1.25s');
+        expect(
+            absGerman.state.breadcrumbs[absGerman.state.breadcrumbs.length - 1]
+        ).toStrictEqual({
+            detail: '-1.25s',
+            kind: 'subtitle_sync',
+            timestampMs: 1_300
+        });
+
+        // Reset to 0 emits localized subtitleSyncReset toast
+        const resetGerman = reduceReceiver(
+            absGerman.state,
+            { offsetMs: 0, type: 'SetSubtitleOffsetRequested' },
+            1_400
+        );
+
+        expect(resetGerman.state.subtitleOffsetMs).toBe(0);
+        expect(resetGerman.state.osdToast?.label).toBe('Untertitel-Sync: 0.0s');
+        expect(
+            resetGerman.state.breadcrumbs[
+                resetGerman.state.breadcrumbs.length - 1
+            ]
+        ).toStrictEqual({
+            detail: '0.0s',
+            kind: 'subtitle_sync',
+            timestampMs: 1_400
+        });
+
+        // Preserved on same-item stream reload (audio change), reset on StopRequested and new item load
+        const shifted = reduceReceiver(
+            active,
+            { offsetMs: 750, type: 'SetSubtitleOffsetRequested' },
+            1_500
+        ).state;
+        const audioReload = reduceReceiver(
+            shifted,
+            {
+                currentMediaTimeSec: 40,
+                index: 1,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            1_600
+        ).state;
+        const sameItemReady = reduceReceiver(
+            audioReload,
+            {
+                currentMediaTimeSec: 40,
+                generation: audioReload.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-sync-reload',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        DIRECT_SOURCE,
+                        400_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            1_700
+        ).state;
+
+        expect(sameItemReady.subtitleOffsetMs).toBe(750);
+
+        const nextStep = reduceReceiver(
+            sameItemReady,
+            { type: 'NextTrackRequested' },
+            1_800
+        ).state;
+        const newItemReady = reduceReceiver(
+            nextStep,
+            {
+                currentMediaTimeSec: 0,
+                generation: nextStep.loadGeneration,
+                item: MOVIE_B,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-sync-next',
+                    MOVIE_B,
+                    buildStreamInfo(
+                        MOVIE_B,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            1_900
+        ).state;
+
+        expect(newItemReady.subtitleOffsetMs).toBe(0);
+
+        const stopped = reduceReceiver(
+            shifted,
+            { fromNativeCaf: false, type: 'StopRequested' },
+            2_000
+        ).state;
+
+        expect(stopped.subtitleOffsetMs).toBe(0);
+
+        // Chapter jumps trigger FetchTrickplayTile during video playback and skip Trickplay on audiobooks/audio/photos
+        const trickplayMeta = {
+            'src-direct': {
+                '320': {
+                    Height: 180,
+                    Interval: 10_000,
+                    ThumbnailCount: 50,
+                    TileHeight: 5,
+                    TileWidth: 5,
+                    Width: 320
+                }
+            }
+        };
+        const videoChaptered: JellyfinItem = {
+            ...MOVIE_A,
+            Chapters: [
+                { Name: 'Prologue', StartPositionTicks: 0 },
+                { Name: 'Arrival', StartPositionTicks: 600_000_000 },
+                { StartPositionTicks: 1_200_000_000 }
+            ],
+            Trickplay: trickplayMeta
+        };
+        const videoActive = {
+            ...playingState(videoChaptered, DIRECT_SOURCE, 'ps-ch-tp'),
+            locale: 'de' as const
+        };
+
+        const nextNamedChapter = reduceReceiver(
+            videoActive,
+            { currentMediaTimeSec: 5, type: 'NextChapterRequested' },
+            3_000
+        );
+
+        expect(nextNamedChapter.state.osdToast).toStrictEqual({
+            accent: 'frost',
+            detail: '1:00',
+            expiresAtMs: 5_500,
+            kind: 'chapter',
+            label: 'Arrival'
+        });
+        expect(nextNamedChapter.state.trickplayPreview?.timestampSec).toBe(60);
+        expect(nextNamedChapter.state.trickplayVisibleUntilMs).toBe(6_000);
+        expect(nextNamedChapter.effects).toContainEqual({
+            type: 'FetchTrickplayTile',
+            url: 'https://jellyfin.example/Videos/movie-a/Trickplay/320/0.jpg?mediaSourceId=src-direct'
+        });
+        expect(nextNamedChapter.effects).toContainEqual({
+            delayMs: 3_000,
+            timerId: 'trickplay',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const nextUnnamedDe = reduceReceiver(
+            nextNamedChapter.state,
+            { currentMediaTimeSec: 65, type: 'NextChapterRequested' },
+            3_100
+        );
+
+        expect(nextUnnamedDe.state.osdToast).toMatchObject({
+            detail: '2:00',
+            kind: 'chapter',
+            label: 'Nächstes Kapitel'
+        });
+        expect(nextUnnamedDe.state.trickplayPreview?.timestampSec).toBe(120);
+
+        const prevNamedChapter = reduceReceiver(
+            nextUnnamedDe.state,
+            { currentMediaTimeSec: 121, type: 'PreviousChapterRequested' },
+            3_200
+        );
+
+        expect(prevNamedChapter.state.osdToast).toMatchObject({
+            detail: '1:00',
+            kind: 'chapter',
+            label: 'Arrival'
+        });
+        expect(prevNamedChapter.effects).toContainEqual({
+            type: 'FetchTrickplayTile',
+            url: 'https://jellyfin.example/Videos/movie-a/Trickplay/320/0.jpg?mediaSourceId=src-direct'
+        });
+
+        const audiobookChaptered: JellyfinItem = {
+            Chapters: [
+                { Name: 'Part 1', StartPositionTicks: 0 },
+                { Name: 'Part 2', StartPositionTicks: 600_000_000 }
+            ],
+            Id: 'book-1',
+            MediaType: 'Audio',
+            Name: 'Dune',
+            RunTimeTicks: 36_000_000_000,
+            Trickplay: trickplayMeta,
+            Type: 'AudioBook'
+        };
+        const audiobookActive = playingState(
+            audiobookChaptered,
+            DIRECT_SOURCE,
+            'ps-book-ch'
+        );
+        const bookNext = reduceReceiver(
+            audiobookActive,
+            { currentMediaTimeSec: 5, type: 'NextChapterRequested' },
+            3_300
+        );
+
+        expect(bookNext.state.osdToast).toMatchObject({
+            detail: '1:00',
+            kind: 'chapter',
+            label: 'Part 2'
+        });
+        expect(bookNext.state.trickplayPreview).toBeNull();
+        expect(
+            bookNext.effects.some((e) => e.type === 'FetchTrickplayTile')
+        ).toBe(false);
+
+        const audioChaptered: JellyfinItem = {
+            Chapters: [
+                { StartPositionTicks: 0 },
+                { StartPositionTicks: 300_000_000 }
+            ],
+            Id: 'track-ch-1',
+            MediaType: 'Audio',
+            Name: 'Long Mix',
+            RunTimeTicks: 36_000_000_000,
+            Trickplay: trickplayMeta,
+            Type: 'Audio'
+        };
+        const audioActive = playingState(
+            audioChaptered,
+            DIRECT_SOURCE,
+            'ps-audio-ch'
+        );
+        const audioNext = reduceReceiver(
+            audioActive,
+            { currentMediaTimeSec: 5, type: 'NextChapterRequested' },
+            3_400
+        );
+
+        expect(audioNext.state.trickplayPreview).toBeNull();
+        expect(
+            audioNext.effects.some((e) => e.type === 'FetchTrickplayTile')
+        ).toBe(false);
+
+        const photoChaptered: JellyfinItem = {
+            Chapters: [
+                { StartPositionTicks: 0 },
+                { StartPositionTicks: 300_000_000 }
+            ],
+            Id: 'photo-ch-1',
+            MediaType: 'Photo',
+            Name: 'Album Cover',
+            Trickplay: trickplayMeta,
+            Type: 'Photo'
+        };
+        const photoActive = playingState(
+            photoChaptered,
+            DIRECT_SOURCE,
+            'ps-photo-ch'
+        );
+        const photoNext = reduceReceiver(
+            photoActive,
+            { currentMediaTimeSec: 5, type: 'NextChapterRequested' },
+            3_500
+        );
+
+        expect(photoNext.state.trickplayPreview).toBeNull();
+        expect(
+            photoNext.effects.some((e) => e.type === 'FetchTrickplayTile')
         ).toBe(false);
     });
 });

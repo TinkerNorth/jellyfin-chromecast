@@ -12,8 +12,8 @@ import type {
     CastRuntimePort
 } from '../cast/types';
 import {
-    readSessionBreadcrumbs,
-    writeSessionBreadcrumbs
+    readPersistedBreadcrumbs,
+    writePersistedBreadcrumbs
 } from '../domain/breadcrumbs';
 import { resolveDeliveredStream } from '../domain/deliveredStream';
 import { buildDeviceProfile } from '../domain/deviceProfile';
@@ -193,6 +193,25 @@ function readNonEmptyString(value: unknown): string | undefined {
     return typeof value === 'string' && value.trim().length > 0
         ? value
         : undefined;
+}
+
+/**
+ * Parse a finite numeric argument (number or trimmed numeric string) from an untrusted Jellyfin GeneralCommand payload.
+ * @param raw - Candidate numeric argument value.
+ * @returns Finite number or undefined.
+ */
+function parseFiniteNumberArg(raw: unknown): number | undefined {
+    if (typeof raw === 'number') {
+        return Number.isFinite(raw) ? raw : undefined;
+    }
+
+    if (typeof raw !== 'string' || raw.trim() === '') {
+        return undefined;
+    }
+
+    const parsed = Number(raw);
+
+    return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 /**
@@ -426,7 +445,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     let stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
     let state: ReceiverState = Object.freeze({
         ...createInitialState('starting'),
-        breadcrumbs: readSessionBreadcrumbs()
+        breadcrumbs: readPersistedBreadcrumbs()
     });
     let lastVttStyleSignature = serializeVttStyleSignature(
         resolveActiveVttStyle(state)
@@ -457,6 +476,17 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 state.session,
                 deps.castRuntime.getCurrentTimeSec()
             )
+        );
+    }
+
+    /**
+     * Compute the effective client subtitle render timestamp in seconds with live subtitleOffsetMs applied.
+     * @returns Non-negative subtitle render timestamp in seconds.
+     */
+    function getSubtitleTimeSec(): number {
+        return Math.max(
+            0,
+            getEffectiveTimeSec() + state.subtitleOffsetMs / 1_000
         );
     }
 
@@ -757,7 +787,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             getEffectiveCapabilityOverrides(),
         getClient: (): JellyfinClient | null => ensureApiClient(),
         getCurrentTimeSec: (): number => deps.castRuntime.getCurrentTimeSec(),
-        getEffectiveTimeSec,
+        getEffectiveTimeSec: getSubtitleTimeSec,
         getMaxBitrateOverride: (): number | null =>
             getEffectiveMaxBitrateOverride(),
         isDisposed: (): boolean => disposed,
@@ -939,6 +969,29 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
+     * Validate and dispatch a subtitle timing offset update from either direct GeneralCommand or SendString tunneling.
+     * @param rawOffsetMs - Optional absolute subtitle offset in milliseconds (number or numeric string).
+     * @param rawDeltaMs - Optional relative subtitle offset delta in milliseconds (number or numeric string).
+     */
+    function dispatchSubtitleOffsetCommand(
+        rawOffsetMs: unknown,
+        rawDeltaMs: unknown
+    ): void {
+        const deltaMs = parseFiniteNumberArg(rawDeltaMs);
+        const offsetMs = parseFiniteNumberArg(rawOffsetMs);
+
+        if (deltaMs === undefined && offsetMs === undefined) {
+            return;
+        }
+
+        dispatch({
+            ...(deltaMs !== undefined ? { deltaMs } : {}),
+            ...(offsetMs !== undefined ? { offsetMs } : {}),
+            type: 'SetSubtitleOffsetRequested'
+        });
+    }
+
+    /**
      * Validate and dispatch a preferences preview patch from either direct GeneralCommand or SendString tunneling.
      * @param rawPatch - Candidate JSON string or plain object preferences patch.
      */
@@ -1032,6 +1085,12 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             case 'SetSleepTimer':
                 dispatchSleepTimerCommand(args?.['mode'], args?.['minutes']);
                 break;
+            case 'SetSubtitleOffset':
+                dispatchSubtitleOffsetCommand(
+                    args?.['offsetMs'],
+                    args?.['deltaMs']
+                );
+                break;
             case 'PreviewPreferences':
                 dispatchPreviewPreferencesCommand(args?.['patch']);
                 break;
@@ -1075,6 +1134,12 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                         dispatchSleepTimerCommand(
                             parsed['mode'],
                             parsed['minutes']
+                        );
+                        break;
+                    case 'SetSubtitleOffset':
+                        dispatchSubtitleOffsetCommand(
+                            parsed['offsetMs'],
+                            parsed['deltaMs']
                         );
                         break;
                     default:
@@ -1435,7 +1500,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 break;
             case 'LoadClientSubtitle':
                 if (state.phase === 'playing') {
-                    subtitleRenderer.startAnimationLoop?.(getEffectiveTimeSec);
+                    subtitleRenderer.startAnimationLoop?.(getSubtitleTimeSec);
                 }
 
                 void mediaEnricher.loadClientSubtitle(
@@ -1962,7 +2027,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         const nextState = state;
 
         if (nextState.breadcrumbs !== prevState.breadcrumbs) {
-            writeSessionBreadcrumbs(nextState.breadcrumbs);
+            writePersistedBreadcrumbs(nextState.breadcrumbs);
         }
 
         const viewModel = deriveViewModel(nextState, currentNowMs);
@@ -2036,7 +2101,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         }
 
         if (prevState.phase !== 'playing' && nextState.phase === 'playing') {
-            subtitleRenderer.startAnimationLoop?.(getEffectiveTimeSec);
+            subtitleRenderer.startAnimationLoop?.(getSubtitleTimeSec);
         } else if (
             prevState.phase === 'playing' &&
             nextState.phase !== 'playing'
@@ -2065,8 +2130,11 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             executeEffect(effect);
         }
 
-        if (event.type === 'PlayerTimeUpdate') {
-            subtitleRenderer.renderAtTime(getEffectiveTimeSec());
+        if (
+            event.type === 'PlayerTimeUpdate' ||
+            nextState.subtitleOffsetMs !== prevState.subtitleOffsetMs
+        ) {
+            subtitleRenderer.renderAtTime(getSubtitleTimeSec());
         }
 
         if (prevState.phase !== 'idle' && nextState.phase === 'idle') {

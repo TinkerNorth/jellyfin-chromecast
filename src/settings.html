@@ -129,42 +129,74 @@
                         </span>
                     </div>
 
-                    <div
-                        id="theme-toggle-group"
-                        class="themeToggle"
-                        role="group"
-                        aria-label="Color theme"
-                    >
-                        <button
-                            id="theme-mode-system"
-                            class="themeButton isActive"
-                            type="button"
-                            aria-pressed="true"
+                    <div class="headerControls">
+                        <label
+                            class="srOnly"
+                            for="settings-locale-select"
+                            data-i18n="languageLabel"
                         >
-                            System
-                        </button>
-                        <button
-                            id="theme-mode-dark"
-                            class="themeButton"
-                            type="button"
-                            aria-pressed="false"
+                            Language
+                        </label>
+                        <select
+                            id="settings-locale-select"
+                            class="localeSelect"
+                            aria-label="Language"
+                            data-i18n-aria-label="languageLabel"
                         >
-                            Dark
-                        </button>
-                        <button
-                            id="theme-mode-light"
-                            class="themeButton"
-                            type="button"
-                            aria-pressed="false"
+                            <option
+                                value="auto"
+                                data-i18n="languageAuto"
+                                selected
+                            >
+                                Auto
+                            </option>
+                            <option value="en">English</option>
+                            <option value="de">Deutsch</option>
+                            <option value="es">Español</option>
+                            <option value="fr">Français</option>
+                        </select>
+
+                        <div
+                            id="theme-toggle-group"
+                            class="themeToggle"
+                            role="group"
+                            aria-label="Color theme"
+                            data-i18n-aria-label="themeGroupLabel"
                         >
-                            Light
-                        </button>
+                            <button
+                                id="theme-mode-system"
+                                class="themeButton isActive"
+                                type="button"
+                                aria-pressed="true"
+                                data-i18n="themeSystem"
+                            >
+                                System
+                            </button>
+                            <button
+                                id="theme-mode-dark"
+                                class="themeButton"
+                                type="button"
+                                aria-pressed="false"
+                                data-i18n="themeDark"
+                            >
+                                Dark
+                            </button>
+                            <button
+                                id="theme-mode-light"
+                                class="themeButton"
+                                type="button"
+                                aria-pressed="false"
+                                data-i18n="themeLight"
+                            >
+                                Light
+                            </button>
+                        </div>
                     </div>
                 </div>
 
                 <div class="headerText">
-                    <h1>Cast Receiver Settings</h1>
-                    <p>
+                    <h1 data-i18n="heroTitle">Cast Receiver Settings</h1>
+                    <p data-i18n="heroSubtitle">
                         Configure your TinkerNorth Jellyfin Cast receiver
                         preferences directly on your Jellyfin server.
                     </p>
@@ -179,12 +211,20 @@
             ></div>
 
             <section class="card" aria-labelledby="connect-heading">
-                <h2 id="connect-heading" class="cardTitle">
+                <h2
+                    id="connect-heading"
+                    class="cardTitle"
+                    data-i18n="connectHeading"
+                >
                     Connect to Jellyfin
                 </h2>
                 <form id="connection-form" class="formStack" novalidate>
                     <div class="fieldGroup">
-                        <label class="fieldLabel" for="server-url">
+                        <label
+                            class="fieldLabel"
+                            for="server-url"
+                            data-i18n="serverUrlLabel"
+                        >
                             Jellyfin Server URL
                         </label>
                         <input
@@ -201,12 +241,14 @@
                         class="modeToggle"
                         role="group"
                         aria-label="Authentication method"
+                        data-i18n-aria-label="authModeLabel"
                     >
                         <button
                             id="auth-mode-password"
                             class="modeButton isActive"
                             type="button"
                             aria-pressed="true"
+                            data-i18n="authModePassword"
                         >
                             Username &amp; Password
                         </button>
@@ -215,6 +257,7 @@
                             class="modeButton"
                             type="button"
                             aria-pressed="false"
+                            data-i18n="authModeQuickConnect"
                         >
                             Quick Connect
                         </button>
@@ -223,6 +266,7 @@
                             class="modeButton"
                             type="button"
                             aria-pressed="false"
+                            data-i18n="authModeToken"
                         >
                             Access Token
                         </button>
@@ -230,7 +274,11 @@
 
                     <div id="password-fields" class="formStack">
                         <div class="fieldGroup">
-                            <label class="fieldLabel" for="username">
+                            <label
+                                class="fieldLabel"
+                                for="username"
+                                data-i18n="usernameLabel"
+                            >
                                 Username
                             </label>
                             <input
@@ -241,7 +289,11 @@
                             />
                         </div>
                         <div class="fieldGroup">
-                            <label class="fieldLabel" for="password">
+                            <label
+                                class="fieldLabel"
+                                for="password"
+                                data-i18n="passwordLabel"
+                            >
                                 Password
                             </label>
                             <input
@@ -254,7 +306,7 @@
                     </div>
 
                     <div id="quickconnect-fields" class="formStack d-none">
-                        <p class="privacyNote">
+                        <p class="privacyNote" data-i18n="quickConnectHint">
                             Enter your server URL and click Connect to generate
                             a Quick Connect code to approve in your Jellyfin
                             app.
@@ -264,7 +316,11 @@
                             class="quickConnectBox d-none"
                             aria-live="polite"
                         >
-                            <span class="fieldLabel">Quick Connect Code</span>
+                            <span
+                                class="fieldLabel"
+                                data-i18n="quickConnectCodeLabel"
+                                >Quick Connect Code</span
+                            >
                             <div
                                 id="quickconnect-code"
                                 class="quickConnectCode"
@@ -280,6 +336,7 @@
                                     id="quickconnect-cancel-button"
                                     class="secondaryButton"
                                     type="button"
+                                    data-i18n="quickConnectCancel"
                                 >
                                     Cancel Quick Connect
                                 </button>
@@ -289,7 +346,11 @@
 
                     <div id="token-fields" class="formStack d-none">
                         <div class="fieldGroup">
-                            <label class="fieldLabel" for="api-token">
+                            <label
+                                class="fieldLabel"
+                                for="api-token"
+                                data-i18n="apiTokenLabel"
+                            >
                                 Jellyfin User Access Token
                             </label>
                             <input
@@ -304,10 +365,16 @@
                     <div class="liveRemoteOptIn">
                         <label class="toggleRow" for="live-remote-toggle">
                             <span class="toggleCopy">
-                                <span class="toggleTitle">
+                                <span
+                                    class="toggleTitle"
+                                    data-i18n="liveRemoteOptInTitle"
+                                >
                                     Enable Live TV Remote &amp; Instant Preview
                                 </span>
-                                <span class="toggleDesc">
+                                <span
+                                    class="toggleDesc"
+                                    data-i18n="liveRemoteOptInDesc"
+                                >
                                     Keep session open for Live TV Remote &amp;
                                     Instant Preview — auto-logs out on
                                     disconnect or tab close.
@@ -326,6 +393,7 @@
                             id="check-reachability-button"
                             class="secondaryButton"
                             type="button"
+                            data-i18n="checkReachabilityButton"
                         >
                             Check Cast Reachability
                         </button>
@@ -333,12 +401,13 @@
                             id="connect-button"
                             class="primaryButton"
                             type="submit"
+                            data-i18n="connectButton"
                         >
                             Connect &amp; Load Settings
                         </button>
                     </div>
 
-                    <p class="privacyNote">
+                    <p class="privacyNote" data-i18n="privacyNote">
                         Requests go directly from your browser to your Jellyfin
                         server. Password and Quick Connect logins are
                         automatically signed out after saving unless Live TV
@@ -383,7 +452,11 @@
             >
                 <div class="sectionHeader">
                     <div>
-                        <h2 id="server-setup-heading" class="cardTitle">
+                        <h2
+                            id="server-setup-heading"
+                            class="cardTitle"
+                            data-i18n="serverSetupHeading"
+                        >
                             Server Cast Receiver Setup
                         </h2>
                         <p
@@ -403,6 +476,7 @@
                         id="remove-receiver-button"
                         class="secondaryButton d-none"
                         type="button"
+                        data-i18n="removeReceiverButton"
                     >
                         Remove from Server
                     </button>
@@ -410,6 +484,7 @@
                         id="install-receiver-button"
                         class="primaryButton"
                         type="button"
+                        data-i18n="installReceiverButton"
                     >
                         Install Receiver (B6A716E6)
                     </button>
@@ -424,20 +499,28 @@
                 <div class="sectionHeader">
                     <div>
                         <div class="liveHeadingRow">
-                            <h2 id="live-remote-heading" class="cardTitle">
+                            <h2
+                                id="live-remote-heading"
+                                class="cardTitle"
+                                data-i18n="liveRemoteHeading"
+                            >
                                 Live TV Remote &amp; Preview Deck
                             </h2>
-                            <span class="liveBadge">Live Session</span>
+                            <span class="liveBadge" data-i18n="liveRemoteBadge">
+                                Live Session
+                            </span>
                         </div>
-                        <p class="sectionSub">
-                            Preview unsaved edits, toggle Nerd Stats, or arm a
-                            sleep timer on an active Chromecast receiver.
+                        <p class="sectionSub" data-i18n="liveRemoteSubtitle">
+                            Preview unsaved edits, control playback, switch
+                            tracks, toggle Nerd Stats, or arm a sleep timer on
+                            an active Chromecast receiver.
                         </p>
                     </div>
                     <button
                         id="remote-disconnect-btn"
                         class="ghostButton"
                         type="button"
+                        data-i18n="remoteDisconnectButton"
                     >
                         Disconnect &amp; Log Out
                     </button>
@@ -449,6 +532,7 @@
                             <label
                                 class="fieldLabel"
                                 for="remote-session-select"
+                                data-i18n="remoteActiveTvLabel"
                             >
                                 Active Chromecast TV
                             </label>
@@ -457,7 +541,7 @@
                                 class="selectInput"
                                 disabled
                             >
-                                <option value="">
+                                <option value="" data-i18n="remoteNoTvsOption">
                                     No active Chromecast TVs found
                                 </option>
                             </select>
@@ -466,6 +550,7 @@
                             id="remote-refresh-btn"
                             class="secondaryButton"
                             type="button"
+                            data-i18n="remoteRefreshButton"
                         >
                             Refresh TVs
                         </button>
@@ -482,10 +567,154 @@
                             id="remote-create-profile-btn"
                             class="ghostButton"
                             type="button"
+                            data-i18n="remoteCreateProfileButton"
                             disabled
                         >
                             Create Profile for this TV
                         </button>
+                    </div>
+
+                    <div
+                        class="remoteTransportRow"
+                        role="group"
+                        aria-label="Playback transport controls"
+                    >
+                        <button
+                            id="remote-prev-btn"
+                            class="secondaryButton remoteTransportBtn"
+                            type="button"
+                            data-i18n="remotePreviousButton"
+                            disabled
+                        >
+                            Previous
+                        </button>
+                        <button
+                            id="remote-back-btn"
+                            class="secondaryButton remoteTransportBtn"
+                            type="button"
+                            disabled
+                        >
+                            -30s
+                        </button>
+                        <button
+                            id="remote-play-pause-btn"
+                            class="primaryButton remoteTransportBtn"
+                            type="button"
+                            data-i18n="remotePlayPauseButton"
+                            disabled
+                        >
+                            Play / Pause
+                        </button>
+                        <button
+                            id="remote-stop-btn"
+                            class="secondaryButton remoteTransportBtn"
+                            type="button"
+                            data-i18n="remoteStopButton"
+                            disabled
+                        >
+                            Stop
+                        </button>
+                        <button
+                            id="remote-fwd-btn"
+                            class="secondaryButton remoteTransportBtn"
+                            type="button"
+                            disabled
+                        >
+                            +30s
+                        </button>
+                        <button
+                            id="remote-next-btn"
+                            class="secondaryButton remoteTransportBtn"
+                            type="button"
+                            data-i18n="remoteNextButton"
+                            disabled
+                        >
+                            Next
+                        </button>
+                    </div>
+
+                    <div class="fieldGridTwo">
+                        <div class="fieldGroup">
+                            <label
+                                class="fieldLabel"
+                                for="remote-audio-select"
+                                data-i18n="remoteAudioTrackLabel"
+                            >
+                                Audio Track
+                            </label>
+                            <select
+                                id="remote-audio-select"
+                                class="selectInput"
+                                disabled
+                            >
+                                <option value="">—</option>
+                            </select>
+                        </div>
+
+                        <div class="fieldGroup">
+                            <label
+                                class="fieldLabel"
+                                for="remote-subtitle-select"
+                                data-i18n="remoteSubtitleTrackLabel"
+                            >
+                                Subtitle Track
+                            </label>
+                            <select
+                                id="remote-subtitle-select"
+                                class="selectInput"
+                                disabled
+                            >
+                                <option
+                                    value="-1"
+                                    data-i18n="remoteSubtitleOffOption"
+                                >
+                                    Off
+                                </option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="remoteSyncRow">
+                        <span
+                            class="fieldLabel remoteSyncLabel"
+                            data-i18n="remoteSubtitleSyncLabel"
+                        >
+                            Subtitle Sync
+                        </span>
+                        <div
+                            class="remoteSyncButtons"
+                            role="group"
+                            aria-label="Subtitle Sync"
+                            data-i18n-aria-label="remoteSubtitleSyncLabel"
+                        >
+                            <button
+                                id="remote-sub-offset-back-btn"
+                                class="secondaryButton remoteOffsetBtn"
+                                type="button"
+                                disabled
+                            >
+                                -0.5s
+                            </button>
+                            <button
+                                id="remote-sub-offset-reset-btn"
+                                class="secondaryButton remoteOffsetBtn"
+                                type="button"
+                                disabled
+                            >
+                                <span data-i18n="remoteSubtitleSyncResetButton"
+                                    >Reset</span
+                                >
+                                (0.0s)
+                            </button>
+                            <button
+                                id="remote-sub-offset-fwd-btn"
+                                class="secondaryButton remoteOffsetBtn"
+                                type="button"
+                                disabled
+                            >
+                                +0.5s
+                            </button>
+                        </div>
                     </div>
 
                     <div class="remoteActionRow">
@@ -493,14 +722,25 @@
                             id="remote-preview-btn"
                             class="primaryButton"
                             type="button"
+                            data-i18n="remotePreviewButton"
                             disabled
                         >
                             Push Preview to TV
                         </button>
                         <button
+                            id="remote-revert-preview-btn"
+                            class="secondaryButton"
+                            type="button"
+                            data-i18n="remoteRevertPreviewButton"
+                            disabled
+                        >
+                            Revert Preview
+                        </button>
+                        <button
                             id="remote-reload-btn"
                             class="secondaryButton"
                             type="button"
+                            data-i18n="remoteApplySavedButton"
                             disabled
                         >
                             Apply Saved Now
@@ -509,6 +749,7 @@
                             id="remote-stats-btn"
                             class="secondaryButton"
                             type="button"
+                            data-i18n="remoteToggleStatsButton"
                             disabled
                         >
                             Toggle Nerd Stats
@@ -517,7 +758,11 @@
 
                     <div class="remoteSleepRow">
                         <div class="fieldGroup remoteSleepField">
-                            <label class="fieldLabel" for="remote-sleep-select">
+                            <label
+                                class="fieldLabel"
+                                for="remote-sleep-select"
+                                data-i18n="remoteSleepTimerLabel"
+                            >
                                 Sleep Timer
                             </label>
                             <select
@@ -538,6 +783,7 @@
                             id="remote-sleep-apply-btn"
                             class="secondaryButton"
                             type="button"
+                            data-i18n="remoteSleepApplyButton"
                             disabled
                         >
                             Apply Sleep Timer
@@ -557,6 +803,7 @@
                             id="preferences-heading"
                             class="cardTitle"
                             tabindex="-1"
+                            data-i18n="preferencesHeading"
                         >
                             Receiver Preferences
                         </h2>
@@ -570,6 +817,7 @@
                         id="disconnect-button"
                         class="ghostButton"
                         type="button"
+                        data-i18n="disconnectButton"
                     >
                         Disconnect
                     </button>
@@ -578,11 +826,18 @@
                 <div id="profile-bar" class="profileBar">
                     <div class="profileSelectRow">
                         <div class="fieldGroup profileSelectField">
-                            <label class="fieldLabel" for="profile-select">
+                            <label
+                                class="fieldLabel"
+                                for="profile-select"
+                                data-i18n="profileLabel"
+                            >
                                 Device Profile
                             </label>
                             <select id="profile-select" class="selectInput">
-                                <option value="">
+                                <option
+                                    value=""
+                                    data-i18n="profileGlobalDefault"
+                                >
                                     All TVs (Global Default)
                                 </option>
                             </select>
@@ -591,6 +846,7 @@
                             id="profile-delete-btn"
                             class="secondaryButton"
                             type="button"
+                            data-i18n="profileRemoveButton"
                             disabled
                         >
                             Remove Profile
@@ -598,7 +854,11 @@
                     </div>
                     <div class="profileAddRow">
                         <div class="fieldGroup profileNameField">
-                            <label class="fieldLabel" for="profile-name-input">
+                            <label
+                                class="fieldLabel"
+                                for="profile-name-input"
+                                data-i18n="profileAddLabel"
+                            >
                                 Add Per-TV Override Profile
                             </label>
                             <input
@@ -607,12 +867,14 @@
                                 type="text"
                                 maxlength="64"
                                 placeholder="e.g. Living Room TV"
+                                data-i18n-placeholder="profileAddPlaceholder"
                             />
                         </div>
                         <button
                             id="profile-add-btn"
                             class="secondaryButton"
                             type="button"
+                            data-i18n="profileAddButton"
                         >
                             Add TV Profile
                         </button>
@@ -631,7 +893,10 @@
                     ></ul>
 
                     <fieldset class="prefGroup">
-                        <legend class="groupLegend">
+                        <legend
+                            class="groupLegend"
+                            data-i18n="sectionAppearance"
+                        >
                             Appearance &amp; Theme
                         </legend>
 
@@ -770,6 +1035,178 @@
                                         </span>
                                     </span>
                                 </label>
+                            </div>
+                        </div>
+
+                        <div class="fieldGroup">
+                            <span
+                                class="fieldLabel"
+                                data-i18n="customAccentLabel"
+                            >
+                                Custom Accent Color
+                            </span>
+                            <p class="privacyNote" data-i18n="customAccentDesc">
+                                Override the active theme accent across progress
+                                bars, focus rings, and overlays.
+                            </p>
+                            <div
+                                id="accent-swatch-group"
+                                class="accentSwatchRow"
+                                role="group"
+                                aria-label="Custom Accent Color"
+                                data-i18n-aria-label="customAccentLabel"
+                            >
+                                <button
+                                    id="pref-accent-swatch-default"
+                                    class="accentSwatchBtn isActive"
+                                    type="button"
+                                    data-accent-swatch="default"
+                                    data-accent-hex=""
+                                    aria-pressed="true"
+                                >
+                                    <span
+                                        class="accentSwatchDot"
+                                        aria-hidden="true"
+                                    ></span>
+                                    <span
+                                        class="accentSwatchLabel"
+                                        data-i18n="customAccentDefault"
+                                    >
+                                        Theme Default
+                                    </span>
+                                </button>
+                                <button
+                                    id="pref-accent-swatch-nord-frost"
+                                    class="accentSwatchBtn"
+                                    type="button"
+                                    data-accent-swatch="nord-frost"
+                                    data-accent-hex="#88C0D0"
+                                    aria-pressed="false"
+                                >
+                                    <span
+                                        class="accentSwatchDot"
+                                        aria-hidden="true"
+                                    ></span>
+                                    <span class="accentSwatchLabel"
+                                        >Nord Frost</span
+                                    >
+                                </button>
+                                <button
+                                    id="pref-accent-swatch-jellyfin-cyan"
+                                    class="accentSwatchBtn"
+                                    type="button"
+                                    data-accent-swatch="jellyfin-cyan"
+                                    data-accent-hex="#00A4DC"
+                                    aria-pressed="false"
+                                >
+                                    <span
+                                        class="accentSwatchDot"
+                                        aria-hidden="true"
+                                    ></span>
+                                    <span class="accentSwatchLabel"
+                                        >Jellyfin Cyan</span
+                                    >
+                                </button>
+                                <button
+                                    id="pref-accent-swatch-aurora-amber"
+                                    class="accentSwatchBtn"
+                                    type="button"
+                                    data-accent-swatch="aurora-amber"
+                                    data-accent-hex="#D08770"
+                                    aria-pressed="false"
+                                >
+                                    <span
+                                        class="accentSwatchDot"
+                                        aria-hidden="true"
+                                    ></span>
+                                    <span class="accentSwatchLabel"
+                                        >Aurora Amber</span
+                                    >
+                                </button>
+                                <button
+                                    id="pref-accent-swatch-aurora-green"
+                                    class="accentSwatchBtn"
+                                    type="button"
+                                    data-accent-swatch="aurora-green"
+                                    data-accent-hex="#A3BE8C"
+                                    aria-pressed="false"
+                                >
+                                    <span
+                                        class="accentSwatchDot"
+                                        aria-hidden="true"
+                                    ></span>
+                                    <span class="accentSwatchLabel"
+                                        >Aurora Green</span
+                                    >
+                                </button>
+                                <button
+                                    id="pref-accent-swatch-aurora-purple"
+                                    class="accentSwatchBtn"
+                                    type="button"
+                                    data-accent-swatch="aurora-purple"
+                                    data-accent-hex="#B48EAD"
+                                    aria-pressed="false"
+                                >
+                                    <span
+                                        class="accentSwatchDot"
+                                        aria-hidden="true"
+                                    ></span>
+                                    <span class="accentSwatchLabel"
+                                        >Aurora Purple</span
+                                    >
+                                </button>
+                                <button
+                                    id="pref-accent-swatch-aurora-rose"
+                                    class="accentSwatchBtn"
+                                    type="button"
+                                    data-accent-swatch="aurora-rose"
+                                    data-accent-hex="#BF616A"
+                                    aria-pressed="false"
+                                >
+                                    <span
+                                        class="accentSwatchDot"
+                                        aria-hidden="true"
+                                    ></span>
+                                    <span class="accentSwatchLabel"
+                                        >Aurora Rose</span
+                                    >
+                                </button>
+                            </div>
+
+                            <div class="accentCustomRow">
+                                <label
+                                    class="fieldLabel accentCustomLabel"
+                                    for="pref-custom-accent-hex"
+                                    data-i18n="customAccentHexLabel"
+                                >
+                                    Custom Hex Color
+                                </label>
+                                <div class="accentInputGroup">
+                                    <input
+                                        id="pref-custom-accent-picker"
+                                        class="accentColorPicker"
+                                        type="color"
+                                        value="#88c0d0"
+                                        aria-label="Custom Accent Color"
+                                        data-i18n-aria-label="customAccentLabel"
+                                    />
+                                    <input
+                                        id="pref-custom-accent-hex"
+                                        class="textInput accentHexInput"
+                                        type="text"
+                                        maxlength="7"
+                                        placeholder="#88C0D0"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                    />
+                                    <button
+                                        id="pref-custom-accent-clear"
+                                        class="secondaryButton"
+                                        type="button"
+                                    >
+                                        Clear
+                                    </button>
+                                </div>
                             </div>
                         </div>
 
@@ -1484,7 +1921,7 @@
                     </fieldset>
 
                     <fieldset class="prefGroup">
-                        <legend class="groupLegend">
+                        <legend class="groupLegend" data-i18n="sectionPlayback">
                             Playback, Codecs &amp; Buffer
                         </legend>
 
@@ -1677,7 +2114,12 @@
                     </fieldset>
 
                     <fieldset class="prefGroup">
-                        <legend class="groupLegend">Subtitles</legend>
+                        <legend
+                            class="groupLegend"
+                            data-i18n="sectionSubtitles"
+                        >
+                            Subtitles
+                        </legend>
 
                         <div class="fieldGroup">
                             <label
@@ -1925,7 +2367,7 @@
                     </fieldset>
 
                     <fieldset class="prefGroup">
-                        <legend class="groupLegend">
+                        <legend class="groupLegend" data-i18n="sectionBinge">
                             Binge, Segments &amp; Audio
                         </legend>
 
@@ -2099,7 +2541,9 @@
                     </fieldset>
 
                     <fieldset class="prefGroup">
-                        <legend class="groupLegend">Ambient &amp; OLED</legend>
+                        <legend class="groupLegend" data-i18n="sectionAmbient">
+                            Ambient &amp; OLED
+                        </legend>
 
                         <label class="toggleRow" for="pref-show-ambient-fanart">
                             <span class="toggleCopy">
@@ -2204,6 +2648,29 @@
                             />
                         </label>
 
+                        <label class="toggleRow" for="pref-show-ambient-date">
+                            <span class="toggleCopy">
+                                <span
+                                    class="toggleTitle"
+                                    data-i18n="ambientDateTitle"
+                                >
+                                    Show date below ambient clock
+                                </span>
+                                <span
+                                    class="toggleDesc"
+                                    data-i18n="ambientDateDesc"
+                                >
+                                    Display a localized short date beneath the
+                                    idle screen clock.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-show-ambient-date"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
                         <div class="fieldGridTwo">
                             <div class="fieldGroup">
                                 <label
@@ -2270,6 +2737,7 @@
                             id="reset-defaults-button"
                             class="secondaryButton"
                             type="button"
+                            data-i18n="resetDefaultsButton"
                         >
                             Reset to Defaults
                         </button>
@@ -2277,6 +2745,7 @@
                             id="save-button"
                             class="primaryButton"
                             type="submit"
+                            data-i18n="saveButton"
                         >
                             Save to Jellyfin
                         </button>

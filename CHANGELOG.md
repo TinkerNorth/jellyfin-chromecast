@@ -7,10 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.0] - 2026-12-20
+
+### Added
+
+- **Live Subtitle Sync Offset (`±5s`)**: Adjust external client-rendered WebVTT/SRT, ASS/SSA, and Blu-ray PGS subtitle timing live in `±0.5s` increments (clamped `[-5000 ms, +5000 ms]`, guarded strictly to active video items with canvas subtitles) via keyboard/D-pad (`[`, `]`, `\`), Cast custom namespace (`SetSubtitleOffset`), WebSocket `SendString`, or `/settings.html` Live TV Remote, surfaced in `#pause-sub-offset`, OSD toasts, and Nerd Stats (`Subtitle Sync`).
+- **Full Live TV Remote Transport, Track Picker & Revert Preview (`/settings.html`)**: Added relative Play/Pause, Stop, Previous, Next, Rewind (`-30s`), and FastForward (`+30s`) playstate controls (`POST /Sessions/{id}/Playing/{Command}`), live Audio & Subtitle track selectors (`SetAudioStreamIndex` / `SetSubtitleStreamIndex` populated from enriched `GET /Sessions` `MediaStreams`), live PlayMethod / TranscodeReasons session readout, Subtitle Sync Offset buttons, and **Revert Preview** (restoring saved global + per-TV preferences in memory and reloading saved preferences on the TV).
+- **Plain-English Transcode Reason Chip**: Parses `TranscodeReasons` from `TranscodingUrl` (`src/domain/deliveredStream.ts`) into concise localized living-room explanations (`Tone-mapping HDR → SDR`, `Converting TrueHD → AAC`, `Burning in subtitles`, `Lowering bitrate`, `Remuxing container`) shown as warm-amber chips on Stage 4 (`#loading-transcode-reason`) and Rich Pause HUD (`#pause-transcode-reason`).
+- **D-pad / Touch Chapter Stepping & Touch Progress Scrubbing**: Wired `PageUp`/`PageDown` (`Shift+ArrowRight`/`Shift+ArrowLeft`) and `#touch-prev-chapter` / `#touch-next-chapter` buttons with instant Trickplay chapter previews, plus direct tap/scrub seeking on `#pause-progress-track` for touch displays (guarded against Live TV, photo mode, and dimmed/hidden HUDs).
+- **Custom Accent Color, Ambient Date & Localized `/settings.html` (`en`/`de`/`es`/`fr`)**: Added validated `customAccentHex` (6 curated Nord/Jellyfin swatches + native color/hex picker in `/settings.html` upholding strict `style-src 'self'` CSP), optional `showAmbientDate` (`#waiting-date` beside `#waiting-clock` via `Intl.DateTimeFormat`), and full companion settings localization (`src/domain/settingsI18n.ts`, `#settings-locale-select`, persisted in `localStorage['tinkernorth-settings-locale']`).
+- **Crash-Surviving `localStorage` Breadcrumbs**: Persists the sanitized 20-entry diagnostic ring buffer (`src/domain/breadcrumbs.ts`) to `localStorage` (with `sessionStorage` fallback), scrubbing URLs (`http`/`https`/`ws`/`wss`), secret params, Bearer tokens, and omitting media titles from `playback_ready` so crash history survives Chromecast Ultra OOM tab relaunches without retaining viewing history.
+
 ### Changed
 
-- Migrated production hosting of `https://jellyfin-cast.tinkernorth.com/` from GitHub Pages to **AWS S3 (private bucket + OAC) + CloudFront + ACM (`*.tinkernorth.com`) + Route53**, activating live HTTP security headers (`HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, and per-route `Content-Security-Policy` with `frame-ancestors 'none'`) and split `Cache-Control` (`no-cache` on HTML, `public, max-age=31536000, immutable` on `/assets/*`).
-- Updated `.github/workflows/release.yml` and `.github/workflows/rollback.yml` to deploy and roll back via keyless GitHub Actions OIDC (`aws-actions/configure-aws-credentials`) into the locked `production` environment, removed obsolete `src/public/CNAME`, and documented the AWS hosting stack in `docs/DEPLOYMENT.md`.
+- Scoped Live TV Remote session discovery in `/settings.html` with `controllableByUserId` (`activeSession.userId`) for multi-user Jellyfin servers and hardened `sendPlaystateCommand` / `sendSessionCommand` against whitespace-only session IDs or parameterless `Seek` calls.
+- Migrated production hosting of `https://jellyfin-cast.tinkernorth.com/` from GitHub Pages to **AWS S3 (private bucket + OAC) + CloudFront + ACM (`*.tinkernorth.com`) + Route53**, activating live HTTP security headers (`HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, and per-route `Content-Security-Policy` with `frame-ancestors 'none'`) and split `Cache-Control` (`no-cache` on HTML, `public, max-age=31536000, immutable` on `/assets/*`), deployed via keyless GitHub Actions OIDC (`docs/DEPLOYMENT.md`).
+- Refreshed all 5 `README.md` screenshots in `docs/screenshots/` to showcase `v4.5.0` visuals using open-license media.
+
+### Fixed
+
+- Fixed a 23 px vertical overlap between `#waiting-description` and `#browse-shelf-heading` on the Ambient Idle screen when the Continue Watching shelf is visible (`src/css/receiver.css`), and unified TV theme card heights in `.themePickerGrid` (`src/css/settings.css`).
 
 ## [4.4.0] - 2026-12-20
 

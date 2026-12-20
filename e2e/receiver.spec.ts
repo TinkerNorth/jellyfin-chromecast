@@ -34,6 +34,12 @@ interface RecordedApiRequest {
     readonly url: string;
 }
 
+interface RecordedPlaystateCommand {
+    readonly command: string;
+    readonly seekPositionTicks: number | null;
+    readonly sessionId: string;
+}
+
 interface RecordedSessionCommand {
     readonly body: unknown;
     readonly sessionId: string;
@@ -42,6 +48,7 @@ interface RecordedSessionCommand {
 interface TestServerHandle {
     readonly apiBaseUrl: string;
     readonly close: () => Promise<void>;
+    readonly playstateCommands: RecordedPlaystateCommand[];
     readonly receiverUrl: string;
     readonly requests: RecordedApiRequest[];
     readonly rotateResumeItems: () => void;
@@ -1060,7 +1067,8 @@ async function expectSteadyStatePlaybackGpuAudit(page: Page): Promise<void> {
             '#music-visualizer',
             '#touch-controls',
             '#livetv-bar',
-            '#rebuffer-scrim'
+            '#rebuffer-scrim',
+            '#waiting-date'
         ];
         const nonHiddenInactive: Record<string, string> = {};
 
@@ -1537,6 +1545,7 @@ async function startTestServer(
 ): Promise<TestServerHandle> {
     const delayMovieAMs = options.delayMovieAMs ?? 0;
     const delayMovieStage4Ms = options.delayMovieStage4Ms ?? 0;
+    const playstateCommands: RecordedPlaystateCommand[] = [];
     const requests: RecordedApiRequest[] = [];
     const savedPreferences: unknown[] = [];
     const savedServerConfigs: unknown[] = [];
@@ -1864,13 +1873,55 @@ async function startTestServer(
                         DeviceName: 'Living Room Ultra',
                         Id: 'sess-cast-ultra',
                         NowPlayingItem: {
+                            MediaStreams: [
+                                {
+                                    Codec: 'eac3',
+                                    DisplayTitle: 'English 5.1 E-AC-3',
+                                    Index: 1,
+                                    IsDefault: true,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                },
+                                {
+                                    Codec: 'aac',
+                                    DisplayTitle: 'Japanese 2.0 AAC',
+                                    Index: 4,
+                                    IsDefault: false,
+                                    Language: 'jpn',
+                                    Type: 'Audio'
+                                },
+                                {
+                                    Codec: 'vtt',
+                                    DisplayTitle: 'English (VTT)',
+                                    Index: 2,
+                                    IsDefault: true,
+                                    Language: 'eng',
+                                    Type: 'Subtitle'
+                                },
+                                {
+                                    Codec: 'vtt',
+                                    DisplayTitle: 'Deutsch (VTT)',
+                                    Index: 3,
+                                    IsDefault: false,
+                                    Language: 'deu',
+                                    Type: 'Subtitle'
+                                }
+                            ],
                             Name: 'Interstellar',
+                            RunTimeTicks: 3_600_000_000,
                             Type: 'Movie'
                         },
                         PlayState: {
-                            IsPaused: false
+                            AudioStreamIndex: 1,
+                            IsPaused: false,
+                            PlayMethod: 'Transcode',
+                            PositionTicks: 600_000_000,
+                            SubtitleStreamIndex: 2
                         },
                         SupportsRemoteControl: true,
+                        TranscodingInfo: {
+                            TranscodeReasons: ['VideoRangeTypeNotSupported']
+                        },
                         UserName: 'alice'
                     },
                     {
@@ -1882,6 +1933,34 @@ async function startTestServer(
                         UserName: 'alice'
                     }
                 ]);
+
+                return;
+            }
+
+            const playstateCmdMatch =
+                /^\/api\/Sessions\/([^/]+)\/Playing\/([^/]+)$/.exec(pathname);
+
+            if (
+                method === 'POST' &&
+                playstateCmdMatch?.[1] &&
+                playstateCmdMatch[2]
+            ) {
+                const parsedUrl = new URL(url, 'http://127.0.0.1');
+                const rawTicks =
+                    parsedUrl.searchParams.get('seekPositionTicks');
+                const parsedTicks =
+                    rawTicks !== null && rawTicks.trim().length > 0
+                        ? Number(rawTicks)
+                        : Number.NaN;
+
+                playstateCommands.push({
+                    command: decodeURIComponent(playstateCmdMatch[2]),
+                    seekPositionTicks: Number.isFinite(parsedTicks)
+                        ? parsedTicks
+                        : null,
+                    sessionId: decodeURIComponent(playstateCmdMatch[1])
+                });
+                sendNoContent(res);
 
                 return;
             }
@@ -2983,6 +3062,68 @@ async function startTestServer(
                 return;
             }
 
+            if (pathname === '/api/Items/movie-tx-reasons/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 48_000_000,
+                            Container: 'mkv',
+                            DefaultAudioStreamIndex: 1,
+                            DefaultSubtitleStreamIndex: null,
+                            Id: 'src-tx-reasons',
+                            MediaStreams: [
+                                {
+                                    BitRate: 44_000_000,
+                                    Codec: 'hevc',
+                                    Height: 2160,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    VideoRange: 'HDR',
+                                    VideoRangeType: 'HDR10',
+                                    Width: 3840
+                                },
+                                {
+                                    BitRate: 3_800_000,
+                                    Channels: 8,
+                                    Codec: 'truehd',
+                                    DisplayTitle: 'English TrueHD 7.1',
+                                    Index: 1,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                }
+                            ],
+                            RunTimeTicks: 72_000_000_000,
+                            SupportsDirectPlay: false,
+                            SupportsDirectStream: false,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl:
+                                '/api/videos/movie-tx-reasons/main.m3u8?VideoCodec=hevc,h264&AudioCodec=aac&VideoBitrate=25000000&AudioBitrate=384000&MaxWidth=3840&MaxHeight=2160&SegmentContainer=mp4&hevc-rangetype=SDR&aac-audiochannels=2&TranscodeReasons=VideoRangeTypeNotSupported,AudioCodecNotSupported'
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-tx-reasons'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-tx-reasons') {
+                sendJson(res, {
+                    BackdropImageTags: ['tx-reasons-bd'],
+                    Id: 'movie-tx-reasons',
+                    ImageTags: { Primary: 'tx-reasons-poster' },
+                    MediaType: 'Video',
+                    Name: 'Tone-Mapped Epic',
+                    OfficialRating: 'PG-13',
+                    ProductionYear: 2025,
+                    RunTimeTicks: 72_000_000_000,
+                    Type: 'Movie'
+                });
+
+                return;
+            }
+
             if (pathname === '/api/Items/xss-item') {
                 sendJson(res, {
                     Id: 'xss-item',
@@ -3033,6 +3174,7 @@ async function startTestServer(
                 });
                 server.closeAllConnections();
             }),
+        playstateCommands,
         receiverUrl: `${baseUrl}/receiver/`,
         requests,
         rotateResumeItems: (): void => {
@@ -7493,7 +7635,8 @@ test('v4.4.0 companion /settings.html: per-device profile save + auto-logout wit
             server.requests.some(
                 (r) =>
                     r.method === 'GET' &&
-                    r.url === '/api/Sessions?activeWithinSeconds=960'
+                    r.url ===
+                        '/api/Sessions?activeWithinSeconds=960&controllableByUserId=u-1'
             )
         ).toBe(true);
 
@@ -7737,6 +7880,988 @@ test('v4.4.0 live Chromecast Ultra permanent-buffering regression: mid-playback 
         expect(pausedBufferingIgnored.scrimHidden).toBe(true);
         expect(pausedBufferingIgnored.scrimDisplay).toBe('none');
 
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.5.0 live subtitle sync offset (], WebSocket SendString, [, \\) shifts canvas WebVTT cues, pause badge, Nerd Stats, and persists crash-surviving localStorage breadcrumbs across reload', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.keyboard.press(']');
+        await expect(page.locator('#osd-toast')).toHaveClass(/d-none/);
+        expect(
+            await page.evaluate(() =>
+                window.localStorage.getItem('tinkernorth:breadcrumbs:v1')
+            )
+        ).toBeNull();
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-vtt-hdr',
+                            Name: 'HDR Multi-Sub Feature',
+                            Type: 'Movie'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+
+            return (
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                document.body.classList.contains('playback') &&
+                loadingOverlay !== null &&
+                !loadingOverlay.classList.contains('is-dissolving') &&
+                getComputedStyle(loadingOverlay).display === 'none'
+            );
+        });
+
+        await expect.poll(() => server.wsConnections.length).toBeGreaterThan(0);
+
+        await expect
+            .poll(async () => {
+                await page.evaluate(() => {
+                    window.__testCast?.emitTimeUpdate(10);
+                });
+
+                const metrics = await inspectSubtitleCanvasPixels(page);
+
+                return metrics.opaquePixelCount;
+            })
+            .toBeGreaterThan(200);
+
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(4.6);
+        });
+        await expect
+            .poll(
+                async () =>
+                    (await inspectSubtitleCanvasPixels(page)).opaquePixelCount
+            )
+            .toBe(0);
+
+        await page.keyboard.press(']');
+
+        await expect(page.locator('#osd-toast')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#osd-toast-label')).toHaveText(
+            'Subtitle sync: +0.5s'
+        );
+        await expect
+            .poll(
+                async () =>
+                    (await inspectSubtitleCanvasPixels(page)).opaquePixelCount
+            )
+            .toBeGreaterThan(200);
+
+        server.sendWsJson({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        deltaMs: 500,
+                        tinkernorth: 'SetSubtitleOffset'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+
+        await expect(page.locator('#osd-toast-label')).toHaveText(
+            'Subtitle sync: +1.0s'
+        );
+
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(4.2);
+        });
+        await expect
+            .poll(
+                async () =>
+                    (await inspectSubtitleCanvasPixels(page)).opaquePixelCount
+            )
+            .toBeGreaterThan(200);
+
+        await page.keyboard.press('[');
+
+        await expect(page.locator('#osd-toast-label')).toHaveText(
+            'Subtitle sync: +0.5s'
+        );
+        await expect
+            .poll(
+                async () =>
+                    (await inspectSubtitleCanvasPixels(page)).opaquePixelCount
+            )
+            .toBe(0);
+
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(4.6);
+            window.__testCast?.emitPause();
+        });
+
+        await expect(page.locator('#pause-sub-offset')).not.toHaveClass(
+            /d-none/
+        );
+        await expect(page.locator('#pause-sub-offset')).toHaveText(
+            'Subtitle sync: +0.5s'
+        );
+
+        await page.keyboard.press('i');
+        await expect(page.locator('#stats-overlay')).not.toHaveClass(/d-none/);
+
+        const statsWithOffset = await readStatsCard(page);
+
+        expect(statsWithOffset.visible).toBe(true);
+        expect(statsWithOffset.rows['Subtitle Sync']).toBe('+0.5s');
+
+        await page.keyboard.press('\\');
+
+        await expect(page.locator('#osd-toast-label')).toHaveText(
+            'Subtitle sync: 0.0s'
+        );
+        await expect(page.locator('#pause-sub-offset')).toHaveClass(/d-none/);
+        await expect
+            .poll(
+                async () =>
+                    (await inspectSubtitleCanvasPixels(page)).opaquePixelCount
+            )
+            .toBe(0);
+
+        const statsAfterReset = await readStatsCard(page);
+
+        expect(statsAfterReset.rows['Subtitle Sync']).toBeUndefined();
+
+        const storedBreadcrumbsRaw = await page.evaluate(() =>
+            window.localStorage.getItem('tinkernorth:breadcrumbs:v1')
+        );
+
+        expect(storedBreadcrumbsRaw).not.toBeNull();
+        expect(storedBreadcrumbsRaw).not.toContain('HDR Multi-Sub Feature');
+
+        const storedBreadcrumbs: unknown = JSON.parse(
+            storedBreadcrumbsRaw ?? '[]'
+        );
+
+        expect(Array.isArray(storedBreadcrumbs)).toBe(true);
+        expect(
+            Array.isArray(storedBreadcrumbs) &&
+                storedBreadcrumbs.some(
+                    (entry) =>
+                        isRecord(entry) &&
+                        entry['kind'] === 'playback_ready' &&
+                        entry['detail'] === 'DirectPlay'
+                )
+        ).toBe(true);
+        expect(
+            Array.isArray(storedBreadcrumbs) &&
+                storedBreadcrumbs.some(
+                    (entry) =>
+                        isRecord(entry) &&
+                        entry['kind'] === 'subtitle_sync' &&
+                        entry['detail'] === '+1.0s'
+                )
+        ).toBe(true);
+
+        await expectZeroStoredAuthTokens(page);
+        expect(await diagnostics.getCspViolations()).toStrictEqual([]);
+
+        await page.evaluate(() => {
+            window.sessionStorage.clear();
+        });
+        await page.reload({ waitUntil: 'networkidle' });
+
+        const postReloadStorage = await page.evaluate(() => ({
+            localBreadcrumbs: window.localStorage.getItem(
+                'tinkernorth:breadcrumbs:v1'
+            ),
+            sessionLength: window.sessionStorage.length
+        }));
+
+        expect(postReloadStorage.sessionLength).toBe(0);
+        expect(postReloadStorage.localBreadcrumbs).not.toBeNull();
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: { items: [{ Id: 'movie-b', Type: 'Movie' }] },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                document.body.classList.contains('playback')
+        );
+
+        await page.keyboard.press(']');
+        await expect(page.locator('#osd-toast')).toHaveClass(/d-none/);
+
+        await page.keyboard.press('i');
+        await expect(page.locator('#stats-overlay')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#stats-breadcrumbs')).not.toHaveClass(
+            /d-none/
+        );
+
+        const persistedTrailTexts = await page.evaluate(() =>
+            Array.from(
+                document.querySelectorAll('#stats-breadcrumbs .breadcrumbItem')
+            ).map((el) => el.textContent.trim())
+        );
+
+        expect(persistedTrailTexts.length).toBeGreaterThan(0);
+        expect(
+            persistedTrailTexts.some((line) =>
+                line.includes('subtitle_sync: 0.0s')
+            )
+        ).toBe(true);
+        expect(
+            persistedTrailTexts.some((line) =>
+                line.includes('playback_ready: DirectPlay')
+            )
+        ).toBe(true);
+        expect(persistedTrailTexts.join('\n')).not.toContain(
+            'HDR Multi-Sub Feature'
+        );
+        expect(persistedTrailTexts.join('\n')).not.toContain('Movie B');
+
+        const postReloadBreadcrumbsRaw = await page.evaluate(
+            () =>
+                window.localStorage.getItem('tinkernorth:breadcrumbs:v1') ?? ''
+        );
+
+        expect(postReloadBreadcrumbsRaw).not.toContain('HDR Multi-Sub Feature');
+        expect(postReloadBreadcrumbsRaw).not.toContain('Movie B');
+
+        await expectZeroStoredAuthTokens(page);
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.5.0 plain-English transcode reason chip (Stage 4 + Rich/Minimal Pause + Direct Play), custom accent color, ambient date, chapter stepping, and touch scrub', async ({
+    page
+}) => {
+    const server = await startTestServer({
+        customPrefs: {
+            autoSkipIntro: 'false',
+            showCodecBadges: 'true',
+            showUpNext: 'true'
+        }
+    });
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    await page.addInitScript(() => {
+        window.__deviceCapsOverride = { touch_input_supported: true };
+    });
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await expect(page.locator('body')).toHaveClass(/\bwaiting\b/);
+        await expect(page.locator('body')).toHaveClass(/\bis-touch\b/);
+        await expect(page.locator('#waiting-date')).toHaveClass(/d-none/);
+
+        await page.evaluate(() => {
+            window.__testCast?.sendTinkerNorth({
+                command: 'PreviewPreferences',
+                options: {
+                    customAccentHex: '#D08770',
+                    showAmbientDate: true
+                }
+            });
+        });
+
+        const customAccentAndDate = await page.evaluate(() => {
+            const waitingDate = document.getElementById('waiting-date');
+
+            return {
+                dateDisplay: waitingDate
+                    ? getComputedStyle(waitingDate).display
+                    : '',
+                dateHidden: waitingDate?.classList.contains('d-none') ?? true,
+                dateText: waitingDate?.textContent.trim() ?? '',
+                inlineAccent: document.body.style
+                    .getPropertyValue('--tn-accent')
+                    .trim()
+            };
+        });
+
+        expect(customAccentAndDate.inlineAccent).toBe('#D08770');
+        expect(customAccentAndDate.dateHidden).toBe(false);
+        expect(customAccentAndDate.dateDisplay).toBe('block');
+        expect(customAccentAndDate.dateText.length).toBeGreaterThan(0);
+
+        await page.evaluate(() => {
+            window.__testCast?.sendTinkerNorth({
+                command: 'PreviewPreferences',
+                options: { customAccentHex: '' }
+            });
+        });
+
+        const clearedAccent = await page.evaluate(() => ({
+            computedAccent: getComputedStyle(document.body)
+                .getPropertyValue('--tn-accent')
+                .trim(),
+            inlineAccent: document.body.style
+                .getPropertyValue('--tn-accent')
+                .trim()
+        }));
+
+        expect(clearedAccent.inlineAccent).toBe('');
+        expect(clearedAccent.computedAccent).toBe('#88c0d0');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.setHoldPlaying(true);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-tx-reasons',
+                            Name: 'Tone-Mapped Epic',
+                            Type: 'Movie'
+                        }
+                    ]
+                },
+                receiverName: 'Kitchen Hub',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 1
+        );
+
+        const stage4TranscodeReason = await page.evaluate(() => {
+            const chip = document.getElementById('loading-transcode-reason');
+
+            return {
+                bodyLoading: document.body.classList.contains('loading'),
+                display: chip ? getComputedStyle(chip).display : '',
+                hidden: chip?.classList.contains('d-none') ?? true,
+                text: chip?.textContent.trim() ?? ''
+            };
+        });
+
+        expect(stage4TranscodeReason.bodyLoading).toBe(true);
+        expect(stage4TranscodeReason.hidden).toBe(false);
+        expect(stage4TranscodeReason.display).not.toBe('none');
+        expect(stage4TranscodeReason.text).toContain('Tone-mapping HDR → SDR');
+        expect(stage4TranscodeReason.text).toContain('Converting TrueHD → AAC');
+
+        await page.evaluate(() => {
+            window.__testCast?.setHoldPlaying(false);
+            window.__testCast?.emitPlaying();
+        });
+
+        await page.waitForFunction(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+
+            return (
+                document.body.classList.contains('playback') &&
+                loadingOverlay !== null &&
+                !loadingOverlay.classList.contains('is-dissolving') &&
+                getComputedStyle(loadingOverlay).display === 'none'
+            );
+        });
+
+        const waitingDateInPlayback = await page.evaluate(() => {
+            const el = document.getElementById('waiting-date');
+
+            return el ? getComputedStyle(el).display : '';
+        });
+
+        expect(waitingDateInPlayback).toBe('none');
+        await expectSteadyStatePlaybackGpuAudit(page);
+
+        await page.evaluate(() => {
+            window.__testCast?.emitPause();
+        });
+
+        await page.waitForFunction(() =>
+            document.body.classList.contains('is-paused')
+        );
+
+        const richPauseReason = await page.evaluate(() => {
+            const chip = document.getElementById('pause-transcode-reason');
+
+            return {
+                display: chip ? getComputedStyle(chip).display : '',
+                hidden: chip?.classList.contains('d-none') ?? true,
+                text: chip?.textContent.trim() ?? ''
+            };
+        });
+
+        expect(richPauseReason.hidden).toBe(false);
+        expect(richPauseReason.display).not.toBe('none');
+        expect(richPauseReason.text).toContain('Tone-mapping HDR → SDR');
+        expect(richPauseReason.text).toContain('Converting TrueHD → AAC');
+
+        await page.evaluate(() => {
+            window.__testCast?.sendTinkerNorth({
+                command: 'PreviewPreferences',
+                options: { pauseHudStyle: 'minimal' }
+            });
+        });
+
+        const minimalPauseReasonDisplay = await page.evaluate(() => {
+            const chip = document.getElementById('pause-transcode-reason');
+
+            return chip ? getComputedStyle(chip).display : '';
+        });
+
+        expect(minimalPauseReasonDisplay).toBe('none');
+
+        await page.evaluate(() => {
+            window.__testCast?.sendTinkerNorth({
+                command: 'PreviewPreferences',
+                options: { pauseHudStyle: 'rich' }
+            });
+        });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'ep-1',
+                            IndexNumber: 1,
+                            MediaType: 'Video',
+                            Name: 'Pilot Episode',
+                            ParentIndexNumber: 1,
+                            SeriesName: 'Cosmic Frontier',
+                            Type: 'Episode'
+                        }
+                    ]
+                },
+                receiverName: 'Kitchen Hub',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 2 &&
+                document.body.classList.contains('playback')
+        );
+
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(5);
+            window.__testCast?.emitPause();
+        });
+
+        await page.waitForFunction(() =>
+            document.body.classList.contains('is-paused')
+        );
+
+        const directPlayReason = await page.evaluate(() => {
+            const chip = document.getElementById('pause-transcode-reason');
+
+            return {
+                display: chip ? getComputedStyle(chip).display : '',
+                hidden: chip?.classList.contains('d-none') ?? false,
+                text: chip?.textContent.trim() ?? ''
+            };
+        });
+
+        expect(directPlayReason.hidden).toBe(true);
+        expect(directPlayReason.display).toBe('none');
+        expect(directPlayReason.text).toBe('');
+
+        await page.evaluate(() => {
+            window.__testCast?.emitPlaying();
+        });
+
+        await page.keyboard.press('PageUp');
+        await expect
+            .poll(() =>
+                page.evaluate(() => window.__testCast?.getSeekCalls() ?? [])
+            )
+            .toStrictEqual([10]);
+        await expect(page.locator('#osd-toast')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#osd-toast-label')).toHaveText(
+            'Opening Titles'
+        );
+        await expect(page.locator('#osd-toast-detail')).toHaveText('0:10');
+
+        await page.keyboard.press('Shift+ArrowRight');
+        await expect
+            .poll(() =>
+                page.evaluate(() => window.__testCast?.getSeekCalls() ?? [])
+            )
+            .toStrictEqual([10, 120]);
+        await expect(page.locator('#osd-toast-label')).toHaveText('Act One');
+        await expect(page.locator('#osd-toast-detail')).toHaveText('2:00');
+
+        await page.evaluate(() => {
+            window.__testCast?.emitPause();
+        });
+
+        await page.waitForFunction(() => {
+            const touch = document.getElementById('touch-controls');
+
+            return (
+                document.body.classList.contains('is-paused') &&
+                touch !== null &&
+                getComputedStyle(touch).display === 'flex'
+            );
+        });
+
+        await page.click('#touch-next-chapter');
+        await expect
+            .poll(() =>
+                page.evaluate(() => window.__testCast?.getSeekCalls() ?? [])
+            )
+            .toStrictEqual([10, 120, 240]);
+        await expect(page.locator('#osd-toast-label')).toHaveText(
+            'Final Confrontation'
+        );
+        await expect(page.locator('#osd-toast-detail')).toHaveText('4:00');
+
+        await page.click('#touch-prev-chapter');
+        await expect
+            .poll(() =>
+                page.evaluate(() => window.__testCast?.getSeekCalls() ?? [])
+            )
+            .toStrictEqual([10, 120, 240, 120]);
+        await expect(page.locator('#osd-toast-label')).toHaveText('Act One');
+        await expect(page.locator('#osd-toast-detail')).toHaveText('2:00');
+
+        const trackBox = await page
+            .locator('#pause-progress-track')
+            .boundingBox();
+
+        expect(trackBox).not.toBeNull();
+
+        if (trackBox) {
+            await page.mouse.click(
+                trackBox.x + trackBox.width * 0.5,
+                trackBox.y + trackBox.height / 2
+            );
+        }
+
+        await expect
+            .poll(() =>
+                page.evaluate(
+                    () => (window.__testCast?.getSeekCalls() ?? []).length
+                )
+            )
+            .toBe(5);
+
+        const scrubbedSec = await page.evaluate(() => {
+            const seeks = window.__testCast?.getSeekCalls() ?? [];
+
+            return seeks[seeks.length - 1] ?? -1;
+        });
+
+        expect(scrubbedSec).toBeGreaterThanOrEqual(176);
+        expect(scrubbedSec).toBeLessThanOrEqual(184);
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.5.0 companion /settings.html: controllableByUserId scoping, Live TV Remote transport/seek/tracks/sub-sync/revert-preview, custom accent swatch & ambient date persistence, and live de/es/fr/en i18n switcher', async ({
+    page
+}) => {
+    const server = await startTestServer({ customPrefs: {} });
+    const diagnostics = await attachBrowserDiagnostics(page);
+    const externalRequests: string[] = [];
+
+    page.on('request', (req) => {
+        if (!req.url().startsWith('http://127.0.0.1:')) {
+            externalRequests.push(req.url());
+        }
+    });
+
+    try {
+        await page.goto(server.settingsUrl, { waitUntil: 'networkidle' });
+
+        expect(externalRequests).toStrictEqual([]);
+        await expectZeroStoredAuthTokens(page);
+
+        await page.selectOption('#settings-locale-select', 'de');
+        await expect(page.locator('html')).toHaveAttribute('lang', 'de');
+        await expect(page.locator('h1')).toHaveText(
+            'Cast-Receiver-Einstellungen'
+        );
+        await expect(page.locator('#connect-heading')).toHaveText(
+            'Mit Jellyfin verbinden'
+        );
+        await expect(page.locator('#live-remote-heading')).toHaveText(
+            'Live-TV-Fernbedienung & Vorschau'
+        );
+        await expect(page.locator('#preferences-heading')).toHaveText(
+            'Receiver-Einstellungen'
+        );
+        expect(
+            await page.evaluate(() =>
+                window.localStorage.getItem('tinkernorth-settings-locale')
+            )
+        ).toBe('de');
+
+        await page.selectOption('#settings-locale-select', 'es');
+        await expect(page.locator('html')).toHaveAttribute('lang', 'es');
+        await expect(page.locator('h1')).toHaveText(
+            'Ajustes del receptor Cast'
+        );
+        await expect(page.locator('#connect-heading')).toHaveText(
+            'Conectar con Jellyfin'
+        );
+        await expect(page.locator('#live-remote-heading')).toHaveText(
+            'Control remoto y vista previa en vivo'
+        );
+        await expect(page.locator('#preferences-heading')).toHaveText(
+            'Preferencias del receptor'
+        );
+        expect(
+            await page.evaluate(() =>
+                window.localStorage.getItem('tinkernorth-settings-locale')
+            )
+        ).toBe('es');
+
+        await page.selectOption('#settings-locale-select', 'fr');
+        await expect(page.locator('html')).toHaveAttribute('lang', 'fr');
+        await expect(page.locator('h1')).toHaveText(
+            'Réglages du récepteur Cast'
+        );
+        await expect(page.locator('#connect-heading')).toHaveText(
+            'Connexion à Jellyfin'
+        );
+        await expect(page.locator('#live-remote-heading')).toHaveText(
+            'Télécommande TV et aperçu en direct'
+        );
+        await expect(page.locator('#preferences-heading')).toHaveText(
+            'Préférences du récepteur'
+        );
+        expect(
+            await page.evaluate(() =>
+                window.localStorage.getItem('tinkernorth-settings-locale')
+            )
+        ).toBe('fr');
+
+        expect(await diagnostics.getCspViolations()).toStrictEqual([]);
+        await page.reload({ waitUntil: 'networkidle' });
+
+        await expect(page.locator('#settings-locale-select')).toHaveValue('fr');
+        await expect(page.locator('h1')).toHaveText(
+            'Réglages du récepteur Cast'
+        );
+
+        await page.selectOption('#settings-locale-select', 'en');
+        await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+        await expect(page.locator('h1')).toHaveText('Cast Receiver Settings');
+        await expect(page.locator('#connect-heading')).toHaveText(
+            'Connect to Jellyfin'
+        );
+        await expect(page.locator('#live-remote-heading')).toHaveText(
+            'Live TV Remote & Preview Deck'
+        );
+        await expect(page.locator('#preferences-heading')).toHaveText(
+            'Receiver Preferences'
+        );
+        expect(
+            await page.evaluate(() =>
+                window.localStorage.getItem('tinkernorth-settings-locale')
+            )
+        ).toBe('en');
+
+        await page.fill('#server-url', server.apiBaseUrl);
+        await page.fill('#username', 'alice');
+        await page.fill('#password', 's3cr3t');
+        await page.check('#live-remote-toggle');
+        await page.click('#connect-button');
+
+        await expect(page.locator('#live-remote-card')).toBeVisible();
+        await expect(page.locator('#preferences-section')).toBeVisible();
+        await expectZeroStoredAuthTokens(page);
+
+        expect(
+            server.requests.some(
+                (r) =>
+                    r.method === 'GET' &&
+                    r.url ===
+                        '/api/Sessions?activeWithinSeconds=960&controllableByUserId=u-1'
+            )
+        ).toBe(true);
+
+        await expect(page.locator('#remote-session-info')).toContainText(
+            'Transcode: VideoRangeTypeNotSupported'
+        );
+        await expect(page.locator('#remote-audio-select')).toHaveValue('1');
+        await expect(page.locator('#remote-subtitle-select')).toHaveValue('2');
+
+        await page.click('#remote-play-pause-btn');
+        await expect.poll(() => server.playstateCommands.length).toBe(1);
+        await expect(page.locator('#remote-stop-btn')).toBeEnabled();
+        expect(server.playstateCommands[0]).toStrictEqual({
+            command: 'PlayPause',
+            seekPositionTicks: null,
+            sessionId: 'sess-cast-ultra'
+        });
+
+        await page.click('#remote-stop-btn');
+        await expect.poll(() => server.playstateCommands.length).toBe(2);
+        await expect(page.locator('#remote-prev-btn')).toBeEnabled();
+        expect(server.playstateCommands[1]).toStrictEqual({
+            command: 'Stop',
+            seekPositionTicks: null,
+            sessionId: 'sess-cast-ultra'
+        });
+
+        await page.click('#remote-prev-btn');
+        await expect.poll(() => server.playstateCommands.length).toBe(3);
+        await expect(page.locator('#remote-next-btn')).toBeEnabled();
+        expect(server.playstateCommands[2]).toStrictEqual({
+            command: 'PreviousTrack',
+            seekPositionTicks: null,
+            sessionId: 'sess-cast-ultra'
+        });
+
+        await page.click('#remote-next-btn');
+        await expect.poll(() => server.playstateCommands.length).toBe(4);
+        await expect(page.locator('#remote-back-btn')).toBeEnabled();
+        expect(server.playstateCommands[3]).toStrictEqual({
+            command: 'NextTrack',
+            seekPositionTicks: null,
+            sessionId: 'sess-cast-ultra'
+        });
+
+        await page.click('#remote-back-btn');
+        await expect.poll(() => server.playstateCommands.length).toBe(5);
+        await expect(page.locator('#remote-fwd-btn')).toBeEnabled();
+        expect(server.playstateCommands[4]).toStrictEqual({
+            command: 'Rewind',
+            seekPositionTicks: null,
+            sessionId: 'sess-cast-ultra'
+        });
+
+        await page.click('#remote-fwd-btn');
+        await expect.poll(() => server.playstateCommands.length).toBe(6);
+        await expect(page.locator('#remote-audio-select')).toBeEnabled();
+        expect(server.playstateCommands[5]).toStrictEqual({
+            command: 'FastForward',
+            seekPositionTicks: null,
+            sessionId: 'sess-cast-ultra'
+        });
+
+        await page.selectOption('#remote-audio-select', '4');
+        await expect.poll(() => server.sessionCommands.length).toBe(1);
+        await expect(page.locator('#remote-subtitle-select')).toBeEnabled();
+        expect(server.sessionCommands[0]).toStrictEqual({
+            body: { Arguments: { Index: '4' }, Name: 'SetAudioStreamIndex' },
+            sessionId: 'sess-cast-ultra'
+        });
+        await expect(page.locator('#remote-audio-select')).toHaveValue('4');
+
+        await page.selectOption('#remote-subtitle-select', '3');
+        await expect.poll(() => server.sessionCommands.length).toBe(2);
+        await expect(page.locator('#remote-subtitle-select')).toBeEnabled();
+        expect(server.sessionCommands[1]).toStrictEqual({
+            body: {
+                Arguments: { Index: '3' },
+                Name: 'SetSubtitleStreamIndex'
+            },
+            sessionId: 'sess-cast-ultra'
+        });
+        await expect(page.locator('#remote-subtitle-select')).toHaveValue('3');
+
+        await page.selectOption('#remote-subtitle-select', '-1');
+        await expect.poll(() => server.sessionCommands.length).toBe(3);
+        await expect(page.locator('#remote-sub-offset-fwd-btn')).toBeEnabled();
+        expect(server.sessionCommands[2]).toStrictEqual({
+            body: {
+                Arguments: { Index: '-1' },
+                Name: 'SetSubtitleStreamIndex'
+            },
+            sessionId: 'sess-cast-ultra'
+        });
+
+        await page.click('#remote-sub-offset-fwd-btn');
+        await expect.poll(() => server.sessionCommands.length).toBe(4);
+        await expect(
+            page.locator('#remote-sub-offset-reset-btn')
+        ).toBeEnabled();
+
+        const subFwdCmd = server.sessionCommands[3];
+        const subFwdBody = isRecord(subFwdCmd?.body) ? subFwdCmd.body : null;
+        const subFwdArgs =
+            subFwdBody && isRecord(subFwdBody['Arguments'])
+                ? subFwdBody['Arguments']
+                : null;
+        const subFwdEnvelope: unknown =
+            typeof subFwdArgs?.['String'] === 'string'
+                ? JSON.parse(subFwdArgs['String'])
+                : null;
+
+        expect(subFwdCmd?.sessionId).toBe('sess-cast-ultra');
+        expect(subFwdBody?.['Name']).toBe('SendString');
+        expect(subFwdEnvelope).toStrictEqual({
+            deltaMs: 500,
+            tinkernorth: 'SetSubtitleOffset'
+        });
+
+        await page.click('#remote-sub-offset-reset-btn');
+        await expect.poll(() => server.sessionCommands.length).toBe(5);
+        await expect(page.locator('#remote-preview-btn')).toBeEnabled();
+
+        const subResetCmd = server.sessionCommands[4];
+        const subResetBody = isRecord(subResetCmd?.body)
+            ? subResetCmd.body
+            : null;
+        const subResetArgs =
+            subResetBody && isRecord(subResetBody['Arguments'])
+                ? subResetBody['Arguments']
+                : null;
+        const subResetEnvelope: unknown =
+            typeof subResetArgs?.['String'] === 'string'
+                ? JSON.parse(subResetArgs['String'])
+                : null;
+
+        expect(subResetCmd?.sessionId).toBe('sess-cast-ultra');
+        expect(subResetBody?.['Name']).toBe('SendString');
+        expect(subResetEnvelope).toStrictEqual({
+            offsetMs: 0,
+            tinkernorth: 'SetSubtitleOffset'
+        });
+
+        await page.click('label[for="pref-tv-theme-cinema"]');
+        await page.click('#pref-accent-swatch-aurora-amber');
+        await expect(page.locator('#pref-custom-accent-hex')).toHaveValue(
+            '#D08770'
+        );
+        await expect(
+            page.locator('#pref-accent-swatch-aurora-amber')
+        ).toHaveAttribute('aria-pressed', 'true');
+        await page.check('#pref-show-ambient-date');
+
+        await page.click('#remote-preview-btn');
+        await expect.poll(() => server.sessionCommands.length).toBe(6);
+        await expect(page.locator('#remote-revert-preview-btn')).toBeEnabled();
+
+        const previewCmd = server.sessionCommands[5];
+        const previewBody = isRecord(previewCmd?.body) ? previewCmd.body : null;
+        const previewArgs =
+            previewBody && isRecord(previewBody['Arguments'])
+                ? previewBody['Arguments']
+                : null;
+        const previewEnvelope: unknown =
+            typeof previewArgs?.['String'] === 'string'
+                ? JSON.parse(previewArgs['String'])
+                : null;
+        const previewPatch =
+            isRecord(previewEnvelope) && isRecord(previewEnvelope['patch'])
+                ? previewEnvelope['patch']
+                : null;
+
+        expect(previewPatch?.['customAccentHex']).toBe('#D08770');
+        expect(previewPatch?.['showAmbientDate']).toBe(true);
+        expect(previewPatch?.['tvTheme']).toBe('cinema');
+
+        await page.click('#remote-revert-preview-btn');
+        await expect.poll(() => server.sessionCommands.length).toBe(7);
+        await expect(page.locator('#save-button')).toBeEnabled();
+
+        await expect(page.locator('#pref-tv-theme-nord')).toBeChecked();
+        await expect(page.locator('#pref-custom-accent-hex')).toHaveValue('');
+        await expect(
+            page.locator('#pref-accent-swatch-default')
+        ).toHaveAttribute('aria-pressed', 'true');
+        await expect(
+            page.locator('#pref-accent-swatch-aurora-amber')
+        ).toHaveAttribute('aria-pressed', 'false');
+        await expect(page.locator('#pref-show-ambient-date')).not.toBeChecked();
+
+        const revertCmd = server.sessionCommands[6];
+        const revertBody = isRecord(revertCmd?.body) ? revertCmd.body : null;
+        const revertArgs =
+            revertBody && isRecord(revertBody['Arguments'])
+                ? revertBody['Arguments']
+                : null;
+        const revertEnvelope: unknown =
+            typeof revertArgs?.['String'] === 'string'
+                ? JSON.parse(revertArgs['String'])
+                : null;
+
+        expect(revertCmd?.sessionId).toBe('sess-cast-ultra');
+        expect(revertBody?.['Name']).toBe('SendString');
+        expect(revertEnvelope).toStrictEqual({
+            tinkernorth: 'ReloadPreferences'
+        });
+
+        await page.click('#pref-accent-swatch-aurora-amber');
+        await page.check('#pref-show-ambient-date');
+        await page.click('#save-button');
+
+        await expect(page.locator('#status-banner')).toContainText(
+            'Preferences saved to Jellyfin and pushed live to Living Room Ultra.'
+        );
+        await expect.poll(() => server.sessionCommands.length).toBe(8);
+
+        const saveReq = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url.startsWith(
+                    '/api/DisplayPreferences/usersettings?client=tinkernorth-cast'
+                )
+        );
+        const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
+        const savedCustomPrefs =
+            saveBody && isRecord(saveBody['CustomPrefs'])
+                ? saveBody['CustomPrefs']
+                : null;
+
+        expect(savedCustomPrefs?.['customAccentHex']).toBe('#D08770');
+        expect(savedCustomPrefs?.['showAmbientDate']).toBe('true');
+
+        await expectZeroStoredAuthTokens(page);
+
+        await page.click('#remote-disconnect-btn');
+        await expect(page.locator('#live-remote-card')).toBeHidden();
+        await expect(page.locator('#preferences-section')).toBeHidden();
+
+        await page.uncheck('#live-remote-toggle');
+        await page.fill('#password', 's3cr3t');
+        await page.click('#connect-button');
+
+        await expect(page.locator('#preferences-section')).toBeVisible();
+        await expect(page.locator('#pref-custom-accent-hex')).toHaveValue(
+            '#D08770'
+        );
+        await expect(
+            page.locator('#pref-accent-swatch-aurora-amber')
+        ).toHaveAttribute('aria-pressed', 'true');
+        await expect(page.locator('#pref-show-ambient-date')).toBeChecked();
+
+        await expectZeroStoredAuthTokens(page);
         await expectZeroBrowserErrors(diagnostics);
     } finally {
         await server.close();

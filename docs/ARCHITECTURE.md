@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the module boundaries, state invariants, and verification layers of the TinkerNorth Jellyfin Cast Web Receiver (`v4.4.x`).
+This document describes the module boundaries, state invariants, and verification layers of the TinkerNorth Jellyfin Cast Web Receiver (`v4.5.x`).
 
 ## High-Level Design
 
@@ -37,7 +37,7 @@ src/
 │   └── itemResolution.ts        # Playlist, artist, genre, folder, shuffle, Cinema Intros, and smart episode queries
 ├── domain/                      # 100% pure, frozen, zero-DOM / zero-CAF / zero-network modules
 │   ├── state.ts                 # ReceiverState, ReceiverEvent, ReceiverEffect, PlaybackTelemetry, SleepTimer & ViewModel types
-│   ├── breadcrumbs.ts           # Bounded 20-entry diagnostic breadcrumb ring buffer mirrored to sessionStorage
+│   ├── breadcrumbs.ts           # Bounded 20-entry sanitized diagnostic ring buffer persisted to localStorage (sessionStorage fallback)
 │   ├── reducer.ts               # Exhaustive top-level (state, event, nowMs) -> { state, effects } dispatcher
 │   ├── reducer/                 # Cohesive pure transition handlers (helpers, session, playback, playerEvents)
 │   ├── queue.ts                 # Immutable playback queue (PlayNext, remove, reorder, jump, shuffle) & RepeatMode transitions
@@ -47,6 +47,7 @@ src/
 │   ├── networkDiagnostics.ts    # Shared Jellyfin server URL, IP/loopback & local-only hostname classifier
 │   ├── recoveryErrors.ts        # TV structured Polar Night recovery cards (#error-screen), failure banners & countdown deadlines
 │   ├── settingsDiagnostics.ts   # Companion Cast reachability checks, mixed-content detection & console install snippet builder
+│   ├── settingsI18n.ts          # Companion /settings.html localization catalog (en/de/es/fr) & Auto browser locale resolver
 │   ├── i18n.ts                  # Multi-locale living-room UI message catalog (en/de/es/fr) & Intl.DateTimeFormat clock formatter
 │   ├── subtitles.ts             # In-place VTT/HLS / client PGS+ASS vs burned-in subtitle switch policy & TextTrackStyle
 │   ├── reporting.ts             # PlaybackSession, server-seek tick math, PlaybackRate, reporting & throttle windows
@@ -101,6 +102,6 @@ src/
 
 ## Verification Pyramid
 
-1. **Pure & adapter unit tests (`src/domain/__tests__/`, `src/subtitles/__tests__/`, `src/jellyfin/__tests__/`, `src/cast/__tests__/`, `src/ui/__tests__/`, `src/app/__tests__/`)**: Fast, deterministic tests exercising every state transition across all 10 UI modes, lazy VTT/PGS/animated ASS parser and canvas paths, WebSocket/SyncPlay/`SendString` client, `en`/`de`/`es`/`fr` i18n catalog, CAF bindings (`STREAM_TRANSFER`, `PLAYBACK_RATE`, `AudioTracksManager`, `QueueManager`, pure `<video>`), codec tables, profile rules, per-device preferences, diagnostic breadcrumbs, Sleep Timer, D-pad/touch input controller, address/recovery/companion diagnostics, bounded timeouts, MKV font attachment & Trickplay `blob:` LRU cache lifecycles, Nord companion settings + Live TV Remote flows, and recovery ladders with enforced Vitest V8 coverage thresholds (**100% statements, 100% branches, 100% functions, and 100% lines** across all **43** runtime modules).
+1. **Pure & adapter unit tests (`src/domain/__tests__/`, `src/subtitles/__tests__/`, `src/jellyfin/__tests__/`, `src/cast/__tests__/`, `src/ui/__tests__/`, `src/app/__tests__/`)**: Fast, deterministic tests exercising every state transition across all 10 UI modes, lazy VTT/PGS/animated ASS parser and canvas paths, live `±5s` subtitle sync, plain-English transcode reason parsing, WebSocket/SyncPlay/`SendString` client, `en`/`de`/`es`/`fr` receiver + companion i18n catalogs, CAF bindings (`STREAM_TRANSFER`, `PLAYBACK_RATE`, `AudioTracksManager`, `QueueManager`, pure `<video>`), codec tables, profile rules, per-device preferences, crash-surviving `localStorage` breadcrumbs, Sleep Timer, D-pad/touch chapter & scrub input controller, address/recovery/companion diagnostics, bounded timeouts, MKV font attachment & Trickplay `blob:` LRU cache lifecycles, Nord companion settings + full Live TV Remote flows, and recovery ladders with enforced Vitest V8 coverage thresholds (**100% statements, 100% branches, 100% functions, and 100% lines** across all **44** runtime modules).
 2. **DI integration tests (`src/app/__tests__/receiver.integration.test.ts`)**: Exercise the full receiver runtime using the strongly typed `FakeCastRuntime` (`src/test/fakeCastRuntime.ts`), Happy DOM, and mock `fetch`, proving real `AbortSignal` cancellation, bounded preference waits, structured `#error-screen` recovery countdowns, movie switching, live streams, Photo Slideshow, Audiobook Mode, SyncPlay Lobby, client PGS/ASS subtitle rendering, header-authenticated Trickplay `blob:` tile revocation, Media Segments auto-skip, gapless prefetch handoffs, Music Now Playing + karaoke lyrics + queue preview, stall watchdog + surgical recovery, `keepalive` shutdown cleanup, and leak-free `dispose()`.
 3. **Real-Chromium E2E tests (`e2e/receiver.spec.ts`)**: Serve the compiled multi-page `dist/` bundle (`dist/index.html` and `dist/settings.html`) to headless Chromium via Playwright with a mock Jellyfin HTTP/WebSocket server and CAF runtime stub, verifying zero external network requests, strict CSP/`no-referrer` meta hardening, zero-jump Boot → Branded Idle lockup alignment, Stage 4 loading hold + 0 ms hard drop + zero GPU blur/hidden playback layers, origin+base-path `MediaBrowser` auth headers, `elementFromPoint` player visibility, surround/subtitle capabilities, Nord Telemetry Nerd Card, codec badges, Intro auto-skip, `<canvas>` ASS subtitle rendering & `-15vh` lift, header-authenticated Trickplay `blob:` previews, gapless Up-Next prefetch, Pause HUD + OLED dimmer, 300 ms Rebuffer Capsule, Music Now Playing + synced lyrics + queue preview, Audiobook Mode, Photo Viewer, SyncPlay Lobby, structured `#error-screen` recovery cards, `SHUTDOWN` transcode cleanup, and Nord `/settings.html` theme toggle, live 6-loader picker, authentication, Cast reachability, and preference propagation.

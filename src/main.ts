@@ -1,7 +1,12 @@
 import { version as clientVersion } from '../package.json';
 import { createReceiver } from './app/receiver';
 import { createCafRuntime } from './cast/cafRuntime';
-import { isPhotoItem, secondsToTicks } from './domain/mediaSource';
+import {
+    isLiveTvItem,
+    isPhotoItem,
+    secondsToTicks,
+    ticksToSeconds
+} from './domain/mediaSource';
 import { computePositionTicks } from './domain/reporting';
 import type { ReceiverEvent, SleepTimerState } from './domain/state';
 import { createInputController } from './ui/inputController';
@@ -110,6 +115,12 @@ async function bootReceiver(): Promise<void> {
         renderer
     });
     const inputController = createInputController(document, {
+        onAdjustSubtitleOffset: (deltaMs: number): void => {
+            receiver.dispatch({
+                deltaMs,
+                type: 'SetSubtitleOffsetRequested'
+            });
+        },
         onCycleCaptions: (): void => {
             const currentState = receiver.getState();
             const subtitleIndices: number[] = [];
@@ -148,6 +159,12 @@ async function bootReceiver(): Promise<void> {
                 resolveNextSleepTimerEvent(receiver.getState().sleepTimer)
             );
         },
+        onNextChapter: (): void => {
+            receiver.dispatch({
+                currentMediaTimeSec: castRuntime.getCurrentTimeSec(),
+                type: 'NextChapterRequested'
+            });
+        },
         onNextTrack: (): void => {
             receiver.dispatch({ type: 'NextTrackRequested' });
         },
@@ -171,8 +188,46 @@ async function bootReceiver(): Promise<void> {
         onPlayPause: (): void => {
             receiver.dispatch({ type: 'PlayPauseRequested' });
         },
+        onPreviousChapter: (): void => {
+            receiver.dispatch({
+                currentMediaTimeSec: castRuntime.getCurrentTimeSec(),
+                type: 'PreviousChapterRequested'
+            });
+        },
         onPrevTrack: (): void => {
             receiver.dispatch({ type: 'PreviousTrackRequested' });
+        },
+        onResetSubtitleOffset: (): void => {
+            receiver.dispatch({
+                offsetMs: 0,
+                type: 'SetSubtitleOffsetRequested'
+            });
+        },
+        onScrubToFraction: (fraction: number): void => {
+            const currentState = receiver.getState();
+            const runtimeTicks = currentState.session.runtimeTicks;
+
+            if (
+                !currentState.session.itemId ||
+                isPhotoItem(currentState.session.item) ||
+                isLiveTvItem(
+                    currentState.session.item,
+                    currentState.session.mediaSource
+                ) ||
+                !Number.isFinite(fraction) ||
+                runtimeTicks <= 0
+            ) {
+                return;
+            }
+
+            const clamped = Math.max(0, Math.min(1, fraction));
+            const positionSec = ticksToSeconds(runtimeTicks) * clamped;
+
+            receiver.dispatch({
+                currentMediaTimeSec: castRuntime.getCurrentTimeSec(),
+                positionTicks: secondsToTicks(positionSec),
+                type: 'SeekRequested'
+            });
         },
         onSeekBySec: (deltaSec: number): void => {
             const currentState = receiver.getState();

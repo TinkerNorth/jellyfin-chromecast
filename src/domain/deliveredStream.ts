@@ -1,4 +1,5 @@
-import type { MediaStream } from '../jellyfin/types';
+import type { MediaStream, PlayMethod } from '../jellyfin/types';
+import { t, type SupportedLocale } from './i18n';
 import { getStreamByIndex } from './mediaSource';
 import type { PlaybackSession } from './reporting';
 
@@ -24,6 +25,15 @@ export interface ParsedTranscodingQuery {
     readonly transcodeReasonSet: ReadonlySet<string>;
     readonly videoBitrate: number | null;
     readonly videoCodecs: readonly string[];
+}
+
+export interface TranscodeReasonSummaryInput {
+    readonly deliveredAudioCodec?: string | null;
+    readonly playMethod:
+        PlayMethod | (string & Record<never, never>) | null | undefined;
+    readonly sourceAudioCodec?: string | null;
+    readonly transcodeReasons?: readonly string[];
+    readonly transcodingUrl?: string | null;
 }
 
 export interface DeliveredStreamInfo {
@@ -99,6 +109,58 @@ const AUDIO_TRANSCODE_REASONS: ReadonlySet<string> = new Set([
     'secondaryaudionotsupported'
 ]);
 
+const SUMMARY_HDR_REASONS: ReadonlySet<string> = new Set([
+    'videobitdepthnotsupported',
+    'videorangenotsupported',
+    'videorangetypenotsupported'
+]);
+
+const SUMMARY_SUBTITLE_REASONS: ReadonlySet<string> = new Set([
+    'subtitlecodecnotsupported'
+]);
+
+const SUMMARY_VIDEO_REASONS: ReadonlySet<string> = new Set([
+    'anamorphicvideonotsupported',
+    'interlacedvideonotsupported',
+    'refframesnotsupported',
+    'videocodecnotsupported',
+    'videoframeratenotsupported',
+    'videolevelnotsupported',
+    'videoprofilenotsupported',
+    'videoresolutionnotsupported'
+]);
+
+const SUMMARY_BITRATE_REASONS: ReadonlySet<string> = new Set([
+    'containerbitrateexceedslimit',
+    'videobitratenotsupported'
+]);
+
+const SUMMARY_AUDIO_REASONS: ReadonlySet<string> = new Set([
+    'audiobitdepthnotsupported',
+    'audiobitratenotsupported',
+    'audiochannelsnotsupported',
+    'audiocodecnotsupported',
+    'audioprofilenotsupported',
+    'audiosampleratenotsupported',
+    'secondaryaudionotsupported'
+]);
+
+const SUMMARY_CONTAINER_REASON = 'containernotsupported';
+const MAX_TRANSCODE_SUMMARY_PHRASES = 2;
+
+const AUDIO_CODEC_DISPLAY_LABELS: ReadonlyMap<string, string> = new Map([
+    ['aac', 'AAC'],
+    ['ac3', 'AC-3'],
+    ['dca', 'DTS'],
+    ['dts', 'DTS'],
+    ['eac3', 'E-AC-3'],
+    ['flac', 'FLAC'],
+    ['mp3', 'MP3'],
+    ['opus', 'Opus'],
+    ['truehd', 'TrueHD'],
+    ['vorbis', 'Vorbis']
+]);
+
 /**
  * Normalize common video codec aliases to canonical lowercase Jellyfin identifiers.
  * @param codec - Raw video codec identifier.
@@ -156,6 +218,51 @@ function parseDelimitedTokens(
 }
 
 /**
+ * Deduplicate string tokens case-insensitively while preserving first-seen order and casing.
+ * @param tokens - Token list to deduplicate.
+ * @returns Frozen deduplicated token array.
+ */
+function deduplicateTokens(tokens: readonly string[]): readonly string[] {
+    if (tokens.length <= 1) {
+        return tokens;
+    }
+
+    const seen = new Set<string>();
+    const unique: string[] = [];
+
+    for (const token of tokens) {
+        const key = token.toLowerCase();
+
+        if (!seen.has(key)) {
+            seen.add(key);
+            unique.push(token);
+        }
+    }
+
+    return Object.freeze(unique);
+}
+
+/**
+ * Format an audio codec identifier into a crisp living-room display label.
+ * @param codec - Raw Jellyfin audio codec name.
+ * @returns Friendly display label (e.g. 'TrueHD', 'AAC'), or null when blank.
+ */
+function formatFriendlyAudioCodec(
+    codec: string | null | undefined
+): string | null {
+    const trimmed = codec?.trim();
+
+    if (!trimmed) {
+        return null;
+    }
+
+    return (
+        AUDIO_CODEC_DISPLAY_LABELS.get(trimmed.toLowerCase()) ??
+        trimmed.toUpperCase()
+    );
+}
+
+/**
  * Check whether two sets share at least one matching token.
  * @param actual - Set of active tokens.
  * @param candidates - Set of target tokens to test against.
@@ -200,9 +307,8 @@ export function parseTranscodingQuery(
         }
     }
 
-    const rawReasons = parseDelimitedTokens(
-        params.get('transcodereasons'),
-        false
+    const rawReasons = deduplicateTokens(
+        parseDelimitedTokens(params.get('transcodereasons'), false)
     );
 
     return Object.freeze({
@@ -224,6 +330,92 @@ export function parseTranscodingQuery(
         videoBitrate: parsePositiveInt(params.get('videobitrate')),
         videoCodecs: parseDelimitedTokens(params.get('videocodec'))
     });
+}
+
+/**
+ * Extract, trim, and deduplicate non-empty comma-separated entries from `TranscodeReasons=` in a TranscodingUrl.
+ * @param transcodingUrl - Relative or absolute Jellyfin TranscodingUrl.
+ * @returns Frozen ordered array of unique TranscodeReason tokens.
+ */
+export function parseTranscodeReasons(
+    transcodingUrl: string | null | undefined
+): readonly string[] {
+    return parseTranscodingQuery(transcodingUrl).transcodeReasons;
+}
+
+/**
+ * Format a plain-English, localized summary of why Jellyfin is transcoding or remuxing a stream.
+ * @param input - PlayMethod, transcode reasons or TranscodingUrl, and optional source/delivered audio codecs.
+ * @param locale - Target SupportedLocale (defaults to 'en').
+ * @returns Up to two localized phrases joined by `' · '`, or null for DirectPlay / unrecognized reasons.
+ */
+export function formatTranscodeReasonSummary(
+    input: TranscodeReasonSummaryInput,
+    locale: SupportedLocale = 'en'
+): string | null {
+    if (
+        input.playMethod !== 'Transcode' &&
+        input.playMethod !== 'DirectStream'
+    ) {
+        return null;
+    }
+
+    const reasons =
+        input.transcodeReasons && input.transcodeReasons.length > 0
+            ? input.transcodeReasons
+            : parseTranscodeReasons(input.transcodingUrl);
+
+    if (reasons.length === 0) {
+        return null;
+    }
+
+    const phrases: string[] = [];
+    let hasContainerNotSupported = false;
+
+    const addUniquePhrase = (phrase: string): void => {
+        if (!phrases.includes(phrase)) {
+            phrases.push(phrase);
+        }
+    };
+
+    for (const rawReason of reasons) {
+        const normalized = rawReason.trim().toLowerCase();
+
+        if (!normalized) {
+            continue;
+        }
+
+        if (SUMMARY_HDR_REASONS.has(normalized)) {
+            addUniquePhrase(t('transcodeReasonHdr', locale));
+        } else if (SUMMARY_SUBTITLE_REASONS.has(normalized)) {
+            addUniquePhrase(t('transcodeReasonSubtitles', locale));
+        } else if (SUMMARY_VIDEO_REASONS.has(normalized)) {
+            addUniquePhrase(t('transcodeReasonVideo', locale));
+        } else if (SUMMARY_BITRATE_REASONS.has(normalized)) {
+            addUniquePhrase(t('transcodeReasonBitrate', locale));
+        } else if (SUMMARY_AUDIO_REASONS.has(normalized)) {
+            const from = formatFriendlyAudioCodec(input.sourceAudioCodec);
+            const to = formatFriendlyAudioCodec(input.deliveredAudioCodec);
+
+            addUniquePhrase(
+                from && to && from !== to
+                    ? t('transcodeReasonAudioCodec', locale, { from, to })
+                    : t('transcodeReasonAudio', locale)
+            );
+        } else if (normalized === SUMMARY_CONTAINER_REASON) {
+            hasContainerNotSupported = true;
+        }
+    }
+
+    if (phrases.length === 0 && hasContainerNotSupported) {
+        phrases.push(t('transcodeReasonRemux', locale));
+    }
+
+    if (phrases.length === 0) {
+        return null;
+    }
+
+    return phrases.slice(0, MAX_TRANSCODE_SUMMARY_PHRASES).join(' · ');
 }
 
 /**

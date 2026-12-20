@@ -112,7 +112,7 @@ function getActiveSubtitleStream(
  * @param state - Current ReceiverState.
  * @returns True when an external client-rendered subtitle track is currently selected and enabled.
  */
-function isSessionClientSubtitleActive(state: ReceiverState): boolean {
+export function isSessionClientSubtitleActive(state: ReceiverState): boolean {
     return (
         resolveClientSubtitleSpec(
             getActiveSubtitleStream(state.session),
@@ -667,18 +667,13 @@ export function handlePlaybackReady(
         return transition(state);
     }
 
-    const title = formatDisplayName(event.item);
-    const detail = title
-        ? `${event.loadSpec.customData.playMethod} ${title}`
-        : event.loadSpec.customData.playMethod;
-
     return commitPlaybackLoad(
         {
             ...state,
             breadcrumbs: recordBreadcrumb(
                 state,
                 'playback_ready',
-                detail,
+                event.loadSpec.customData.playMethod,
                 nowMs
             )
         },

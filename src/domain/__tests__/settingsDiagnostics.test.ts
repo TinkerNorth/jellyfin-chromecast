@@ -291,4 +291,113 @@ describe('formatRemoteSessionSummary', () => {
             label: 'Chromecast (v4.4.0)'
         });
     });
+
+    test('appends play method and transcode reasons only when playing with a non-empty playMethod', () => {
+        const directPlay = formatRemoteSessionSummary({
+            ApplicationVersion: '4.5.0',
+            DeviceName: 'Living Room TV',
+            NowPlayingItem: {
+                Name: 'Pilot',
+                SeriesName: 'Severance'
+            },
+            playMethod: 'DirectPlay',
+            PlayState: { IsPaused: false }
+        });
+
+        expect(directPlay.detail).toBe(
+            'Living Room TV · v4.5.0 · Playing: Severance — Pilot [DirectPlay]'
+        );
+
+        const directStreamEmptyReasons = formatRemoteSessionSummary({
+            ApplicationVersion: '4.5.0',
+            DeviceName: 'Living Room TV',
+            NowPlayingItem: {
+                Name: 'Pilot',
+                SeriesName: 'Severance'
+            },
+            playMethod: 'DirectStream',
+            PlayState: { IsPaused: false },
+            transcodeReasons: []
+        });
+
+        expect(directStreamEmptyReasons.detail).toBe(
+            'Living Room TV · v4.5.0 · Playing: Severance — Pilot [DirectStream]'
+        );
+
+        const transcodeSingleReason = formatRemoteSessionSummary({
+            ApplicationVersion: '4.5.0',
+            DeviceName: 'Living Room TV',
+            NowPlayingItem: {
+                Name: 'Pilot',
+                SeriesName: 'Severance'
+            },
+            playMethod: 'Transcode',
+            PlayState: { IsPaused: false },
+            transcodeReasons: ['VideoRangeTypeNotSupported']
+        });
+
+        expect(transcodeSingleReason.detail).toBe(
+            'Living Room TV · v4.5.0 · Playing: Severance — Pilot [Transcode: VideoRangeTypeNotSupported]'
+        );
+
+        const pausedMultiReasons = formatRemoteSessionSummary({
+            DeviceName: 'Bedroom Cast',
+            NowPlayingItem: {
+                Name: 'Blade Runner 2049'
+            },
+            playMethod: ' Transcode ',
+            PlayState: { IsPaused: true },
+            transcodeReasons: [
+                'VideoCodecNotSupported',
+                '   ',
+                ' AudioCodecNotSupported '
+            ]
+        });
+
+        expect(pausedMultiReasons.detail).toBe(
+            'Bedroom Cast · Paused: Blade Runner 2049 [Transcode: VideoCodecNotSupported, AudioCodecNotSupported]'
+        );
+
+        const nullPlayMethod = formatRemoteSessionSummary({
+            ApplicationVersion: '4.5.0',
+            DeviceName: 'Living Room TV',
+            NowPlayingItem: {
+                Name: 'Pilot',
+                SeriesName: 'Severance'
+            },
+            playMethod: null,
+            PlayState: { IsPaused: false },
+            transcodeReasons: ['VideoRangeTypeNotSupported']
+        });
+
+        expect(nullPlayMethod.detail).toBe(
+            'Living Room TV · v4.5.0 · Playing: Severance — Pilot'
+        );
+
+        const blankPlayMethod = formatRemoteSessionSummary({
+            ApplicationVersion: '4.5.0',
+            DeviceName: 'Living Room TV',
+            NowPlayingItem: {
+                Name: 'Pilot',
+                SeriesName: 'Severance'
+            },
+            playMethod: '   ',
+            PlayState: { IsPaused: false }
+        });
+
+        expect(blankPlayMethod.detail).toBe(
+            'Living Room TV · v4.5.0 · Playing: Severance — Pilot'
+        );
+
+        const idleWithPlayMethod = formatRemoteSessionSummary({
+            ApplicationVersion: '4.5.0',
+            DeviceName: 'Living Room TV',
+            playMethod: 'DirectPlay',
+            transcodeReasons: ['VideoRangeTypeNotSupported']
+        });
+
+        expect(idleWithPlayMethod.detail).toBe(
+            'Living Room TV · v4.5.0 · Idle / Ready'
+        );
+    });
 });

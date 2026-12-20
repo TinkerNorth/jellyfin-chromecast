@@ -15,13 +15,13 @@ Read the full engineering deep dive: **[Rebuilding the Jellyfin Chromecast Recei
 
 ## Screenshots
 
-| Stage 4 Loading (Poster & Spec Split + Full Backdrop + Nord Shimmer) | Video Playback OSD (4K HDR10, Nord Telemetry Nerd Card, Lifted Canvas ASS, Up Next) |
-| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| ![Stage 4 Loading](docs/screenshots/loading-stage4.png)              | ![Video Playback OSD](docs/screenshots/playback-osd.png)                            |
+| Stage 4 Loading (Poster & Spec Split + Full Backdrop + Nord Shimmer + Transcode Reason) | Video Playback OSD (Enriched Pause HUD, Chapter Ticks, Ends At, Subtitle Sync, Telemetry & Lifted Canvas ASS) |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| ![Stage 4 Loading](docs/screenshots/loading-stage4.png)                                 | ![Video Playback OSD](docs/screenshots/playback-osd.png)                                                      |
 
-| Music Now Playing (FLAC 24-bit / 96 kHz + Synced Lyrics + Clock) | Ambient Idle Screen (Ready to Cast + Clock + Continue Watching) |
-| ---------------------------------------------------------------- | --------------------------------------------------------------- |
-| ![Music Now Playing](docs/screenshots/music-now-playing.png)     | ![Ambient Idle Screen](docs/screenshots/ambient-idle.png)       |
+| Music Now Playing (FLAC 24-bit / 96 kHz + 7-Bar Equalizer + Large Synced Lyrics + Sleep Timer + Date) | Ambient Idle Screen (Ready to Cast + Clock & Date + Continue Watching Shelf) |
+| ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| ![Music Now Playing](docs/screenshots/music-now-playing.png)                                          | ![Ambient Idle Screen](docs/screenshots/ambient-idle.png)                    |
 
 ### Hosted Setup & Nord Companion Settings (`/settings.html`)
 
@@ -39,15 +39,15 @@ _Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Sprin
 | Movie-to-movie switching                   | Frequent black screen with audio only        | Fixed via single-flight generation gate + explicit 10-mode FSM                                                                                           |
 | Orphaned FFmpeg & Live TV tuner teardown   | Often left running after switch/disconnect   | `keepalive` transcode & `LiveStreams/Close` teardown on switch, stop, error, and `SHUTDOWN`, plus 60 s paused session heartbeats                         |
 | Surround sound (5.1 / 7.1) & codec control | Often falls back to stereo AAC               | E-AC-3 / AC-3 / Opus / FLAC / ALAC / DTS over fMP4 HLS, in-place `AudioTracksManager` switching & granular DV/HEVC/resolution/stereo/buffer overrides    |
-| External VTT, ASS/SSA & Blu-ray PGS subs   | Eager VTT downloads & transcode burn-in      | Lazy on-demand `<canvas>` VTT + animated ASS (MKV fonts) + 8-LRU PGS, full subtitle style overrides, automatic HDR dimming & `-15vh` HUD lift            |
-| Playback error recovery & diagnostics      | Fails hard or stalls indefinitely            | 15s stall watchdog, surgical downgrade ladder, permanent-buffering safeguard, 20-entry breadcrumb ring buffer & Polar Night Recovery Error Cards         |
-| Pause HUD, themes, remote & Sleep Timer    | Basic Cast control only                      | Enriched Rich/Minimal Pause HUD (chapter ticks, Ends At, Nord emblem), 4 TV themes, 3 UI scales, Touch/D-pad controller, Sleep Timer & SyncPlay          |
+| External VTT, ASS/SSA & Blu-ray PGS subs   | Eager VTT downloads & transcode burn-in      | Lazy on-demand `<canvas>` VTT + animated ASS (MKV fonts) + 8-LRU PGS, live `±5s` subtitle sync, style overrides, HDR dimming & `-15vh` HUD lift          |
+| Playback error recovery & diagnostics      | Fails hard or stalls indefinitely            | 15s stall watchdog, surgical downgrade ladder, permanent-buffering fix, plain-English transcode chips, `localStorage` crash breadcrumbs & Error Cards    |
+| Pause HUD, themes, remote & Sleep Timer    | Basic Cast control only                      | Enriched Rich/Minimal Pause HUD (chapter ticks, Ends At, Nord emblem), 4 themes + custom accent, 3 scales, D-pad/touch scrub & chapters, Sleep Timer     |
 | Binge-watching, segments & Continue shelf  | None                                         | Intro/Recap/Outro auto-skip, configurable Up Next (`15`/`30`/`45s`), Cinema Intros & clickable/D-pad Continue Watching shelf on idle                     |
 | Music, Audiobook & Photo casting           | Basic audio screen                           | Music Now Playing (7-bar CSS equalizer, normal/large LRC lyrics, queue preview), Audiobook Mode & CAF-bypassing Photo Viewer / Slideshow                 |
 | TV UX, OLED safety & low-RAM optimization  | Unprotected static UI                        | Polar Night & Nord Frost UI, Nord Shimmer loader, OLED Pause Dimmer, 180s pixel-orbit, zero `backdrop-filter` & 512 MB Chromecast Ultra tuning           |
-| Per-user & per-device preferences + Remote | None                                         | Global + per-TV profiles in Jellyfin `DisplayPreferences` via Nord Dark/Light `/settings.html`, plus opt-in Live TV Remote & Real-Time Preview deck      |
-| Runtime npm dependencies                   | `@jellyfin/sdk` + `axios` (~220 kB)          | **0** runtime dependencies (~106 kB gzipped total receiver bundle)                                                                                       |
-| Test coverage & CI gates                   | Minimal                                      | 100% Vitest V8 coverage across 43 runtime modules + 22 Playwright Chromium E2E tests + SLSA Build L2+ provenance & `rollback.yml`                        |
+| Per-user & per-device preferences + Remote | None                                         | Global + per-TV profiles in `en`/`de`/`es`/`fr` `/settings.html`, plus opt-in Live TV Remote (transport, track pickers, subtitle sync & preview)         |
+| Runtime npm dependencies                   | `@jellyfin/sdk` + `axios` (~220 kB)          | **0** runtime dependencies (~105 kB gzipped total receiver bundle)                                                                                       |
+| Test coverage & CI gates                   | Minimal                                      | 100% Vitest V8 coverage across 44 runtime modules + 25 Playwright Chromium E2E tests + AWS OIDC deploy, SLSA Build L2+ provenance & `rollback.yml`       |
 
 ## Quick Setup (Hosted TinkerNorth Receiver)
 
@@ -110,12 +110,12 @@ Add the entry to `<CastReceiverApplications>` in your Jellyfin server's `config/
 
 Any user on your Jellyfin server can visit [`https://jellyfin-cast.tinkernorth.com/settings.html`](https://jellyfin-cast.tinkernorth.com/settings.html) at any time — switching freely between **System**, **Dark** (Polar Night), and **Light** (Snow Storm) themes — and sign in with **Username & Password**, **Quick Connect**, or an **Access Token** to customize their own Cast preferences:
 
-- **Per-Device Profiles & Opt-In Live TV Remote:** Save per-TV overrides keyed by Cast device name (`CustomPrefs['deviceProfiles']`), and optionally enable **Live TV Remote & Instant Preview** at sign-in (default OFF for instant auto-logout) to push live theme/scale/subtitle previews, toggle Nerd Stats, set a Sleep Timer, or reload saved preferences on an active Cast TV.
-- **Appearance, Themes & Loading:** Choose from 4 TV color themes (**Polar Night**, **Jellyfin Midnight**, **Cinema Tungsten**, **OLED True Black**), 3 couch-distance UI scales (`Compact`, `Standard`, `Large`), **Rich vs Minimal** Pause HUD, codec badge duration, and the live 2×3 **Default TV Loading Indicator** picker (defaulting to **Nord Shimmer**).
+- **Per-Device Profiles & Opt-In Live TV Remote:** Save per-TV overrides keyed by Cast device name (`CustomPrefs['deviceProfiles']`), switch `/settings.html` between **English**, **Deutsch**, **Español**, and **Français**, and optionally enable **Live TV Remote & Instant Preview** at sign-in (default OFF for instant auto-logout) to control Play/Pause, Stop, Rewind/FastForward (`±30s`), Next/Prev, Audio & Subtitle tracks, live Subtitle Sync Offset (`±5s`), Sleep Timer, Nerd Stats, and **Push/Revert Preview** on active Cast TVs scoped to your user (`controllableByUserId`).
+- **Appearance, Themes & Loading:** Choose from 4 TV color themes (**Polar Night**, **Jellyfin Midnight**, **Cinema Tungsten**, **OLED True Black**), a **Custom Accent Color** (curated swatches or hex picker), 3 couch-distance UI scales (`Compact`, `Standard`, `Large`), **Rich vs Minimal** Pause HUD, codec badge duration, and the live 2×3 **Default TV Loading Indicator** picker (defaulting to **Nord Shimmer**).
 - **Playback, Codecs & Buffer:** Max bitrate cap, max resolution cap (`Auto`, `1080p`, `4K`), Shaka MSE buffer profile (`Fast`, `Balanced`, `Stable`), HDR10/Dolby Vision toggles, HEVC override, surround sound passthrough, and forced stereo downmix.
-- **Subtitles:** Follow Jellyfin server defaults or apply receiver overrides (size, color, edge style, background opacity, vertical offset), automatic **HDR subtitle brightness dimming**, and granular client canvas VTT / ASS / PGS toggles.
+- **Subtitles:** Follow Jellyfin server defaults or apply receiver overrides (size, color, edge style, background opacity, vertical offset), automatic **HDR subtitle brightness dimming**, live `±5s` subtitle sync adjustment, and granular client canvas VTT / ASS / PGS toggles.
 - **Binge, Segments & Audio:** Auto-play next episode, configurable Up-Next window (`15s`/`30s`/`45s`), Intro/Recap/Outro auto-skip, Cinema Intros, Music 7-bar equalizer visualizer, and normal/large lyrics typography.
-- **Ambient, OLED & Photo Slideshow:** Ambient feed source (`Continue Watching`, `Latest`, `Favorites`, `Random`, `Branded`), rotation interval (`15s`/`30s`/`60s`), minimal ambient mode, 24-hour clock, OLED Pause Dimmer delay, and photo slideshow interval & Ken Burns motion.
+- **Ambient, OLED & Photo Slideshow:** Ambient feed source (`Continue Watching`, `Latest`, `Favorites`, `Random`, `Branded`), rotation interval (`15s`/`30s`/`60s`), minimal ambient mode, 24-hour clock, optional **Date beside ambient clock**, OLED Pause Dimmer delay, and photo slideshow interval & Ken Burns motion.
 
 Non-admin accounts only see their personal preferences, stored directly inside Jellyfin under `DisplayPreferences/usersettings?client=tinkernorth-cast`, and password or Quick Connect sessions are signed out automatically after saving.
 

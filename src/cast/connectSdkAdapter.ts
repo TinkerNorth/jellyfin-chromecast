@@ -82,6 +82,31 @@ function readNumber(
 }
 
 /**
+ * Safely read a finite numeric field (number or trimmed numeric string) from an unknown record.
+ * @param record - Object record.
+ * @param key - Property name.
+ * @returns Finite number or undefined.
+ */
+function readFiniteNumeric(
+    record: Readonly<Record<string, unknown>>,
+    key: string
+): number | undefined {
+    const value = record[key];
+
+    if (typeof value === 'number') {
+        return Number.isFinite(value) ? value : undefined;
+    }
+
+    if (typeof value !== 'string' || value.trim() === '') {
+        return undefined;
+    }
+
+    const parsed = Number(value);
+
+    return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
  * Parse a SubtitleAppearance object from an untrusted payload value.
  * @param value - Candidate subtitleAppearance field.
  * @returns Frozen SubtitleAppearance or undefined.
@@ -724,6 +749,28 @@ export function translateTinkerNorthMessage(
                         ...(minutes !== undefined ? { minutes } : {}),
                         mode: rawMode,
                         type: 'SleepTimerRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        }
+        case 'SetSubtitleOffset': {
+            const deltaMs = readFiniteNumeric(params, 'deltaMs');
+            const offsetMs = readFiniteNumeric(params, 'offsetMs');
+
+            if (deltaMs === undefined && offsetMs === undefined) {
+                return Object.freeze({
+                    error: 'SetSubtitleOffset requires a finite numeric offsetMs or deltaMs',
+                    kind: 'error'
+                });
+            }
+
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        ...(deltaMs !== undefined ? { deltaMs } : {}),
+                        ...(offsetMs !== undefined ? { offsetMs } : {}),
+                        type: 'SetSubtitleOffsetRequested'
                     })
                 ]),
                 kind: 'events'

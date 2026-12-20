@@ -665,6 +665,11 @@
                         id="loading-tagline"
                         class="loadingTagline d-none"
                     ></div>
+                    <div
+                        id="loading-transcode-reason"
+                        class="transcodeReasonChip d-none"
+                        dir="auto"
+                    ></div>
                     <div id="loading-indicator-row" class="loadingIndicatorRow">
                         <div
                             id="loading-loader"
@@ -1425,6 +1430,16 @@
                             id="pause-sleep-badge"
                             class="pauseSleepBadge d-none"
                         ></div>
+                        <span
+                            id="pause-sub-offset"
+                            class="pauseMetaBadge d-none"
+                            dir="auto"
+                        ></span>
+                        <span
+                            id="pause-transcode-reason"
+                            class="transcodeReasonChip d-none"
+                            dir="auto"
+                        ></span>
                     </div>
                 </div>
                 <div class="pauseScrubRow">
@@ -1477,6 +1492,31 @@
                         </svg>
                     </button>
                     <button
+                        id="touch-prev-chapter"
+                        type="button"
+                        class="touchControlBtn"
+                        aria-label="Previous chapter"
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <rect
+                                x="4"
+                                y="5"
+                                width="2.2"
+                                height="14"
+                                rx="1"
+                                fill="currentColor"
+                            />
+                            <polygon
+                                points="13,6 6.8,12 13,18"
+                                fill="currentColor"
+                            />
+                            <polygon
+                                points="20,6 13.8,12 20,18"
+                                fill="currentColor"
+                            />
+                        </svg>
+                    </button>
+                    <button
                         id="touch-back"
                         type="button"
                         class="touchControlBtn"
@@ -1519,6 +1559,31 @@
                             />
                             <polygon
                                 points="12.5,6 20,12 12.5,18"
+                                fill="currentColor"
+                            />
+                        </svg>
+                    </button>
+                    <button
+                        id="touch-next-chapter"
+                        type="button"
+                        class="touchControlBtn"
+                        aria-label="Next chapter"
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <polygon
+                                points="4,6 10.2,12 4,18"
+                                fill="currentColor"
+                            />
+                            <polygon
+                                points="11,6 17.2,12 11,18"
+                                fill="currentColor"
+                            />
+                            <rect
+                                x="17.8"
+                                y="5"
+                                width="2.2"
+                                height="14"
+                                rx="1"
                                 fill="currentColor"
                             />
                         </svg>
@@ -1785,7 +1850,14 @@
                     <span class="cornerWordTn">TinkerNorth</span>
                 </span>
             </div>
-            <div id="waiting-clock" class="waitingClock"></div>
+            <div id="waiting-clock-wrap" class="waitingClockWrap">
+                <div id="waiting-clock" class="waitingClock"></div>
+                <div
+                    id="waiting-date"
+                    class="waitingDate d-none"
+                    dir="auto"
+                ></div>
+            </div>
             <div id="media-badges" class="mediaBadges d-none"></div>
         </div>
 

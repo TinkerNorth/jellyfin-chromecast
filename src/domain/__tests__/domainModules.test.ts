@@ -19,6 +19,7 @@ import {
     formatRemainingDuration,
     formatRemainingTime,
     formatRunningTime,
+    formatSubtitleOffsetLabel,
     formatTimestampLabel,
     resolveBackdropImageUrl,
     resolveCriticVerdict,
@@ -33,7 +34,7 @@ import {
     resolveProgressBarState,
     resolveThumbnailImageUrl
 } from '../formatting';
-import { formatLocaleClock } from '../i18n';
+import { formatAmbientDate, formatLocaleClock } from '../i18n';
 import { normalizeLyrics } from '../lyrics';
 import {
     buildAudioTrackSpecs,
@@ -2201,7 +2202,8 @@ describe('reporting, formatting, and viewModel modules', () => {
             statusLabel: 'Loading video…',
             subtitle: '',
             tagline: '',
-            title: 'Loading video…'
+            title: 'Loading video…',
+            transcodeReasonLabel: null
         });
 
         const detailsFull = deriveViewModel({
@@ -3325,7 +3327,9 @@ describe('reporting, formatting, and viewModel modules', () => {
             sleepTimerLabel: null,
             style: 'rich',
             subtitle: '2016  •  PG-13  •  1h 56m',
-            title: 'Arrival'
+            subtitleOffsetLabel: null,
+            title: 'Arrival',
+            transcodeReasonLabel: null
         });
 
         const pauseEpisodeSession = patchPlaybackSession(createEmptySession(), {
@@ -4458,5 +4462,384 @@ describe('reporting, formatting, and viewModel modules', () => {
         );
 
         expect(sleepNullExpiryVm.sleepTimerLabel).toBe('Sleep in 1m');
+    });
+
+    test('covers v4.5 subtitle sync formatting, pause HUD/stats sync + transcode reasons, and viewModel ambientDate/customAccentHex/subtitleOffsetMs', () => {
+        expect(formatSubtitleOffsetLabel(0)).toBe('0.0s');
+        expect(formatSubtitleOffsetLabel(-0)).toBe('0.0s');
+        expect(formatSubtitleOffsetLabel(Number.NaN)).toBe('0.0s');
+        expect(formatSubtitleOffsetLabel(Number.POSITIVE_INFINITY)).toBe(
+            '0.0s'
+        );
+        expect(formatSubtitleOffsetLabel(Number.NEGATIVE_INFINITY)).toBe(
+            '0.0s'
+        );
+        expect(formatSubtitleOffsetLabel(3)).toBe('0.0s');
+        expect(formatSubtitleOffsetLabel(-4)).toBe('0.0s');
+        expect(formatSubtitleOffsetLabel(50)).toBe('+0.05s');
+        expect(formatSubtitleOffsetLabel(500)).toBe('+0.5s');
+        expect(formatSubtitleOffsetLabel(-500)).toBe('-0.5s');
+        expect(formatSubtitleOffsetLabel(1_250)).toBe('+1.25s');
+        expect(formatSubtitleOffsetLabel(-1_250)).toBe('-1.25s');
+        expect(formatSubtitleOffsetLabel(2_000)).toBe('+2.0s');
+        expect(formatSubtitleOffsetLabel(-2_000)).toBe('-2.0s');
+        expect(formatSubtitleOffsetLabel(5_000)).toBe('+5.0s');
+        expect(formatSubtitleOffsetLabel(-5_000)).toBe('-5.0s');
+
+        const transcodeSource: MediaSourceInfo = {
+            Bitrate: 24_000_000,
+            Container: 'mkv',
+            Id: 'src-tx-v45',
+            MediaStreams: [
+                {
+                    Codec: 'hevc',
+                    Height: 2160,
+                    Index: 0,
+                    Type: 'Video',
+                    VideoRange: 'HDR',
+                    VideoRangeType: 'HDR10',
+                    Width: 3840
+                },
+                {
+                    Channels: 8,
+                    Codec: 'truehd',
+                    Index: 1,
+                    Type: 'Audio'
+                },
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.vtt',
+                    DisplayTitle: 'English',
+                    Index: 2,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'Hls',
+                    DisplayTitle: 'English (HLS)',
+                    Index: 3,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'Encode',
+                    DisplayTitle: 'English (Burn)',
+                    Index: 4,
+                    Type: 'Subtitle'
+                }
+            ],
+            SupportsDirectPlay: false,
+            SupportsDirectStream: false,
+            SupportsTranscoding: true,
+            TranscodingContainer: 'mp4',
+            TranscodingSubProtocol: 'hls',
+            TranscodingUrl:
+                '/videos/m-1/main.m3u8?TranscodeReasons=VideoRangeTypeNotSupported,AudioCodecNotSupported&VideoCodec=h264&AudioCodec=aac'
+        };
+        const transcodeSession = patchPlaybackSession(createEmptySession(), {
+            audioStreamIndex: 1,
+            canClientSeek: true,
+            item: MOVIE,
+            itemId: 'm-1',
+            mediaSource: transcodeSource,
+            mediaSourceId: 'src-tx-v45',
+            playMethod: 'Transcode',
+            playSessionId: 'ps-tx-v45',
+            runtimeTicks: 69_600_000_000,
+            subtitleStreamIndex: 2
+        });
+        const vmAuth = Object.freeze({
+            accessToken: 'tok-v45',
+            clientVersion: '4.5.0',
+            deviceId: 'dev-v45',
+            deviceName: 'Living Room',
+            serverAddress: SERVER
+        });
+
+        const pauseWithSyncAndReason = buildPauseHudViewModel(
+            transcodeSession,
+            1_000,
+            SERVER,
+            {
+                isDimmed: false,
+                isSyncPlay: false,
+                locale: 'en',
+                playbackRate: 1,
+                subtitleOffsetMs: 500,
+                transcodeReasonLabel: '  Tone-mapping HDR → SDR  '
+            }
+        );
+
+        expect(pauseWithSyncAndReason?.subtitleOffsetLabel).toBe(
+            'Subtitle sync: +0.5s'
+        );
+        expect(pauseWithSyncAndReason?.transcodeReasonLabel).toBe(
+            'Tone-mapping HDR → SDR'
+        );
+
+        const pauseDeSync = buildPauseHudViewModel(
+            transcodeSession,
+            1_000,
+            SERVER,
+            {
+                isDimmed: false,
+                isSyncPlay: false,
+                locale: 'de',
+                playbackRate: 1,
+                subtitleOffsetMs: -1_250,
+                transcodeReasonLabel: '   '
+            }
+        );
+
+        expect(pauseDeSync?.subtitleOffsetLabel).toBe(
+            'Untertitel-Sync: -1.25s'
+        );
+        expect(pauseDeSync?.transcodeReasonLabel).toBeNull();
+
+        const pauseZeroSync = buildPauseHudViewModel(
+            transcodeSession,
+            1_000,
+            SERVER,
+            {
+                isDimmed: false,
+                isSyncPlay: false,
+                playbackRate: 1,
+                subtitleOffsetMs: 0
+            }
+        );
+
+        expect(pauseZeroSync?.subtitleOffsetLabel).toBeNull();
+        expect(pauseZeroSync?.transcodeReasonLabel).toBeNull();
+
+        const statsDefault = buildPlaybackStats(transcodeSession);
+        const statsZero = buildPlaybackStats(transcodeSession, null, 0);
+        const statsNan = buildPlaybackStats(transcodeSession, null, Number.NaN);
+        const statsTiny = buildPlaybackStats(transcodeSession, null, 2);
+        const statsShifted = buildPlaybackStats(transcodeSession, null, 500);
+        const statsNeg = buildPlaybackStats(transcodeSession, null, -1_250);
+
+        expect(statsZero).toStrictEqual(statsDefault);
+        expect(statsNan).toStrictEqual(statsDefault);
+        expect(statsTiny).toStrictEqual(statsDefault);
+        expect(statsDefault?.subtitleSync).toBeUndefined();
+        expect(statsShifted?.subtitleSync).toBe('+0.5s');
+        expect(statsNeg?.subtitleSync).toBe('-1.25s');
+
+        const initial = createInitialState();
+        const loadingTranscodeVm = deriveViewModel(
+            {
+                ...initial,
+                locale: 'en',
+                pendingItem: MOVIE,
+                phase: 'loading',
+                session: transcodeSession
+            },
+            1_000
+        );
+
+        expect(loadingTranscodeVm.mode).toBe('loading');
+        expect(loadingTranscodeVm.loading?.transcodeReasonLabel).toBe(
+            'Tone-mapping HDR → SDR · Converting TrueHD → AAC'
+        );
+
+        const directStreamRemuxSession = patchPlaybackSession(
+            createEmptySession(),
+            {
+                item: MOVIE,
+                itemId: 'm-1',
+                mediaSource: {
+                    Container: 'mkv',
+                    Id: 'src-ds-v45',
+                    TranscodingUrl:
+                        '/videos/m-1/main.m3u8?TranscodeReasons=ContainerNotSupported'
+                },
+                mediaSourceId: 'src-ds-v45',
+                playMethod: 'DirectStream'
+            }
+        );
+        const loadingRemuxVm = deriveViewModel(
+            {
+                ...initial,
+                locale: 'fr',
+                pendingItem: MOVIE,
+                phase: 'loading',
+                session: directStreamRemuxSession
+            },
+            1_000
+        );
+
+        expect(loadingRemuxVm.loading?.transcodeReasonLabel).toBe(
+            'Remuxage du conteneur'
+        );
+
+        const directPlaySession = patchPlaybackSession(createEmptySession(), {
+            item: MOVIE,
+            itemId: 'm-1',
+            mediaSource: {
+                Container: 'mp4',
+                Id: 'src-dp-v45',
+                MediaStreams: []
+            },
+            mediaSourceId: 'src-dp-v45',
+            playMethod: 'DirectPlay'
+        });
+        const loadingDirectVm = deriveViewModel(
+            {
+                ...initial,
+                pendingItem: MOVIE,
+                phase: 'loading',
+                session: directPlaySession
+            },
+            1_000
+        );
+
+        expect(loadingDirectVm.loading?.transcodeReasonLabel).toBeNull();
+
+        const pausedTranscodeVm = deriveViewModel(
+            {
+                ...initial,
+                auth: vmAuth,
+                hasRenderedFirstFrame: true,
+                locale: 'en',
+                phase: 'paused',
+                session: transcodeSession,
+                statsVisible: true,
+                subtitleOffsetMs: 750
+            },
+            1_000
+        );
+
+        expect(pausedTranscodeVm.pauseHud?.transcodeReasonLabel).toBe(
+            'Tone-mapping HDR → SDR · Converting TrueHD → AAC'
+        );
+        expect(pausedTranscodeVm.pauseHud?.subtitleOffsetLabel).toBe(
+            'Subtitle sync: +0.75s'
+        );
+        expect(pausedTranscodeVm.stats?.subtitleSync).toBe('+0.75s');
+        expect(pausedTranscodeVm.subtitleOffsetMs).toBe(750);
+
+        // Effective subtitleOffsetMs resets to 0 in Pause HUD, Stats, and ViewModel whenever no client-rendered subtitle is active
+        for (const nonClientIdx of [-1, 3, 4]) {
+            const suppressedVm = deriveViewModel(
+                {
+                    ...initial,
+                    auth: vmAuth,
+                    hasRenderedFirstFrame: true,
+                    locale: 'en',
+                    phase: 'paused',
+                    session: patchPlaybackSession(transcodeSession, {
+                        subtitleStreamIndex: nonClientIdx
+                    }),
+                    statsVisible: true,
+                    subtitleOffsetMs: 750
+                },
+                1_000
+            );
+
+            expect(suppressedVm.pauseHud?.subtitleOffsetLabel).toBeNull();
+            expect(suppressedVm.stats?.subtitleSync).toBeUndefined();
+            expect(suppressedVm.subtitleOffsetMs).toBe(0);
+        }
+
+        const disabledClientSubsVm = deriveViewModel(
+            {
+                ...initial,
+                auth: vmAuth,
+                hasRenderedFirstFrame: true,
+                locale: 'en',
+                phase: 'paused',
+                preferences: {
+                    ...initial.preferences,
+                    enableClientSubtitles: false
+                },
+                session: transcodeSession,
+                statsVisible: true,
+                subtitleOffsetMs: 750
+            },
+            1_000
+        );
+
+        expect(disabledClientSubsVm.pauseHud?.subtitleOffsetLabel).toBeNull();
+        expect(disabledClientSubsVm.stats?.subtitleSync).toBeUndefined();
+        expect(disabledClientSubsVm.subtitleOffsetMs).toBe(0);
+
+        const sampleDateMs = Date.UTC(2026, 11, 20, 19, 30, 0);
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    ambientClock: '7:30 PM',
+                    preferences: {
+                        ...initial.preferences,
+                        customAccentHex: '#00A4DC',
+                        showAmbientDate: false
+                    }
+                },
+                sampleDateMs
+            )
+        ).toMatchObject({
+            ambientDate: null,
+            customAccentHex: '#00A4DC',
+            subtitleOffsetMs: 0
+        });
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    ambientClock: '',
+                    preferences: {
+                        ...initial.preferences,
+                        showAmbientDate: true
+                    }
+                },
+                sampleDateMs
+            ).ambientDate
+        ).toBeNull();
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    ambientClock: '7:30 PM',
+                    preferences: {
+                        ...initial.preferences,
+                        showAmbientDate: true
+                    }
+                },
+                0
+            ).ambientDate
+        ).toBeNull();
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    ambientClock: '7:30 PM',
+                    preferences: {
+                        ...initial.preferences,
+                        showAmbientDate: true
+                    }
+                },
+                Number.POSITIVE_INFINITY
+            ).ambientDate
+        ).toBeNull();
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    ambientClock: '19:30',
+                    locale: 'de',
+                    preferences: {
+                        ...initial.preferences,
+                        showAmbientDate: true
+                    }
+                },
+                sampleDateMs
+            ).ambientDate
+        ).toBe(formatAmbientDate(sampleDateMs, 'de'));
     });
 });

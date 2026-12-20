@@ -29,6 +29,46 @@ export type TvThemeId = 'cinema' | 'jellyfin' | 'nord' | 'oled';
 
 export type UiScaleId = 'compact' | 'large' | 'standard';
 
+export interface CuratedAccentPreset {
+    readonly hex: string;
+    readonly id: string;
+    readonly label: string;
+}
+
+export const CURATED_ACCENT_PRESETS: readonly CuratedAccentPreset[] =
+    Object.freeze([
+        Object.freeze({
+            hex: '#88C0D0',
+            id: 'nord-frost',
+            label: 'Nord Frost'
+        }),
+        Object.freeze({
+            hex: '#00A4DC',
+            id: 'jellyfin-cyan',
+            label: 'Jellyfin Cyan'
+        }),
+        Object.freeze({
+            hex: '#D08770',
+            id: 'aurora-amber',
+            label: 'Aurora Amber'
+        }),
+        Object.freeze({
+            hex: '#A3BE8C',
+            id: 'aurora-green',
+            label: 'Aurora Green'
+        }),
+        Object.freeze({
+            hex: '#B48EAD',
+            id: 'aurora-purple',
+            label: 'Aurora Purple'
+        }),
+        Object.freeze({
+            hex: '#BF616A',
+            id: 'aurora-rose',
+            label: 'Aurora Rose'
+        })
+    ]);
+
 export const AMBIENT_FEED_SOURCES: readonly AmbientFeedSource[] = Object.freeze(
     ['branded', 'favorites', 'latest', 'random', 'resume']
 );
@@ -118,6 +158,7 @@ export interface ReceiverPreferences {
     readonly autoSkipRecap: boolean;
     readonly bufferProfile: BufferProfile;
     readonly codecBadgeDurationSec: number;
+    readonly customAccentHex: string;
     readonly disableDolbyVision: boolean;
     readonly disableHevc: boolean;
     readonly enableAssSubtitles: boolean;
@@ -135,6 +176,7 @@ export interface ReceiverPreferences {
     readonly pauseHudStyle: PauseHudStyle;
     readonly photoKenBurns: boolean;
     readonly photoSlideshowSec: number;
+    readonly showAmbientDate: boolean;
     readonly showAmbientFanart: boolean;
     readonly showCodecBadges: boolean;
     readonly showMusicVisualizer: boolean;
@@ -175,6 +217,7 @@ export const DEFAULT_RECEIVER_PREFERENCES: ReceiverPreferences = Object.freeze({
     autoSkipRecap: false,
     bufferProfile: 'balanced',
     codecBadgeDurationSec: 5,
+    customAccentHex: '',
     disableDolbyVision: false,
     disableHevc: false,
     enableAssSubtitles: true,
@@ -192,6 +235,7 @@ export const DEFAULT_RECEIVER_PREFERENCES: ReceiverPreferences = Object.freeze({
     pauseHudStyle: 'rich',
     photoKenBurns: true,
     photoSlideshowSec: 8,
+    showAmbientDate: false,
     showAmbientFanart: true,
     showCodecBadges: true,
     showMusicVisualizer: true,
@@ -247,6 +291,7 @@ type BooleanPrefKey =
     | 'enableSurroundSound'
     | 'forceStereoDownmix'
     | 'photoKenBurns'
+    | 'showAmbientDate'
     | 'showAmbientFanart'
     | 'showCodecBadges'
     | 'showMusicVisualizer'
@@ -293,6 +338,7 @@ const BOOLEAN_PREF_KEYS: readonly BooleanPrefKey[] = Object.freeze([
     'enableSurroundSound',
     'forceStereoDownmix',
     'photoKenBurns',
+    'showAmbientDate',
     'showAmbientFanart',
     'showCodecBadges',
     'showMusicVisualizer',
@@ -446,6 +492,21 @@ function tryParseAllowedIntPref(
 }
 
 /**
+ * Validate and normalize an optional custom TV accent hex color to uppercase `#RRGGBB`, or `''` when blank/invalid.
+ * @param value - Candidate accent color value.
+ * @returns Uppercase `#RRGGBB` string, or `''` when unset or invalid.
+ */
+export function normalizeCustomAccentHex(value: unknown): string {
+    if (typeof value !== 'string') {
+        return '';
+    }
+
+    const normalized = value.trim().toUpperCase();
+
+    return HEX_COLOR_RE.test(normalized) ? normalized : '';
+}
+
+/**
  * Attempt to parse a `#RRGGBB` hex color string normalized to uppercase.
  * @param raw - Raw unknown color value.
  * @returns Normalized `#RRGGBB` string or INVALID_PREF.
@@ -458,6 +519,31 @@ function tryParseHexColorPref(raw: unknown): ParsedValue<string> {
     const normalized = raw.trim().toUpperCase();
 
     return HEX_COLOR_RE.test(normalized) ? normalized : INVALID_PREF;
+}
+
+/**
+ * Attempt to parse an optional custom accent hex override (`#RRGGBB` or explicit blank/null clear).
+ * @param raw - Raw unknown accent color value.
+ * @returns Normalized `#RRGGBB`, `''` (theme default), or INVALID_PREF when malformed.
+ */
+function tryParseCustomAccentHex(raw: unknown): ParsedValue<string> {
+    if (raw === null) {
+        return '';
+    }
+
+    if (typeof raw !== 'string') {
+        return INVALID_PREF;
+    }
+
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+        return '';
+    }
+
+    const normalized = normalizeCustomAccentHex(trimmed);
+
+    return normalized || INVALID_PREF;
 }
 
 /**
@@ -571,6 +657,14 @@ function parsePartialPreferences(
     assignEnumOverride(result, raw, 'tvTheme', TV_THEME_IDS);
     assignEnumOverride(result, raw, 'uiScale', UI_SCALE_IDS);
 
+    if (Object.prototype.hasOwnProperty.call(raw, 'customAccentHex')) {
+        const parsed = tryParseCustomAccentHex(raw['customAccentHex']);
+
+        if (parsed !== INVALID_PREF) {
+            result.customAccentHex = parsed;
+        }
+    }
+
     if (Object.prototype.hasOwnProperty.call(raw, 'maxBitrateCap')) {
         const parsed = tryParseBitrateCap(raw['maxBitrateCap']);
 
@@ -663,6 +757,10 @@ export function parseReceiverPreferences(
             ),
             base.codecBadgeDurationSec
         ),
+        customAccentHex: parseOrFallback(
+            tryParseCustomAccentHex(raw['customAccentHex']),
+            base.customAccentHex
+        ),
         disableDolbyVision: parseOrFallback(
             tryParseBooleanPref(raw['disableDolbyVision']),
             base.disableDolbyVision
@@ -736,6 +834,10 @@ export function parseReceiverPreferences(
                 VALID_PHOTO_SLIDESHOW_SECS
             ),
             base.photoSlideshowSec
+        ),
+        showAmbientDate: parseOrFallback(
+            tryParseBooleanPref(raw['showAmbientDate']),
+            base.showAmbientDate
         ),
         showAmbientFanart: parseOrFallback(
             tryParseBooleanPref(raw['showAmbientFanart']),
@@ -833,6 +935,7 @@ export function serializeReceiverPreferences(
         autoSkipRecap: String(prefs.autoSkipRecap),
         bufferProfile: prefs.bufferProfile,
         codecBadgeDurationSec: String(prefs.codecBadgeDurationSec),
+        customAccentHex: prefs.customAccentHex,
         disableDolbyVision: String(prefs.disableDolbyVision),
         disableHevc: String(prefs.disableHevc),
         enableAssSubtitles: String(prefs.enableAssSubtitles),
@@ -850,6 +953,7 @@ export function serializeReceiverPreferences(
         pauseHudStyle: prefs.pauseHudStyle,
         photoKenBurns: String(prefs.photoKenBurns),
         photoSlideshowSec: String(prefs.photoSlideshowSec),
+        showAmbientDate: String(prefs.showAmbientDate),
         showAmbientFanart: String(prefs.showAmbientFanart),
         showCodecBadges: String(prefs.showCodecBadges),
         showMusicVisualizer: String(prefs.showMusicVisualizer),

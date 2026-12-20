@@ -20,6 +20,7 @@ import {
     handleSetMediaSourceIdRequested,
     handleSetPlaybackRateRequested,
     handleSetRepeatModeRequested,
+    handleSetSubtitleOffsetRequested,
     handleSetSubtitleStreamIndexRequested,
     handleShuffleQueueRequested,
     handleShuffleRequested,
@@ -187,6 +188,8 @@ export function reduceReceiver(
             return handleSeekRequested(state, event, nowMs);
         case 'SetAudioStreamIndexRequested':
             return handleSetAudioStreamIndexRequested(state, event, nowMs);
+        case 'SetSubtitleOffsetRequested':
+            return handleSetSubtitleOffsetRequested(state, event, nowMs);
         case 'SetSubtitleStreamIndexRequested':
             return handleSetSubtitleStreamIndexRequested(state, event, nowMs);
         case 'SkipActiveSegmentRequested':

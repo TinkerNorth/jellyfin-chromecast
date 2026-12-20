@@ -5,7 +5,9 @@ import {
     type DiagnosticBreadcrumb,
     formatBreadcrumbTrail,
     MAX_BREADCRUMBS,
+    readPersistedBreadcrumbs,
     readSessionBreadcrumbs,
+    writePersistedBreadcrumbs,
     writeSessionBreadcrumbs
 } from '../breadcrumbs';
 
@@ -33,11 +35,49 @@ describe('breadcrumbs module', () => {
         expect(Object.isFrozen(first[0])).toBe(true);
         expect(first).toStrictEqual([
             {
-                detail: 'a'.repeat(120),
+                detail: 'a'.repeat(80),
                 kind: 'k'.repeat(40),
                 timestampMs: 1_700_000_000_123
             }
         ]);
+
+        const scrubbed = appendBreadcrumb([], {
+            detail: '  GET https://jf.local:8096/Items/1?ApiKey=secret123  Token=tok_abc\t\nX-Emby-Token="quoted secret"  api_key=k9  retry   ok  ',
+            kind: 'net',
+            timestampMs: 9_000
+        });
+
+        expect(scrubbed).toStrictEqual([
+            {
+                detail: 'GET retry ok',
+                kind: 'net',
+                timestampMs: 9_000
+            }
+        ]);
+
+        const httpAndSingleQuote = appendBreadcrumb([], {
+            detail: "http://10.0.0.2/a.m3u8 ApiKey='s3cr3t'&mode=hls",
+            kind: 'hls',
+            timestampMs: 9_001
+        });
+
+        expect(httpAndSingleQuote[0]?.detail).toBe('&mode=hls');
+
+        const wsAndExtendedSecrets = appendBreadcrumb([], {
+            detail: 'ws://10.0.0.2:8096/socket wss://jf.local/socket?api_key=1 password=hunter2 pw="p w" client_secret=\'s1\' authorization=Bearer eyJ123.456 Bearer tok_xyz ok',
+            kind: 'ws',
+            timestampMs: 9_002
+        });
+
+        expect(wsAndExtendedSecrets[0]?.detail).toBe('ok');
+
+        const quotedAuthAndHeader = appendBreadcrumb([], {
+            detail: 'auth authorization="Bearer secret-jwt" Bearer raw-token done',
+            kind: 'auth',
+            timestampMs: 9_003
+        });
+
+        expect(quotedAuthAndHeader[0]?.detail).toBe('auth done');
 
         const fallbackEntry = appendBreadcrumb(first, {
             detail: '   ',
@@ -162,7 +202,7 @@ describe('breadcrumbs module', () => {
         expect(Object.isFrozen(validated)).toBe(true);
         expect(validated).toStrictEqual([
             {
-                detail: 'x'.repeat(120),
+                detail: 'x'.repeat(80),
                 kind: 'y'.repeat(40),
                 timestampMs: 5_000
             }
@@ -237,5 +277,118 @@ describe('breadcrumbs module', () => {
                 failingStorage
             );
         }).not.toThrow();
+    });
+
+    test('persists and reads crash-surviving breadcrumbs via localStorage with automatic sessionStorage fallback', () => {
+        const localMap = new Map<string, string>();
+        const sessionMap = new Map<string, string>();
+        const localMock: Pick<Storage, 'getItem' | 'setItem'> = {
+            getItem: (key: string): string | null => localMap.get(key) ?? null,
+            setItem: (key: string, value: string): void => {
+                localMap.set(key, value);
+            }
+        };
+        const sessionMock: Pick<Storage, 'getItem' | 'setItem'> = {
+            getItem: (key: string): string | null =>
+                sessionMap.get(key) ?? null,
+            setItem: (key: string, value: string): void => {
+                sessionMap.set(key, value);
+            }
+        };
+        const throwingMock: Pick<Storage, 'getItem' | 'setItem'> = {
+            getItem: (): string | null => {
+                throw new Error('SecurityError');
+            },
+            setItem: (): void => {
+                throw new Error('QuotaExceededError');
+            }
+        };
+
+        // Explicit null skips all storage access
+        vi.stubGlobal('localStorage', localMock);
+        vi.stubGlobal('sessionStorage', sessionMock);
+        writePersistedBreadcrumbs(
+            [{ detail: 'skip', kind: 'boot', timestampMs: 1 }],
+            null
+        );
+        expect(localMap.size).toBe(0);
+        expect(sessionMap.size).toBe(0);
+        expect(readPersistedBreadcrumbs(null)).toStrictEqual([]);
+
+        // Explicit storage overrides globals and sanitizes secrets on write
+        const explicitMap = new Map<string, string>();
+        const explicitMock: Pick<Storage, 'getItem' | 'setItem'> = {
+            getItem: (key: string): string | null =>
+                explicitMap.get(key) ?? null,
+            setItem: (key: string, value: string): void => {
+                explicitMap.set(key, value);
+            }
+        };
+
+        writePersistedBreadcrumbs(
+            [
+                {
+                    detail: 'load https://jf.local/x?ApiKey=abc Token=xyz done',
+                    kind: 'play',
+                    timestampMs: 100
+                }
+            ],
+            explicitMock
+        );
+        expect(localMap.size).toBe(0);
+        expect(readPersistedBreadcrumbs(explicitMock)).toStrictEqual([
+            { detail: 'load done', kind: 'play', timestampMs: 100 }
+        ]);
+
+        // Default prefers localStorage when available
+        writePersistedBreadcrumbs([
+            { detail: 'oom-safe', kind: 'boot', timestampMs: 200 }
+        ]);
+        expect(localMap.has(BREADCRUMBS_STORAGE_KEY)).toBe(true);
+        expect(sessionMap.size).toBe(0);
+        expect(readPersistedBreadcrumbs()).toStrictEqual([
+            { detail: 'oom-safe', kind: 'boot', timestampMs: 200 }
+        ]);
+
+        // When localStorage is empty, readPersistedBreadcrumbs falls back to sessionStorage
+        localMap.clear();
+        sessionMap.set(
+            BREADCRUMBS_STORAGE_KEY,
+            JSON.stringify([
+                { detail: 'from-session', kind: 'ws', timestampMs: 300 }
+            ])
+        );
+        expect(readPersistedBreadcrumbs()).toStrictEqual([
+            { detail: 'from-session', kind: 'ws', timestampMs: 300 }
+        ]);
+
+        // When localStorage throws, both read and write fall back to sessionStorage cleanly
+        vi.stubGlobal('localStorage', throwingMock);
+        sessionMap.clear();
+        writePersistedBreadcrumbs([
+            { detail: 'fallback-write', kind: 'err', timestampMs: 400 }
+        ]);
+        expect(sessionMap.has(BREADCRUMBS_STORAGE_KEY)).toBe(true);
+        expect(readPersistedBreadcrumbs()).toStrictEqual([
+            { detail: 'fallback-write', kind: 'err', timestampMs: 400 }
+        ]);
+
+        // When localStorage is undefined, falls back to sessionStorage; when both unavailable/throwing, degrades safely
+        vi.stubGlobal('localStorage', undefined);
+        sessionMap.clear();
+        writePersistedBreadcrumbs([
+            { detail: 'undef-local', kind: 'net', timestampMs: 500 }
+        ]);
+        expect(readPersistedBreadcrumbs()).toStrictEqual([
+            { detail: 'undef-local', kind: 'net', timestampMs: 500 }
+        ]);
+
+        vi.stubGlobal('sessionStorage', throwingMock);
+        expect(() => {
+            writePersistedBreadcrumbs([
+                { detail: 'both-fail', kind: 'err', timestampMs: 600 }
+            ]);
+        }).not.toThrow();
+        expect(readPersistedBreadcrumbs()).toStrictEqual([]);
     });
 });
