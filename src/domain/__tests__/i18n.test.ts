@@ -14,10 +14,14 @@ const ALL_KEYS: readonly MessageKey[] = [
     'bootCheckingTv',
     'bootContactingJellyfin',
     'bootStartingUp',
+    'breadcrumbsTitle',
     'bufferingAudio',
     'bufferingVideo',
+    'captionsLabel',
     'cinemaIntroUpNext',
+    'continueWatchingShelf',
     'controllerDisconnected',
+    'endsAt',
     'errAuthExpiredHeadline',
     'errAuthForbiddenHeadline',
     'errAuthStep1',
@@ -45,7 +49,9 @@ const ALL_KEYS: readonly MessageKey[] = [
     'noControllerConnected',
     'optimizingStream',
     'pausedBadge',
+    'pauseLabel',
     'playbackRecovered',
+    'playLabel',
     'readyToCast',
     'reconnectingJellyfin',
     'remainingTime',
@@ -56,13 +62,25 @@ const ALL_KEYS: readonly MessageKey[] = [
     'returningToAmbient',
     'shuffleOn',
     'shuttingDown',
+    'skipOutro',
     'skippedCommercial',
     'skippedCredits',
     'skippedIntro',
     'skippedPreview',
     'skippedRecap',
     'skippingNextIn',
+    'sleepTimerCancelled',
+    'sleepTimerEndOfItem',
+    'sleepTimerMinutes',
+    'sleepTimerTriggered',
     'speedLabel',
+    'statusListening',
+    'statusLoading',
+    'statusPaused',
+    'statusPlaying',
+    'statusReadyToCast',
+    'statusSyncPlay',
+    'statusViewing',
     'subtitlesOff',
     'syncPlayActive',
     'syncPlayJoined',
@@ -129,6 +147,34 @@ describe('t', () => {
         expect(t('readyToCast', 'de')).toBe('Bereit zum Streamen');
         expect(t('readyToCast', 'es')).toBe('Listo para transmitir');
         expect(t('readyToCast', 'fr')).toBe('Prêt à diffuser');
+
+        expect(t('breadcrumbsTitle', 'en')).toBe('Recent events');
+        expect(t('breadcrumbsTitle', 'de')).toBe('Letzte Ereignisse');
+        expect(t('breadcrumbsTitle', 'es')).toBe('Eventos recientes');
+        expect(t('breadcrumbsTitle', 'fr')).toBe('Événements récents');
+        expect(t('captionsLabel', 'en')).toBe('Subtitles');
+        expect(t('continueWatchingShelf', 'en')).toBe('Continue Watching');
+        expect(t('pauseLabel', 'en')).toBe('Paused');
+        expect(t('playLabel', 'en')).toBe('Playing');
+        expect(t('skipOutro', 'en')).toBe('Skipping credits');
+        expect(t('skipOutro', 'de')).toBe('Abspann wird übersprungen');
+        expect(t('skipOutro', 'es')).toBe('Saltando créditos');
+        expect(t('skipOutro', 'fr')).toBe('Générique de fin ignoré');
+        expect(t('sleepTimerCancelled', 'en')).toBe('Sleep timer off');
+        expect(t('sleepTimerEndOfItem', 'en')).toBe('Sleep after current');
+        expect(t('sleepTimerTriggered', 'en')).toBe('Sleep timer finished');
+        expect(t('statusReadyToCast', 'en')).toBe(
+            'Ready to cast • TinkerNorth'
+        );
+        expect(t('statusReadyToCast', 'de')).toBe(
+            'Bereit zum Streamen • TinkerNorth'
+        );
+        expect(t('statusReadyToCast', 'es')).toBe(
+            'Listo para transmitir • TinkerNorth'
+        );
+        expect(t('statusReadyToCast', 'fr')).toBe(
+            'Prêt à diffuser • TinkerNorth'
+        );
     });
 
     test('safely substitutes own-property parameters and preserves missing placeholders', () => {
@@ -156,6 +202,40 @@ describe('t', () => {
         expect(t('remainingTime', 'en', { time: '42m' })).toBe('42m remaining');
         expect(t('syncPlayJoined', 'en', { name: 'Movie Night' })).toBe(
             'Joined SyncPlay · Movie Night'
+        );
+        expect(t('endsAt', 'en', { time: '22:45' })).toBe('Ends at 22:45');
+        expect(t('endsAt', 'de', { time: '22:45' })).toBe('Endet um 22:45');
+        expect(t('endsAt', 'es', { time: '22:45' })).toBe(
+            'Termina a las 22:45'
+        );
+        expect(t('endsAt', 'fr', { time: '22:45' })).toBe('Se termine à 22:45');
+        expect(t('sleepTimerMinutes', 'en', { minutes: 30 })).toBe(
+            'Sleep in 30m'
+        );
+        expect(t('sleepTimerMinutes', 'de', { minutes: 30 })).toBe(
+            'Sleep in 30 Min.'
+        );
+        expect(t('sleepTimerMinutes', 'es', { minutes: 30 })).toBe(
+            'Apagar en 30 min'
+        );
+        expect(t('sleepTimerMinutes', 'fr', { minutes: 30 })).toBe(
+            'Veille dans 30 min'
+        );
+        expect(t('statusListening', 'en', { title: 'Echoes' })).toBe(
+            'Listening: Echoes'
+        );
+        expect(t('statusLoading', 'de', { title: 'Dune' })).toBe('Lädt: Dune');
+        expect(t('statusPaused', 'es', { title: 'Dune' })).toBe(
+            'En pausa: Dune'
+        );
+        expect(t('statusPlaying', 'fr', { title: 'Dune' })).toBe(
+            'Lecture : Dune'
+        );
+        expect(t('statusSyncPlay', 'en', { group: 'Lounge' })).toBe(
+            'SyncPlay • Lounge'
+        );
+        expect(t('statusViewing', 'fr', { title: 'Alps' })).toBe(
+            'Affichage : Alps'
         );
         expect(t('upNextIn', 'en', { seconds: '$1' })).toBe('Up Next in $1s');
         expect(t('upNextIn', 'en', {})).toBe('Up Next in {seconds}s');

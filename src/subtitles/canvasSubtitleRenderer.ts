@@ -1,3 +1,7 @@
+import {
+    resolveVttRenderStyle,
+    type VttRenderStyle
+} from '../domain/subtitles';
 import type {
     AssCue,
     AssDocument,
@@ -12,6 +16,13 @@ import {
 } from './assParser';
 import type { PgsBitmap, PgsCue } from './pgsParser';
 import { decodePgsCueBitmaps, findActivePgsCueIndex } from './pgsParser';
+import {
+    findActiveVttCues,
+    parseVtt,
+    type ParsedVttDocument,
+    type VttCue,
+    type VttTextRun
+} from './vttParser';
 
 export interface CanvasSubtitleRendererOptions {
     readonly cancelAnimationFrame?: (handle: number) => void;
@@ -22,11 +33,13 @@ export interface CanvasSubtitleRenderer {
     clear(): void;
     dispose(): void;
     readonly invalidateCache?: () => void;
+    readonly loadVtt: (vttText: string, style?: VttRenderStyle) => void;
     renderAtTime(timeSec: number): void;
     setAssTrack(doc: AssDocument): void;
     setPgsTrack(cues: readonly PgsCue[]): void;
     setVerticalPosition?(pct: number | null): void;
     setVideoAspectRatio?(aspectRatio: number | null): void;
+    readonly setVttStyle?: (style: VttRenderStyle) => void;
     startAnimationLoop?(getTimeSec: () => number): void;
     stopAnimationLoop?(): void;
 }
@@ -35,6 +48,7 @@ export interface CanvasSubtitleRendererController extends CanvasSubtitleRenderer
     readonly invalidateCache: () => void;
     setVerticalPosition(pct: number | null): void;
     setVideoAspectRatio(aspectRatio: number | null): void;
+    readonly setVttStyle: (style: VttRenderStyle) => void;
     startAnimationLoop(getTimeSec: () => number): void;
     stopAnimationLoop(): void;
 }
@@ -42,6 +56,11 @@ export interface CanvasSubtitleRendererController extends CanvasSubtitleRenderer
 type ActiveTrack =
     | Readonly<{ cues: readonly PgsCue[]; kind: 'pgs' }>
     | Readonly<{ doc: AssDocument; kind: 'ass' }>
+    | Readonly<{
+          doc: ParsedVttDocument;
+          kind: 'vtt';
+          style: VttRenderStyle;
+      }>
     | Readonly<{ kind: 'none' }>;
 
 type HorizontalAlign = 'center' | 'left' | 'right';
@@ -83,10 +102,35 @@ interface EvaluatedAssCueEntry {
     readonly spans: readonly EvaluatedAssSpan[];
 }
 
+interface MutableVttVisualFragment {
+    readonly font: string;
+    readonly run: VttTextRun;
+    text: string;
+    width: number;
+}
+
+interface VttVisualLine {
+    readonly fragments: readonly MutableVttVisualFragment[];
+    readonly width: number;
+}
+
 const LINE_HEIGHT_MULTIPLIER = 1.25;
 const EMPTY_RENDER_KEY = 'empty';
 const PGS_BITMAP_CACHE_MAX_SIZE = 8;
 const ASPECT_RATIO_EPSILON = 0.001;
+const VTT_BASE_FONT_HEIGHT_RATIO = 0.048;
+const VTT_MIN_FONT_SIZE_PX = 12;
+const VTT_DEFAULT_BOTTOM_PCT = 90;
+const VTT_HORIZONTAL_MARGIN_RATIO = 0.05;
+const HEX_ALPHA_COLOR_PATTERN = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})$/;
+const GENERIC_CSS_FONTS = new Set<string>([
+    'cursive',
+    'fantasy',
+    'monospace',
+    'sans-serif',
+    'serif',
+    'system-ui'
+]);
 
 const FIRST_STRONG_DIRECTION_PATTERN =
     /[A-Za-z\u00C0-\u024F\u0400-\u04FF\u0590-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
@@ -1234,6 +1278,424 @@ function buildAssEntryKey(entry: EvaluatedAssCueEntry): string {
 }
 
 /**
+ * Determine whether a CSS color string has non-zero opacity.
+ * @param color - CSS hex (#RRGGBB / #RRGGBBAA), rgba(), or keyword color string.
+ * @returns True when the color renders visibly (alpha > 0).
+ */
+function hasVisibleAlpha(color: string): boolean {
+    const trimmed = color.trim();
+
+    if (trimmed.toLowerCase() === 'transparent') {
+        return false;
+    }
+
+    const hexAlphaMatch = HEX_ALPHA_COLOR_PATTERN.exec(trimmed);
+
+    if (hexAlphaMatch) {
+        return parseInt(String(hexAlphaMatch[1]), 16) > 0;
+    }
+
+    return !isColorTransparent(trimmed);
+}
+
+/**
+ * Build a CSS font shorthand string for a WebVTT text run.
+ * @param run - Styled VttTextRun.
+ * @param fontSizePx - Computed pixel font size.
+ * @param fontFamily - Configured font family name or generic CSS keyword.
+ * @returns CSS font string.
+ */
+function buildVttRunFont(
+    run: VttTextRun,
+    fontSizePx: number,
+    fontFamily: string
+): string {
+    const italicPrefix = run.italic ? 'italic ' : '';
+    const boldPrefix = run.bold ? 'bold ' : '';
+    const trimmedFamily = fontFamily.trim();
+    const familyCss = GENERIC_CSS_FONTS.has(trimmedFamily.toLowerCase())
+        ? trimmedFamily.toLowerCase()
+        : `"${sanitizeCssFontName(trimmedFamily)}", sans-serif`;
+
+    return `${italicPrefix}${boldPrefix}${fontSizePx}px ${familyCss}`;
+}
+
+/**
+ * Fill a rounded rectangle using Chrome 90 compatible quadraticCurveTo path primitives.
+ * @param ctx - Target 2D canvas context with fillStyle already configured.
+ * @param x - Left edge X coordinate.
+ * @param y - Top edge Y coordinate.
+ * @param width - Box width in pixels.
+ * @param height - Box height in pixels.
+ * @param radius - Desired corner radius in pixels.
+ */
+function drawRoundedRect(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    radius: number
+): void {
+    const r = Math.max(0, Math.min(radius, width / 2, height / 2));
+
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + width - r, y);
+    ctx.quadraticCurveTo(x + width, y, x + width, y + r);
+    ctx.lineTo(x + width, y + height - r);
+    ctx.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
+    ctx.lineTo(x + r, y + height);
+    ctx.quadraticCurveTo(x, y + height, x, y + height - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+    ctx.fill();
+}
+
+/**
+ * Measure and word-wrap a single logical WebVTT line of styled text runs into visual lines.
+ * Supports space-delimited word wrapping and grapheme-level breaking for long unbroken tokens.
+ * @param ctx - Target 2D canvas context used for text measurement.
+ * @param runs - Styled VttTextRun sequence for one logical line.
+ * @param fontSizePx - Computed pixel font size.
+ * @param fontFamily - Active font family from VttRenderStyle.
+ * @param maxWidth - Maximum line width inside the active video viewport.
+ * @returns Measured VttVisualLine array.
+ */
+function layoutVttLine(
+    ctx: CanvasRenderingContext2D,
+    runs: readonly VttTextRun[],
+    fontSizePx: number,
+    fontFamily: string,
+    maxWidth: number
+): VttVisualLine[] {
+    const visualLines: VttVisualLine[] = [];
+    let fragments: MutableVttVisualFragment[] = [];
+    let lineWidth = 0;
+
+    /**
+     * Commit accumulated VTT fragments as a completed visual line and reset running metrics.
+     */
+    function flushLine(): void {
+        visualLines.push({ fragments, width: lineWidth });
+        fragments = [];
+        lineWidth = 0;
+    }
+
+    /**
+     * Append a measured VTT fragment onto the active visual line, coalescing adjacent tokens from the same run.
+     * @param run - Source VttTextRun.
+     * @param font - CSS font string.
+     * @param text - Fragment text.
+     * @param width - Measured width in pixels.
+     */
+    function pushFragment(
+        run: VttTextRun,
+        font: string,
+        text: string,
+        width: number
+    ): void {
+        const previous = fragments[fragments.length - 1];
+
+        if (previous?.run === run) {
+            previous.text += text;
+            previous.width += width;
+        } else {
+            fragments.push({ font, run, text, width });
+        }
+
+        lineWidth += width;
+    }
+
+    for (const run of runs) {
+        const font = buildVttRunFont(run, fontSizePx, fontFamily);
+
+        ctx.font = font;
+
+        const tokens = run.text.split(/( +)/);
+
+        for (const token of tokens) {
+            if (token.length === 0) {
+                continue;
+            }
+
+            const isSpace = token.startsWith(' ');
+
+            if (isSpace && fragments.length === 0) {
+                continue;
+            }
+
+            const tokenWidth = ctx.measureText(token).width;
+
+            if (isSpace || lineWidth + tokenWidth <= maxWidth) {
+                pushFragment(run, font, token, tokenWidth);
+                continue;
+            }
+
+            if (tokenWidth <= maxWidth) {
+                flushLine();
+                pushFragment(run, font, token, tokenWidth);
+                continue;
+            }
+
+            if (fragments.length > 0) {
+                flushLine();
+            }
+
+            let chunk = '';
+            let chunkWidth = 0;
+
+            for (const ch of Array.from(token)) {
+                const charWidth = ctx.measureText(ch).width;
+
+                if (chunk.length > 0 && chunkWidth + charWidth > maxWidth) {
+                    pushFragment(run, font, chunk, chunkWidth);
+                    flushLine();
+                    chunk = '';
+                    chunkWidth = 0;
+                }
+
+                chunk += ch;
+                chunkWidth += charWidth;
+            }
+
+            pushFragment(run, font, chunk, chunkWidth);
+        }
+    }
+
+    if (fragments.length > 0) {
+        flushLine();
+    }
+
+    return visualLines;
+}
+
+/**
+ * Draw a single styled WebVTT text fragment with edge styling and optional underline decoration.
+ * @param ctx - Target 2D canvas context.
+ * @param fragment - Measured VttVisualFragment.
+ * @param style - Active VttRenderStyle.
+ * @param fontSizePx - Computed pixel font size.
+ * @param x - Left edge X coordinate.
+ * @param y - Top edge Y coordinate.
+ */
+function drawVttFragment(
+    ctx: CanvasRenderingContext2D,
+    fragment: MutableVttVisualFragment,
+    style: VttRenderStyle,
+    fontSizePx: number,
+    x: number,
+    y: number
+): void {
+    ctx.save();
+    ctx.font = fragment.font;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+
+    switch (style.edgeType) {
+        case 'OUTLINE':
+            ctx.lineJoin = 'round';
+            ctx.lineWidth = Math.max(2, fontSizePx * 0.1);
+            ctx.strokeStyle = style.edgeColor;
+            ctx.strokeText(fragment.text, x, y);
+            break;
+        case 'DROP_SHADOW':
+            ctx.shadowColor = style.edgeColor;
+            ctx.shadowBlur = Math.max(2, fontSizePx * 0.08);
+            ctx.shadowOffsetX = Math.max(1, fontSizePx * 0.05);
+            ctx.shadowOffsetY = Math.max(1, fontSizePx * 0.05);
+            break;
+        case 'RAISED':
+            ctx.shadowColor = style.edgeColor;
+            ctx.shadowBlur = 0;
+            ctx.shadowOffsetX = Math.max(1, fontSizePx * 0.04);
+            ctx.shadowOffsetY = Math.max(1, fontSizePx * 0.06);
+            break;
+        case 'DEPRESSED':
+            ctx.shadowColor = style.edgeColor;
+            ctx.shadowBlur = 0;
+            ctx.shadowOffsetX = -Math.max(1, fontSizePx * 0.04);
+            ctx.shadowOffsetY = -Math.max(1, fontSizePx * 0.06);
+            break;
+        case 'NONE':
+            break;
+    }
+
+    ctx.fillStyle = style.foregroundColor;
+    ctx.fillText(fragment.text, x, y);
+
+    if (fragment.run.underline) {
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.fillRect(
+            x,
+            y + fontSizePx * 0.95,
+            fragment.width,
+            Math.max(1, fontSizePx * 0.06)
+        );
+    }
+
+    ctx.restore();
+}
+
+/**
+ * Render active WebVTT cues inside the active video viewport with bottom-up multi-cue stacking.
+ * Positive verticalOffsetPct shifts bottom-aligned cues upward; negative values lower them.
+ * @param ctx - Target 2D canvas context.
+ * @param cues - Active VttCue list at the current timestamp.
+ * @param style - Active VttRenderStyle.
+ * @param viewport - Active video ViewportRect inside the overlay canvas.
+ * @param verticalPositionPct - Optional bottom-alignment vertical position percentage (0..100).
+ */
+function renderVttCues(
+    ctx: CanvasRenderingContext2D,
+    cues: readonly VttCue[],
+    style: VttRenderStyle,
+    viewport: ViewportRect,
+    verticalPositionPct: number | null
+): void {
+    const fontSizePx = Math.max(
+        VTT_MIN_FONT_SIZE_PX,
+        Math.round(
+            viewport.height * VTT_BASE_FONT_HEIGHT_RATIO * style.fontScale
+        )
+    );
+    const lineHeight = fontSizePx * LINE_HEIGHT_MULTIPLIER;
+    const marginX = viewport.width * VTT_HORIZONTAL_MARGIN_RATIO;
+    const maxWidth = Math.max(1, viewport.width - marginX * 2);
+    const drawBackground = hasVisibleAlpha(style.backgroundColor);
+    const boxPadX = Math.round(fontSizePx * 0.3);
+    const boxPadY = Math.round(fontSizePx * 0.12);
+    const boxRadius = Math.round(fontSizePx * 0.18);
+    const cueGap = Math.round(fontSizePx * 0.25);
+    const baseBottomPct = verticalPositionPct ?? VTT_DEFAULT_BOTTOM_PCT;
+    const effectiveBottomPct = Math.max(
+        10,
+        Math.min(98, baseBottomPct - style.verticalOffsetPct)
+    );
+    let nextBottomY = viewport.y + (viewport.height * effectiveBottomPct) / 100;
+
+    for (const cue of cues) {
+        const visualLines: VttVisualLine[] = [];
+
+        for (const logicalLine of cue.lines) {
+            for (const wrapped of layoutVttLine(
+                ctx,
+                logicalLine,
+                fontSizePx,
+                style.fontFamily,
+                maxWidth
+            )) {
+                visualLines.push(wrapped);
+            }
+        }
+
+        if (visualLines.length === 0) {
+            continue;
+        }
+
+        const blockHeight = visualLines.length * lineHeight;
+        let cursorY: number;
+
+        if (cue.linePct !== null) {
+            const desiredTopY =
+                viewport.y + (viewport.height * cue.linePct) / 100;
+
+            cursorY = Math.max(
+                viewport.y,
+                Math.min(
+                    viewport.y + viewport.height - blockHeight,
+                    desiredTopY
+                )
+            );
+        } else {
+            cursorY = nextBottomY - blockHeight;
+            nextBottomY = cursorY - cueGap;
+        }
+
+        const anchorX =
+            cue.align === 'left'
+                ? viewport.x + marginX
+                : cue.align === 'right'
+                  ? viewport.x + viewport.width - marginX
+                  : viewport.x + viewport.width / 2;
+
+        for (const line of visualLines) {
+            const lineStartX = resolveLineStartX(
+                anchorX,
+                cue.align,
+                line.width
+            );
+
+            if (drawBackground) {
+                ctx.save();
+                ctx.fillStyle = style.backgroundColor;
+                drawRoundedRect(
+                    ctx,
+                    lineStartX - boxPadX,
+                    cursorY - boxPadY,
+                    line.width + boxPadX * 2,
+                    fontSizePx + boxPadY * 2,
+                    boxRadius
+                );
+                ctx.restore();
+            }
+
+            let cursorX = lineStartX;
+
+            for (const fragment of line.fragments) {
+                drawVttFragment(
+                    ctx,
+                    fragment,
+                    style,
+                    fontSizePx,
+                    cursorX,
+                    cursorY
+                );
+                cursorX += fragment.width;
+            }
+
+            cursorY += lineHeight;
+        }
+    }
+}
+
+/**
+ * Serialize active WebVTT cues, viewport geometry, and render style into a deterministic cache key.
+ * @param cues - Active VttCue list.
+ * @param style - Active VttRenderStyle.
+ * @param viewportKey - Serialized viewport/position signature.
+ * @returns Compact render-key string.
+ */
+function buildVttRenderKey(
+    cues: readonly VttCue[],
+    style: VttRenderStyle,
+    viewportKey: string
+): string {
+    const styleKey = `${style.backgroundColor}:${style.edgeColor}:${style.edgeType}:${style.fontFamily}:${style.fontScale}:${style.foregroundColor}:${style.verticalOffsetPct}`;
+    const cuesKey = cues
+        .map(
+            (cue) =>
+                `${cue.startSec}:${cue.endSec}:${cue.align}:${cue.linePct ?? 'auto'}:${cue.lines
+                    .map((line) =>
+                        line
+                            .map(
+                                (run) =>
+                                    `${Number(run.bold)}${Number(run.italic)}${Number(run.underline)}${run.text}`
+                            )
+                            .join('')
+                    )
+                    .join('\n')}`
+        )
+        .join('|');
+
+    return `vtt:${viewportKey}:${styleKey}:${cuesKey}`;
+}
+
+/**
  * Create a synchronized canvas overlay renderer supporting lazy-decoded Blu-ray PGS bitmaps and animated ASS/SSA text.
  * Defers 2D context allocation until an active cue actually renders and cleans up scratch memory on clear/dispose.
  * @param canvas - Overlay HTMLCanvasElement to render subtitles onto.
@@ -1263,6 +1725,7 @@ export function createCanvasSubtitleRenderer(
     let ctxAttempted = false;
     let track: ActiveTrack = { kind: 'none' };
     let lastRenderKey = EMPTY_RENDER_KEY;
+    let lastRenderedTimeSec: number | null = null;
     let lastStaticAssCues: readonly AssCue[] | null = null;
     let lastStaticAssViewportKey = '';
     let scratchCanvas: HTMLCanvasElement | null = null;
@@ -1461,6 +1924,53 @@ export function createCanvasSubtitleRenderer(
             return;
         }
 
+        if (track.kind === 'vtt') {
+            lastRenderedTimeSec = timeSec;
+
+            const activeCues = findActiveVttCues(track.doc, timeSec);
+
+            if (activeCues.length === 0) {
+                clearIfNeeded();
+
+                return;
+            }
+
+            const viewportKey = `${canvas.width}x${canvas.height}:${videoAspectRatio ?? 'auto'}:${verticalPositionPct ?? 'auto'}`;
+            const renderKey = buildVttRenderKey(
+                activeCues,
+                track.style,
+                viewportKey
+            );
+
+            if (renderKey === lastRenderKey) {
+                return;
+            }
+
+            const context = ensureContext();
+
+            if (!context) {
+                return;
+            }
+
+            const viewport = computeVideoViewport(
+                canvas.width,
+                canvas.height,
+                videoAspectRatio
+            );
+
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            renderVttCues(
+                context,
+                activeCues,
+                track.style,
+                viewport,
+                verticalPositionPct
+            );
+            lastRenderKey = renderKey;
+
+            return;
+        }
+
         const activeCues = findActiveAssCues(track.doc, timeSec);
 
         if (activeCues.length === 0) {
@@ -1544,6 +2054,7 @@ export function createCanvasSubtitleRenderer(
             releaseScratchCanvas();
             track = { kind: 'none' };
             lastRenderKey = EMPTY_RENDER_KEY;
+            lastRenderedTimeSec = null;
             lastStaticAssCues = null;
             lastStaticAssViewportKey = '';
 
@@ -1562,6 +2073,7 @@ export function createCanvasSubtitleRenderer(
             releaseScratchCanvas();
             track = { kind: 'none' };
             lastRenderKey = EMPTY_RENDER_KEY;
+            lastRenderedTimeSec = null;
             lastStaticAssCues = null;
             lastStaticAssViewportKey = '';
 
@@ -1577,6 +2089,25 @@ export function createCanvasSubtitleRenderer(
 
             invalidateRenderCache();
         },
+        loadVtt(vttText: string, style?: VttRenderStyle): void {
+            if (disposed) {
+                return;
+            }
+
+            cancelPendingFrame();
+            pgsBitmapCache.clear();
+            lastRenderedTimeSec = null;
+            track = {
+                doc: parseVtt(vttText),
+                kind: 'vtt',
+                style: style ?? resolveVttRenderStyle(null)
+            };
+            invalidateRenderCache();
+
+            if (ctx) {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+            }
+        },
         renderAtTime,
         setAssTrack(doc: AssDocument): void {
             if (disposed) {
@@ -1585,6 +2116,7 @@ export function createCanvasSubtitleRenderer(
 
             cancelPendingFrame();
             pgsBitmapCache.clear();
+            lastRenderedTimeSec = null;
             track = { doc, kind: 'ass' };
             invalidateRenderCache();
 
@@ -1601,6 +2133,7 @@ export function createCanvasSubtitleRenderer(
 
             cancelPendingFrame();
             pgsBitmapCache.clear();
+            lastRenderedTimeSec = null;
             track = { cues, kind: 'pgs' };
             invalidateRenderCache();
 
@@ -1638,6 +2171,22 @@ export function createCanvasSubtitleRenderer(
             if (normalized !== videoAspectRatio) {
                 videoAspectRatio = normalized;
                 invalidateRenderCache();
+            }
+        },
+        setVttStyle(style: VttRenderStyle): void {
+            if (disposed || track.kind !== 'vtt') {
+                return;
+            }
+
+            track = {
+                doc: track.doc,
+                kind: 'vtt',
+                style
+            };
+            invalidateRenderCache();
+
+            if (lastRenderedTimeSec !== null) {
+                renderAtTime(lastRenderedTimeSec);
             }
         },
         startAnimationLoop(getTimeSec: () => number): void {

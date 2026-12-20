@@ -1,7 +1,7 @@
 import { buildServerUrl } from '../jellyfin/client';
 import type { MediaStream } from '../jellyfin/types';
 
-export type ClientSubtitleFormat = 'ass' | 'pgs';
+export type ClientSubtitleFormat = 'ass' | 'pgs' | 'vtt';
 
 export type SubtitleEdgeType =
     'DEPRESSED' | 'DROP_SHADOW' | 'NONE' | 'OUTLINE' | 'RAISED';
@@ -25,10 +25,36 @@ export interface TextTrackStyleSpec {
     readonly windowType: 'NONE';
 }
 
+export type VttRenderStyle = Readonly<{
+    backgroundColor: string;
+    edgeColor: string;
+    edgeType: SubtitleEdgeType;
+    fontFamily: string;
+    fontScale: number;
+    foregroundColor: string;
+    verticalOffsetPct: number;
+}>;
+
+export type SubtitleStyleOverridePrefs = Readonly<{
+    subtitleBgOpacity: number;
+    subtitleEdgeStyle: string;
+    subtitleFontSize: string;
+    subtitleHdrDimming: boolean;
+    subtitleOverrideMode: 'follow' | 'override';
+    subtitleTextColor: string;
+    subtitleVerticalOffset: number;
+}>;
+
 export interface ClientSubtitleSpec {
     readonly format: ClientSubtitleFormat;
     readonly url: string;
 }
+
+export type ClientSubtitleSpecOptions = Readonly<{
+    allowAss?: boolean;
+    allowPgs?: boolean;
+    allowVtt?: boolean;
+}>;
 
 export type SubtitleSwitchAction =
     | Readonly<{
@@ -41,6 +67,29 @@ export type SubtitleSwitchAction =
     | Readonly<{ kind: 'disable' }>
     | Readonly<{ kind: 'noop' }>
     | Readonly<{ kind: 'reload-stream'; targetIndex: number }>;
+
+const HDR_SUBTITLE_DIM_FACTOR = 0.72;
+const HEX_COLOR_PATTERN =
+    /^#([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})?$/;
+const EMPTY_APPEARANCE: SubtitleAppearance = Object.freeze({});
+
+const CLIENT_SUBTITLE_FORMAT_BY_CODEC: ReadonlyMap<
+    string,
+    ClientSubtitleFormat
+> = new Map<string, ClientSubtitleFormat>([
+    ['ass', 'ass'],
+    ['hdmv_pgs_subtitle', 'pgs'],
+    ['mov_text', 'vtt'],
+    ['pgs', 'pgs'],
+    ['pgssub', 'pgs'],
+    ['srt', 'vtt'],
+    ['ssa', 'ass'],
+    ['sub', 'vtt'],
+    ['subrip', 'vtt'],
+    ['text', 'vtt'],
+    ['vtt', 'vtt'],
+    ['webvtt', 'vtt']
+]);
 
 const FONT_SCALE_BY_SIZE: Readonly<Record<string, number>> = Object.freeze({
     extralarge: 1.4,
@@ -59,28 +108,20 @@ const EDGE_TYPE_BY_SHADOW: Readonly<Record<string, SubtitleEdgeType>> =
     });
 
 /**
- * Classify a Jellyfin subtitle codec for client-side canvas rendering (PGS bitmap or ASS/SSA vector).
+ * Classify a Jellyfin subtitle codec for client-side canvas rendering (PGS bitmap, ASS/SSA vector, or WebVTT/SRT text).
  * @param codec - Optional Jellyfin MediaStream.Codec value.
- * @returns 'pgs' for pgssub, 'ass' for ass/ssa, or null for native/other formats.
+ * @returns 'pgs' for pgssub, 'ass' for ass/ssa, 'vtt' for WebVTT/SRT/text formats, or null for unsupported codecs.
  */
 export function classifyClientSubtitleFormat(
     codec?: string | null
 ): ClientSubtitleFormat | null {
     const normalized = codec?.trim().toLowerCase();
 
-    if (
-        normalized === 'pgssub' ||
-        normalized === 'pgs' ||
-        normalized === 'hdmv_pgs_subtitle'
-    ) {
-        return 'pgs';
+    if (!normalized) {
+        return null;
     }
 
-    if (normalized === 'ass' || normalized === 'ssa') {
-        return 'ass';
-    }
-
-    return null;
+    return CLIENT_SUBTITLE_FORMAT_BY_CODEC.get(normalized) ?? null;
 }
 
 /**
@@ -105,14 +146,17 @@ export function resolveExternalSubtitleUrl(
 }
 
 /**
- * Resolve a client-rendered subtitle specification when a stream is an external PGS or ASS/SSA track.
+ * Resolve a client-rendered subtitle specification when a stream is an external PGS, ASS/SSA, or WebVTT/SRT track.
+ * Respects optional allowAss, allowPgs, and allowVtt gates so disabled formats cleanly fall back to server rendering.
  * @param stream - Candidate subtitle MediaStream, if any.
  * @param serverAddress - Active Jellyfin server base URL.
+ * @param options - Optional feature toggles for ASS, PGS, and VTT client rendering (all default to true).
  * @returns Frozen ClientSubtitleSpec or null when not client-rendered.
  */
 export function resolveClientSubtitleSpec(
     stream: MediaStream | undefined,
-    serverAddress: string
+    serverAddress: string,
+    options?: ClientSubtitleSpecOptions
 ): ClientSubtitleSpec | null {
     if (stream?.DeliveryMethod !== 'External') {
         return null;
@@ -121,6 +165,18 @@ export function resolveClientSubtitleSpec(
     const format = classifyClientSubtitleFormat(stream.Codec);
 
     if (!format) {
+        return null;
+    }
+
+    if (format === 'ass' && options?.allowAss === false) {
+        return null;
+    }
+
+    if (format === 'pgs' && options?.allowPgs === false) {
+        return null;
+    }
+
+    if (format === 'vtt' && options?.allowVtt === false) {
         return null;
     }
 
@@ -137,7 +193,7 @@ export function resolveClientSubtitleSpec(
 }
 
 /**
- * Determine whether switching subtitles can happen in-place (VTT or client PGS/ASS) or requires a stream reload.
+ * Determine whether switching subtitles can happen in-place (VTT or client PGS/ASS/VTT) or requires a stream reload.
  * @param currentStream - Active subtitle stream, if any.
  * @param targetIndex - Requested subtitle index, or -1/null to disable.
  * @param targetStream - Target subtitle stream metadata, if found.
@@ -246,5 +302,116 @@ export function resolveTextTrackStyle(
             foregroundHex.length === 7 ? `${foregroundHex}FF` : foregroundHex,
         windowColor: '#00000000',
         windowType: 'NONE'
+    });
+}
+
+/**
+ * Scale a hex RGB channel down by the HDR subtitle dimming factor and format as uppercase 2-digit hex.
+ * @param hexByte - Two-character hexadecimal color channel.
+ * @returns Dimmed uppercase 2-character hexadecimal string.
+ */
+function dimHexChannel(hexByte: string): string {
+    return Math.round(parseInt(hexByte, 16) * HDR_SUBTITLE_DIM_FACTOR)
+        .toString(16)
+        .padStart(2, '0')
+        .toUpperCase();
+}
+
+/**
+ * Dim subtitle foreground hex colors during HDR playback to prevent searing peak-nit white text.
+ * Preserves alpha channel on #RRGGBBAA inputs and passes non-hex color strings through safely.
+ * @param hexColor - Subtitle color string (#RRGGBB, #RRGGBBAA, or arbitrary CSS color).
+ * @param isHdr - Whether the active video stream is HDR (HDR10 / HLG / Dolby Vision).
+ * @param dimmingEnabled - Whether HDR subtitle dimming is enabled in receiver preferences.
+ * @returns Dimmed hex color when isHdr && dimmingEnabled, otherwise hexColor unchanged.
+ */
+export function applyHdrSubtitleDimming(
+    hexColor: string,
+    isHdr: boolean,
+    dimmingEnabled: boolean
+): string {
+    if (!isHdr || !dimmingEnabled) {
+        return hexColor;
+    }
+
+    const match = HEX_COLOR_PATTERN.exec(hexColor.trim());
+
+    if (!match) {
+        return hexColor;
+    }
+
+    const red = dimHexChannel(String(match[1]));
+    const green = dimHexChannel(String(match[2]));
+    const blue = dimHexChannel(String(match[3]));
+    const alpha = match[4] !== undefined ? match[4].toUpperCase() : '';
+
+    return `#${red}${green}${blue}${alpha}`;
+}
+
+/**
+ * Resolve effective subtitle appearance by either following sender styling or applying local TV override preferences.
+ * @param sender - Optional subtitle appearance sent by the Jellyfin sender client.
+ * @param prefs - Local receiver subtitle style override preferences.
+ * @returns Effective SubtitleAppearance object.
+ */
+export function resolveEffectiveSubtitleAppearance(
+    sender: SubtitleAppearance | null | undefined,
+    prefs: SubtitleStyleOverridePrefs
+): SubtitleAppearance {
+    if (prefs.subtitleOverrideMode === 'follow') {
+        return sender ?? EMPTY_APPEARANCE;
+    }
+
+    const clampedOpacity = Number.isFinite(prefs.subtitleBgOpacity)
+        ? Math.max(0, Math.min(100, prefs.subtitleBgOpacity))
+        : 0;
+    const alphaHex = Math.round((clampedOpacity / 100) * 255)
+        .toString(16)
+        .padStart(2, '0')
+        .toUpperCase();
+
+    return Object.freeze({
+        dropShadow: prefs.subtitleEdgeStyle,
+        fontSize: prefs.subtitleFontSize,
+        textBackground: `#000000${alphaHex}`,
+        textColor: prefs.subtitleTextColor,
+        verticalPosition: sender?.verticalPosition ?? null
+    });
+}
+
+/**
+ * Derive a canvas VTT render style from effective subtitle appearance, optional HDR dimming, and vertical offset.
+ * @param appearance - Optional effective subtitle appearance object.
+ * @param options - Optional HDR dimming flags and vertical offset percentage (clamped to [-10, 10]).
+ * @returns Frozen VttRenderStyle for CanvasSubtitleRenderer.
+ */
+export function resolveVttRenderStyle(
+    appearance?: SubtitleAppearance | null,
+    options?: Readonly<{
+        hdrDimming?: boolean;
+        isHdr?: boolean;
+        verticalOffsetPct?: number;
+    }>
+): VttRenderStyle {
+    const base = resolveTextTrackStyle(appearance);
+    const isHdr = options?.isHdr ?? false;
+    const hdrDimming = options?.hdrDimming ?? false;
+    const rawOffset = options?.verticalOffsetPct ?? 0;
+    const verticalOffsetPct = Number.isFinite(rawOffset)
+        ? Math.max(-10, Math.min(10, rawOffset))
+        : 0;
+
+    return Object.freeze({
+        backgroundColor: base.backgroundColor,
+        edgeColor: base.edgeColor,
+        edgeType: base.edgeType,
+        fontFamily: base.fontFamily,
+        fontScale: base.fontScale,
+        foregroundColor: applyHdrSubtitleDimming(
+            base.foregroundColor,
+            isHdr,
+            hdrDimming
+        ),
+        verticalOffsetPct
     });
 }

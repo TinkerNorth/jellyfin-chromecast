@@ -1019,5 +1019,119 @@ describe('connectSdkAdapter', () => {
             events: [{ type: 'ShuffleQueueRequested' }],
             kind: 'events'
         });
+
+        expect(
+            translateTinkerNorthMessage(
+                {
+                    command: 'SetSleepTimer',
+                    options: { minutes: 30, mode: 'minutes' }
+                },
+                0
+            )
+        ).toStrictEqual({
+            events: [
+                {
+                    minutes: 30,
+                    mode: 'minutes',
+                    type: 'SleepTimerRequested'
+                }
+            ],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'SetSleepTimer', mode: 'end_of_item' },
+                0
+            )
+        ).toStrictEqual({
+            events: [{ mode: 'end_of_item', type: 'SleepTimerRequested' }],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage(
+                {
+                    command: 'SetSleepTimer',
+                    options: { minutes: Number.NaN, mode: 'off' }
+                },
+                0
+            )
+        ).toStrictEqual({
+            events: [{ mode: 'off', type: 'SleepTimerRequested' }],
+            kind: 'events'
+        });
+
+        for (const badMode of [undefined, null, 'hourly', 15]) {
+            expect(
+                translateTinkerNorthMessage(
+                    { command: 'SetSleepTimer', options: { mode: badMode } },
+                    0
+                )
+            ).toStrictEqual({
+                error: 'SetSleepTimer requires a valid mode (off, minutes, or end_of_item)',
+                kind: 'error'
+            });
+        }
+
+        expect(
+            translateTinkerNorthMessage({ command: 'ReloadPreferences' }, 0)
+        ).toStrictEqual({
+            events: [{ type: 'ReloadPreferencesRequested' }],
+            kind: 'events'
+        });
+
+        const previewValid = translateTinkerNorthMessage(
+            {
+                command: 'PreviewPreferences',
+                options: {
+                    ambientClock24h: true,
+                    tvTheme: 'oled',
+                    unknownKey: 'ignored'
+                }
+            },
+            0
+        );
+
+        expect(previewValid).toStrictEqual({
+            events: [
+                {
+                    patch: {
+                        ambientClock24h: true,
+                        tvTheme: 'oled'
+                    },
+                    type: 'PreviewPreferencesRequested'
+                }
+            ],
+            kind: 'events'
+        });
+        expect(Object.isFrozen(previewValid)).toBe(true);
+
+        if (
+            previewValid.kind === 'events' &&
+            previewValid.events[0]?.type === 'PreviewPreferencesRequested'
+        ) {
+            expect(Object.isFrozen(previewValid.events[0].patch)).toBe(true);
+        }
+
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'PreviewPreferences', options: {} },
+                0
+            )
+        ).toStrictEqual({
+            events: [{ patch: {}, type: 'PreviewPreferencesRequested' }],
+            kind: 'events'
+        });
+
+        for (const badOptions of [undefined, null, 'bad', 42, ['a']]) {
+            expect(
+                translateTinkerNorthMessage(
+                    { command: 'PreviewPreferences', options: badOptions },
+                    0
+                )
+            ).toStrictEqual({
+                error: 'PreviewPreferences requires an options object',
+                kind: 'error'
+            });
+        }
     });
 });

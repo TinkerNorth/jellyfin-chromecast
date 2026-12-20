@@ -10,9 +10,14 @@ import type {
     PhotoViewModel,
     PlaybackStatsSummary
 } from '../../domain/formatting';
-import { LOADER_STYLE_IDS } from '../../domain/preferences';
+import {
+    LOADER_STYLE_IDS,
+    TV_THEME_IDS,
+    UI_SCALE_IDS
+} from '../../domain/preferences';
 import type { RecoveryErrorState } from '../../domain/recoveryErrors';
 import type {
+    BrowseShelfItem,
     DetailsViewModel,
     LoadingViewModel,
     MusicViewModel,
@@ -47,6 +52,8 @@ function mountIndexDom(doc: Document): void {
 
     doc.body.className = 'boot';
     doc.body.dataset['loader'] = 'shimmer-nord';
+    doc.body.dataset['theme'] = 'nord';
+    doc.body.dataset['scale'] = 'standard';
     doc.body.style.display = '';
     doc.body.innerHTML = match[1];
 }
@@ -168,8 +175,14 @@ const BASE_PHOTO: PhotoViewModel = {
 
 const BASE_PAUSE_HUD: PauseHudViewModel = {
     chapterName: 'Chapter 4: The Desert',
+    chapters: [
+        { isActive: false, name: 'Prologue', positionPct: 10 },
+        { isActive: true, name: 'Chapter 4: The Desert', positionPct: 25 },
+        { isActive: false, name: '', positionPct: 75 }
+    ],
     cinemaIntroLabel: null,
     durationLabel: '2:46:00',
+    endsAtLabel: 'Ends at 11:42 PM',
     isDimmed: false,
     isLive: false,
     isSyncPlay: false,
@@ -177,9 +190,31 @@ const BASE_PAUSE_HUD: PauseHudViewModel = {
     playbackRateLabel: '1.5x',
     positionLabel: '42:10',
     progressPercent: 25,
+    remainingLabel: '-2:03:50',
+    sleepTimerLabel: null,
+    style: 'rich',
     subtitle: '2024 • PG-13',
     title: 'Dune: Part Two'
 };
+
+const BASE_BROWSE_SHELF: readonly BrowseShelfItem[] = [
+    {
+        id: 'item-1',
+        imageUrl: 'https://jf.local/shelf-1.jpg',
+        item: { Id: 'item-1', Name: 'Dune: Part Two', Type: 'Movie' },
+        progressPct: 45,
+        subtitle: '2024 • PG-13',
+        title: 'Dune: Part Two'
+    },
+    {
+        id: 'item-2',
+        imageUrl: null,
+        item: { Id: 'item-2', Name: 'Andor', Type: 'Episode' },
+        progressPct: null,
+        subtitle: '',
+        title: 'S1:E2: <script>alert(1)</script>'
+    }
+];
 
 const BASE_LIVE_TV: LiveTvViewModel = {
     channelLogoUrl: 'https://jf.local/ch-logo.png',
@@ -247,8 +282,12 @@ const BASE_UP_NEXT: UpNextViewModel = {
 
 const BASE_VM: ReceiverViewModel = {
     ambientClock: '21:45',
+    ambientMinimalMode: false,
     audiobook: null,
     boot: null,
+    breadcrumbs: [],
+    browseShelf: [],
+    castAppStatusText: 'Ready to cast • TinkerNorth',
     cinemaIntroBanner: null,
     connectedSenderCount: 1,
     details: null,
@@ -261,6 +300,7 @@ const BASE_VM: ReceiverViewModel = {
     loaderStyle: 'shimmer-nord',
     loading: null,
     locale: 'en',
+    lyricsFontSize: 'normal',
     mediaBadges: [],
     mode: 'waiting',
     music: null,
@@ -272,11 +312,15 @@ const BASE_VM: ReceiverViewModel = {
     recoveryError: null,
     segmentToast: null,
     showAmbientFanart: true,
+    showMusicVisualizer: true,
+    sleepTimerLabel: null,
     stats: null,
     syncPlayLobby: null,
     trickplay: null,
     trickplayChapterName: null,
     trickplayTimeLabel: null,
+    tvTheme: 'nord',
+    uiScale: 'standard',
     upNext: null,
     waiting: {
         imageUrl: 'https://jf.local/bd.jpg',
@@ -339,8 +383,12 @@ function getProgressElement(selector: string): HTMLProgressElement {
 function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
     return {
         ambientClock: vm.ambientClock,
+        ambientMinimalMode: vm.ambientMinimalMode,
         audiobook: vm.audiobook ? { ...vm.audiobook } : null,
         boot: vm.boot ? { ...vm.boot } : null,
+        breadcrumbs: [...vm.breadcrumbs],
+        browseShelf: vm.browseShelf.map((entry) => ({ ...entry })),
+        castAppStatusText: vm.castAppStatusText,
         cinemaIntroBanner: vm.cinemaIntroBanner,
         connectedSenderCount: vm.connectedSenderCount,
         details: vm.details
@@ -361,6 +409,7 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
             ? { ...vm.loading, badges: [...vm.loading.badges] }
             : null,
         locale: vm.locale,
+        lyricsFontSize: vm.lyricsFontSize,
         mediaBadges: [...vm.mediaBadges],
         mode: vm.mode,
         music: vm.music
@@ -373,7 +422,12 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
               }
             : null,
         osdToast: vm.osdToast ? { ...vm.osdToast } : null,
-        pauseHud: vm.pauseHud ? { ...vm.pauseHud } : null,
+        pauseHud: vm.pauseHud
+            ? {
+                  ...vm.pauseHud,
+                  chapters: vm.pauseHud.chapters.map((ch) => ({ ...ch }))
+              }
+            : null,
         photo: vm.photo ? { ...vm.photo } : null,
         playerBackdropUrl: vm.playerBackdropUrl,
         rebufferCapsule: vm.rebufferCapsule ? { ...vm.rebufferCapsule } : null,
@@ -387,6 +441,8 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
             : null,
         segmentToast: vm.segmentToast,
         showAmbientFanart: vm.showAmbientFanart,
+        showMusicVisualizer: vm.showMusicVisualizer,
+        sleepTimerLabel: vm.sleepTimerLabel,
         stats: vm.stats ? { ...vm.stats } : null,
         syncPlayLobby: vm.syncPlayLobby
             ? {
@@ -397,6 +453,8 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
         trickplay: vm.trickplay ? { ...vm.trickplay } : null,
         trickplayChapterName: vm.trickplayChapterName,
         trickplayTimeLabel: vm.trickplayTimeLabel,
+        tvTheme: vm.tvTheme,
+        uiScale: vm.uiScale,
         upNext: vm.upNext ? { ...vm.upNext } : null,
         waiting: { ...vm.waiting },
         wsReconnecting: vm.wsReconnecting
@@ -1106,6 +1164,9 @@ describe('createDomRenderer', () => {
         expect(detailContent.classList.contains('is-refreshing')).toBe(true);
         expect(backdropA.style.backgroundImage).toBe('');
         expect(backdropB.style.backgroundImage).toBe('');
+        expect(detailImage.style.backgroundImage).toBe('');
+        expect(detailLogo.style.backgroundImage).toBe('');
+        expect(detailLogo.classList.contains('d-none')).toBe(true);
         expect(getElement('#critic-rating').classList.contains('d-none')).toBe(
             true
         );
@@ -1115,6 +1176,21 @@ describe('createDomRenderer', () => {
         expect(
             getElement('#played-indicator-value').classList.contains('d-none')
         ).toBe(true);
+
+        // Re-entering details mode restores detailImage and detailLogo cleanly
+        renderer.render({
+            ...BASE_VM,
+            details: BASE_DETAILS,
+            detailsLoading: false,
+            mode: 'details'
+        });
+        expect(detailImage.style.backgroundImage).toBe(
+            'url("https://jf.local/poster.jpg")'
+        );
+        expect(detailLogo.style.backgroundImage).toBe(
+            'url("https://jf.local/logo.png")'
+        );
+        expect(detailLogo.classList.contains('d-none')).toBe(false);
     });
 
     test('renders playback Pause HUD, Live TV EPG bar, Rebuffer Capsule, Status Chip priority, and subtitle lift', () => {
@@ -1147,7 +1223,7 @@ describe('createDomRenderer', () => {
             getElement('#video-player').style.getPropertyValue(
                 '--background-image'
             )
-        ).toBe('url("https://jf.local/player-bd.jpg")');
+        ).toBe('');
 
         expect(pauseHud.classList.contains('d-none')).toBe(false);
         expect(pauseHud.classList.contains('is-dimmed')).toBe(false);
@@ -2143,33 +2219,421 @@ describe('createDomRenderer', () => {
             stats: null
         });
         expect(statsOverlay.classList.contains('d-none')).toBe(true);
-        expect(statsOverlay.children).toHaveLength(0);
+        expect(getElement('#stats-body').children).toHaveLength(0);
+        expect(
+            getElement('#stats-breadcrumbs').classList.contains('d-none')
+        ).toBe(true);
+    });
+
+    test('mounts pure <video id="video-player"> without <cast-media-player> and exposes touch transport controls', () => {
+        const videoPlayer = document.getElementById('video-player');
+
+        expect(videoPlayer?.tagName).toBe('VIDEO');
+        expect(videoPlayer?.classList.contains('videoPlayer')).toBe(true);
+        expect(videoPlayer?.hasAttribute('playsinline')).toBe(true);
+        expect(document.querySelector('cast-media-player')).toBeNull();
+        expect(INDEX_HTML).not.toContain('<cast-media-player');
+
+        const touchIds = [
+            'touch-prev',
+            'touch-back',
+            'touch-play-pause',
+            'touch-fwd',
+            'touch-next',
+            'touch-captions',
+            'touch-sleep'
+        ];
+
+        for (const id of touchIds) {
+            const btn = document.getElementById(id);
+
+            expect(btn?.tagName).toBe('BUTTON');
+            expect(btn?.getAttribute('aria-label')).toBeTruthy();
+            expect(btn?.querySelector('svg')).not.toBeNull();
+        }
+    });
+
+    test('syncs all 4 TV themes, 3 UI scales, and ambient minimal mode with deduplication and dispose reset', () => {
+        const renderer = createDomRenderer(document, true);
+
+        for (const tvTheme of TV_THEME_IDS) {
+            renderer.render({
+                ...BASE_VM,
+                tvTheme
+            });
+            expect(document.body.dataset['theme']).toBe(tvTheme);
+        }
+
+        for (const uiScale of UI_SCALE_IDS) {
+            renderer.render({
+                ...BASE_VM,
+                uiScale
+            });
+            expect(document.body.dataset['scale']).toBe(uiScale);
+        }
+
+        renderer.render({
+            ...BASE_VM,
+            ambientMinimalMode: true,
+            mode: 'waiting'
+        });
+        expect(document.body.classList.contains('is-ambient-minimal')).toBe(
+            true
+        );
+
+        renderer.render({
+            ...BASE_VM,
+            ambientMinimalMode: false,
+            mode: 'waiting'
+        });
+        expect(document.body.classList.contains('is-ambient-minimal')).toBe(
+            false
+        );
+
+        renderer.dispose();
+        expect(document.body.dataset['theme']).toBe('nord');
+        expect(document.body.dataset['scale']).toBe('standard');
+        expect(document.body.classList.contains('is-ambient-minimal')).toBe(
+            false
+        );
+    });
+
+    test('renders enriched Pause HUD: emblem, Rich vs Minimal style, chapter ticks, ends-at/remaining, and sleep badge', () => {
+        const renderer = createDomRenderer(document, true);
+        const pauseHud = getElement('#pause-hud');
+        const pauseChapters = getElement('#pause-chapters');
+        const pauseEndsAt = getElement('#pause-ends-at');
+        const pauseRemaining = getElement('#pause-remaining');
+        const pauseTimingRow = getElement('#pause-timing-row');
+        const pauseSleepBadge = getElement('#pause-sleep-badge');
+
+        expect(document.getElementById('pause-emblem')).not.toBeNull();
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                sleepTimerLabel: 'Sleep in 30m',
+                style: 'rich'
+            }
+        });
+        expect(pauseHud.classList.contains('is-minimal')).toBe(false);
+        expect(pauseChapters.classList.contains('d-none')).toBe(false);
+        expect(pauseChapters.children).toHaveLength(3);
+        expect(pauseChapters.children[0]?.className).toBe('pauseChapterTick');
+        expect((pauseChapters.children[0] as HTMLElement).style.left).toBe(
+            '10%'
+        );
+        expect((pauseChapters.children[0] as HTMLElement).title).toBe(
+            'Prologue'
+        );
+        expect(pauseChapters.children[1]?.className).toBe(
+            'pauseChapterTick is-active'
+        );
+        expect((pauseChapters.children[2] as HTMLElement).title).toBe('');
+        expect(pauseEndsAt.classList.contains('d-none')).toBe(false);
+        expect(pauseEndsAt.textContent).toBe('Ends at 11:42 PM');
+        expect(pauseRemaining.classList.contains('d-none')).toBe(false);
+        expect(pauseRemaining.textContent).toBe('-2:03:50');
+        expect(pauseTimingRow.classList.contains('d-none')).toBe(false);
+        expect(pauseSleepBadge.classList.contains('d-none')).toBe(false);
+        expect(pauseSleepBadge.textContent).toBe('Sleep in 30m');
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                endsAtLabel: '',
+                remainingLabel: '-08:14',
+                sleepTimerLabel: null,
+                style: 'minimal'
+            }
+        });
+        expect(pauseHud.classList.contains('is-minimal')).toBe(true);
+        expect(pauseEndsAt.classList.contains('d-none')).toBe(true);
+        expect(pauseRemaining.classList.contains('d-none')).toBe(false);
+        expect(pauseTimingRow.classList.contains('d-none')).toBe(false);
+        expect(pauseSleepBadge.classList.contains('d-none')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                endsAtLabel: '',
+                isLive: true,
+                remainingLabel: ''
+            }
+        });
+        expect(pauseChapters.classList.contains('d-none')).toBe(true);
+        expect(pauseChapters.children).toHaveLength(0);
+        expect(pauseTimingRow.classList.contains('d-none')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: null
+        });
+        expect(pauseHud.classList.contains('is-minimal')).toBe(false);
+        expect(pauseChapters.classList.contains('d-none')).toBe(true);
+        expect(pauseTimingRow.classList.contains('d-none')).toBe(true);
+        expect(pauseSleepBadge.classList.contains('d-none')).toBe(true);
+    });
+
+    test('renders music 7-bar visualizer, large lyrics toggle, and music/audiobook sleep timer pills', () => {
+        const renderer = createDomRenderer(document, true);
+        const visualizer = getElement('#music-visualizer');
+        const musicLyrics = getElement('.musicLyrics');
+        const musicSleep = getElement('#music-sleep-pill');
+        const bookSleep = getElement('#audiobook-sleep-pill');
+
+        expect(visualizer.querySelectorAll('.musicEqBar')).toHaveLength(7);
+
+        renderer.render({
+            ...BASE_VM,
+            lyricsFontSize: 'large',
+            mode: 'music',
+            music: BASE_MUSIC,
+            showMusicVisualizer: true,
+            sleepTimerLabel: 'Sleep in 15m'
+        });
+        expect(visualizer.classList.contains('d-none')).toBe(false);
+        expect(visualizer.classList.contains('is-hidden')).toBe(false);
+        expect(visualizer.classList.contains('is-paused')).toBe(false);
+        expect(musicLyrics.classList.contains('is-large-lyrics')).toBe(true);
+        expect(musicSleep.classList.contains('d-none')).toBe(false);
+        expect(musicSleep.textContent).toBe('Sleep in 15m');
+
+        renderer.render({
+            ...BASE_VM,
+            lyricsFontSize: 'normal',
+            mode: 'music',
+            music: { ...BASE_MUSIC, isPaused: true },
+            showMusicVisualizer: false,
+            sleepTimerLabel: null
+        });
+        expect(visualizer.classList.contains('d-none')).toBe(true);
+        expect(visualizer.classList.contains('is-hidden')).toBe(true);
+        expect(visualizer.classList.contains('is-paused')).toBe(true);
+        expect(musicLyrics.classList.contains('is-large-lyrics')).toBe(false);
+        expect(musicSleep.classList.contains('d-none')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            audiobook: BASE_AUDIOBOOK,
+            mode: 'audiobook',
+            music: null,
+            sleepTimerLabel: 'Sleep after current'
+        });
+        expect(visualizer.classList.contains('d-none')).toBe(true);
+        expect(visualizer.classList.contains('is-hidden')).toBe(true);
+        expect(visualizer.classList.contains('is-paused')).toBe(false);
+        expect(musicSleep.classList.contains('d-none')).toBe(true);
+        expect(bookSleep.classList.contains('d-none')).toBe(false);
+        expect(bookSleep.textContent).toBe('Sleep after current');
+
+        renderer.render({
+            ...BASE_VM,
+            audiobook: BASE_AUDIOBOOK,
+            mode: 'audiobook',
+            sleepTimerLabel: null
+        });
+        expect(bookSleep.classList.contains('d-none')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            audiobook: null,
+            mode: 'playback'
+        });
+        expect(bookSleep.classList.contains('d-none')).toBe(true);
+    });
+
+    test('renders Continue Watching poster shelf only in waiting mode with XSS-safe cards and deduplication', () => {
+        const renderer = createDomRenderer(document, true);
+        const shelf = getElement('#browse-shelf');
+        const heading = getElement('#browse-shelf-heading');
+        const itemsEl = getElement('#browse-shelf-items');
+
+        renderer.render({
+            ...BASE_VM,
+            browseShelf: BASE_BROWSE_SHELF,
+            locale: 'de',
+            mode: 'waiting'
+        });
+        expect(shelf.classList.contains('d-none')).toBe(false);
+        expect(document.body.classList.contains('has-browse-shelf')).toBe(true);
+        expect(heading.textContent).toBe('Weiterschauen');
+        expect(itemsEl.children).toHaveLength(2);
+        expect(itemsEl.querySelectorAll('script')).toHaveLength(0);
+
+        const firstCard = itemsEl.children[0] as HTMLButtonElement;
+        const secondCard = itemsEl.children[1] as HTMLButtonElement;
+
+        expect(firstCard.tagName).toBe('BUTTON');
+        expect(firstCard.type).toBe('button');
+        expect(firstCard.getAttribute('data-browse-item-id')).toBe('item-1');
+        expect(
+            firstCard
+                .querySelector<HTMLImageElement>('img')
+                ?.getAttribute('src')
+        ).toBe('https://jf.local/shelf-1.jpg');
+        expect(
+            firstCard.querySelector<HTMLElement>('.browseCardProgressFill')
+                ?.style.width
+        ).toBe('45%');
+        expect(firstCard.querySelector('.browseCardTitle')?.textContent).toBe(
+            'Dune: Part Two'
+        );
+        expect(
+            firstCard.querySelector('.browseCardSubtitle')?.textContent
+        ).toBe('2024 • PG-13');
+
+        expect(secondCard.getAttribute('data-browse-item-id')).toBe('item-2');
+        expect(secondCard.querySelector('img')).toBeNull();
+        expect(secondCard.querySelector('.browseCardProgressTrack')).toBeNull();
+        expect(secondCard.querySelector('.browseCardTitle')?.textContent).toBe(
+            'S1:E2: <script>alert(1)</script>'
+        );
+        expect(secondCard.querySelector('.browseCardSubtitle')).toBeNull();
+
+        renderer.render({
+            ...BASE_VM,
+            browseShelf: [
+                {
+                    id: 'item-3',
+                    imageUrl: 'javascript:alert(1)',
+                    item: { Id: 'item-3', Name: 'Unsafe', Type: 'Movie' },
+                    progressPct: 0,
+                    subtitle: '',
+                    title: 'Unsafe Poster'
+                }
+            ],
+            mode: 'waiting'
+        });
+        expect(itemsEl.children).toHaveLength(1);
+        expect(itemsEl.querySelector('img')).toBeNull();
+        expect(itemsEl.querySelector('.browseCardProgressTrack')).toBeNull();
+
+        // Outside waiting mode, shelf hides and clears poster DOM
+        renderer.render({
+            ...BASE_VM,
+            browseShelf: BASE_BROWSE_SHELF,
+            mode: 'playback'
+        });
+        expect(shelf.classList.contains('d-none')).toBe(true);
+        expect(document.body.classList.contains('has-browse-shelf')).toBe(
+            false
+        );
+        expect(itemsEl.children).toHaveLength(0);
+    });
+
+    test('renders diagnostics breadcrumbs in stats and error overlays and renders sleep OSD toast cleanly', () => {
+        const renderer = createDomRenderer(document, true);
+        const statsBreadcrumbs = getElement('#stats-breadcrumbs');
+        const errorBreadcrumbs = getElement('#error-breadcrumbs');
+        const osd = getElement('#osd-toast');
+        const osdDot = getElement('#osd-toast-dot');
+        const osdSleepIcon = getElement('#osd-toast-sleep-icon');
+
+        renderer.render({
+            ...BASE_VM,
+            breadcrumbs: ['12:00:01 play', '12:00:03 <img src=x>'],
+            locale: 'fr',
+            mode: 'playback',
+            osdToast: {
+                accent: 'violet',
+                detail: '30m',
+                expiresAtMs: 50_000,
+                kind: 'sleep',
+                label: 'Sleep in 30m'
+            },
+            stats: BASE_STATS
+        });
+        expect(statsBreadcrumbs.classList.contains('d-none')).toBe(false);
+        expect(
+            statsBreadcrumbs.querySelector('.breadcrumbsHeading')?.textContent
+        ).toBe('Événements récents');
+        expect(
+            statsBreadcrumbs.querySelectorAll('.breadcrumbItem')
+        ).toHaveLength(2);
+        expect(statsBreadcrumbs.querySelectorAll('img')).toHaveLength(0);
+        expect(
+            statsBreadcrumbs.querySelectorAll('.breadcrumbItem')[1]?.textContent
+        ).toBe('12:00:03 <img src=x>');
+
+        expect(osd.dataset['kind']).toBe('sleep');
+        expect(osdDot.classList.contains('d-none')).toBe(true);
+        expect(osdSleepIcon.classList.contains('d-none')).toBe(false);
+
+        renderer.render({
+            ...BASE_VM,
+            breadcrumbs: [],
+            mode: 'playback',
+            osdToast: BASE_OSD,
+            stats: BASE_STATS
+        });
+        expect(statsBreadcrumbs.classList.contains('d-none')).toBe(true);
+        expect(statsBreadcrumbs.children).toHaveLength(0);
+        expect(osd.dataset['kind']).toBe('subtitle');
+        expect(osdDot.classList.contains('d-none')).toBe(false);
+        expect(osdSleepIcon.classList.contains('d-none')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            breadcrumbs: ['12:01:00 network_retry'],
+            mode: 'error',
+            osdToast: null,
+            recoveryError: BASE_ERROR
+        });
+        expect(osd.dataset['kind']).toBeUndefined();
+        expect(errorBreadcrumbs.classList.contains('d-none')).toBe(false);
+        expect(
+            errorBreadcrumbs.querySelectorAll('.breadcrumbItem')
+        ).toHaveLength(1);
+
+        renderer.render({
+            ...BASE_VM,
+            breadcrumbs: [],
+            mode: 'error',
+            recoveryError: BASE_ERROR
+        });
+        expect(errorBreadcrumbs.classList.contains('d-none')).toBe(true);
+        expect(errorBreadcrumbs.children).toHaveLength(0);
     });
 
     test('performs zero redundant DOM writes on repeated renders with cloned identical view models', () => {
         const renderer = createDomRenderer(document, true);
         const fullVm: ReceiverViewModel = {
             ...BASE_VM,
+            ambientMinimalMode: true,
             audiobook: BASE_AUDIOBOOK,
             boot: { stage: 'starting', statusLabel: 'Starting up…' },
+            breadcrumbs: ['12:00:00 ready', '12:00:01 play'],
+            browseShelf: BASE_BROWSE_SHELF,
             details: BASE_DETAILS,
             errorBanner: 'Buffering slowly',
             liveTv: BASE_LIVE_TV,
             loading: BASE_LOADING,
+            lyricsFontSize: 'large',
             mediaBadges: ['4K', 'HDR10'],
             mode: 'details',
             music: { ...BASE_MUSIC, lyrics: null },
             osdToast: BASE_OSD,
-            pauseHud: BASE_PAUSE_HUD,
+            pauseHud: { ...BASE_PAUSE_HUD, sleepTimerLabel: 'Sleep in 15m' },
             photo: BASE_PHOTO,
             playerBackdropUrl: 'https://jf.local/player-bd.jpg',
             rebufferCapsule: BASE_REBUFFER,
             segmentToast: 'Skipped Intro',
+            sleepTimerLabel: 'Sleep in 15m',
             stats: BASE_STATS,
             syncPlayLobby: BASE_SYNCPLAY_LOBBY,
             trickplay: BASE_TRICKPLAY,
             trickplayChapterName: 'Prologue',
             trickplayTimeLabel: '2:00',
+            tvTheme: 'oled',
+            uiScale: 'large',
             upNext: BASE_UP_NEXT,
             wsReconnecting: true
         };
@@ -2193,8 +2657,13 @@ describe('createDomRenderer', () => {
             getElement('#syncplay-participants'),
             'replaceChildren'
         );
-        const statsSpy = vi.spyOn(
-            getElement('#stats-overlay'),
+        const statsSpy = vi.spyOn(getElement('#stats-body'), 'replaceChildren');
+        const statsBreadcrumbsSpy = vi.spyOn(
+            getElement('#stats-breadcrumbs'),
+            'replaceChildren'
+        );
+        const pauseChaptersSpy = vi.spyOn(
+            getElement('#pause-chapters'),
             'replaceChildren'
         );
         const loadingBadgesSpy = vi.spyOn(
@@ -2229,11 +2698,31 @@ describe('createDomRenderer', () => {
         expect(musicQueueSpy).not.toHaveBeenCalled();
         expect(participantsSpy).not.toHaveBeenCalled();
         expect(statsSpy).not.toHaveBeenCalled();
+        expect(statsBreadcrumbsSpy).not.toHaveBeenCalled();
+        expect(pauseChaptersSpy).not.toHaveBeenCalled();
         expect(loadingBadgesSpy).not.toHaveBeenCalled();
         expect(liveTvPillSpy).not.toHaveBeenCalled();
         expect(trickplayBgSpy).not.toHaveBeenCalled();
         expect(pauseTitleSpy).not.toHaveBeenCalled();
         expect(photoTitleSpy).not.toHaveBeenCalled();
+
+        renderer.render({
+            ...cloneViewModel(fullVm),
+            browseShelf: BASE_BROWSE_SHELF,
+            mode: 'waiting'
+        });
+
+        const browseShelfSpy = vi.spyOn(
+            getElement('#browse-shelf-items'),
+            'replaceChildren'
+        );
+
+        renderer.render({
+            ...cloneViewModel(fullVm),
+            browseShelf: BASE_BROWSE_SHELF,
+            mode: 'waiting'
+        });
+        expect(browseShelfSpy).not.toHaveBeenCalled();
 
         renderer.render({
             ...cloneViewModel(fullVm),
@@ -2245,6 +2734,10 @@ describe('createDomRenderer', () => {
             getElement('#error-steps'),
             'replaceChildren'
         );
+        const errorBreadcrumbsSpy = vi.spyOn(
+            getElement('#error-breadcrumbs'),
+            'replaceChildren'
+        );
 
         renderer.render({
             ...cloneViewModel(fullVm),
@@ -2252,6 +2745,7 @@ describe('createDomRenderer', () => {
             recoveryError: BASE_ERROR
         });
         expect(errorStepsSpy).not.toHaveBeenCalled();
+        expect(errorBreadcrumbsSpy).not.toHaveBeenCalled();
     });
 
     test('dispose clears all DOM state, cancels pending crossfade cleanup timers, and resets cache', () => {
@@ -2451,7 +2945,7 @@ describe('createDomRenderer', () => {
 
         getElement('#stats-overlay').remove();
         expect(() => createDomRenderer(document, true)).toThrow(
-            new ReferenceError('Missing required DOM element: #stats-overlay')
+            new ReferenceError('Missing required DOM element: #stats-body')
         );
 
         mountIndexDom(document);

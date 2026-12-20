@@ -1,6 +1,10 @@
 import { version as clientVersion } from '../package.json';
 import { createReceiver } from './app/receiver';
 import { createCafRuntime } from './cast/cafRuntime';
+import { isPhotoItem, secondsToTicks } from './domain/mediaSource';
+import { computePositionTicks } from './domain/reporting';
+import type { ReceiverEvent, SleepTimerState } from './domain/state';
+import { createInputController } from './ui/inputController';
 import { createDomRenderer } from './ui/renderer';
 
 const CAF_UNAVAILABLE_MESSAGE =
@@ -29,6 +33,33 @@ function renderBootStatusMessage(message: string): void {
     if (bootStatus) {
         bootStatus.textContent = message;
     }
+}
+
+/**
+ * Resolve the next sleep timer preset in the cycle: off -> 15m -> 30m -> 60m -> end_of_item -> off.
+ * @param sleepTimer - Active SleepTimerState, or null when off.
+ * @returns Next SleepTimerRequested event.
+ */
+function resolveNextSleepTimerEvent(
+    sleepTimer: SleepTimerState | null
+): Extract<ReceiverEvent, { type: 'SleepTimerRequested' }> {
+    if (!sleepTimer) {
+        return { minutes: 15, mode: 'minutes', type: 'SleepTimerRequested' };
+    }
+
+    if (sleepTimer.mode === 'end_of_item') {
+        return { mode: 'off', type: 'SleepTimerRequested' };
+    }
+
+    if (sleepTimer.totalMinutes === 15) {
+        return { minutes: 30, mode: 'minutes', type: 'SleepTimerRequested' };
+    }
+
+    if (sleepTimer.totalMinutes === 30) {
+        return { minutes: 60, mode: 'minutes', type: 'SleepTimerRequested' };
+    }
+
+    return { mode: 'end_of_item', type: 'SleepTimerRequested' };
 }
 
 /**
@@ -78,6 +109,111 @@ async function bootReceiver(): Promise<void> {
         clientVersion,
         renderer
     });
+    const inputController = createInputController(document, {
+        onCycleCaptions: (): void => {
+            const currentState = receiver.getState();
+            const subtitleIndices: number[] = [];
+
+            for (const stream of currentState.session.mediaSource
+                ?.MediaStreams ?? []) {
+                if (stream.Type === 'Subtitle' && stream.Index != null) {
+                    subtitleIndices.push(stream.Index);
+                }
+            }
+
+            if (subtitleIndices.length === 0) {
+                return;
+            }
+
+            const currentIndex = currentState.session.subtitleStreamIndex;
+            const pos =
+                currentIndex != null && currentIndex >= 0
+                    ? subtitleIndices.indexOf(currentIndex)
+                    : -1;
+            const nextIndex =
+                pos < 0
+                    ? (subtitleIndices[0] ?? -1)
+                    : pos + 1 < subtitleIndices.length
+                      ? (subtitleIndices[pos + 1] ?? -1)
+                      : -1;
+
+            receiver.dispatch({
+                currentMediaTimeSec: castRuntime.getCurrentTimeSec(),
+                index: nextIndex,
+                type: 'SetSubtitleStreamIndexRequested'
+            });
+        },
+        onCycleSleepTimer: (): void => {
+            receiver.dispatch(
+                resolveNextSleepTimerEvent(receiver.getState().sleepTimer)
+            );
+        },
+        onNextTrack: (): void => {
+            receiver.dispatch({ type: 'NextTrackRequested' });
+        },
+        onPlayBrowseItem: (itemId: string): void => {
+            const match = receiver
+                .getState()
+                .browseItems.find((entry) => entry.id === itemId);
+
+            if (!match) {
+                return;
+            }
+
+            receiver.dispatch({
+                mode: 'PlayNow',
+                options: Object.freeze({
+                    items: Object.freeze([match.item])
+                }),
+                type: 'PlayRequested'
+            });
+        },
+        onPlayPause: (): void => {
+            receiver.dispatch({ type: 'PlayPauseRequested' });
+        },
+        onPrevTrack: (): void => {
+            receiver.dispatch({ type: 'PreviousTrackRequested' });
+        },
+        onSeekBySec: (deltaSec: number): void => {
+            const currentState = receiver.getState();
+
+            if (!currentState.session.itemId) {
+                return;
+            }
+
+            if (isPhotoItem(currentState.session.item)) {
+                receiver.dispatch({
+                    type:
+                        deltaSec < 0
+                            ? 'PreviousTrackRequested'
+                            : 'NextTrackRequested'
+                });
+
+                return;
+            }
+
+            const currentMediaTimeSec = castRuntime.getCurrentTimeSec();
+            const currentTicks = computePositionTicks(
+                currentState.session,
+                currentMediaTimeSec
+            );
+
+            receiver.dispatch({
+                currentMediaTimeSec,
+                positionTicks: Math.max(
+                    0,
+                    currentTicks + secondsToTicks(deltaSec)
+                ),
+                type: 'SeekRequested'
+            });
+        },
+        onStop: (): void => {
+            receiver.dispatch({ fromNativeCaf: false, type: 'StopRequested' });
+        },
+        onToggleStats: (): void => {
+            receiver.dispatch({ type: 'ToggleStatsRequested' });
+        }
+    });
 
     let shuttingDown = false;
 
@@ -90,6 +226,7 @@ async function bootReceiver(): Promise<void> {
         }
 
         shuttingDown = true;
+        inputController.dispose();
         receiver.shutdown();
     }
 

@@ -4,6 +4,7 @@ import type {
     ItemsQuery,
     JellyfinItem,
     JellyfinItemsResult,
+    JellyfinSessionSummary,
     JellyfinUser,
     LiveStreamResponse,
     LyricResponseDto,
@@ -14,6 +15,8 @@ import type {
     PlaybackInfoResponse,
     PlaybackProgressPayload
 } from './types';
+
+export type AmbientFeedSource = 'favorites' | 'latest' | 'random' | 'resume';
 
 export interface JellyfinAuthContext {
     readonly accessToken: string;
@@ -549,6 +552,15 @@ export interface JellyfinClient {
         signal?: AbortSignal
     ) => Promise<Uint8Array>;
     readonly fetchText: (url: string, signal?: AbortSignal) => Promise<string>;
+    readonly getActiveCastSessions: (
+        signal?: AbortSignal,
+        userId?: string | null
+    ) => Promise<readonly JellyfinSessionSummary[]>;
+    readonly getAmbientItems: (
+        feedSource: AmbientFeedSource,
+        userId: string | null,
+        signal?: AbortSignal
+    ) => Promise<readonly JellyfinItem[]>;
     readonly getAudioLyrics: (
         itemId: string,
         signal?: AbortSignal
@@ -617,6 +629,12 @@ export interface JellyfinClient {
         payload: PlaybackProgressPayload,
         signal?: AbortSignal,
         keepalive?: boolean
+    ) => Promise<void>;
+    readonly sendSessionCommand: (
+        sessionId: string,
+        name: string,
+        args?: Readonly<Record<string, string>>,
+        signal?: AbortSignal
     ) => Promise<void>;
     readonly stopActiveEncodings: (
         playSessionId: string,
@@ -927,6 +945,25 @@ export function createJellyfinClient(
         return detectBitrate(signal, maxBitrateCeiling, clampedBytes * 2);
     }
 
+    /**
+     * Fetch resumable video items for Continue Watching ambient rotation.
+     * @param limit - Maximum number of items to return.
+     * @param signal - Optional AbortSignal.
+     * @returns JellyfinItemsResult containing resumable video items.
+     */
+    function getResumeItems(
+        limit: number,
+        signal?: AbortSignal
+    ): Promise<JellyfinItemsResult> {
+        return requestJson<JellyfinItemsResult>(
+            'GET',
+            `UserItems/Resume?Limit=${limit}&Fields=MediaSources,Chapters&ImageTypes=Backdrop&MediaTypes=Video`,
+            undefined,
+            signal,
+            optionalRequestTimeoutMs
+        );
+    }
+
     return Object.freeze({
         auth,
         closeLiveStream: async (
@@ -958,6 +995,87 @@ export function createJellyfinClient(
             ),
         fetchText: (url: string, signal?: AbortSignal): Promise<string> =>
             fetchResource(url, signal, (response) => response.text()),
+        getActiveCastSessions: async (
+            signal?: AbortSignal,
+            userId?: string | null
+        ): Promise<readonly JellyfinSessionSummary[]> => {
+            const trimmedUserId = userId?.trim();
+            const path = trimmedUserId
+                ? `Sessions?activeWithinSeconds=960&controllableByUserId=${encodeURIComponent(trimmedUserId)}`
+                : 'Sessions?activeWithinSeconds=960';
+            const sessions = await requestJson<
+                JellyfinSessionSummary[] | Record<string, unknown>
+            >('GET', path, undefined, signal);
+
+            if (!Array.isArray(sessions)) {
+                return Object.freeze([]);
+            }
+
+            return Object.freeze(
+                sessions.filter(
+                    (session) =>
+                        Boolean(
+                            session.Client?.toLowerCase().includes('chromecast')
+                        ) && session.SupportsRemoteControl !== false
+                )
+            );
+        },
+        getAmbientItems: async (
+            feedSource: AmbientFeedSource,
+            userId: string | null,
+            signal?: AbortSignal
+        ): Promise<readonly JellyfinItem[]> => {
+            switch (feedSource) {
+                case 'resume': {
+                    const result = await getResumeItems(5, signal);
+
+                    return Object.freeze([...(result.Items ?? [])]);
+                }
+                case 'latest': {
+                    const trimmedUserId = userId?.trim();
+                    const latestPath = trimmedUserId
+                        ? `Users/${encodeURIComponent(trimmedUserId)}/Items/Latest?Limit=8&Fields=MediaSources,Chapters&ImageTypeLimit=1&EnableImageTypes=Backdrop,Primary`
+                        : 'Items/Latest?Limit=8&Fields=MediaSources,Chapters&ImageTypeLimit=1&EnableImageTypes=Backdrop,Primary';
+                    const response = await requestJson<
+                        JellyfinItem[] | JellyfinItemsResult
+                    >(
+                        'GET',
+                        latestPath,
+                        undefined,
+                        signal,
+                        optionalRequestTimeoutMs
+                    );
+
+                    if (Array.isArray(response)) {
+                        return Object.freeze([...response]);
+                    }
+
+                    return Object.freeze([...(response.Items ?? [])]);
+                }
+                case 'favorites': {
+                    const result = await requestJson<JellyfinItemsResult>(
+                        'GET',
+                        'Items?Filters=IsFavorite&Recursive=true&Limit=8&IncludeItemTypes=Movie,Series&Fields=Overview&ImageTypes=Backdrop',
+                        undefined,
+                        signal,
+                        optionalRequestTimeoutMs
+                    );
+
+                    return Object.freeze([...(result.Items ?? [])]);
+                }
+                case 'random': {
+                    const result = await requestJson<JellyfinItemsResult>(
+                        'GET',
+                        'Items?SortBy=Random&Recursive=true&Limit=8&IncludeItemTypes=Movie,Series&Fields=Overview&ImageTypes=Backdrop',
+                        undefined,
+                        signal,
+                        optionalRequestTimeoutMs
+                    );
+
+                    return Object.freeze([...(result.Items ?? [])]);
+                }
+            }
+        },
         getAudioLyrics: async (
             itemId: string,
             signal?: AbortSignal
@@ -1137,17 +1255,7 @@ export function createJellyfinClient(
                 body,
                 signal
             ),
-        getResumeItems: (
-            limit: number,
-            signal?: AbortSignal
-        ): Promise<JellyfinItemsResult> =>
-            requestJson<JellyfinItemsResult>(
-                'GET',
-                `UserItems/Resume?Limit=${limit}&Fields=MediaSources,Chapters&ImageTypes=Backdrop&MediaTypes=Video`,
-                undefined,
-                signal,
-                optionalRequestTimeoutMs
-            ),
+        getResumeItems,
         openLiveStream: (
             body: OpenLiveStreamRequest,
             signal?: AbortSignal
@@ -1203,6 +1311,26 @@ export function createJellyfinClient(
                 payload,
                 signal,
                 keepalive
+            );
+        },
+        sendSessionCommand: async (
+            sessionId: string,
+            name: string,
+            args?: Readonly<Record<string, string>>,
+            signal?: AbortSignal
+        ): Promise<void> => {
+            if (!sessionId) {
+                return;
+            }
+
+            await request(
+                'POST',
+                `Sessions/${encodeURIComponent(sessionId)}/Command`,
+                {
+                    Arguments: args ?? {},
+                    Name: name
+                },
+                signal
             );
         },
         stopActiveEncodings: async (

@@ -5,15 +5,19 @@ import {
     buildLiveTvViewModel,
     buildMediaBadges,
     buildMusicViewModel,
+    buildPauseChapterMarkers,
     buildPauseHudViewModel,
     buildPhotoViewModel,
     buildPlaybackStats,
     buildUpcomingTracks,
+    formatCastApplicationState,
     formatClockTime,
     formatDisplayName,
     formatDurationMmSs,
+    formatEndsAtTime,
     formatMiscInfo,
     formatRemainingDuration,
+    formatRemainingTime,
     formatRunningTime,
     formatTimestampLabel,
     resolveBackdropImageUrl,
@@ -380,8 +384,10 @@ describe('subtitles module', () => {
         expect(classifyClientSubtitleFormat('hdmv_pgs_subtitle')).toBe('pgs');
         expect(classifyClientSubtitleFormat('ass')).toBe('ass');
         expect(classifyClientSubtitleFormat('SSA')).toBe('ass');
-        expect(classifyClientSubtitleFormat('vtt')).toBeNull();
-        expect(classifyClientSubtitleFormat('subrip')).toBeNull();
+        expect(classifyClientSubtitleFormat('vtt')).toBe('vtt');
+        expect(classifyClientSubtitleFormat('subrip')).toBe('vtt');
+        expect(classifyClientSubtitleFormat('ttml')).toBeNull();
+        expect(classifyClientSubtitleFormat('dvdsub')).toBeNull();
         expect(classifyClientSubtitleFormat(null)).toBeNull();
         expect(classifyClientSubtitleFormat(undefined)).toBeNull();
 
@@ -423,7 +429,10 @@ describe('subtitles module', () => {
 
         expect(resolveClientSubtitleSpec(undefined, SERVER)).toBeNull();
         expect(resolveClientSubtitleSpec(enc, SERVER)).toBeNull();
-        expect(resolveClientSubtitleSpec(vttExt, SERVER)).toBeNull();
+        expect(resolveClientSubtitleSpec(vttExt, SERVER)).toStrictEqual({
+            format: 'vtt',
+            url: 'https://jellyfin.example/subs/en.vtt'
+        });
         expect(resolveClientSubtitleSpec(pgsNoUrl, SERVER)).toBeNull();
         expect(resolveClientSubtitleSpec(pgsExt, SERVER)).toStrictEqual({
             format: 'pgs',
@@ -461,12 +470,16 @@ describe('subtitles module', () => {
         expect(
             resolveSubtitleSwitchAction(undefined, 2, vttExt, SERVER)
         ).toEqual({
-            kind: 'apply-vtt',
-            trackIndex: 2
+            format: 'vtt',
+            kind: 'apply-client',
+            trackIndex: 2,
+            url: 'https://jellyfin.example/subs/en.vtt'
         });
         expect(resolveSubtitleSwitchAction(pgsExt, 2, vttExt, SERVER)).toEqual({
-            kind: 'apply-vtt',
-            trackIndex: 2
+            format: 'vtt',
+            kind: 'apply-client',
+            trackIndex: 2,
+            url: 'https://jellyfin.example/subs/en.vtt'
         });
         expect(resolveSubtitleSwitchAction(vttExt, 5, pgsExt, SERVER)).toEqual({
             format: 'pgs',
@@ -791,12 +804,24 @@ describe('mediaSource and metadata modules', () => {
         const tracks = buildExternalSubtitleTracks(hlsSource, SERVER);
 
         expect(tracks).toHaveLength(5);
-        expect(resolveInitialActiveTrackIds(2, tracks)).toStrictEqual([2]);
+        expect(resolveInitialActiveTrackIds(2, tracks)).toStrictEqual([]);
         expect(resolveInitialActiveTrackIds(5, tracks)).toStrictEqual([]);
         expect(resolveInitialActiveTrackIds(99, tracks)).toStrictEqual([]);
+        expect(
+            resolveInitialActiveTrackIds(20, [
+                {
+                    contentId: 'https://jellyfin.example/subs/native.vtt',
+                    contentType: 'text/vtt',
+                    language: 'eng',
+                    name: 'Native VTT',
+                    trackId: 20
+                }
+            ])
+        ).toStrictEqual([20]);
         expect(tracks[0]).toStrictEqual({
             contentId: 'https://jellyfin.example/subs/en.vtt',
             contentType: 'text/vtt',
+            isClientRendered: true,
             language: 'eng',
             name: 'English',
             trackId: 2
@@ -808,8 +833,9 @@ describe('mediaSource and metadata modules', () => {
             name: 'Subtitle 3',
             trackId: 3
         });
+        expect(resolveInitialActiveTrackIds(3, tracks)).toStrictEqual([3]);
         expect(tracks[2]).toStrictEqual({
-            contentId: '',
+            contentId: 'https://jellyfin.example/subs/en.sup',
             contentType: 'text/vtt',
             isClientRendered: true,
             language: 'eng',
@@ -817,7 +843,7 @@ describe('mediaSource and metadata modules', () => {
             trackId: 5
         });
         expect(tracks[3]).toStrictEqual({
-            contentId: '',
+            contentId: 'https://jellyfin.example/subs/jp.ass',
             contentType: 'text/vtt',
             isClientRendered: true,
             language: 'jpn',
@@ -825,7 +851,7 @@ describe('mediaSource and metadata modules', () => {
             trackId: 6
         });
         expect(tracks[4]).toStrictEqual({
-            contentId: '',
+            contentId: 'https://jellyfin.example/subs/es.ssa',
             contentType: 'text/vtt',
             isClientRendered: true,
             language: 'spa',
@@ -930,7 +956,7 @@ describe('mediaSource and metadata modules', () => {
                 trackId: 14
             },
             {
-                contentId: '',
+                contentId: 'https://jellyfin.example/subs/anon.sup',
                 contentType: 'text/vtt',
                 isClientRendered: true,
                 language: 'und',
@@ -940,6 +966,9 @@ describe('mediaSource and metadata modules', () => {
         ]);
         expect(resolveInitialActiveTrackIds(10, advancedTracks)).toStrictEqual([
             10
+        ]);
+        expect(resolveInitialActiveTrackIds(11, advancedTracks)).toStrictEqual([
+            11
         ]);
         expect(resolveInitialActiveTrackIds(12, advancedTracks)).toStrictEqual(
             []
@@ -1462,12 +1491,62 @@ describe('mediaSource and metadata modules', () => {
             { language: 'eng', name: 'English', trackId: 1 }
         ]);
         expect(bufferedSpec.playbackRate).toBe(1.5);
+        expect(bufferedSpec.customData.bitrate).toBeUndefined();
+        expect('bitrate' in bufferedSpec.customData).toBe(false);
         expect(bufferedSpec.customData.outputCapabilities).toStrictEqual({
             displaySupported: true,
             dvSupported: false,
             hdrSupported: true,
             surroundSupported: true
         });
+
+        const withBitrateSpec = buildMediaLoadSpec(
+            'ps-br',
+            MOVIE,
+            buildStreamInfo(
+                MOVIE,
+                {
+                    Bitrate: 18_500_000,
+                    Id: 'ms-br',
+                    Protocol: 'Http',
+                    SupportsDirectPlay: true
+                },
+                0,
+                SERVER,
+                'tok'
+            ),
+            SERVER
+        );
+
+        expect(withBitrateSpec.customData.bitrate).toBe(18_500_000);
+
+        for (const invalidBitrate of [
+            0,
+            -100,
+            Number.NaN,
+            Number.POSITIVE_INFINITY
+        ]) {
+            const invalidSpec = buildMediaLoadSpec(
+                'ps-bad-br',
+                MOVIE,
+                buildStreamInfo(
+                    MOVIE,
+                    {
+                        Bitrate: invalidBitrate,
+                        Id: 'ms-bad-br',
+                        Protocol: 'Http',
+                        SupportsDirectPlay: true
+                    },
+                    0,
+                    SERVER,
+                    'tok'
+                ),
+                SERVER
+            );
+
+            expect('bitrate' in invalidSpec.customData).toBe(false);
+        }
+
         expect(
             createPlaybackSession(
                 bufferedSpec.customData,
@@ -3230,8 +3309,10 @@ describe('reporting, formatting, and viewModel modules', () => {
             })
         ).toStrictEqual({
             chapterName: 'Opening',
+            chapters: [],
             cinemaIntroLabel: 'Cinema Intro · Up next: Arrival',
             durationLabel: '1:56:00',
+            endsAtLabel: '',
             isDimmed: true,
             isLive: false,
             isSyncPlay: true,
@@ -3240,6 +3321,9 @@ describe('reporting, formatting, and viewModel modules', () => {
             playbackRateLabel: '1.25x',
             positionLabel: '29:00',
             progressPercent: 25,
+            remainingLabel: '-1:09:36',
+            sleepTimerLabel: null,
+            style: 'rich',
             subtitle: '2016  •  PG-13  •  1h 56m',
             title: 'Arrival'
         });
@@ -3995,5 +4079,384 @@ describe('reporting, formatting, and viewModel modules', () => {
                 10_000
             ).errorCountdownSec
         ).toBe(0);
+    });
+
+    test('covers v4.4 formatting helpers (remaining time, ends-at clock, chapter markers, Cast app status) and viewModel fields', () => {
+        expect(formatRemainingTime(0)).toBe('');
+        expect(formatRemainingTime(-5)).toBe('');
+        expect(formatRemainingTime(Number.NaN)).toBe('');
+        expect(formatRemainingTime(90)).toBe('-01:30');
+        expect(formatRemainingTime(125, 2)).toBe('-01:03');
+        expect(formatRemainingTime(3_700, 0)).toBe('-1:01:40');
+
+        const fixedNow = Date.UTC(2026, 0, 15, 20, 0, 0);
+
+        expect(formatEndsAtTime(Number.NaN, 600, 1, true, 'en')).toBe('');
+        expect(formatEndsAtTime(fixedNow, 0, 1, true, 'en')).toBe('');
+        expect(formatEndsAtTime(fixedNow, -10, 1, true, 'en')).toBe('');
+        expect(formatEndsAtTime(fixedNow, 1e16, 1, true, 'en')).toBe('');
+
+        const endsAt24 = formatEndsAtTime(fixedNow, 1_800, 1, true, 'en');
+        const endsAtFast = formatEndsAtTime(fixedNow, 1_800, 2, false, 'de');
+        const endsAtZeroRate = formatEndsAtTime(fixedNow, 600, 0, true, 'en');
+
+        expect(endsAt24).toContain('Ends at ');
+        expect(endsAtFast).toContain('Endet um ');
+        expect(endsAtZeroRate).toContain('Ends at ');
+
+        expect(buildPauseChapterMarkers(null, 10, 100)).toStrictEqual([]);
+        expect(
+            buildPauseChapterMarkers({ Chapters: [] }, 10, 100)
+        ).toStrictEqual([]);
+        expect(
+            buildPauseChapterMarkers(
+                { Chapters: [{ Name: 'Start', StartPositionTicks: 0 }] },
+                10,
+                0
+            )
+        ).toStrictEqual([]);
+        expect(
+            buildPauseChapterMarkers(
+                {
+                    Chapters: [
+                        { Name: 'Start', StartPositionTicks: 0 },
+                        { Name: 'End', StartPositionTicks: 1_000_000_000 },
+                        { Name: 'Bad', StartPositionTicks: Number.NaN }
+                    ]
+                },
+                50,
+                100
+            )
+        ).toStrictEqual([]);
+
+        const chapterItem: JellyfinItem = {
+            ...MOVIE,
+            Chapters: [
+                { Name: 'Intro', StartPositionTicks: 0 },
+                { Name: '  Act II  ', StartPositionTicks: 500_000_000 },
+                { StartPositionTicks: 250_000_000 },
+                { Name: 'Finale', StartPositionTicks: 750_000_000 },
+                { Name: 'EOF', StartPositionTicks: 1_000_000_000 }
+            ]
+        };
+
+        expect(buildPauseChapterMarkers(chapterItem, 60, 100)).toStrictEqual([
+            { isActive: false, name: '', positionPct: 25 },
+            { isActive: true, name: 'Act II', positionPct: 50 },
+            { isActive: false, name: 'Finale', positionPct: 75 }
+        ]);
+        expect(
+            buildPauseChapterMarkers(chapterItem, Number.NaN, 100)
+        ).toStrictEqual([
+            { isActive: false, name: '', positionPct: 25 },
+            { isActive: false, name: 'Act II', positionPct: 50 },
+            { isActive: false, name: 'Finale', positionPct: 75 }
+        ]);
+
+        expect(
+            formatCastApplicationState({
+                groupName: '  Friday Night  ',
+                locale: 'en',
+                mode: 'syncplay_lobby'
+            })
+        ).toBe('SyncPlay • Friday Night');
+        expect(
+            formatCastApplicationState({
+                groupName: '   ',
+                locale: 'en',
+                mode: 'syncplay_lobby'
+            })
+        ).toBe('SyncPlay • Watch Party');
+        expect(
+            formatCastApplicationState({
+                item: MOVIE,
+                locale: 'en',
+                mode: 'loading'
+            })
+        ).toBe('Loading: Arrival');
+        expect(
+            formatCastApplicationState({
+                item: null,
+                locale: 'en',
+                mode: 'loading'
+            })
+        ).toBe('Ready to cast • TinkerNorth');
+        expect(
+            formatCastApplicationState({
+                isPaused: false,
+                item: MOVIE,
+                locale: 'en',
+                mode: 'music'
+            })
+        ).toBe('Listening: Arrival');
+        expect(
+            formatCastApplicationState({
+                isPaused: true,
+                item: MOVIE,
+                locale: 'en',
+                mode: 'audiobook'
+            })
+        ).toBe('Paused: Arrival');
+        expect(
+            formatCastApplicationState({
+                item: null,
+                locale: 'en',
+                mode: 'music'
+            })
+        ).toBe('Ready to cast • TinkerNorth');
+        expect(
+            formatCastApplicationState({
+                isPaused: false,
+                item: MOVIE,
+                locale: 'en',
+                mode: 'photo'
+            })
+        ).toBe('Viewing: Arrival');
+        expect(
+            formatCastApplicationState({
+                isPaused: true,
+                item: MOVIE,
+                locale: 'en',
+                mode: 'photo'
+            })
+        ).toBe('Paused: Arrival');
+        expect(
+            formatCastApplicationState({
+                item: null,
+                locale: 'en',
+                mode: 'photo'
+            })
+        ).toBe('Ready to cast • TinkerNorth');
+        expect(
+            formatCastApplicationState({
+                item: MOVIE,
+                locale: 'en',
+                mode: 'details'
+            })
+        ).toBe('Viewing: Arrival');
+        expect(
+            formatCastApplicationState({
+                item: null,
+                locale: 'en',
+                mode: 'details'
+            })
+        ).toBe('Ready to cast • TinkerNorth');
+        expect(
+            formatCastApplicationState({
+                isPaused: false,
+                item: MOVIE,
+                locale: 'en',
+                mode: 'playback'
+            })
+        ).toBe('Playing: Arrival');
+        expect(
+            formatCastApplicationState({
+                isPaused: true,
+                item: MOVIE,
+                locale: 'en',
+                mode: 'playback'
+            })
+        ).toBe('Paused: Arrival');
+        expect(
+            formatCastApplicationState({
+                item: null,
+                locale: 'en',
+                mode: 'playback'
+            })
+        ).toBe('Ready to cast • TinkerNorth');
+        expect(
+            formatCastApplicationState({
+                locale: 'en',
+                mode: 'waiting'
+            })
+        ).toBe('Ready to cast • TinkerNorth');
+
+        const pauseWithExtras = buildPauseHudViewModel(
+            patchPlaybackSession(createEmptySession(), {
+                canClientSeek: true,
+                item: chapterItem,
+                runtimeTicks: 1_000_000_000
+            }),
+            50,
+            SERVER,
+            {
+                clock24h: true,
+                isDimmed: false,
+                isSyncPlay: false,
+                locale: 'en',
+                nowMs: fixedNow,
+                pauseHudStyle: 'minimal',
+                playbackRate: 1,
+                sleepTimerLabel: '  Sleep in 15m  '
+            }
+        );
+
+        expect(pauseWithExtras?.chapters).toHaveLength(3);
+        expect(pauseWithExtras?.endsAtLabel).toContain('Ends at ');
+        expect(pauseWithExtras?.remainingLabel).toBe('-00:50');
+        expect(pauseWithExtras?.sleepTimerLabel).toBe('Sleep in 15m');
+        expect(pauseWithExtras?.style).toBe('minimal');
+
+        const blankSleepPause = buildPauseHudViewModel(
+            patchPlaybackSession(createEmptySession(), {
+                item: MOVIE,
+                runtimeTicks: 1_000_000_000
+            }),
+            50,
+            SERVER,
+            {
+                isDimmed: false,
+                isSyncPlay: false,
+                playbackRate: 1,
+                sleepTimerLabel: '   '
+            }
+        );
+
+        expect(blankSleepPause?.sleepTimerLabel).toBeNull();
+
+        const shelfItems = Object.freeze([
+            Object.freeze({
+                id: 'm-1',
+                imageUrl: 'https://jellyfin.example/img.jpg',
+                item: MOVIE,
+                progressPct: 45,
+                subtitle: '2016',
+                title: 'Arrival'
+            })
+        ]);
+        const initial = createInitialState();
+        const waitingVm = deriveViewModel(
+            {
+                ...initial,
+                breadcrumbs: Object.freeze([
+                    Object.freeze({
+                        detail: 'DirectPlay Arrival',
+                        kind: 'playback_ready',
+                        timestampMs: fixedNow
+                    })
+                ]),
+                browseItems: shelfItems,
+                preferences: {
+                    ...initial.preferences,
+                    ambientMinimalMode: true,
+                    lyricsFontSize: 'large',
+                    pauseHudStyle: 'minimal',
+                    showMusicVisualizer: false,
+                    tvTheme: 'oled',
+                    uiScale: 'large'
+                },
+                sleepTimer: Object.freeze({
+                    expiresAtMs: null,
+                    mode: 'end_of_item',
+                    totalMinutes: null
+                })
+            },
+            fixedNow
+        );
+
+        expect(waitingVm.ambientMinimalMode).toBe(true);
+        expect(waitingVm.breadcrumbs).toHaveLength(1);
+        expect(waitingVm.breadcrumbs[0]).toContain(
+            'playback_ready: DirectPlay Arrival'
+        );
+        expect(waitingVm.browseShelf).toStrictEqual([]);
+        expect(waitingVm.castAppStatusText).toBe('Ready to cast • TinkerNorth');
+        expect(waitingVm.lyricsFontSize).toBe('large');
+        expect(waitingVm.showMusicVisualizer).toBe(false);
+        expect(waitingVm.sleepTimerLabel).toBe('Sleep after current');
+        expect(waitingVm.tvTheme).toBe('oled');
+        expect(waitingVm.uiScale).toBe('large');
+
+        const waitingWithShelfVm = deriveViewModel(
+            {
+                ...initial,
+                browseItems: shelfItems,
+                preferences: {
+                    ...initial.preferences,
+                    ambientMinimalMode: false
+                }
+            },
+            fixedNow
+        );
+
+        expect(waitingWithShelfVm.mode).toBe('waiting');
+        expect(waitingWithShelfVm.browseShelf).toBe(shelfItems);
+
+        const detailsVm = deriveViewModel(
+            {
+                ...initial,
+                browseItems: shelfItems,
+                details: {
+                    backdropUrl: null,
+                    item: MOVIE,
+                    logoUrl: null,
+                    posterUrl: null
+                },
+                overlayIntent: 'details'
+            },
+            fixedNow
+        );
+
+        expect(detailsVm.mode).toBe('details');
+        expect(detailsVm.browseShelf).toStrictEqual([]);
+        expect(detailsVm.castAppStatusText).toBe('Viewing: Arrival');
+
+        const detailsLoadingVm = deriveViewModel(
+            {
+                ...initial,
+                detailsLoadingItemId: 'm-1',
+                overlayIntent: 'details'
+            },
+            fixedNow
+        );
+
+        expect(detailsLoadingVm.mode).toBe('details');
+        expect(detailsLoadingVm.castAppStatusText).toBe(
+            'Ready to cast • TinkerNorth'
+        );
+
+        const sleepMinutesVm = deriveViewModel(
+            {
+                ...initial,
+                hasRenderedFirstFrame: true,
+                phase: 'paused',
+                preferences: {
+                    ...initial.preferences,
+                    ambientClock24h: true,
+                    pauseHudStyle: 'minimal'
+                },
+                session: patchPlaybackSession(createEmptySession(), {
+                    canClientSeek: true,
+                    item: chapterItem,
+                    runtimeTicks: 1_000_000_000
+                }),
+                sleepTimer: Object.freeze({
+                    expiresAtMs: fixedNow + 12 * 60_000 + 1_000,
+                    mode: 'minutes',
+                    totalMinutes: 15
+                })
+            },
+            fixedNow
+        );
+
+        expect(sleepMinutesVm.sleepTimerLabel).toBe('Sleep in 13m');
+        expect(sleepMinutesVm.pauseHud?.sleepTimerLabel).toBe('Sleep in 13m');
+        expect(sleepMinutesVm.pauseHud?.style).toBe('minimal');
+        expect(sleepMinutesVm.pauseHud?.endsAtLabel).toContain('Ends at ');
+        expect(sleepMinutesVm.castAppStatusText).toBe('Paused: Arrival');
+
+        const sleepNullExpiryVm = deriveViewModel(
+            {
+                ...initial,
+                sleepTimer: Object.freeze({
+                    expiresAtMs: null,
+                    mode: 'minutes',
+                    totalMinutes: 1
+                })
+            },
+            fixedNow
+        );
+
+        expect(sleepNullExpiryVm.sleepTimerLabel).toBe('Sleep in 1m');
     });
 });

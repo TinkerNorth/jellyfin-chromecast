@@ -121,10 +121,18 @@ export interface LiveTvViewModel {
     readonly programTitle: string;
 }
 
+export type PauseChapterMarker = Readonly<{
+    isActive: boolean;
+    name: string;
+    positionPct: number;
+}>;
+
 export interface PauseHudViewModel {
     readonly chapterName: string | null;
+    readonly chapters: readonly PauseChapterMarker[];
     readonly cinemaIntroLabel: string | null;
     readonly durationLabel: string;
+    readonly endsAtLabel: string;
     readonly isDimmed: boolean;
     readonly isLive: boolean;
     readonly isSyncPlay: boolean;
@@ -132,16 +140,23 @@ export interface PauseHudViewModel {
     readonly playbackRateLabel: string | null;
     readonly positionLabel: string;
     readonly progressPercent: number;
+    readonly remainingLabel: string;
+    readonly sleepTimerLabel: string | null;
+    readonly style: 'minimal' | 'rich';
     readonly subtitle: string;
     readonly title: string;
 }
 
 export interface PauseHudOptions {
     readonly cinemaIntroFeatureTitle?: string | null;
+    readonly clock24h?: boolean;
     readonly isDimmed: boolean;
     readonly isSyncPlay: boolean;
     readonly locale?: SupportedLocale;
+    readonly nowMs?: number;
+    readonly pauseHudStyle?: 'minimal' | 'rich';
     readonly playbackRate: number;
+    readonly sleepTimerLabel?: string | null;
 }
 
 export interface MusicViewModelOptions {
@@ -1458,11 +1473,205 @@ export function buildLiveTvViewModel(
 }
 
 /**
+ * Format an adjusted remaining media duration as '-MM:SS' or '-H:MM:SS'.
+ * @param remainingSec - Remaining media time in seconds at 1x speed.
+ * @param playbackRate - Optional playback speed multiplier (defaults to 1).
+ * @returns Negative countdown string, or empty string when non-positive or non-finite.
+ */
+export function formatRemainingTime(
+    remainingSec: number,
+    playbackRate = 1
+): string {
+    if (!Number.isFinite(remainingSec) || remainingSec <= 0) {
+        return '';
+    }
+
+    const safeRate =
+        Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+    const adjustedSec = Math.ceil(remainingSec / safeRate);
+
+    return `-${formatDurationMmSs(adjustedSec)}`;
+}
+
+/**
+ * Format the localized projected finish clock time (e.g. 'Ends at 10:42 PM') for remaining playback.
+ * @param nowMs - Current epoch timestamp in milliseconds.
+ * @param remainingSec - Remaining media time in seconds at 1x speed.
+ * @param playbackRate - Playback speed multiplier.
+ * @param clock24h - True for 24-hour clock format, false for 12-hour format.
+ * @param locale - Active SupportedLocale.
+ * @returns Localized 'Ends at ...' string, or empty string when inputs are non-finite or non-positive.
+ */
+export function formatEndsAtTime(
+    nowMs: number,
+    remainingSec: number,
+    playbackRate: number,
+    clock24h: boolean,
+    locale: SupportedLocale
+): string {
+    if (
+        !Number.isFinite(nowMs) ||
+        !Number.isFinite(remainingSec) ||
+        remainingSec <= 0
+    ) {
+        return '';
+    }
+
+    const safeRate =
+        Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+    const endMs = nowMs + (remainingSec / safeRate) * 1_000;
+    const time = formatClockTime(endMs, clock24h, locale);
+
+    if (!time) {
+        return '';
+    }
+
+    return t('endsAt', locale, { time });
+}
+
+/**
+ * Derive normalized timeline chapter tick markers strictly inside (0, durationSec) for the pause HUD scrub bar.
+ * @param item - Jellyfin item with optional Chapters metadata, or null.
+ * @param currentSec - Current playback position in seconds.
+ * @param durationSec - Total media duration in seconds.
+ * @returns Frozen array of PauseChapterMarker entries ordered chronologically.
+ */
+export function buildPauseChapterMarkers(
+    item: JellyfinItem | null,
+    currentSec: number,
+    durationSec: number
+): readonly PauseChapterMarker[] {
+    const chapters = item?.Chapters;
+
+    if (
+        !chapters ||
+        chapters.length === 0 ||
+        !Number.isFinite(durationSec) ||
+        durationSec <= 0
+    ) {
+        return Object.freeze([]);
+    }
+
+    const interior: { readonly name: string; readonly startSec: number }[] = [];
+
+    for (const chapter of chapters) {
+        const startTicks = chapter.StartPositionTicks;
+
+        if (typeof startTicks !== 'number' || !Number.isFinite(startTicks)) {
+            continue;
+        }
+
+        const startSec = ticksToSeconds(startTicks);
+
+        if (startSec <= 0 || startSec >= durationSec) {
+            continue;
+        }
+
+        interior.push({
+            name: chapter.Name?.trim() ?? '',
+            startSec
+        });
+    }
+
+    if (interior.length === 0) {
+        return Object.freeze([]);
+    }
+
+    interior.sort((a, b) => a.startSec - b.startSec);
+
+    let activeIndex = -1;
+
+    if (Number.isFinite(currentSec)) {
+        for (const [idx, entry] of interior.entries()) {
+            if (entry.startSec <= currentSec) {
+                activeIndex = idx;
+            }
+        }
+    }
+
+    return Object.freeze(
+        interior.map((entry, idx) =>
+            Object.freeze({
+                isActive: idx === activeIndex,
+                name: entry.name,
+                positionPct: Number(
+                    ((entry.startSec / durationSec) * 100).toFixed(2)
+                )
+            })
+        )
+    );
+}
+
+/**
+ * Format concise localized Cast receiver application state text for Google Home and Cast media tiles.
+ * @param params - Active UI mode, optional item, pause state, SyncPlay group name, and locale.
+ * @returns Localized application status string.
+ */
+export function formatCastApplicationState(
+    params: Readonly<{
+        groupName?: string | null;
+        isPaused?: boolean;
+        item?: JellyfinItem | null;
+        locale: SupportedLocale;
+        mode: string;
+    }>
+): string {
+    const title = params.item ? formatDisplayName(params.item).trim() : '';
+
+    switch (params.mode) {
+        case 'syncplay_lobby': {
+            const trimmedGroup = params.groupName?.trim() ?? '';
+            const group =
+                trimmedGroup.length > 0
+                    ? trimmedGroup
+                    : t('syncPlayLobbyTitle', params.locale);
+
+            return t('statusSyncPlay', params.locale, { group });
+        }
+        case 'loading':
+            return title
+                ? t('statusLoading', params.locale, { title })
+                : t('statusReadyToCast', params.locale);
+        case 'audiobook':
+        case 'music':
+            if (!title) {
+                return t('statusReadyToCast', params.locale);
+            }
+
+            return params.isPaused
+                ? t('statusPaused', params.locale, { title })
+                : t('statusListening', params.locale, { title });
+        case 'photo':
+            if (!title) {
+                return t('statusReadyToCast', params.locale);
+            }
+
+            return params.isPaused
+                ? t('statusPaused', params.locale, { title })
+                : t('statusViewing', params.locale, { title });
+        case 'details':
+            return title
+                ? t('statusViewing', params.locale, { title })
+                : t('statusReadyToCast', params.locale);
+        case 'playback':
+            if (!title) {
+                return t('statusReadyToCast', params.locale);
+            }
+
+            return params.isPaused
+                ? t('statusPaused', params.locale, { title })
+                : t('statusPlaying', params.locale, { title });
+        default:
+            return t('statusReadyToCast', params.locale);
+    }
+}
+
+/**
  * Project a paused video session into a frozen PauseHudViewModel.
  * @param session - Active PlaybackSession.
  * @param currentTimeSec - Current media time in seconds.
  * @param serverAddress - Active Jellyfin server base URL.
- * @param options - Dimming, SyncPlay, Cinema Intro, locale, and playbackRate context.
+ * @param options - Dimming, SyncPlay, Cinema Intro, locale, clock, style, sleep timer, and playbackRate context.
  * @returns Frozen PauseHudViewModel or null when no item is loaded.
  */
 export function buildPauseHudViewModel(
@@ -1509,11 +1718,35 @@ export function buildPauseHudViewModel(
               title: options.cinemaIntroFeatureTitle
           })
         : null;
+    const remainingSec =
+        !isLive && durationSec > 0
+            ? Math.max(0, durationSec - effectivePosSec)
+            : 0;
+    const remainingLabel = formatRemainingTime(
+        remainingSec,
+        options.playbackRate
+    );
+    const endsAtLabel =
+        options.nowMs != null && options.nowMs > 0
+            ? formatEndsAtTime(
+                  options.nowMs,
+                  remainingSec,
+                  options.playbackRate,
+                  Boolean(options.clock24h),
+                  locale
+              )
+            : '';
+    const chapters = isLive
+        ? Object.freeze([])
+        : buildPauseChapterMarkers(item, effectivePosSec, durationSec);
+    const trimmedSleepLabel = options.sleepTimerLabel?.trim() ?? '';
 
     return Object.freeze({
         chapterName: resolveCurrentChapterName(item, positionTicks),
+        chapters,
         cinemaIntroLabel,
         durationLabel: isLive ? '' : formatTimestampLabel(durationSec),
+        endsAtLabel,
         isDimmed: options.isDimmed,
         isLive,
         isSyncPlay: options.isSyncPlay,
@@ -1521,6 +1754,9 @@ export function buildPauseHudViewModel(
         playbackRateLabel,
         positionLabel: isLive ? '' : formatTimestampLabel(effectivePosSec),
         progressPercent,
+        remainingLabel,
+        sleepTimerLabel: trimmedSleepLabel || null,
+        style: options.pauseHudStyle ?? 'rich',
         subtitle,
         title: formatDisplayName(item)
     });

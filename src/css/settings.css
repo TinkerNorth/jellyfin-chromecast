@@ -608,6 +608,12 @@ body {
     box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
+.textInput:disabled,
+.selectInput:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
 .modeToggle {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -1266,6 +1272,242 @@ body {
     margin-top: 6px;
 }
 
+.liveRemoteOptIn {
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-panel);
+}
+
+.liveRemoteCard {
+    border-color: var(--border-strong);
+}
+
+.liveHeadingRow {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.liveBadge {
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--badge-default-border);
+    background: var(--badge-default-bg);
+    color: var(--badge-default-text);
+    font-size: 0.72rem;
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.remoteDeckBody {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.remoteSessionRow,
+.remoteSleepRow,
+.profileSelectRow,
+.profileAddRow {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+}
+
+.remoteSessionField,
+.remoteSleepField,
+.profileSelectField,
+.profileNameField {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.remoteInfoBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-panel);
+}
+
+.remoteSessionInfo {
+    margin: 0;
+    font-size: 0.86rem;
+    color: var(--text-label);
+}
+
+.remoteActionRow {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.profileBar {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-bottom: 18px;
+    padding: 16px;
+    border-radius: 12px;
+    border: 1px solid var(--border-default);
+    background: var(--surface-panel);
+}
+
+.diagnosticsList {
+    margin: 0;
+}
+
+.fieldGridTwo {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.themePickerGrid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.themeSwatchCard {
+    position: relative;
+    display: block;
+    cursor: pointer;
+}
+
+.themeSwatchRadio {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    padding: 0;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.themeSwatchSurface {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    padding: 9px;
+    gap: 8px;
+    border-radius: 12px;
+    border: 1.5px solid var(--border-subtle);
+    background: var(--surface-loader-card);
+    transition:
+        border-color 0.15s ease,
+        background-color 0.15s ease,
+        box-shadow 0.15s ease;
+}
+
+.themeSwatchCard:hover .themeSwatchSurface {
+    border-color: var(--border-strong);
+    background: var(--surface-loader-card-hover);
+}
+
+.themeSwatchRadio:focus-visible + .themeSwatchSurface {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.themeSwatchRadio:checked + .themeSwatchSurface {
+    border-color: var(--accent);
+    background: var(--surface-loader-card-active);
+    box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.themeSwatchPreview {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 36px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid rgb(236 239 244 / 14%);
+}
+
+.themeSwatchBar {
+    width: 58%;
+    height: 5px;
+    border-radius: 999px;
+}
+
+.themeSwatchDot {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+}
+
+.swatchNord {
+    background: linear-gradient(135deg, #151a24 0%, #2e3440 100%);
+}
+
+.swatchNord .themeSwatchBar {
+    background: linear-gradient(90deg, #5e81ac 0%, #88c0d0 100%);
+}
+
+.swatchNord .themeSwatchDot {
+    background: #8fbcbb;
+}
+
+.swatchJellyfin {
+    background: linear-gradient(135deg, #101018 0%, #1d1d2b 100%);
+}
+
+.swatchJellyfin .themeSwatchBar {
+    background: linear-gradient(90deg, #aa5cc3 0%, #00a4dc 100%);
+}
+
+.swatchJellyfin .themeSwatchDot {
+    background: #00a4dc;
+}
+
+.swatchCinema {
+    background: linear-gradient(135deg, #14100d 0%, #241c17 100%);
+}
+
+.swatchCinema .themeSwatchBar {
+    background: linear-gradient(90deg, #b87a38 0%, #e0a458 100%);
+}
+
+.swatchCinema .themeSwatchDot {
+    background: #f2c57c;
+}
+
+.swatchOled {
+    background: #000;
+}
+
+.swatchOled .themeSwatchBar {
+    background: linear-gradient(90deg, #88c0d0 0%, #eceff4 100%);
+}
+
+.swatchOled .themeSwatchDot {
+    background: #88c0d0;
+}
+
+.subtitleOverrideGroup {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-card);
+    transition: opacity 0.15s ease;
+}
+
+.subtitleOverrideGroup.isDimmed {
+    opacity: 0.5;
+}
+
 .settingsFooter {
     display: flex;
     flex-direction: column;
@@ -1528,7 +1770,8 @@ html[data-theme='light'] {
 }
 
 @media (width <= 640px) {
-    .loaderPickerGrid {
+    .loaderPickerGrid,
+    .themePickerGrid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 }
@@ -1552,15 +1795,22 @@ html[data-theme='light'] {
         width: 100%;
     }
 
-    .modeToggle {
+    .modeToggle,
+    .fieldGridTwo {
         grid-template-columns: 1fr;
     }
 
-    .sectionHeader {
+    .sectionHeader,
+    .remoteSessionRow,
+    .remoteSleepRow,
+    .profileSelectRow,
+    .profileAddRow {
         flex-direction: column;
+        align-items: stretch;
     }
 
-    .buttonRow {
+    .buttonRow,
+    .remoteActionRow {
         flex-direction: column;
     }
 
@@ -1571,7 +1821,8 @@ html[data-theme='light'] {
 }
 
 @media (width <= 380px) {
-    .loaderPickerGrid {
+    .loaderPickerGrid,
+    .themePickerGrid {
         grid-template-columns: 1fr;
     }
 }

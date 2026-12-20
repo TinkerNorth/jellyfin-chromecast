@@ -12,11 +12,12 @@ import type {
     ProfileCondition,
     TranscodingProfile
 } from '../../jellyfin/types';
-import { applyCapabilityOverrides, buildDeviceProfile } from '../deviceProfile';
 import {
-    EMPTY_CAPABILITY_OVERRIDES,
+    applyCapabilityOverrides,
+    buildDeviceProfile,
     type CapabilityOverrides
-} from '../recovery';
+} from '../deviceProfile';
+import { EMPTY_CAPABILITY_OVERRIDES } from '../recovery';
 
 interface MockDeviceOptions {
     readonly ac3?: boolean;
@@ -428,27 +429,24 @@ describe('capabilityProbe and deviceProfile', () => {
         ).toBe(false);
     });
 
-    test('advertises native VTT/TTML plus client-rendered subtitle formats by default and restricts to native VTT/TTML when disableClientSubtitles is set', () => {
+    test('advertises native VTT plus client-rendered subtitle formats by default and restricts to HLS-only VTT when disableClientSubtitles is set', () => {
         const defaultProfile = buildMockProfile({});
 
         expect(defaultProfile.SubtitleProfiles).toStrictEqual([
             { Format: 'vtt', Method: 'External' },
             { Format: 'vtt', Method: 'Hls' },
-            { Format: 'ttml', Method: 'External' },
             { Format: 'pgssub', Method: 'External' },
             { Format: 'ass', Method: 'External' },
             { Format: 'ssa', Method: 'External' }
         ]);
 
-        const nativeOnlyProfile = buildMockProfile({}, undefined, {
+        const hlsOnlyProfile = buildMockProfile({}, undefined, {
             ...EMPTY_CAPABILITY_OVERRIDES,
             disableClientSubtitles: true
         });
 
-        expect(nativeOnlyProfile.SubtitleProfiles).toStrictEqual([
-            { Format: 'vtt', Method: 'External' },
-            { Format: 'vtt', Method: 'Hls' },
-            { Format: 'ttml', Method: 'External' }
+        expect(hlsOnlyProfile.SubtitleProfiles).toStrictEqual([
+            { Format: 'vtt', Method: 'Hls' }
         ]);
 
         const audioOnly = buildMockProfile({ display: false }, undefined, {
@@ -628,9 +626,7 @@ describe('capabilityProbe and deviceProfile', () => {
             ).map((entry) => entry.VideoCodec)
         ).toStrictEqual(['vp9', 'vp8']);
         expect(allDisabled.SubtitleProfiles).toStrictEqual([
-            { Format: 'vtt', Method: 'External' },
-            { Format: 'vtt', Method: 'Hls' },
-            { Format: 'ttml', Method: 'External' }
+            { Format: 'vtt', Method: 'Hls' }
         ]);
         expect(findChannelLimit(allDisabled, 'VideoAudio', 'aac')).toBe('2');
         expect(
@@ -1314,5 +1310,213 @@ describe('capabilityProbe and deviceProfile', () => {
                 .find((c) => c.codec === 'hevc')
                 ?.profiles.map((p) => p.profile)
         ).toStrictEqual(['main']);
+    });
+
+    test('applies v4.4.0 overrides: forceStereoDownmix, maxResolutionCap, disableAssSubtitles, and disablePgsSubtitles', () => {
+        const flagshipCaps = probeMockCapabilities({
+            ac3: true,
+            alac: true,
+            atmos: true,
+            av1: true,
+            dovi: true,
+            dts: true,
+            dvSupported: true,
+            eac3: true,
+            flacInMp4: true,
+            hdr: true,
+            hevc: true,
+            hiResAudio: true,
+            maxHeight: 2160,
+            maxWidth: 3840,
+            opusInMp4: true
+        });
+        const truehdCaps: DeviceCapabilitiesSnapshot = Object.freeze({
+            ...flagshipCaps,
+            audioCodecs: Object.freeze([...flagshipCaps.audioCodecs, 'truehd']),
+            hlsFmp4AudioCodecs: Object.freeze([
+                ...flagshipCaps.hlsFmp4AudioCodecs,
+                'truehd'
+            ]),
+            mp4AudioCodecs: Object.freeze([
+                ...flagshipCaps.mp4AudioCodecs,
+                'truehd'
+            ])
+        });
+
+        // 1. forceStereoDownmix clamps channels to 2, strips ac3/eac3/dts/truehd, and emits MaxAudioChannels: '2' on transcoding profiles
+        const stereoDownmix = buildDeviceProfile(truehdCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            forceStereoDownmix: true
+        });
+        const [stereoFmp4, stereoTs] = videoHlsProfiles(stereoDownmix);
+        const stereoMp4Direct = stereoDownmix.DirectPlayProfiles.find(
+            (entry) => entry.Type === 'Video' && entry.Container.includes('mp4')
+        );
+
+        expect(stereoFmp4?.AudioCodec).toBe('aac,opus,flac');
+        expect(stereoFmp4?.MaxAudioChannels).toBe('2');
+        expect(stereoTs?.AudioCodec).toBe('aac,mp3');
+        expect(stereoTs?.MaxAudioChannels).toBe('2');
+        expect(stereoMp4Direct?.AudioCodec).toBe('aac,mp3,opus,flac,alac');
+        expect(
+            stereoDownmix.TranscodingProfiles.every(
+                (entry) => entry.MaxAudioChannels === '2'
+            )
+        ).toBe(true);
+        expect(findChannelLimit(stereoDownmix, 'Audio', 'aac')).toBe('2');
+        expect(findChannelLimit(stereoDownmix, 'VideoAudio', 'aac')).toBe('2');
+        expect(findChannelLimit(stereoDownmix, 'Audio', 'ac3')).toBeUndefined();
+        expect(
+            findChannelLimit(stereoDownmix, 'Audio', 'eac3')
+        ).toBeUndefined();
+        expect(findChannelLimit(stereoDownmix, 'Audio', 'dts')).toBeUndefined();
+        expect(
+            findChannelLimit(stereoDownmix, 'Audio', 'truehd')
+        ).toBeUndefined();
+
+        // 2. maxResolutionCap: '1080p' clamps 4K capabilities on both HDR (ten-bit) and SDR outputs
+        const capped1080Hdr = buildDeviceProfile(flagshipCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            maxResolutionCap: '1080p'
+        });
+        const widthLimits1080 = capped1080Hdr.CodecProfiles.filter(
+            (entry) => entry.Type === 'Video'
+        ).flatMap((entry) =>
+            entry.Conditions.filter((c) => c.Property === 'Width').map((c) =>
+                Number(c.Value)
+            )
+        );
+        const heightLimits1080 = capped1080Hdr.CodecProfiles.filter(
+            (entry) => entry.Type === 'Video'
+        ).flatMap((entry) =>
+            entry.Conditions.filter((c) => c.Property === 'Height').map((c) =>
+                Number(c.Value)
+            )
+        );
+
+        expect(widthLimits1080.length).toBeGreaterThan(0);
+        expect(widthLimits1080.every((w) => w <= 1920)).toBe(true);
+        expect(heightLimits1080.every((h) => h <= 1080)).toBe(true);
+        // HDR/DV ranges preserved when only maxResolutionCap is set
+        expect(
+            capped1080Hdr.CodecProfiles.some(
+                (entry) =>
+                    entry.Type === 'Video' &&
+                    entry.Codec === 'hevc' &&
+                    entry.Conditions.some(
+                        (c) =>
+                            c.Property === 'VideoRangeType' &&
+                            c.Value.includes('DOVI')
+                    )
+            )
+        ).toBe(true);
+
+        const capped1080Sdr = applyCapabilityOverrides(flagshipCaps, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableHdr: true,
+            maxResolutionCap: '1080p'
+        });
+
+        expect(
+            capped1080Sdr.videoCodecs.every((vc) =>
+                vc.profiles.every(
+                    (p) =>
+                        p.maxResolution.width <= 1920 &&
+                        p.maxResolution.height <= 1080 &&
+                        p.maxBitDepth <= 8
+                )
+            )
+        ).toBe(true);
+
+        // 3. maxResolutionCap: '4k' clamps 8K snapshots to 3840x2160 and leaves 1080p devices untouched; 'auto' leaves 8K untouched
+        const eightKSnapshot: DeviceCapabilitiesSnapshot = Object.freeze({
+            ...flagshipCaps,
+            videoCodecs: Object.freeze([
+                Object.freeze({
+                    codec: 'hevc' as const,
+                    profiles: Object.freeze([
+                        Object.freeze({
+                            maxBitDepth: 10,
+                            maxLevel: 180,
+                            maxResolution: Object.freeze({
+                                height: 4320,
+                                width: 7680
+                            }),
+                            minBitDepth: 8,
+                            profile: 'main 10',
+                            ranges: Object.freeze(['SDR', 'HDR10'] as const)
+                        })
+                    ])
+                })
+            ])
+        });
+        const capped4kFrom8k = applyCapabilityOverrides(eightKSnapshot, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            maxResolutionCap: '4k'
+        });
+        const autoFrom8k = applyCapabilityOverrides(eightKSnapshot, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            maxResolutionCap: 'auto'
+        });
+        const hdDevice = probeMockCapabilities({
+            maxHeight: 1080,
+            maxWidth: 1920
+        });
+        const capped4kFromHd = applyCapabilityOverrides(hdDevice, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            maxResolutionCap: '4k'
+        });
+
+        expect(
+            capped4kFrom8k.videoCodecs[0]?.profiles[0]?.maxResolution
+        ).toStrictEqual({ height: 2160, width: 3840 });
+        expect(
+            autoFrom8k.videoCodecs[0]?.profiles[0]?.maxResolution
+        ).toStrictEqual({ height: 4320, width: 7680 });
+        expect(
+            capped4kFromHd.videoCodecs.every((vc) =>
+                vc.profiles.every(
+                    (p) =>
+                        p.maxResolution.width <= 1920 &&
+                        p.maxResolution.height <= 1080
+                )
+            )
+        ).toBe(true);
+
+        // 4. Granular subtitle overrides: disableAssSubtitles and disablePgsSubtitles independently and combined
+        const noAssProfile = buildDeviceProfile(flagshipCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableAssSubtitles: true
+        });
+        const noPgsProfile = buildDeviceProfile(flagshipCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disablePgsSubtitles: true
+        });
+        const noAssOrPgsProfile = buildDeviceProfile(flagshipCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableAssSubtitles: true,
+            disablePgsSubtitles: true
+        });
+
+        expect(noAssProfile.SubtitleProfiles).toStrictEqual([
+            { Format: 'vtt', Method: 'External' },
+            { Format: 'vtt', Method: 'Hls' },
+            { Format: 'pgssub', Method: 'External' }
+        ]);
+        expect(noPgsProfile.SubtitleProfiles).toStrictEqual([
+            { Format: 'vtt', Method: 'External' },
+            { Format: 'vtt', Method: 'Hls' },
+            { Format: 'ass', Method: 'External' },
+            { Format: 'ssa', Method: 'External' }
+        ]);
+        expect(noAssOrPgsProfile.SubtitleProfiles).toStrictEqual([
+            { Format: 'vtt', Method: 'External' },
+            { Format: 'vtt', Method: 'Hls' }
+        ]);
+
+        // Base snapshot remains unmutated
+        expect(
+            eightKSnapshot.videoCodecs[0]?.profiles[0]?.maxResolution
+        ).toStrictEqual({ height: 4320, width: 7680 });
     });
 });

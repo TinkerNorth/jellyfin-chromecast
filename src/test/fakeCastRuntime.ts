@@ -3,12 +3,14 @@ import { resolve } from 'node:path';
 import type { RawDeviceCapabilities } from '../cast/capabilityProbe';
 import type {
     CastAuthHeaderProvider,
+    CastBufferProfile,
     CastCustomMessageEvent,
     CastInterceptorHandlers,
     CastPlayerEventCallbacks,
     CastQueueSyncItem,
     CastRuntimePort,
     CastSystemEventCallbacks,
+    CastTextTrackInfo,
     PlaybackTelemetry
 } from '../cast/types';
 import type { MediaLoadSpec, SessionTransferState } from '../domain/metadata';
@@ -80,12 +82,16 @@ function matchesLanguageTag(
  */
 export class FakeCastRuntime implements CastRuntimePort {
     public activeAudioTrackId: number | null = null;
+    public readonly applicationStates: string[] = [];
     public readonly appliedAudioTracks: AppliedAudioTrackCall[] = [];
     public readonly appliedTextTracks: AppliedTextTrackCall[] = [];
     public autoEmitOnLoad = false;
     public autoEmitOnStop = false;
     public autoResumeDurationSec = 5;
     public availableAudioTracks: FakeAudioTrackFixture[] = [];
+    public availableTextTracks: CastTextTrackInfo[] = [];
+    public bufferProfile: CastBufferProfile = 'balanced';
+    public readonly bufferProfiles: CastBufferProfile[] = [];
     public currentTimeSec = 0;
     public loadError: Error | null = null;
     public readonly loadSpecs: MediaLoadSpec[] = [];
@@ -179,6 +185,14 @@ export class FakeCastRuntime implements CastRuntimePort {
      */
     public setAudioTracks(tracks: readonly FakeAudioTrackFixture[]): void {
         this.availableAudioTracks = [...tracks];
+    }
+
+    /**
+     * Replace the simulated CAF TextTracksManager track fixtures.
+     * @param tracks - Text track fixtures exposed for HLS in-band subtitle resolution.
+     */
+    public setTextTracks(tracks: readonly CastTextTrackInfo[]): void {
+        this.availableTextTracks = [...tracks];
     }
 
     /**
@@ -583,6 +597,14 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 
     /**
+     * Return simulated CAF TextTracksManager tracks.
+     * @returns Frozen list of configured text track fixtures.
+     */
+    public getTextTracks(): readonly CastTextTrackInfo[] {
+        return Object.freeze([...this.availableTextTracks]);
+    }
+
+    /**
      * Install native CAF interceptor handlers.
      * @param handlers - Interceptor callbacks.
      * @returns Cleanup function.
@@ -667,6 +689,20 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 
     /**
+     * Record an application status text update for Cast senders.
+     * @param statusText - Status text shown on connected sender devices.
+     */
+    public setApplicationState(statusText: string): void {
+        const trimmed = statusText.trim();
+
+        if (!trimmed) {
+            return;
+        }
+
+        this.applicationStates.push(trimmed);
+    }
+
+    /**
      * Store the auth header provider.
      * @param provider - CastAuthHeaderProvider or null.
      */
@@ -682,6 +718,15 @@ export class FakeCastRuntime implements CastRuntimePort {
      */
     public setAutoResumeDuration(seconds: number): void {
         this.autoResumeDurationSec = seconds;
+    }
+
+    /**
+     * Record an adaptive Shaka streaming buffer profile update.
+     * @param profile - Selected CastBufferProfile preset.
+     */
+    public setBufferProfile(profile: CastBufferProfile): void {
+        this.bufferProfile = profile;
+        this.bufferProfiles.push(profile);
     }
 
     /**
@@ -773,6 +818,14 @@ export class FakeCastRuntime implements CastRuntimePort {
     ): void {
         this.syncedQueue = Object.freeze({ currentIndex, items: [...items] });
     }
+}
+
+/**
+ * Create a fresh FakeCastRuntime instance for unit and integration tests.
+ * @returns New FakeCastRuntime instance.
+ */
+export function createFakeCastRuntime(): FakeCastRuntime {
+    return new FakeCastRuntime();
 }
 
 const RECEIVER_INDEX_HTML = readFileSync(

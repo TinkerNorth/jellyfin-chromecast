@@ -1,3 +1,4 @@
+import type { MediaStream } from '../../jellyfin/types';
 import { resolveDeliveredStream } from '../deliveredStream';
 import { formatDisplayName } from '../formatting';
 import { t } from '../i18n';
@@ -52,13 +53,16 @@ import {
     createStartLoadingFields,
     ERROR_AUTO_RETURN_MS,
     ERROR_SKIP_NEXT_MS,
+    getClientSubtitleOptions,
     maybeCloseLiveStreamEffect,
-    MEDIA_BADGES_DURATION_MS,
     NETWORK_RETRY_DELAYS_MS,
     OSD_RECOVERY_TOAST_DURATION_MS,
+    OSD_STATUS_TOAST_DURATION_MS,
     OSD_TOAST_DURATION_MS,
     PHOTO_CAPTION_DURATION_MS,
+    recordBreadcrumb,
     type ReduceResult,
+    resolveMediaBadgesVisibleUntilMs,
     resolveNextCinemaIntroFeatureTitle,
     resolvePhotoUrl,
     SEGMENT_TOAST_DURATION_MS,
@@ -68,7 +72,6 @@ import {
 const FIRST_FRAME_TIME_ADVANCE_MAX_SEC = 2.5;
 const STALL_NUDGE_OFFSET_SEC = 0.1;
 const UP_NEXT_MIN_DURATION_SEC = 60;
-const UP_NEXT_WINDOW_SEC = 30;
 
 /**
  * Determine whether incoming CAF player phase events belong to a superseded resolution or tearing-down stop transition.
@@ -86,38 +89,50 @@ function isStalePlayerEvent(state: ReceiverState): boolean {
 }
 
 /**
- * Check whether the session's active subtitle track is client-rendered (PGS/ASS/SSA).
+ * Look up the active subtitle MediaStream from the session's MediaSource metadata.
  * @param session - Active PlaybackSession.
- * @param serverAddress - Active Jellyfin server base URL.
- * @returns True when an external client-rendered subtitle track is currently selected.
+ * @returns Matching subtitle MediaStream or undefined.
  */
-function isSessionClientSubtitleActive(
-    session: PlaybackSession,
-    serverAddress: string
-): boolean {
+function getActiveSubtitleStream(
+    session: PlaybackSession
+): MediaStream | undefined {
     const subIdx = session.subtitleStreamIndex;
-    const activeSubStream =
-        subIdx != null && subIdx >= 0
-            ? getStreamByIndex(
-                  session.mediaSource?.MediaStreams ?? [],
-                  'Subtitle',
-                  subIdx
-              )
-            : undefined;
 
-    return resolveClientSubtitleSpec(activeSubStream, serverAddress) !== null;
+    return subIdx != null && subIdx >= 0
+        ? getStreamByIndex(
+              session.mediaSource?.MediaStreams ?? [],
+              'Subtitle',
+              subIdx
+          )
+        : undefined;
+}
+
+/**
+ * Check whether the session's active subtitle track is client-rendered (VTT/PGS/ASS/SSA).
+ * @param state - Current ReceiverState.
+ * @returns True when an external client-rendered subtitle track is currently selected and enabled.
+ */
+function isSessionClientSubtitleActive(state: ReceiverState): boolean {
+    return (
+        resolveClientSubtitleSpec(
+            getActiveSubtitleStream(state.session),
+            state.auth?.serverAddress ?? '',
+            getClientSubtitleOptions(
+                state.preferences,
+                state.recovery.overrides
+            )
+        ) !== null
+    );
 }
 
 /**
  * Extract active video, audio, and client-subtitle stream traits needed for surgical multi-step error recovery.
- * @param session - Active PlaybackSession.
- * @param serverAddress - Active Jellyfin server base URL.
+ * @param state - Current ReceiverState.
  * @param detailedErrorCode - Optional CAF detailed error code.
  * @returns Recovery evaluation context object.
  */
 function buildRecoveryContext(
-    session: PlaybackSession,
-    serverAddress: string,
+    state: ReceiverState,
     detailedErrorCode?: string
 ): Readonly<{
     detailedErrorCode?: string;
@@ -128,14 +143,11 @@ function buildRecoveryContext(
     isSurroundActive: boolean;
     isTranscoding: boolean;
 }> {
-    const delivered = resolveDeliveredStream(session);
+    const delivered = resolveDeliveredStream(state.session);
     const videoCodec = delivered?.videoCodec?.toLowerCase();
     const isHevcOrAv1Active =
         videoCodec === 'hevc' || videoCodec === 'h265' || videoCodec === 'av1';
-    const isClientSubtitleActive = isSessionClientSubtitleActive(
-        session,
-        serverAddress
-    );
+    const isClientSubtitleActive = isSessionClientSubtitleActive(state);
 
     return {
         detailedErrorCode,
@@ -144,7 +156,7 @@ function buildRecoveryContext(
         isHdrActive: delivered?.isHdrDelivered ?? false,
         isHevcOrAv1Active,
         isSurroundActive: (delivered?.audioChannels ?? 0) > 2,
-        isTranscoding: session.playMethod === 'Transcode'
+        isTranscoding: state.session.playMethod === 'Transcode'
     };
 }
 
@@ -242,11 +254,7 @@ function runRecoveryOrFail(
     if (session.item) {
         const step = computeNextRecoveryStep(
             state.recovery,
-            buildRecoveryContext(
-                session,
-                state.auth?.serverAddress ?? '',
-                detailedErrorCode
-            )
+            buildRecoveryContext(state, detailedErrorCode)
         );
 
         if (step.kind === 'retry') {
@@ -659,7 +667,24 @@ export function handlePlaybackReady(
         return transition(state);
     }
 
-    return commitPlaybackLoad(state, event, nowMs);
+    const title = formatDisplayName(event.item);
+    const detail = title
+        ? `${event.loadSpec.customData.playMethod} ${title}`
+        : event.loadSpec.customData.playMethod;
+
+    return commitPlaybackLoad(
+        {
+            ...state,
+            breadcrumbs: recordBreadcrumb(
+                state,
+                'playback_ready',
+                detail,
+                nowMs
+            )
+        },
+        event,
+        nowMs
+    );
 }
 
 /**
@@ -832,10 +857,21 @@ export function handlePlaybackResolutionFailed(
         });
     }
 
+    const failureDetail =
+        event.httpStatus !== undefined
+            ? `HTTP ${event.httpStatus} ${event.errorCode}`
+            : event.errorCode;
+
     return transition(
         {
             ...state,
             ...createClearedPlaybackFields(),
+            breadcrumbs: recordBreadcrumb(
+                state,
+                'resolve_failed',
+                failureDetail,
+                nowMs
+            ),
             errorBanner,
             loadGeneration: state.loadGeneration + 1,
             networkRetryAttempt: nextRetryAttempt,
@@ -852,21 +888,28 @@ export function handlePlaybackResolutionFailed(
 
 /**
  * Apply initial CAF VTT subtitle track selection and appearance once CAF finishes loading media.
- * Passes null when the active subtitle track is rendered by the client PGS/ASS canvas.
+ * Passes null when the active subtitle track is rendered by the client canvas or burned in by the server.
  * @param state - Current ReceiverState.
  * @returns Frozen ReduceResult.
  */
 export function handlePlayerLoadComplete(state: ReceiverState): ReduceResult {
     const subIdx = state.session.subtitleStreamIndex;
-    const isClientRendered = isSessionClientSubtitleActive(
-        state.session,
-        state.auth?.serverAddress ?? ''
-    );
+    const activeSubStream = getActiveSubtitleStream(state.session);
+    const isBurnedIn = activeSubStream?.DeliveryMethod === 'Encode';
+    const isClientRendered =
+        resolveClientSubtitleSpec(
+            activeSubStream,
+            state.auth?.serverAddress ?? '',
+            getClientSubtitleOptions(
+                state.preferences,
+                state.recovery.overrides
+            )
+        ) !== null;
 
     return transition(state, [
         {
             appearance: state.subtitleAppearance,
-            trackIndex: isClientRendered ? null : subIdx,
+            trackIndex: isClientRendered || isBurnedIn ? null : subIdx,
             type: 'ApplyTextTrack'
         }
     ]);
@@ -931,6 +974,12 @@ export function handlePlayerPlaying(
     const clearedSession = patchPlaybackSession(state.session, {
         isChangingStream: false
     });
+    const nextBreadcrumbs =
+        state.recoveryReason !== null
+            ? recordBreadcrumb(state, 'recovered', state.recoveryReason, nowMs)
+            : !state.hasRenderedFirstFrame
+              ? recordBreadcrumb(state, 'playing', 'first_frame', nowMs)
+              : state.breadcrumbs;
 
     if (!clearedSession.itemId) {
         effects.push(
@@ -941,6 +990,7 @@ export function handlePlayerPlaying(
         return transition(
             {
                 ...state,
+                breadcrumbs: nextBreadcrumbs,
                 bufferingSinceMs: null,
                 currentMediaTimeSec: event.currentMediaTimeSec,
                 hasRenderedFirstFrame: true,
@@ -968,12 +1018,13 @@ export function handlePlayerPlaying(
             : null;
     const nextStateBase: ReceiverState = {
         ...state,
+        breadcrumbs: nextBreadcrumbs,
         bufferingSinceMs: null,
         currentMediaTimeSec: event.currentMediaTimeSec,
         hasRenderedFirstFrame: true,
         mediaBadgesVisibleUntilMs: clearedSession.hasReportedStart
             ? state.mediaBadgesVisibleUntilMs
-            : nowMs + MEDIA_BADGES_DURATION_MS,
+            : resolveMediaBadgesVisibleUntilMs(nowMs, state.preferences),
         networkRetryAttempt: 0,
         ...(recoveryOsd ? { osdToast: recoveryOsd.toast } : {}),
         pausedSinceMs: null,
@@ -1176,8 +1227,8 @@ export function handlePlayerTimeUpdate(
     const currentMediaTimeSec = event.currentMediaTimeSec;
 
     if (
-        !state.hasRenderedFirstFrame &&
-        (state.phase === 'loading' || state.phase === 'buffering') &&
+        (state.phase === 'buffering' ||
+            (!state.hasRenderedFirstFrame && state.phase === 'loading')) &&
         currentMediaTimeSec > 0 &&
         currentMediaTimeSec > state.currentMediaTimeSec &&
         currentMediaTimeSec - state.currentMediaTimeSec <=
@@ -1206,7 +1257,11 @@ export function handlePlayerTimeUpdate(
         state.skippedSegmentIds,
         effectiveTimeSec,
         durationSec,
-        state.preferences
+        {
+            autoSkipIntro: state.preferences.autoSkipIntro,
+            autoSkipOutro: state.preferences.autoSkipOutro,
+            autoSkipRecap: state.preferences.autoSkipRecap
+        }
     );
     let nextSkippedIds = state.skippedSegmentIds;
     let nextSegmentToast = state.segmentToast;
@@ -1267,15 +1322,16 @@ export function handlePlayerTimeUpdate(
         nextQueueEntry !== null &&
         nextQueueEntry.item.MediaType?.toLowerCase() !== 'audio';
     const remainingSec = durationSec - effectiveTimeSec;
+    const upNextWindowSec = state.preferences.upNextWindowSec;
     const inUpNextWindow =
         isNextVideo &&
         (evaluation.inOutro ||
             (durationSec > UP_NEXT_MIN_DURATION_SEC &&
-                remainingSec <= UP_NEXT_WINDOW_SEC));
+                remainingSec <= upNextWindowSec));
     const inPrefetchWindow =
         nextQueueEntry !== null &&
         (evaluation.inOutro ||
-            (durationSec > 0 && remainingSec <= UP_NEXT_WINDOW_SEC));
+            (durationSec > 0 && remainingSec <= upNextWindowSec));
     let upNextCountdownSec: number | null = null;
 
     if (inUpNextWindow) {
@@ -1340,7 +1396,15 @@ export function handlePlayerError(
     }
 
     return runRecoveryOrFail(
-        state,
+        {
+            ...state,
+            breadcrumbs: recordBreadcrumb(
+                state,
+                'player_error',
+                event.detailedErrorCode ?? 'MediaError',
+                nowMs
+            )
+        },
         event.currentMediaTimeSec,
         nowMs,
         event.detailedErrorCode
@@ -1365,16 +1429,9 @@ export function handleClientSubtitleLoadFailed(
         { type: 'ClearClientSubtitle' },
         { type: 'ClearFontAttachments' }
     ];
-    const isClientSubtitleActive = isSessionClientSubtitleActive(
-        state.session,
-        state.auth?.serverAddress ?? ''
-    );
+    const isClientSubtitleActive = isSessionClientSubtitleActive(state);
 
-    if (
-        isClientSubtitleActive &&
-        !state.recovery.overrides.disableClientSubtitles &&
-        state.session.item !== null
-    ) {
+    if (isClientSubtitleActive && state.session.item !== null) {
         const positionTicks = computePositionTicks(
             state.session,
             event.currentMediaTimeSec
@@ -1490,6 +1547,15 @@ export function handleMediaFinished(
         return transition(state);
     }
 
+    const withBreadcrumb: ReceiverState = {
+        ...state,
+        breadcrumbs: recordBreadcrumb(
+            state,
+            'media_finished',
+            event.endedReason,
+            nowMs
+        )
+    };
     const effects: ReceiverEffect[] = [{ type: 'StopTranscoderPing' }];
 
     if (state.session.itemId && state.session.playSessionId) {
@@ -1508,9 +1574,51 @@ export function handleMediaFinished(
     }
 
     if (event.endedReason === 'END_OF_STREAM') {
-        const step = advanceQueue(state.queue, state.repeatMode);
+        if (
+            state.sleepTimer?.mode === 'end_of_item' &&
+            state.cinemaIntroFeatureTitle === null
+        ) {
+            const osd = createOsdToast(
+                'sleep',
+                'amber',
+                t('sleepTimerTriggered', state.locale),
+                nowMs,
+                OSD_STATUS_TOAST_DURATION_MS
+            );
 
-        if (step.item) {
+            effects.push(
+                { type: 'ClearClientSubtitle' },
+                { type: 'ClearFontAttachments' },
+                { type: 'ClearTrickplayCache' },
+                { type: 'StartBackdropRotation' },
+                osd.effect
+            );
+
+            return transition(
+                {
+                    ...withBreadcrumb,
+                    ...createClearedPlaybackFields(),
+                    details: null,
+                    osdToast: osd.toast,
+                    overlayIntent: 'waiting',
+                    pendingItem: null,
+                    phase: 'idle',
+                    queue: createEmptyQueue(),
+                    session: createEmptySession(),
+                    sleepTimer: null
+                },
+                effects
+            );
+        }
+
+        const shouldAdvance =
+            state.preferences.autoPlayNext ||
+            state.cinemaIntroFeatureTitle !== null;
+        const step = shouldAdvance
+            ? advanceQueue(state.queue, state.repeatMode)
+            : null;
+
+        if (step?.item) {
             const generation = state.loadGeneration + 1;
             const nextCinemaIntroFeatureTitle =
                 resolveNextCinemaIntroFeatureTitle(
@@ -1522,7 +1630,7 @@ export function handleMediaFinished(
             if (step.item.Id && prefetched?.itemId === step.item.Id) {
                 return commitPlaybackLoad(
                     {
-                        ...state,
+                        ...withBreadcrumb,
                         cinemaIntroFeatureTitle: nextCinemaIntroFeatureTitle,
                         hasRenderedFirstFrame: false,
                         loadGeneration: generation,
@@ -1558,7 +1666,7 @@ export function handleMediaFinished(
 
             return transition(
                 {
-                    ...state,
+                    ...withBreadcrumb,
                     ...createClearedPlaybackFields(),
                     cinemaIntroFeatureTitle: nextCinemaIntroFeatureTitle,
                     loadGeneration: generation,
@@ -1580,7 +1688,7 @@ export function handleMediaFinished(
 
         return transition(
             {
-                ...state,
+                ...withBreadcrumb,
                 ...createClearedPlaybackFields(),
                 details: null,
                 overlayIntent: 'waiting',
@@ -1604,7 +1712,7 @@ export function handleMediaFinished(
     if (hasNext) {
         return transition(
             {
-                ...state,
+                ...withBreadcrumb,
                 ...createClearedPlaybackFields(),
                 phase: 'idle',
                 session: patchPlaybackSession(state.session, {
@@ -1621,7 +1729,7 @@ export function handleMediaFinished(
 
     return transition(
         {
-            ...state,
+            ...withBreadcrumb,
             ...createClearedPlaybackFields(),
             overlayIntent: 'waiting',
             pendingItem: null,

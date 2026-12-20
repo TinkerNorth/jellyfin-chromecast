@@ -6,6 +6,7 @@ import type {
     PlaybackProgressPayload,
     RepeatMode
 } from '../jellyfin/types';
+import type { DiagnosticBreadcrumb } from './breadcrumbs';
 import type {
     AudiobookViewModel,
     CriticVerdict,
@@ -22,9 +23,14 @@ import type { SupportedLocale } from './i18n';
 import type { ActiveLyricsWindow, SyncedLyricLine } from './lyrics';
 import type { MediaLoadSpec, SessionTransferState } from './metadata';
 import {
+    type AmbientFeedSource,
+    type BufferProfile,
     DEFAULT_RECEIVER_PREFERENCES,
     type LoaderStyleId,
-    type ReceiverPreferences
+    type LyricsFontSize,
+    type ReceiverPreferences,
+    type TvThemeId,
+    type UiScaleId
 } from './preferences';
 import type { PlaybackQueue } from './queue';
 import { createEmptyQueue } from './queue';
@@ -38,7 +44,7 @@ import type {
 } from './reporting';
 import { createEmptySession, createProgressThrottleState } from './reporting';
 import type { MediaSegment } from './segments';
-import type { SubtitleAppearance } from './subtitles';
+import type { ClientSubtitleFormat, SubtitleAppearance } from './subtitles';
 import type { TrickplayTilePreview } from './trickplay';
 
 export type {
@@ -63,6 +69,7 @@ export type OsdToastKind =
     | 'recovery'
     | 'repeat'
     | 'shuffle'
+    | 'sleep'
     | 'speed'
     | 'subtitle'
     | 'syncplay'
@@ -172,10 +179,29 @@ export interface SegmentToastState {
     readonly label: string;
 }
 
+export type SleepTimerMode = 'end_of_item' | 'minutes';
+
+export type SleepTimerState = Readonly<{
+    expiresAtMs: number | null;
+    mode: SleepTimerMode;
+    totalMinutes: number | null;
+}>;
+
+export type BrowseShelfItem = Readonly<{
+    id: string;
+    imageUrl: string | null;
+    item: JellyfinItem;
+    progressPct: number | null;
+    subtitle: string;
+    title: string;
+}>;
+
 export interface ReceiverState {
     readonly ambientClock: string;
     readonly auth: JellyfinAuthContext | null;
     readonly bootStage: BootStage;
+    readonly breadcrumbs: readonly DiagnosticBreadcrumb[];
+    readonly browseItems: readonly BrowseShelfItem[];
     readonly bufferingSinceMs: number | null;
     readonly capabilitiesReportedKey: string | null;
     readonly cinemaIntroFeatureTitle: string | null;
@@ -212,6 +238,7 @@ export interface ReceiverState {
     readonly segments: readonly MediaSegment[];
     readonly session: PlaybackSession;
     readonly skippedSegmentIds: readonly string[];
+    readonly sleepTimer: SleepTimerState | null;
     readonly statsVisible: boolean;
     readonly subtitleAppearance: SubtitleAppearance | null;
     readonly syncPlay: SyncPlayUiState;
@@ -238,6 +265,10 @@ export type ReceiverEvent =
     | Readonly<{
           stage: BootStage;
           type: 'BootStageChanged';
+      }>
+    | Readonly<{
+          items: readonly BrowseShelfItem[];
+          type: 'BrowseItemsLoaded';
       }>
     | Readonly<{
           currentMediaTimeSec: number;
@@ -364,6 +395,10 @@ export type ReceiverEvent =
           type: 'PreferencesLoaded';
       }>
     | Readonly<{
+          patch: Partial<ReceiverPreferences>;
+          type: 'PreviewPreferencesRequested';
+      }>
+    | Readonly<{
           currentMediaTimeSec: number;
           type: 'PreviousChapterRequested';
       }>
@@ -376,6 +411,7 @@ export type ReceiverEvent =
           items: readonly JellyfinItem[];
           type: 'QueueItemsInsertedNext';
       }>
+    | Readonly<{ type: 'ReloadPreferencesRequested' }>
     | Readonly<{
           index: number;
           type: 'RemoveQueueItemRequested';
@@ -444,6 +480,12 @@ export type ReceiverEvent =
           currentMediaTimeSec: number;
           type: 'SkipActiveSegmentRequested';
       }>
+    | Readonly<{ type: 'SleepTimerExpired' }>
+    | Readonly<{
+          minutes?: number;
+          mode: SleepTimerMode | 'off';
+          type: 'SleepTimerRequested';
+      }>
     | Readonly<{
           fromNativeCaf: boolean;
           type: 'StopRequested';
@@ -499,6 +541,10 @@ export type ReceiverEffect =
           type: 'ApplyAudioTrack';
       }>
     | Readonly<{
+          profile: BufferProfile;
+          type: 'ApplyBufferProfile';
+      }>
+    | Readonly<{
           appearance: SubtitleAppearance | null;
           trackIndex: number | null;
           type: 'ApplyTextTrack';
@@ -508,6 +554,7 @@ export type ReceiverEffect =
           timerId: OverlayTimerId;
           type: 'CancelOverlayTimer';
       }>
+    | Readonly<{ type: 'CancelSleepTimer' }>
     | Readonly<{ type: 'ClearClientSubtitle' }>
     | Readonly<{ type: 'ClearFontAttachments' }>
     | Readonly<{ type: 'ClearTrickplayCache' }>
@@ -521,6 +568,10 @@ export type ReceiverEffect =
           type: 'ConnectWebSocket';
       }>
     | Readonly<{ type: 'DisconnectWebSocket' }>
+    | Readonly<{
+          feedSource: AmbientFeedSource;
+          type: 'FetchBrowseItems';
+      }>
     | Readonly<{ itemId: string; type: 'FetchLyrics' }>
     | Readonly<{ itemId: string; type: 'FetchMediaSegments' }>
     | Readonly<{ type: 'FetchPreferences' }>
@@ -529,7 +580,7 @@ export type ReceiverEffect =
           url: string;
       }>
     | Readonly<{
-          format: 'ass' | 'pgs';
+          format: ClientSubtitleFormat;
           type: 'LoadClientSubtitle';
           url: string;
       }>
@@ -606,6 +657,14 @@ export type ReceiverEffect =
           delayMs: number;
           timerId: OverlayTimerId;
           type: 'ScheduleOverlayTimer';
+      }>
+    | Readonly<{
+          delayMs: number;
+          type: 'ScheduleSleepTimer';
+      }>
+    | Readonly<{
+          statusText: string;
+          type: 'SetApplicationState';
       }>
     | Readonly<{ seconds: number; type: 'SetAutoResumeDuration' }>
     | Readonly<{
@@ -710,8 +769,12 @@ export interface SyncPlayLobbyViewModel {
 
 export interface ReceiverViewModel {
     readonly ambientClock: string;
+    readonly ambientMinimalMode: boolean;
     readonly audiobook: AudiobookViewModel | null;
     readonly boot: BootViewModel | null;
+    readonly breadcrumbs: readonly string[];
+    readonly browseShelf: readonly BrowseShelfItem[];
+    readonly castAppStatusText: string;
     readonly cinemaIntroBanner: string | null;
     readonly connectedSenderCount: number;
     readonly details: DetailsViewModel | null;
@@ -724,6 +787,7 @@ export interface ReceiverViewModel {
     readonly loaderStyle: LoaderStyleId;
     readonly loading: LoadingViewModel | null;
     readonly locale: SupportedLocale;
+    readonly lyricsFontSize: LyricsFontSize;
     readonly mediaBadges: readonly string[];
     readonly mode:
         | 'audiobook'
@@ -745,11 +809,15 @@ export interface ReceiverViewModel {
     readonly recoveryError: RecoveryErrorState | null;
     readonly segmentToast: string | null;
     readonly showAmbientFanart: boolean;
+    readonly showMusicVisualizer: boolean;
+    readonly sleepTimerLabel: string | null;
     readonly stats: PlaybackStatsSummary | null;
     readonly syncPlayLobby: SyncPlayLobbyViewModel | null;
     readonly trickplay: TrickplayTilePreview | null;
     readonly trickplayChapterName: string | null;
     readonly trickplayTimeLabel: string | null;
+    readonly tvTheme: TvThemeId;
+    readonly uiScale: UiScaleId;
     readonly upNext: UpNextViewModel | null;
     readonly waiting: WaitingBackdropState;
     readonly wsReconnecting: boolean;
@@ -775,6 +843,8 @@ export function createInitialState(
         ambientClock: '',
         auth: null,
         bootStage: initialBootStage,
+        breadcrumbs: Object.freeze([]),
+        browseItems: Object.freeze([]),
         bufferingSinceMs: null,
         capabilitiesReportedKey: null,
         cinemaIntroFeatureTitle: null,
@@ -811,6 +881,7 @@ export function createInitialState(
         segmentToast: null,
         session: createEmptySession(),
         skippedSegmentIds: Object.freeze([]),
+        sleepTimer: null,
         statsVisible: false,
         subtitleAppearance: null,
         syncPlay: INITIAL_SYNC_PLAY_STATE,

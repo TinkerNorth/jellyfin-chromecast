@@ -53,16 +53,21 @@ import {
 import {
     handleAuthenticate,
     handleBootStageChanged,
+    handleBrowseItemsLoaded,
     handleClockTick,
     handleDetailsLoaded,
     handleDetailsLoadFailed,
     handleDisplayContentRequested,
     handleIdentifyRequested,
     handlePreferencesLoaded,
+    handlePreviewPreferencesRequested,
+    handleReloadPreferencesRequested,
     handleResumeSessionRequested,
     handleSenderConnected,
     handleSenderDisconnected,
     handleShutdownRequested,
+    handleSleepTimerExpired,
+    handleSleepTimerRequested,
     handleSyncPlayCommandPending,
     handleSyncPlayStateChanged,
     handleSystemVolumeChanged,
@@ -94,12 +99,22 @@ export function reduceReceiver(
             return handleAuthenticate(state, event);
         case 'BootStageChanged':
             return handleBootStageChanged(state, event);
+        case 'BrowseItemsLoaded':
+            return handleBrowseItemsLoaded(state, event);
         case 'ClockTick':
             return handleClockTick(state, event);
         case 'PreferencesLoaded':
             return handlePreferencesLoaded(state, event);
+        case 'PreviewPreferencesRequested':
+            return handlePreviewPreferencesRequested(state, event, nowMs);
+        case 'ReloadPreferencesRequested':
+            return handleReloadPreferencesRequested(state);
         case 'UpdatePreferencesRequested':
-            return handleUpdatePreferencesRequested(state, event);
+            return handleUpdatePreferencesRequested(state, event, nowMs);
+        case 'SleepTimerRequested':
+            return handleSleepTimerRequested(state, event, nowMs);
+        case 'SleepTimerExpired':
+            return handleSleepTimerExpired(state, nowMs);
         case 'TelemetryUpdated':
             return handleTelemetryUpdated(state, event);
         case 'DisplayContentRequested':
@@ -125,7 +140,7 @@ export function reduceReceiver(
         case 'SyncPlayCommandPending':
             return handleSyncPlayCommandPending(state, event, nowMs);
         case 'WebSocketStatusChanged':
-            return handleWebSocketStatusChanged(state, event);
+            return handleWebSocketStatusChanged(state, event, nowMs);
         case 'ResumeSessionRequested':
             return handleResumeSessionRequested(state, event);
         case 'ShutdownRequested':
@@ -139,7 +154,7 @@ export function reduceReceiver(
         case 'InstantMixRequested':
             return handleInstantMixRequested(state, event);
         case 'StopRequested':
-            return handleStopRequested(state, event);
+            return handleStopRequested(state, event, nowMs);
         case 'NextTrackRequested':
             return handleNextTrackRequested(state, nowMs);
         case 'PreviousTrackRequested':
@@ -151,7 +166,7 @@ export function reduceReceiver(
         case 'QueueItemsInsertedNext':
             return handleQueueItemsInsertedNext(state, event);
         case 'RemoveQueueItemRequested':
-            return handleRemoveQueueItemRequested(state, event);
+            return handleRemoveQueueItemRequested(state, event, nowMs);
         case 'ReorderQueueItemRequested':
             return handleReorderQueueItemRequested(state, event);
         case 'JumpToQueueIndexRequested':

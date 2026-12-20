@@ -5,15 +5,21 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
+    DEVICE_PROFILES_PREF_KEY,
     LOADER_STYLE_IDS,
+    MAX_DEVICE_PROFILES,
     RECEIVER_PREFERENCES_CLIENT,
-    RECEIVER_PREFERENCES_ID
+    RECEIVER_PREFERENCES_ID,
+    TV_THEME_IDS
 } from '../../domain/preferences';
 import { buildConsoleInstallSnippet } from '../../domain/settingsDiagnostics';
 import type { FetchFn } from '../../jellyfin/client';
 import {
     buildSettingsAuthHeader,
+    buildSleepTimerCommandArgs,
+    buildTinkerNorthSendStringArgs,
     buildUpdatedServerConfig,
+    diffReceiverPreferences,
     mergeDisplayPreferencesDto,
     mountSettingsApp,
     normalizeServerUrl,
@@ -238,6 +244,80 @@ describe('settingsApp pure helpers', () => {
         expect((merged as Record<string, unknown>)['RememberSorting']).toBe(
             true
         );
+
+        const withProfiles = mergeDisplayPreferencesDto(
+            existing,
+            DEFAULT_RECEIVER_PREFERENCES,
+            {
+                'living room tv': { enableHdr: false, tvTheme: 'oled' }
+            }
+        );
+
+        expect(withProfiles.CustomPrefs?.[DEVICE_PROFILES_PREF_KEY]).toBe(
+            '{"living room tv":{"enableHdr":false,"tvTheme":"oled"}}'
+        );
+
+        const clearedProfiles = mergeDisplayPreferencesDto(
+            withProfiles,
+            DEFAULT_RECEIVER_PREFERENCES,
+            {}
+        );
+
+        expect(clearedProfiles.CustomPrefs?.[DEVICE_PROFILES_PREF_KEY]).toBe(
+            ''
+        );
+    });
+
+    test('diffReceiverPreferences, buildTinkerNorthSendStringArgs, and buildSleepTimerCommandArgs compute exact diffs and SendString envelopes', () => {
+        expect(
+            diffReceiverPreferences(
+                DEFAULT_RECEIVER_PREFERENCES,
+                DEFAULT_RECEIVER_PREFERENCES
+            )
+        ).toStrictEqual({});
+
+        const diff = diffReceiverPreferences(DEFAULT_RECEIVER_PREFERENCES, {
+            ...DEFAULT_RECEIVER_PREFERENCES,
+            enableHdr: false,
+            maxBitrateCap: 20_000_000,
+            tvTheme: 'oled'
+        });
+
+        expect(diff).toStrictEqual({
+            enableHdr: false,
+            maxBitrateCap: 20_000_000,
+            tvTheme: 'oled'
+        });
+        expect(Object.isFrozen(diff)).toBe(true);
+
+        const reloadArgs = buildTinkerNorthSendStringArgs({
+            tinkernorth: 'ReloadPreferences'
+        });
+
+        expect(reloadArgs).toStrictEqual({
+            String: '{"tinkernorth":"ReloadPreferences"}'
+        });
+        expect(Object.isFrozen(reloadArgs)).toBe(true);
+
+        const previewArgs = buildTinkerNorthSendStringArgs({
+            patch: { tvTheme: 'oled' },
+            tinkernorth: 'PreviewPreferences'
+        });
+
+        expect(previewArgs).toStrictEqual({
+            String: '{"patch":{"tvTheme":"oled"},"tinkernorth":"PreviewPreferences"}'
+        });
+        expect(Object.isFrozen(previewArgs)).toBe(true);
+
+        expect(buildSleepTimerCommandArgs('off')).toStrictEqual({
+            String: '{"mode":"off","tinkernorth":"SetSleepTimer"}'
+        });
+        expect(buildSleepTimerCommandArgs('end_of_item')).toStrictEqual({
+            String: '{"mode":"end_of_item","tinkernorth":"SetSleepTimer"}'
+        });
+        expect(buildSleepTimerCommandArgs('30')).toStrictEqual({
+            String: '{"minutes":30,"mode":"minutes","tinkernorth":"SetSleepTimer"}'
+        });
     });
 });
 
@@ -418,6 +498,10 @@ describe('mountSettingsApp', () => {
         await flushAsync();
 
         expect(app.getState().connected).toBe(true);
+        expect(getTypedEl('#password', HTMLInputElement).value).toBe('');
+        expect(
+            getTypedEl('#live-remote-toggle', HTMLInputElement).disabled
+        ).toBe(true);
         expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
             false
         );
@@ -466,6 +550,9 @@ describe('mountSettingsApp', () => {
 
         expect(app.getState().connected).toBe(false);
         expect(getTypedEl('#password', HTMLInputElement).value).toBe('');
+        expect(
+            getTypedEl('#live-remote-toggle', HTMLInputElement).disabled
+        ).toBe(false);
         expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
             true
         );
@@ -3866,5 +3953,1186 @@ describe('mountSettingsApp', () => {
         expect(SETTINGS_CSS).not.toContain('color-mix(');
         expect(SETTINGS_CSS).not.toContain(':has(');
         expect(SETTINGS_CSS).not.toMatch(/\bcq[wh]\b/);
+
+        const themeRadios = Array.from(
+            parsedDoc.querySelectorAll('input[name="tvTheme"]')
+        );
+
+        expect(
+            themeRadios.map((el) => el.getAttribute('value')).sort()
+        ).toStrictEqual([...TV_THEME_IDS]);
+        expect(
+            parsedDoc
+                .querySelector('#live-remote-toggle')
+                ?.hasAttribute('checked')
+        ).toBe(false);
+        expect(
+            parsedDoc.querySelector('#remote-session-info')?.getAttribute('dir')
+        ).toBe('auto');
+        expect(
+            parsedDoc.querySelector('#profile-scope-note')?.getAttribute('dir')
+        ).toBe('auto');
+    });
+
+    test('wires all v4.4 preferences, subtitle override dimming, live conflict diagnostics, and tvTheme fallback', async () => {
+        const savedPayloads: Record<string, string>[] = [];
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/Me')) {
+                return Promise.resolve(
+                    jsonResponse({ Id: 'u-v44', Name: 'V44User' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(
+                    jsonResponse({
+                        Client: RECEIVER_PREFERENCES_CLIENT,
+                        CustomPrefs: {
+                            ambientFeedSource: 'favorites',
+                            ambientMinimalMode: 'true',
+                            ambientRotationSec: '60',
+                            autoPlayNext: 'false',
+                            autoSkipOutro: 'true',
+                            bufferProfile: 'stable',
+                            codecBadgeDurationSec: '8',
+                            disableDolbyVision: 'true',
+                            disableHevc: 'true',
+                            enableAssSubtitles: 'false',
+                            enablePgsSubtitles: 'false',
+                            forceStereoDownmix: 'true',
+                            lyricsFontSize: 'large',
+                            maxResolutionCap: '1080p',
+                            pauseHudStyle: 'minimal',
+                            showMusicVisualizer: 'false',
+                            subtitleBgOpacity: '75',
+                            subtitleEdgeStyle: 'uniform',
+                            subtitleFontSize: 'extralarge',
+                            subtitleHdrDimming: 'false',
+                            subtitleOverrideMode: 'override',
+                            subtitleTextColor: '#123456',
+                            subtitleVerticalOffset: '5',
+                            tvTheme: 'cinema',
+                            uiScale: 'large',
+                            upNextWindowSec: '45'
+                        },
+                        Id: RECEIVER_PREFERENCES_ID
+                    })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'POST'
+            ) {
+                const parsed = JSON.parse(
+                    typeof init.body === 'string' ? init.body : '{}'
+                ) as { CustomPrefs: Record<string, string> };
+
+                savedPayloads.push(parsed.CustomPrefs);
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.4.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        expect(
+            getEl('#subtitle-override-controls').classList.contains('isDimmed')
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-subtitle-font-size', HTMLSelectElement).disabled
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-subtitle-text-color', HTMLSelectElement).disabled
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-subtitle-edge-style', HTMLSelectElement).disabled
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-subtitle-bg-opacity', HTMLSelectElement).disabled
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-subtitle-vertical-offset', HTMLSelectElement)
+                .disabled
+        ).toBe(true);
+        expect(
+            getEl('#preferences-diagnostics').classList.contains('d-none')
+        ).toBe(true);
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-v44';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(
+            getTypedEl('#pref-tv-theme-cinema', HTMLInputElement).checked
+        ).toBe(true);
+        expect(getTypedEl('#pref-ui-scale', HTMLSelectElement).value).toBe(
+            'large'
+        );
+        expect(
+            getTypedEl('#pref-pause-hud-style', HTMLSelectElement).value
+        ).toBe('minimal');
+        expect(
+            getTypedEl('#pref-codec-badge-duration', HTMLSelectElement).value
+        ).toBe('8');
+        expect(
+            getTypedEl('#pref-max-resolution-cap', HTMLSelectElement).value
+        ).toBe('1080p');
+        expect(
+            getTypedEl('#pref-buffer-profile', HTMLSelectElement).value
+        ).toBe('stable');
+        expect(
+            getTypedEl('#pref-disable-dolby-vision', HTMLInputElement).checked
+        ).toBe(true);
+        expect(getTypedEl('#pref-disable-hevc', HTMLInputElement).checked).toBe(
+            true
+        );
+        expect(
+            getTypedEl('#pref-force-stereo-downmix', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-subtitle-override-mode', HTMLSelectElement).value
+        ).toBe('override');
+        expect(
+            getEl('#subtitle-override-controls').classList.contains('isDimmed')
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-subtitle-font-size', HTMLSelectElement).disabled
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-subtitle-text-color', HTMLSelectElement).value
+        ).toBe('#FFFFFF');
+        expect(
+            getTypedEl('#pref-subtitle-vertical-offset', HTMLSelectElement)
+                .value
+        ).toBe('6');
+        expect(
+            getTypedEl('#pref-subtitle-hdr-dimming', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-enable-ass-subtitles', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-enable-pgs-subtitles', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-auto-play-next', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-auto-skip-outro', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-up-next-window-sec', HTMLSelectElement).value
+        ).toBe('45');
+        expect(
+            getTypedEl('#pref-show-music-visualizer', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-lyrics-font-size', HTMLSelectElement).value
+        ).toBe('large');
+        expect(
+            getTypedEl('#pref-ambient-feed-source', HTMLSelectElement).value
+        ).toBe('favorites');
+        expect(
+            getTypedEl('#pref-ambient-rotation-sec', HTMLSelectElement).value
+        ).toBe('60');
+        expect(
+            getTypedEl('#pref-ambient-minimal-mode', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getEl('#preferences-diagnostics').classList.contains('d-none')
+        ).toBe(false);
+        expect(getEl('#preferences-diagnostics').textContent).toContain(
+            'Force Stereo Downmix'
+        );
+
+        getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = 'custom';
+        getTypedEl('#pref-max-bitrate-custom', HTMLInputElement).value = '';
+        getTypedEl('#pref-max-bitrate', HTMLSelectElement).dispatchEvent(
+            new Event('change')
+        );
+        expect(
+            getEl('#preferences-diagnostics').classList.contains('d-none')
+        ).toBe(true);
+
+        getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = '';
+        getTypedEl('#pref-subtitle-override-mode', HTMLSelectElement).value =
+            'follow';
+        getTypedEl(
+            '#pref-subtitle-override-mode',
+            HTMLSelectElement
+        ).dispatchEvent(new Event('change'));
+        expect(
+            getEl('#subtitle-override-controls').classList.contains('isDimmed')
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-subtitle-font-size', HTMLSelectElement).disabled
+        ).toBe(true);
+
+        getTypedEl('#pref-tv-theme-oled', HTMLInputElement).checked = true;
+        getTypedEl('#pref-tv-theme-cinema', HTMLInputElement).checked = false;
+        getTypedEl('#pref-subtitle-text-color', HTMLSelectElement).value =
+            '#88C0D0';
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(savedPayloads).toHaveLength(1);
+        expect(savedPayloads[0]).toMatchObject({
+            ambientFeedSource: 'favorites',
+            ambientMinimalMode: 'true',
+            ambientRotationSec: '60',
+            autoPlayNext: 'false',
+            autoSkipOutro: 'true',
+            bufferProfile: 'stable',
+            codecBadgeDurationSec: '8',
+            disableDolbyVision: 'true',
+            disableHevc: 'true',
+            enableAssSubtitles: 'false',
+            enablePgsSubtitles: 'false',
+            forceStereoDownmix: 'true',
+            lyricsFontSize: 'large',
+            maxResolutionCap: '1080p',
+            pauseHudStyle: 'minimal',
+            showMusicVisualizer: 'false',
+            subtitleBgOpacity: '75',
+            subtitleEdgeStyle: 'uniform',
+            subtitleFontSize: 'extralarge',
+            subtitleHdrDimming: 'false',
+            subtitleOverrideMode: 'follow',
+            subtitleTextColor: '#88C0D0',
+            subtitleVerticalOffset: '6',
+            tvTheme: 'oled',
+            uiScale: 'large',
+            upNextWindowSec: '45'
+        });
+
+        for (const themeId of TV_THEME_IDS) {
+            getTypedEl(`#pref-tv-theme-${themeId}`, HTMLInputElement).checked =
+                false;
+        }
+
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(savedPayloads[1]?.['tvTheme']).toBe('nord');
+        app.dispose();
+    });
+
+    test('manages per-device profiles with create, switch, cap limit, reset, delete, and DisplayPreferences serialization', async () => {
+        const savedPayloads: Record<string, string>[] = [];
+        let deferSave: ReturnType<typeof createDeferredResponse> | null = null;
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/Me')) {
+                return Promise.resolve(
+                    jsonResponse({ Id: 'u-prof', Name: 'ProfileUser' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(
+                    jsonResponse({
+                        Client: RECEIVER_PREFERENCES_CLIENT,
+                        CustomPrefs: {
+                            [DEVICE_PROFILES_PREF_KEY]:
+                                '{"living room tv":{"enableHdr":false,"tvTheme":"oled"},"bedroom tv":{"uiScale":"compact"}}',
+                            tvTheme: 'nord'
+                        },
+                        Id: RECEIVER_PREFERENCES_ID
+                    })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'POST'
+            ) {
+                if (deferSave) {
+                    return deferSave.promise;
+                }
+
+                const parsed = JSON.parse(
+                    typeof init.body === 'string' ? init.body : '{}'
+                ) as { CustomPrefs: Record<string, string> };
+
+                savedPayloads.push(parsed.CustomPrefs);
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.4.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-prof';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        const profileSelect = getTypedEl('#profile-select', HTMLSelectElement);
+        const profileInput = getTypedEl(
+            '#profile-name-input',
+            HTMLInputElement
+        );
+        const addBtn = getTypedEl('#profile-add-btn', HTMLButtonElement);
+        const deleteBtn = getTypedEl('#profile-delete-btn', HTMLButtonElement);
+
+        expect(
+            Array.from(profileSelect.options).map((opt) => opt.value)
+        ).toStrictEqual(['', 'bedroom tv', 'living room tv']);
+        expect(deleteBtn.disabled).toBe(true);
+
+        deleteBtn.dispatchEvent(new Event('click'));
+        expect(profileSelect.options).toHaveLength(3);
+
+        profileInput.value = '   ';
+        addBtn.click();
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+
+        profileInput.value = '__proto__';
+        addBtn.click();
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+
+        profileSelect.value = 'living room tv';
+        profileSelect.dispatchEvent(new Event('change'));
+        expect(deleteBtn.disabled).toBe(false);
+        expect(
+            getTypedEl('#pref-tv-theme-oled', HTMLInputElement).checked
+        ).toBe(true);
+        expect(getTypedEl('#pref-enable-hdr', HTMLInputElement).checked).toBe(
+            false
+        );
+        expect(getEl('#profile-scope-note').textContent).toContain(
+            'living room tv'
+        );
+
+        profileInput.value = 'Living Room TV';
+        addBtn.click();
+        expect(getEl('#status-banner').textContent).toContain(
+            'Already editing TV profile "living room tv"'
+        );
+
+        getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = 'custom';
+        getTypedEl('#pref-max-bitrate-custom', HTMLInputElement).value = '0';
+
+        profileSelect.value = '';
+        profileSelect.dispatchEvent(new Event('change'));
+        expect(profileSelect.value).toBe('living room tv');
+
+        profileInput.value = 'Bedroom TV';
+        addBtn.click();
+        expect(profileSelect.value).toBe('living room tv');
+
+        profileInput.value = 'Kitchen Cast';
+        addBtn.click();
+        expect(profileSelect.value).toBe('living room tv');
+
+        getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = '';
+        profileSelect.value = '';
+        profileSelect.dispatchEvent(new Event('change'));
+        expect(profileSelect.value).toBe('');
+        expect(
+            getTypedEl('#pref-tv-theme-nord', HTMLInputElement).checked
+        ).toBe(true);
+
+        profileInput.value = 'Bedroom TV';
+        addBtn.click();
+        expect(profileSelect.value).toBe('bedroom tv');
+        expect(getTypedEl('#pref-ui-scale', HTMLSelectElement).value).toBe(
+            'compact'
+        );
+        expect(getEl('#status-banner').textContent).toContain(
+            'Switched to existing TV profile "bedroom tv"'
+        );
+
+        getTypedEl('#reset-defaults-button', HTMLButtonElement).click();
+        expect(getTypedEl('#pref-ui-scale', HTMLSelectElement).value).toBe(
+            'standard'
+        );
+        expect(getEl('#status-banner').textContent).toContain(
+            'Reset "bedroom tv" to Global Defaults'
+        );
+
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(profileSelect.value).toBe('');
+        expect(savedPayloads[0]?.[DEVICE_PROFILES_PREF_KEY]).toBe(
+            '{"living room tv":{"enableHdr":false,"tvTheme":"oled"}}'
+        );
+
+        profileInput.value = 'Office TV';
+        addBtn.click();
+        expect(profileSelect.value).toBe('office tv');
+        getTypedEl('#pref-ui-scale', HTMLSelectElement).value = 'large';
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(savedPayloads[1]?.[DEVICE_PROFILES_PREF_KEY]).toBe(
+            '{"living room tv":{"enableHdr":false,"tvTheme":"oled"},"office tv":{"uiScale":"large"}}'
+        );
+
+        deleteBtn.click();
+        expect(profileSelect.value).toBe('');
+        expect(getEl('#status-banner').textContent).toContain(
+            'Removed TV profile "office tv"'
+        );
+
+        for (let i = 1; i < MAX_DEVICE_PROFILES; i += 1) {
+            profileInput.value = `Extra TV ${i}`;
+            addBtn.click();
+        }
+
+        profileInput.value = 'Overflow TV';
+        addBtn.click();
+        expect(getEl('#status-banner').textContent).toContain(
+            `up to ${MAX_DEVICE_PROFILES} TV profiles`
+        );
+
+        deferSave = createDeferredResponse();
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        profileInput.value = 'Blocked While Busy';
+        addBtn.dispatchEvent(new Event('click'));
+        deleteBtn.dispatchEvent(new Event('click'));
+
+        const activeProfileBeforeBusy = profileSelect.value;
+
+        profileSelect.value = '';
+        profileSelect.dispatchEvent(new Event('change'));
+        expect(profileSelect.value).toBe(activeProfileBeforeBusy);
+
+        app.dispose();
+        deferSave.resolve(new Response(null, { status: 204 }));
+        await flushAsync();
+    });
+
+    test('runs opt-in Live TV Remote deck with exact receiver GeneralCommands, auto-reload on save, and pagehide logout', async () => {
+        const commands: {
+            body: Record<string, unknown>;
+            url: string;
+        }[] = [];
+        const logoutCalls: { keepalive: boolean | undefined; url: string }[] =
+            [];
+        let sessionsList: unknown[] = [
+            {
+                ApplicationVersion: '4.4.0',
+                Client: 'Chromecast',
+                DeviceId: 'tv-living-1',
+                DeviceName: 'Living Room TV',
+                Id: 'sess-tv-1',
+                NowPlayingItem: { Name: 'Pilot', SeriesName: 'Severance' },
+                PlayState: { IsPaused: false },
+                SupportsRemoteControl: true
+            },
+            {
+                Client: 'Chromecast',
+                DeviceId: 'tv-anon-2',
+                Id: 'sess-tv-2',
+                SupportsRemoteControl: true
+            },
+            {
+                Client: 'Chromecast',
+                DeviceId: 'tinkernorth-cast-settings',
+                Id: 'sess-self-ignore',
+                SupportsRemoteControl: true
+            },
+            {
+                Client: 'Chromecast',
+                DeviceId: 'tv-no-id',
+                Id: '   ',
+                SupportsRemoteControl: true
+            },
+            {
+                Client: 'Chromecast',
+                DeviceId: 'tv-undef-id',
+                SupportsRemoteControl: true
+            }
+        ];
+        let failSessions = false;
+        let failCommandStatus: number | null = null;
+        let deferCommand: ReturnType<typeof createDeferredResponse> | null =
+            null;
+        let deferRefresh: ReturnType<typeof createDeferredResponse> | null =
+            null;
+
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/AuthenticateByName')) {
+                return Promise.resolve(
+                    jsonResponse({
+                        AccessToken: 'live-pw-token',
+                        User: { Id: 'u-live', Name: 'LiveUser' }
+                    })
+                );
+            }
+
+            if (url.endsWith('/Users/Me')) {
+                return Promise.resolve(
+                    jsonResponse({ Id: 'u-live-tok', Name: 'LiveTokenUser' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'POST'
+            ) {
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            if (url.includes('/Sessions?activeWithinSeconds=960')) {
+                if (deferRefresh) {
+                    return deferRefresh.promise;
+                }
+
+                if (failSessions) {
+                    return Promise.resolve(new Response(null, { status: 500 }));
+                }
+
+                return Promise.resolve(jsonResponse(sessionsList));
+            }
+
+            if (url.includes('/Sessions/') && url.endsWith('/Command')) {
+                if (deferCommand) {
+                    return deferCommand.promise;
+                }
+
+                if (failCommandStatus !== null) {
+                    return Promise.resolve(
+                        new Response(null, { status: failCommandStatus })
+                    );
+                }
+
+                commands.push({
+                    body: JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as Record<string, unknown>,
+                    url
+                });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            if (url.endsWith('/Sessions/Logout')) {
+                logoutCalls.push({
+                    keepalive: init?.keepalive,
+                    url
+                });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.4.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        expect(
+            getTypedEl('#live-remote-toggle', HTMLInputElement).checked
+        ).toBe(false);
+        expect(getEl('#live-remote-card').classList.contains('d-none')).toBe(
+            true
+        );
+
+        getTypedEl('#remote-refresh-btn', HTMLButtonElement).dispatchEvent(
+            new Event('click')
+        );
+        getTypedEl('#remote-preview-btn', HTMLButtonElement).dispatchEvent(
+            new Event('click')
+        );
+        getTypedEl('#remote-stats-btn', HTMLButtonElement).dispatchEvent(
+            new Event('click')
+        );
+        getTypedEl(
+            '#remote-create-profile-btn',
+            HTMLButtonElement
+        ).dispatchEvent(new Event('click'));
+        expect(commands).toHaveLength(0);
+
+        getTypedEl('#live-remote-toggle', HTMLInputElement).checked = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#username', HTMLInputElement).value = 'liveuser';
+        getTypedEl('#password', HTMLInputElement).value = 'secret';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(window.localStorage.getItem('live-pw-token')).toBeNull();
+        expect(window.sessionStorage.length).toBe(0);
+        expect(getTypedEl('#password', HTMLInputElement).value).toBe('');
+        expect(
+            getTypedEl('#live-remote-toggle', HTMLInputElement).disabled
+        ).toBe(true);
+        expect(getEl('#live-remote-card').classList.contains('d-none')).toBe(
+            false
+        );
+
+        const sessionSelect = getTypedEl(
+            '#remote-session-select',
+            HTMLSelectElement
+        );
+
+        expect(
+            Array.from(sessionSelect.options).map((opt) => opt.value)
+        ).toStrictEqual(['sess-tv-1', 'sess-tv-2']);
+        expect(getEl('#remote-session-info').textContent).toBe(
+            'Living Room TV · v4.4.0 · Playing: Severance — Pilot'
+        );
+
+        getTypedEl('#remote-create-profile-btn', HTMLButtonElement).click();
+        expect(getTypedEl('#profile-select', HTMLSelectElement).value).toBe(
+            'living room tv'
+        );
+
+        getTypedEl('#pref-tv-theme-oled', HTMLInputElement).checked = true;
+        getTypedEl('#pref-tv-theme-nord', HTMLInputElement).checked = false;
+        getTypedEl('#remote-preview-btn', HTMLButtonElement).click();
+        await flushAsync();
+
+        expect(commands[0]?.url).toBe(
+            'https://jf.local/Sessions/sess-tv-1/Command'
+        );
+        expect(commands[0]?.body['Name']).toBe('SendString');
+
+        const previewArgs = commands[0]?.body['Arguments'] as Record<
+            string,
+            string
+        >;
+        const previewEnvelope = JSON.parse(
+            previewArgs['String'] ?? '{}'
+        ) as Record<string, unknown>;
+
+        expect(previewEnvelope['tinkernorth']).toBe('PreviewPreferences');
+        expect(
+            (previewEnvelope['patch'] as Record<string, unknown>)['tvTheme']
+        ).toBe('oled');
+
+        getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = 'custom';
+        getTypedEl('#pref-max-bitrate-custom', HTMLInputElement).value = '-1';
+        getTypedEl('#remote-preview-btn', HTMLButtonElement).click();
+        expect(getEl('#status-banner').textContent).toContain(
+            'positive custom bitrate cap'
+        );
+        getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = '';
+
+        getTypedEl('#remote-stats-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(commands[1]?.body).toStrictEqual({
+            Arguments: {},
+            Name: 'ToggleStats'
+        });
+
+        getTypedEl('#remote-reload-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(commands[2]?.body).toStrictEqual({
+            Arguments: { String: '{"tinkernorth":"ReloadPreferences"}' },
+            Name: 'SendString'
+        });
+
+        const sleepSelect = getTypedEl(
+            '#remote-sleep-select',
+            HTMLSelectElement
+        );
+
+        sleepSelect.value = '15';
+        getTypedEl('#remote-sleep-apply-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(commands[3]?.body).toStrictEqual({
+            Arguments: {
+                String: '{"minutes":15,"mode":"minutes","tinkernorth":"SetSleepTimer"}'
+            },
+            Name: 'SendString'
+        });
+        expect(getEl('#status-banner').textContent).toContain('15-minute');
+
+        sleepSelect.value = 'end_of_item';
+        getTypedEl('#remote-sleep-apply-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(commands[4]?.body).toStrictEqual({
+            Arguments: {
+                String: '{"mode":"end_of_item","tinkernorth":"SetSleepTimer"}'
+            },
+            Name: 'SendString'
+        });
+        expect(getEl('#status-banner').textContent).toContain('End of Item');
+
+        sleepSelect.value = 'off';
+        getTypedEl('#remote-sleep-apply-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(commands[5]?.body).toStrictEqual({
+            Arguments: {
+                String: '{"mode":"off","tinkernorth":"SetSleepTimer"}'
+            },
+            Name: 'SendString'
+        });
+        expect(getEl('#status-banner').textContent).toContain(
+            'Cancelled sleep timer'
+        );
+
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(app.getState().connected).toBe(true);
+        expect(logoutCalls).toHaveLength(0);
+        expect(commands[6]?.body).toStrictEqual({
+            Arguments: { String: '{"tinkernorth":"ReloadPreferences"}' },
+            Name: 'SendString'
+        });
+        expect(getEl('#status-banner').textContent).toContain(
+            'pushed live to Living Room TV'
+        );
+
+        failCommandStatus = 500;
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toContain(
+            'could not push live reload to TV'
+        );
+
+        getTypedEl('#remote-stats-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Jellyfin server returned HTTP 500.'
+        );
+        failCommandStatus = null;
+
+        sessionSelect.value = 'sess-tv-2';
+        sessionSelect.dispatchEvent(new Event('change'));
+        expect(getEl('#remote-session-info').textContent).toBe(
+            'Chromecast · Idle / Ready'
+        );
+        expect(
+            getTypedEl('#remote-create-profile-btn', HTMLButtonElement).disabled
+        ).toBe(true);
+
+        getTypedEl('#remote-refresh-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(sessionSelect.value).toBe('sess-tv-2');
+        expect(getEl('#status-banner').textContent).toBe(
+            'Found 2 active Chromecast TVs.'
+        );
+
+        sessionsList = [sessionsList[0]];
+        getTypedEl('#remote-refresh-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(sessionSelect.value).toBe('sess-tv-1');
+        expect(getEl('#status-banner').textContent).toBe(
+            'Found 1 active Chromecast TV.'
+        );
+
+        sessionsList = [];
+        getTypedEl('#remote-refresh-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(sessionSelect.disabled).toBe(true);
+        expect(getEl('#status-banner').textContent).toBe(
+            'No active Chromecast TVs found right now.'
+        );
+
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Preferences saved to Jellyfin.'
+        );
+
+        failSessions = true;
+        getTypedEl('#remote-refresh-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Jellyfin server returned HTTP 500.'
+        );
+
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(getEl('#remote-session-info').textContent).toContain(
+            'Unable to query active Chromecast sessions'
+        );
+        expect(logoutCalls).toHaveLength(1);
+        failSessions = false;
+
+        getTypedEl('#remote-disconnect-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(app.getState().connected).toBe(false);
+        expect(
+            getTypedEl('#live-remote-toggle', HTMLInputElement).disabled
+        ).toBe(false);
+        expect(getEl('#live-remote-card').classList.contains('d-none')).toBe(
+            true
+        );
+        expect(logoutCalls).toHaveLength(2);
+
+        window.dispatchEvent(new Event('pagehide'));
+        await flushAsync();
+        expect(logoutCalls).toHaveLength(2);
+
+        sessionsList = [
+            {
+                ApplicationVersion: '4.4.0',
+                Client: 'Chromecast',
+                DeviceId: 'tv-living-1',
+                DeviceName: 'Living Room TV',
+                Id: 'sess-tv-1',
+                SupportsRemoteControl: true
+            }
+        ];
+        getTypedEl('#password', HTMLInputElement).value = 'secret';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(getTypedEl('#password', HTMLInputElement).value).toBe('');
+        expect(
+            getTypedEl('#live-remote-toggle', HTMLInputElement).disabled
+        ).toBe(true);
+        window.dispatchEvent(new Event('pagehide'));
+        await flushAsync();
+        expect(logoutCalls).toHaveLength(3);
+        expect(logoutCalls[2]?.keepalive).toBe(true);
+        expect(app.getState().connected).toBe(false);
+        expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
+            true
+        );
+        expect(getEl('#live-remote-card').classList.contains('d-none')).toBe(
+            true
+        );
+        expect(getEl('#connection-summary').textContent).toBe('');
+        expect(getEl('#status-banner').classList.contains('d-none')).toBe(true);
+        expect(
+            getTypedEl('#live-remote-toggle', HTMLInputElement).disabled
+        ).toBe(false);
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-live-keep';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(
+            getTypedEl('#live-remote-toggle', HTMLInputElement).disabled
+        ).toBe(true);
+        window.dispatchEvent(new Event('pagehide'));
+        await flushAsync();
+        expect(logoutCalls).toHaveLength(3);
+        expect(app.getState().connected).toBe(false);
+        expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
+            true
+        );
+        expect(
+            getTypedEl('#live-remote-toggle', HTMLInputElement).disabled
+        ).toBe(false);
+
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        deferRefresh = createDeferredResponse();
+        getTypedEl('#remote-refresh-btn', HTMLButtonElement).click();
+        app.dispose();
+        deferRefresh.resolve(jsonResponse(sessionsList));
+        await flushAsync();
+        deferRefresh = null;
+
+        mountSettingsDom();
+
+        const appCmdDispose = mountSettingsApp({
+            clientVersion: '4.4.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#live-remote-toggle', HTMLInputElement).checked = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-dispose-cmd';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        deferCommand = createDeferredResponse();
+        getTypedEl('#remote-stats-btn', HTMLButtonElement).click();
+        appCmdDispose.dispose();
+        deferCommand.resolve(new Response(null, { status: 204 }));
+        await flushAsync();
+        deferCommand = null;
+
+        mountSettingsDom();
+
+        const appSavePushDispose = mountSettingsApp({
+            clientVersion: '4.4.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#live-remote-toggle', HTMLInputElement).checked = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-dispose-push';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        deferCommand = createDeferredResponse();
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        appSavePushDispose.dispose();
+        deferCommand.resolve(new Response(null, { status: 204 }));
+        await flushAsync();
+        deferCommand = null;
+
+        mountSettingsDom();
+
+        const defaultViewSpy = vi
+            .spyOn(document, 'defaultView', 'get')
+            .mockReturnValue(null);
+        const appDetachedLive = mountSettingsApp({
+            clientVersion: '4.4.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#live-remote-toggle', HTMLInputElement).checked = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-detached-live';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(appDetachedLive.getState().connected).toBe(true);
+        appDetachedLive.dispose();
+        defaultViewSpy.mockRestore();
+    });
+
+    test('logs out owned sessions on pagehide even with Live Remote OFF, resets UI for bfcache restore, clears password on auth, and locks Live Remote toggle while connected', async () => {
+        const logoutCalls: {
+            auth: string;
+            keepalive: boolean | undefined;
+        }[] = [];
+        let failAuth = false;
+
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/AuthenticateByName')) {
+                if (failAuth) {
+                    return Promise.resolve(new Response(null, { status: 401 }));
+                }
+
+                return Promise.resolve(
+                    jsonResponse({
+                        AccessToken: 'pw-default-session-tok',
+                        User: {
+                            Id: 'u-pw-def',
+                            Name: 'DefaultPwUser',
+                            Policy: { IsAdministrator: true }
+                        }
+                    })
+                );
+            }
+
+            if (url.endsWith('/QuickConnect/Enabled')) {
+                return Promise.resolve(jsonResponse(true));
+            }
+
+            if (url.endsWith('/QuickConnect/Initiate')) {
+                return Promise.resolve(
+                    jsonResponse({ Code: '654321', Secret: 'qc-pagehide-sec' })
+                );
+            }
+
+            if (url.includes('/QuickConnect/Connect?secret=qc-pagehide-sec')) {
+                return Promise.resolve(jsonResponse({ Authenticated: true }));
+            }
+
+            if (url.endsWith('/Users/AuthenticateWithQuickConnect')) {
+                return Promise.resolve(
+                    jsonResponse({
+                        AccessToken: 'qc-default-session-tok',
+                        User: { Id: 'u-qc-def', Name: 'DefaultQcUser' }
+                    })
+                );
+            }
+
+            if (url.endsWith('/System/Configuration')) {
+                return Promise.resolve(
+                    jsonResponse({ CastReceiverApplications: [] })
+                );
+            }
+
+            if (url.includes('/DisplayPreferences/usersettings')) {
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }
+
+            if (url.endsWith('/Sessions/Logout')) {
+                const headers = init?.headers as Record<string, string>;
+
+                logoutCalls.push({
+                    auth: headers['Authorization'] ?? '',
+                    keepalive: init?.keepalive
+                });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.4.0',
+            doc: document,
+            fetchFn: fetchMock,
+            pollIntervalMs: 1
+        });
+        const liveRemoteToggle = getTypedEl(
+            '#live-remote-toggle',
+            HTMLInputElement
+        );
+        const passwordInput = getTypedEl('#password', HTMLInputElement);
+
+        expect(liveRemoteToggle.checked).toBe(false);
+        expect(liveRemoteToggle.disabled).toBe(false);
+
+        failAuth = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#username', HTMLInputElement).value = 'defaultpw';
+        passwordInput.value = 'typo-password';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(app.getState().connected).toBe(false);
+        expect(passwordInput.value).toBe('typo-password');
+        expect(liveRemoteToggle.disabled).toBe(false);
+
+        failAuth = false;
+        passwordInput.value = 'real-secret';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(app.getState().connected).toBe(true);
+        expect(passwordInput.value).toBe('');
+        expect(liveRemoteToggle.disabled).toBe(true);
+        expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
+            false
+        );
+        expect(
+            getEl('#server-setup-section').classList.contains('d-none')
+        ).toBe(false);
+        expect(getEl('#live-remote-card').classList.contains('d-none')).toBe(
+            true
+        );
+
+        window.dispatchEvent(new Event('pagehide'));
+        await flushAsync();
+
+        expect(logoutCalls).toHaveLength(1);
+        expect(logoutCalls[0]?.keepalive).toBe(true);
+        expect(logoutCalls[0]?.auth).toContain(
+            'Token="pw-default-session-tok"'
+        );
+        expect(app.getState().connected).toBe(false);
+        expect(liveRemoteToggle.disabled).toBe(false);
+        expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
+            true
+        );
+        expect(
+            getEl('#server-setup-section').classList.contains('d-none')
+        ).toBe(true);
+        expect(getEl('#connection-summary').textContent).toBe('');
+        expect(getEl('#status-banner').classList.contains('d-none')).toBe(true);
+
+        window.dispatchEvent(new Event('pagehide'));
+        await flushAsync();
+        expect(logoutCalls).toHaveLength(1);
+
+        passwordInput.value = 'leftover-pw';
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        await vi.waitFor(() => {
+            expect(app.getState().connected).toBe(true);
+        });
+
+        expect(passwordInput.value).toBe('');
+        expect(liveRemoteToggle.disabled).toBe(true);
+        expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
+            false
+        );
+
+        window.dispatchEvent(new Event('pagehide'));
+        await flushAsync();
+
+        expect(logoutCalls).toHaveLength(2);
+        expect(logoutCalls[1]?.keepalive).toBe(true);
+        expect(logoutCalls[1]?.auth).toContain(
+            'Token="qc-default-session-tok"'
+        );
+        expect(app.getState().connected).toBe(false);
+        expect(liveRemoteToggle.disabled).toBe(false);
+        expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
+            true
+        );
+        app.dispose();
     });
 });

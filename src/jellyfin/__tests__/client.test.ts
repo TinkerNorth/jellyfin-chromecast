@@ -20,6 +20,7 @@ import {
 import type {
     ClientCapabilitiesPayload,
     DisplayPreferencesDto,
+    JellyfinSessionSummary,
     LyricResponseDto,
     MediaAttachment,
     MediaSegmentsResult,
@@ -2077,5 +2078,328 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
             OPTIONAL_REQUEST_TIMEOUT_MS
         );
         expect(vi.getTimerCount()).toBe(0);
+    });
+
+    test('fetches ambient items across resume, latest (with/without userId, array and object responses), favorites, and random feeds', async () => {
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const mockFetch = vi
+            .fn((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse({ Items: [] }));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    jsonResponse({ Items: [{ Id: 'res-1', Name: 'Resume 1' }] })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse({}));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    jsonResponse([{ Id: 'lat-1', Name: 'Latest Array' }])
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    jsonResponse({
+                        Items: [{ Id: 'lat-2', Name: 'Latest Wrapped' }]
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse({}));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    jsonResponse({ Items: [{ Id: 'fav-1', Name: 'Fav 1' }] })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse({}));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    jsonResponse({ Items: [{ Id: 'rnd-1', Name: 'Random 1' }] })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse({}));
+            });
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        const resumeItems = await client.getAmbientItems(
+            'resume',
+            null,
+            controller.signal
+        );
+        const emptyResume = await client.getAmbientItems('resume', 'u-1');
+        const latestWithUser = await client.getAmbientItems(
+            'latest',
+            'user/42',
+            controller.signal
+        );
+        const latestWrappedNoUser = await client.getAmbientItems(
+            'latest',
+            null,
+            controller.signal
+        );
+        const latestBlankUserEmpty = await client.getAmbientItems(
+            'latest',
+            '   '
+        );
+        const favItems = await client.getAmbientItems(
+            'favorites',
+            null,
+            controller.signal
+        );
+        const favEmpty = await client.getAmbientItems('favorites', 'u-1');
+        const randomItems = await client.getAmbientItems(
+            'random',
+            null,
+            controller.signal
+        );
+        const randomEmpty = await client.getAmbientItems('random', 'u-1');
+
+        expect(Object.isFrozen(resumeItems)).toBe(true);
+        expect(resumeItems).toStrictEqual([{ Id: 'res-1', Name: 'Resume 1' }]);
+        expect(emptyResume).toStrictEqual([]);
+        expect(calls[0]?.url).toBe(
+            'https://jellyfin.example/UserItems/Resume?Limit=5&Fields=MediaSources,Chapters&ImageTypes=Backdrop&MediaTypes=Video'
+        );
+
+        expect(Object.isFrozen(latestWithUser)).toBe(true);
+        expect(latestWithUser).toStrictEqual([
+            { Id: 'lat-1', Name: 'Latest Array' }
+        ]);
+        expect(calls[2]?.url).toBe(
+            'https://jellyfin.example/Users/user%2F42/Items/Latest?Limit=8&Fields=MediaSources,Chapters&ImageTypeLimit=1&EnableImageTypes=Backdrop,Primary'
+        );
+
+        expect(Object.isFrozen(latestWrappedNoUser)).toBe(true);
+        expect(latestWrappedNoUser).toStrictEqual([
+            { Id: 'lat-2', Name: 'Latest Wrapped' }
+        ]);
+        expect(calls[3]?.url).toBe(
+            'https://jellyfin.example/Items/Latest?Limit=8&Fields=MediaSources,Chapters&ImageTypeLimit=1&EnableImageTypes=Backdrop,Primary'
+        );
+        expect(latestBlankUserEmpty).toStrictEqual([]);
+        expect(calls[4]?.url).toBe(
+            'https://jellyfin.example/Items/Latest?Limit=8&Fields=MediaSources,Chapters&ImageTypeLimit=1&EnableImageTypes=Backdrop,Primary'
+        );
+
+        expect(favItems).toStrictEqual([{ Id: 'fav-1', Name: 'Fav 1' }]);
+        expect(favEmpty).toStrictEqual([]);
+        expect(calls[5]?.url).toBe(
+            'https://jellyfin.example/Items?Filters=IsFavorite&Recursive=true&Limit=8&IncludeItemTypes=Movie,Series&Fields=Overview&ImageTypes=Backdrop'
+        );
+
+        expect(randomItems).toStrictEqual([{ Id: 'rnd-1', Name: 'Random 1' }]);
+        expect(randomEmpty).toStrictEqual([]);
+        expect(calls[7]?.url).toBe(
+            'https://jellyfin.example/Items?SortBy=Random&Recursive=true&Limit=8&IncludeItemTypes=Movie,Series&Fields=Overview&ImageTypes=Backdrop'
+        );
+
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.getAmbientItems('favorites', null, signal)
+        );
+    });
+
+    test('fetches active Chromecast sessions and dispatches session commands cleanly', async () => {
+        const rawSessions: readonly JellyfinSessionSummary[] = [
+            {
+                ApplicationVersion: '4.4.0',
+                Client: 'Chromecast',
+                DeviceId: 'dev-living',
+                DeviceName: 'Living Room TV',
+                Id: 'sess-1',
+                NowPlayingItem: { Id: 'm-1', Name: 'Dune' },
+                PlayState: {
+                    IsPaused: false,
+                    PlayMethod: 'DirectPlay',
+                    PositionTicks: 600_000_000
+                },
+                SupportsRemoteControl: true,
+                TranscodingInfo: null
+            },
+            {
+                Client: 'Jellyfin Chromecast',
+                DeviceName: 'Bedroom Hub',
+                Id: 'sess-2',
+                SupportsRemoteControl: null
+            },
+            {
+                Client: 'Chromecast',
+                DeviceName: 'No Remote',
+                Id: 'sess-3',
+                SupportsRemoteControl: false
+            },
+            {
+                Client: 'Jellyfin Web',
+                DeviceName: 'Chrome',
+                Id: 'sess-web',
+                SupportsRemoteControl: true
+            },
+            {
+                Client: null,
+                DeviceName: 'Unknown',
+                Id: 'sess-null'
+            }
+        ];
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const mockFetch = vi
+            .fn((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(rawSessions));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(rawSessions));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse({ unexpected: true }));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Forbidden', {
+                        status: 403,
+                        statusText: 'Forbidden'
+                    })
+                );
+            });
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        const castSessions = await client.getActiveCastSessions(
+            controller.signal
+        );
+
+        expect(Object.isFrozen(castSessions)).toBe(true);
+        expect(castSessions.map((s) => s.Id)).toStrictEqual([
+            'sess-1',
+            'sess-2'
+        ]);
+        expect(calls[0]?.url).toBe(
+            'https://jellyfin.example/Sessions?activeWithinSeconds=960'
+        );
+        expect(calls[0]?.init?.method).toBe('GET');
+
+        const userCastSessions = await client.getActiveCastSessions(
+            controller.signal,
+            ' user/42 '
+        );
+
+        expect(userCastSessions.map((s) => s.Id)).toStrictEqual([
+            'sess-1',
+            'sess-2'
+        ]);
+        expect(calls[1]?.url).toBe(
+            'https://jellyfin.example/Sessions?activeWithinSeconds=960&controllableByUserId=user%2F42'
+        );
+
+        const nonArraySessions = await client.getActiveCastSessions(
+            undefined,
+            '   '
+        );
+
+        expect(Object.isFrozen(nonArraySessions)).toBe(true);
+        expect(nonArraySessions).toStrictEqual([]);
+        expect(calls[2]?.url).toBe(
+            'https://jellyfin.example/Sessions?activeWithinSeconds=960'
+        );
+
+        await client.sendSessionCommand('', 'ReloadPreferences');
+        expect(calls).toHaveLength(3);
+
+        await client.sendSessionCommand(
+            'sess/1',
+            'SetSleepTimer',
+            { Minutes: '30' },
+            controller.signal
+        );
+        await client.sendSessionCommand('sess-2', 'ToggleStats');
+
+        expect(calls[3]?.url).toBe(
+            'https://jellyfin.example/Sessions/sess%2F1/Command'
+        );
+        expect(calls[3]?.init?.method).toBe('POST');
+        expect(calls[3]?.init?.body).toBe(
+            JSON.stringify({
+                Arguments: { Minutes: '30' },
+                Name: 'SetSleepTimer'
+            })
+        );
+        expect(getRequestHeader(calls[3]?.init, 'Content-Type')).toBe(
+            'application/json'
+        );
+
+        expect(calls[4]?.url).toBe(
+            'https://jellyfin.example/Sessions/sess-2/Command'
+        );
+        expect(calls[4]?.init?.body).toBe(
+            JSON.stringify({
+                Arguments: {},
+                Name: 'ToggleStats'
+            })
+        );
+
+        await expect(
+            client.sendSessionCommand('sess-err', 'ReloadPreferences')
+        ).rejects.toThrow(JellyfinHttpError);
+
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.getActiveCastSessions(signal)
+        );
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.sendSessionCommand(
+                'sess-abort',
+                'ReloadPreferences',
+                undefined,
+                signal
+            )
+        );
     });
 });

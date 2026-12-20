@@ -4,15 +4,20 @@ import type {
     MediaAttachment,
     MediaSourceInfo
 } from '../../jellyfin/types';
+import { appendBreadcrumb, type DiagnosticBreadcrumb } from '../breadcrumbs';
 import { formatDisplayName } from '../formatting';
 import { getStreamByIndex, isPhotoItem, ticksToSeconds } from '../mediaSource';
 import type { MediaLoadSpec } from '../metadata';
+import type { ReceiverPreferences } from '../preferences';
 import {
     getNextQueueItem,
     type PlaybackQueue,
     type QueueStepResult
 } from '../queue';
-import { createInitialRecoveryState } from '../recovery';
+import {
+    type CapabilityOverrides,
+    createInitialRecoveryState
+} from '../recovery';
 import {
     buildReportingParams,
     buildSenderReportingData,
@@ -27,7 +32,10 @@ import type {
     ReceiverEffect,
     ReceiverState
 } from '../state';
-import { resolveClientSubtitleSpec } from '../subtitles';
+import {
+    type ClientSubtitleFormat,
+    resolveClientSubtitleSpec
+} from '../subtitles';
 
 export interface ReduceResult {
     readonly effects: readonly ReceiverEffect[];
@@ -45,7 +53,6 @@ export interface PlaybackCommitPayload {
 export const BUFFERING_DEBOUNCE_MS = 300;
 export const ERROR_AUTO_RETURN_MS = 60_000;
 export const ERROR_SKIP_NEXT_MS = 5_000;
-export const MEDIA_BADGES_DURATION_MS = 4_500;
 export const NETWORK_RETRY_DELAYS_MS: readonly number[] = Object.freeze([
     3_000, 6_000, 12_000, 20_000
 ]);
@@ -204,6 +211,62 @@ export function maybeCloseLiveStreamEffect(
 }
 
 /**
+ * Append a diagnostic breadcrumb entry to ReceiverState.breadcrumbs.
+ * @param state - Current ReceiverState.
+ * @param kind - Concise event kind label.
+ * @param detail - Concise event detail summary.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen updated breadcrumb trail.
+ */
+export function recordBreadcrumb(
+    state: ReceiverState,
+    kind: string,
+    detail: string,
+    nowMs: number
+): readonly DiagnosticBreadcrumb[] {
+    return appendBreadcrumb(state.breadcrumbs, {
+        detail,
+        kind,
+        timestampMs: nowMs
+    });
+}
+
+/**
+ * Derive ASS/PGS/VTT client subtitle feature flags from active preferences and recovery overrides.
+ * @param prefs - Active ReceiverPreferences.
+ * @param overrides - Active recovery CapabilityOverrides.
+ * @returns Frozen allowAss/allowPgs/allowVtt option bundle.
+ */
+export function getClientSubtitleOptions(
+    prefs: ReceiverPreferences,
+    overrides: CapabilityOverrides
+): Readonly<{ allowAss: boolean; allowPgs: boolean; allowVtt: boolean }> {
+    const clientSubtitlesEnabled =
+        prefs.enableClientSubtitles && !overrides.disableClientSubtitles;
+
+    return Object.freeze({
+        allowAss: clientSubtitlesEnabled && prefs.enableAssSubtitles,
+        allowPgs: clientSubtitlesEnabled && prefs.enablePgsSubtitles,
+        allowVtt: clientSubtitlesEnabled
+    });
+}
+
+/**
+ * Compute the codec-badges visibility deadline from the user's configured duration preference.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @param prefs - Active ReceiverPreferences.
+ * @returns Expiration timestamp in milliseconds, or 0 when badge display duration is disabled.
+ */
+export function resolveMediaBadgesVisibleUntilMs(
+    nowMs: number,
+    prefs: ReceiverPreferences
+): number {
+    return prefs.codecBadgeDurationSec > 0
+        ? nowMs + prefs.codecBadgeDurationSec * 1_000
+        : 0;
+}
+
+/**
  * Build a LoadFontAttachments effect when ASS subtitles have embedded font attachments, or ClearFontAttachments otherwise.
  * @param format - Active client subtitle format, or null.
  * @param itemId - Active Jellyfin item identifier.
@@ -212,7 +275,7 @@ export function maybeCloseLiveStreamEffect(
  * @returns LoadFontAttachments or ClearFontAttachments effect.
  */
 export function buildFontAttachmentEffect(
-    format: 'ass' | 'pgs' | null,
+    format: ClientSubtitleFormat | null,
     itemId: string | null,
     mediaSourceId: string | null,
     attachments: readonly MediaAttachment[] | null | undefined
@@ -387,6 +450,49 @@ export function buildProgressPair(
 }
 
 /**
+ * Pause an active photo slideshow directly in the reducer without invoking CAF video playback controls.
+ * @param state - Current ReceiverState displaying a photo.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @param extraEffects - Optional additional side effects appended after photo pause reporting.
+ * @returns Frozen ReduceResult transitioning to paused with slideshow timers cancelled.
+ */
+export function pausePhoto(
+    state: ReceiverState,
+    nowMs: number,
+    extraEffects: readonly ReceiverEffect[] = []
+): ReduceResult {
+    const nextState: ReceiverState = {
+        ...state,
+        bufferingSinceMs: null,
+        pausedSinceMs: nowMs,
+        phase: 'paused'
+    };
+    const { params, senderData } = buildProgressPair(nextState, 0);
+    const effects: ReceiverEffect[] = [
+        { timerId: 'photo_slide', type: 'CancelOverlayTimer' },
+        { timerId: 'photo_caption', type: 'CancelOverlayTimer' },
+        {
+            broadcastType: 'playstatechange',
+            params,
+            reportToServer: Boolean(nextState.session.itemId),
+            senderData,
+            type: 'ReportProgress'
+        },
+        ...extraEffects
+    ];
+
+    if (state.preferences.pauseDimDelaySec > 0) {
+        effects.push({
+            delayMs: state.preferences.pauseDimDelaySec * 1_000,
+            timerId: 'pause_dim',
+            type: 'ScheduleOverlayTimer'
+        });
+    }
+
+    return transition(nextState, effects);
+}
+
+/**
  * Build stream-reload PlayOptions preserving active session identifiers and stream indices.
  * @param session - Current PlaybackSession.
  * @param overrides - Fields overriding the active session defaults.
@@ -546,6 +652,9 @@ export function commitPlaybackLoad(
         return transition(nextState, effects);
     }
 
+    const nextRecovery = isSameItem
+        ? state.recovery
+        : createInitialRecoveryState();
     const defaultSubtitleStream =
         nextSession.subtitleStreamIndex != null &&
         nextSession.subtitleStreamIndex >= 0
@@ -557,7 +666,8 @@ export function commitPlaybackLoad(
             : undefined;
     const clientSub = resolveClientSubtitleSpec(
         defaultSubtitleStream,
-        state.auth?.serverAddress ?? ''
+        state.auth?.serverAddress ?? '',
+        getClientSubtitleOptions(state.preferences, nextRecovery.overrides)
     );
 
     effects.push(
@@ -628,7 +738,10 @@ export function commitPlaybackLoad(
                 ? state.hasRenderedFirstFrame
                 : false,
             lyrics: isSameItem ? state.lyrics : Object.freeze([]),
-            mediaBadgesVisibleUntilMs: nowMs + MEDIA_BADGES_DURATION_MS,
+            mediaBadgesVisibleUntilMs: resolveMediaBadgesVisibleUntilMs(
+                nowMs,
+                state.preferences
+            ),
             networkRetryAttempt: 0,
             osdToast: isSameItem ? state.osdToast : null,
             pausedSinceMs: null,
@@ -637,9 +750,7 @@ export function commitPlaybackLoad(
             phase: 'loading',
             photoCaptionVisibleUntilMs: 0,
             prefetchedNext: null,
-            recovery: isSameItem
-                ? state.recovery
-                : createInitialRecoveryState(),
+            recovery: nextRecovery,
             recoveryError: null,
             recoveryReason: isSameItem ? state.recoveryReason : null,
             segments: isSameItem ? state.segments : Object.freeze([]),

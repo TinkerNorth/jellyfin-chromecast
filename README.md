@@ -9,7 +9,7 @@
 
 A ground-up, zero-dependency Google Cast Web Receiver (CAF v3) for [Jellyfin](https://jellyfin.org), maintained by [TinkerNorth](https://tinkernorth.com/) and forked from [`jellyfin/jellyfin-chromecast`](https://github.com/jellyfin/jellyfin-chromecast) under the GPL-2.0-or-later license.
 
-Built to replace the black-screen movie-switching bug, subtitle burn-in transcodes, stereo-only surround fallback, and orphaned server FFmpeg sessions with a cohesive Polar Night & Nord Frost 10-mode TV interface, deterministic immutable finite-state machine, client-side PGS/ASS subtitles, 5.1/7.1 surround passthrough, and 100% V8 test coverage.
+Built to replace the black-screen movie-switching bug, Google's ghost `<cast-media-player>` overlay, eager multi-track subtitle downloads, subtitle burn-in transcodes, stereo-only surround fallback, and orphaned server FFmpeg sessions with a pure `<video>` Polar Night & Nord Frost 10-mode TV interface, deterministic immutable finite-state machine, unified lazy `<canvas>` VTT/ASS/PGS subtitle engine with HDR dimming, 5.1/7.1 surround passthrough, per-device settings profiles, opt-in Live TV Remote & Preview deck, and 100% V8 test coverage.
 
 Read the full engineering deep dive: **[Rebuilding the Jellyfin Chromecast Receiver from Scratch](https://tinkernorth.com/rebuilding-jellyfin-chromecast/)**
 
@@ -33,21 +33,21 @@ _Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Sprin
 
 ## Official Stable vs. TinkerNorth v4
 
-| Capability                                 | Official Stable (`F007D354`)               | TinkerNorth v4 (`B6A716E6`)                                                                                                                         |
-| ------------------------------------------ | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Cold boot & Stage 4 loading transitions    | Blank flash & basic spinner                | Instant zero-network Stage 1–3 boot, zero-jump Boot → Branded Idle handoff, Stage 4 Poster & Spec Split held to frame 1 with 0 ms hard drop         |
-| Movie-to-movie switching                   | Frequent black screen with audio only      | Fixed via single-flight generation gate + explicit 10-mode FSM                                                                                      |
-| Orphaned FFmpeg & Live TV tuner teardown   | Often left running after switch/disconnect | `keepalive` transcode & `LiveStreams/Close` teardown on switch, stop, error, and `SHUTDOWN`                                                         |
-| Surround sound (5.1 / 7.1) & audio tracks  | Often falls back to stereo AAC             | Prioritizes E-AC-3 / AC-3 / Opus / FLAC / ALAC / DTS over fMP4 HLS + in-place HLS `AudioTracksManager` switching                                    |
-| Blu-ray PGS (`.sup`) & ASS/SSA subtitles   | Forces full video transcode burn-in        | Lazy on-demand `<canvas>` PGS (8-entry LRU) + animated ASS/SSA with MKV embedded fonts & dynamic `-15vh` lift above bottom HUDs                     |
-| Playback error recovery & diagnostics      | Fails hard or stalls indefinitely          | 15s stall watchdog, surgical downgrade ladder, 300 ms debounced Rebuffer / Recovery Capsule & structured Polar Night Error / Auto-Reconnect Cards   |
-| Remote control, SyncPlay & Stream Transfer | Basic Cast control only                    | Jellyfin WebSocket (`/socket`) remote, SyncPlay Watch Party lobby & resync, Live TV EPG bar, CAF `STREAM_TRANSFER`, `PLAYBACK_RATE` & full queue    |
-| Binge-watching & Media Segments            | None                                       | Intro/Recap/Outro skip, Cinema Intros pre-roll framing, chapters + pre-fetched gapless Up Next countdown                                            |
-| Music, Audiobook & Photo casting           | Basic audio screen                         | Music Now Playing (synced 3-line LRC lyrics + Up-Next queue preview), dedicated Audiobook Mode & CAF-bypassing Photo Viewer / Slideshow             |
-| TV UX, OLED safety & low-RAM optimization  | Unprotected static UI                      | Polar Night & Nord Frost UI, Nord Shimmer loader, Branded Pause HUD + OLED Pause Dimmer, 180s pixel-orbit, zero `backdrop-filter` & 512 MB tuning   |
-| Per-user receiver preferences              | None                                       | Persisted in Jellyfin `DisplayPreferences` via Nord Dark/Light `/settings.html` (theme toggle, live 6-loader picker, Quick Connect & 1-click setup) |
-| Runtime npm dependencies                   | `@jellyfin/sdk` + `axios` (~220 kB)        | **0** runtime dependencies (~95 kB gzipped total receiver bundle)                                                                                   |
-| Test coverage & CI gates                   | Minimal                                    | 100% Vitest V8 coverage across 40 runtime modules + Playwright Chromium E2E + SLSA Build L2+ provenance & `rollback.yml`                            |
+| Capability                                 | Official Stable (`F007D354`)                 | TinkerNorth v4 (`B6A716E6`)                                                                                                                              |
+| ------------------------------------------ | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Player surface & boot transitions          | `<cast-media-player>` ghost UI & blank flash | Pure `<video id="video-player">` (`skipMplLoad`), zero-network Stage 1–3 boot, zero-jump Boot → Idle handoff, 200 ms Stage 4 dissolve + live Cast status |
+| Movie-to-movie switching                   | Frequent black screen with audio only        | Fixed via single-flight generation gate + explicit 10-mode FSM                                                                                           |
+| Orphaned FFmpeg & Live TV tuner teardown   | Often left running after switch/disconnect   | `keepalive` transcode & `LiveStreams/Close` teardown on switch, stop, error, and `SHUTDOWN`, plus 60 s paused session heartbeats                         |
+| Surround sound (5.1 / 7.1) & codec control | Often falls back to stereo AAC               | E-AC-3 / AC-3 / Opus / FLAC / ALAC / DTS over fMP4 HLS, in-place `AudioTracksManager` switching & granular DV/HEVC/resolution/stereo/buffer overrides    |
+| External VTT, ASS/SSA & Blu-ray PGS subs   | Eager VTT downloads & transcode burn-in      | Lazy on-demand `<canvas>` VTT + animated ASS (MKV fonts) + 8-LRU PGS, full subtitle style overrides, automatic HDR dimming & `-15vh` HUD lift            |
+| Playback error recovery & diagnostics      | Fails hard or stalls indefinitely            | 15s stall watchdog, surgical downgrade ladder, permanent-buffering safeguard, 20-entry breadcrumb ring buffer & Polar Night Recovery Error Cards         |
+| Pause HUD, themes, remote & Sleep Timer    | Basic Cast control only                      | Enriched Rich/Minimal Pause HUD (chapter ticks, Ends At, Nord emblem), 4 TV themes, 3 UI scales, Touch/D-pad controller, Sleep Timer & SyncPlay          |
+| Binge-watching, segments & Continue shelf  | None                                         | Intro/Recap/Outro auto-skip, configurable Up Next (`15`/`30`/`45s`), Cinema Intros & clickable/D-pad Continue Watching shelf on idle                     |
+| Music, Audiobook & Photo casting           | Basic audio screen                           | Music Now Playing (7-bar CSS equalizer, normal/large LRC lyrics, queue preview), Audiobook Mode & CAF-bypassing Photo Viewer / Slideshow                 |
+| TV UX, OLED safety & low-RAM optimization  | Unprotected static UI                        | Polar Night & Nord Frost UI, Nord Shimmer loader, OLED Pause Dimmer, 180s pixel-orbit, zero `backdrop-filter` & 512 MB Chromecast Ultra tuning           |
+| Per-user & per-device preferences + Remote | None                                         | Global + per-TV profiles in Jellyfin `DisplayPreferences` via Nord Dark/Light `/settings.html`, plus opt-in Live TV Remote & Real-Time Preview deck      |
+| Runtime npm dependencies                   | `@jellyfin/sdk` + `axios` (~220 kB)          | **0** runtime dependencies (~106 kB gzipped total receiver bundle)                                                                                       |
+| Test coverage & CI gates                   | Minimal                                      | 100% Vitest V8 coverage across 43 runtime modules + 22 Playwright Chromium E2E tests + SLSA Build L2+ provenance & `rollback.yml`                        |
 
 ## Quick Setup (Hosted TinkerNorth Receiver)
 
@@ -110,11 +110,12 @@ Add the entry to `<CastReceiverApplications>` in your Jellyfin server's `config/
 
 Any user on your Jellyfin server can visit [`https://jellyfin-cast.tinkernorth.com/settings.html`](https://jellyfin-cast.tinkernorth.com/settings.html) at any time — switching freely between **System**, **Dark** (Polar Night), and **Light** (Snow Storm) themes — and sign in with **Username & Password**, **Quick Connect**, or an **Access Token** to customize their own Cast preferences:
 
-- **Default TV Loading Indicator:** Live 2×3 picker defaulting to **Nord Shimmer** (`shimmer-nord`) with 5 additional animated variants (**Dual-Brand Shimmer**, **Nord Frost Ring**, **Pulsing TinkerNorth**, **Dual-Brand Relay**, and **Ring Morph**).
-- **Playback & Automation:** Auto-skip Intros, auto-skip Recaps, Up-Next countdown card, and Cinema Intros pre-rolls before feature movies.
-- **Video, Audio & Subtitles:** HDR10 & Dolby Vision toggle, surround sound passthrough toggle, client-side canvas ASS/PGS subtitles toggle, and maximum bitrate cap (presets + custom Mbps).
-- **On-Screen Display & Ambient:** Transient codec & HDR badges, Nord Telemetry Nerd Card, unified top-center OSD confirmation toasts, ambient library fanart toggle, 24-hour ambient clock, and configurable OLED Pause Dimmer delay (`Off`, `1m`, `2m`, `5m`).
-- **Photo Slideshow:** Slideshow interval (`Manual`, `5s`, `8s`, `12s`, `20s`) and gentle Ken Burns motion on landscape photos.
+- **Per-Device Profiles & Opt-In Live TV Remote:** Save per-TV overrides keyed by Cast device name (`CustomPrefs['deviceProfiles']`), and optionally enable **Live TV Remote & Instant Preview** at sign-in (default OFF for instant auto-logout) to push live theme/scale/subtitle previews, toggle Nerd Stats, set a Sleep Timer, or reload saved preferences on an active Cast TV.
+- **Appearance, Themes & Loading:** Choose from 4 TV color themes (**Polar Night**, **Jellyfin Midnight**, **Cinema Tungsten**, **OLED True Black**), 3 couch-distance UI scales (`Compact`, `Standard`, `Large`), **Rich vs Minimal** Pause HUD, codec badge duration, and the live 2×3 **Default TV Loading Indicator** picker (defaulting to **Nord Shimmer**).
+- **Playback, Codecs & Buffer:** Max bitrate cap, max resolution cap (`Auto`, `1080p`, `4K`), Shaka MSE buffer profile (`Fast`, `Balanced`, `Stable`), HDR10/Dolby Vision toggles, HEVC override, surround sound passthrough, and forced stereo downmix.
+- **Subtitles:** Follow Jellyfin server defaults or apply receiver overrides (size, color, edge style, background opacity, vertical offset), automatic **HDR subtitle brightness dimming**, and granular client canvas VTT / ASS / PGS toggles.
+- **Binge, Segments & Audio:** Auto-play next episode, configurable Up-Next window (`15s`/`30s`/`45s`), Intro/Recap/Outro auto-skip, Cinema Intros, Music 7-bar equalizer visualizer, and normal/large lyrics typography.
+- **Ambient, OLED & Photo Slideshow:** Ambient feed source (`Continue Watching`, `Latest`, `Favorites`, `Random`, `Branded`), rotation interval (`15s`/`30s`/`60s`), minimal ambient mode, 24-hour clock, OLED Pause Dimmer delay, and photo slideshow interval & Ken Burns motion.
 
 Non-admin accounts only see their personal preferences, stored directly inside Jellyfin under `DisplayPreferences/usersettings?client=tinkernorth-cast`, and password or Quick Connect sessions are signed out automatically after saving.
 

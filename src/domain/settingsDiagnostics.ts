@@ -1,11 +1,22 @@
-import type { PublicSystemInfo } from '../jellyfin/types';
+import type {
+    JellyfinSessionSummary,
+    PublicSystemInfo
+} from '../jellyfin/types';
 import { classifyServerAddress } from './networkDiagnostics';
+import type { ReceiverPreferences } from './preferences';
 
 export type ReachabilityLevel = 'error' | 'info' | 'ok' | 'warn';
 
 export interface ReachabilityCheckItem {
     readonly level: ReachabilityLevel;
     readonly text: string;
+}
+
+export interface RemoteSessionDisplay {
+    readonly detail: string;
+    readonly deviceName: string;
+    readonly hasDeviceName: boolean;
+    readonly label: string;
 }
 
 /**
@@ -171,4 +182,96 @@ export function evaluateCastReachability(
     }
 
     return Object.freeze(items);
+}
+
+/**
+ * Evaluate receiver preference combinations for conflicting or noteworthy playback trade-offs.
+ * @param prefs - Current ReceiverPreferences draft to inspect.
+ * @returns Frozen list of actionable diagnostic hints, or an empty array when no conflicts exist.
+ */
+export function evaluatePreferenceDiagnostics(
+    prefs: ReceiverPreferences
+): readonly ReachabilityCheckItem[] {
+    const items: ReachabilityCheckItem[] = [];
+
+    if (prefs.enableSurroundSound && prefs.forceStereoDownmix) {
+        items.push(
+            Object.freeze({
+                level: 'warn',
+                text: 'Force Stereo Downmix overrides Surround Sound passthrough — audio will be limited to 2.0 stereo.'
+            })
+        );
+    }
+
+    if (!prefs.enableHdr && prefs.disableDolbyVision) {
+        items.push(
+            Object.freeze({
+                level: 'info',
+                text: 'HDR playback is disabled, so Dolby Vision is already disabled.'
+            })
+        );
+    }
+
+    if (
+        !prefs.enableClientSubtitles &&
+        (prefs.enableAssSubtitles || prefs.enablePgsSubtitles)
+    ) {
+        items.push(
+            Object.freeze({
+                level: 'info',
+                text: 'Client-side canvas subtitles are disabled; ASS/SSA and PGS tracks will fall back to server burn-in.'
+            })
+        );
+    }
+
+    if (prefs.bufferProfile === 'fast' && prefs.maxBitrateCap === null) {
+        items.push(
+            Object.freeze({
+                level: 'info',
+                text: 'Fast Startup buffer with no bitrate cap may stall on high-bitrate 4K streams over Wi-Fi.'
+            })
+        );
+    }
+
+    return Object.freeze(items);
+}
+
+/**
+ * Format an active Jellyfin Cast session summary into clean selector and status labels.
+ * @param session - Active JellyfinSessionSummary reported by Jellyfin /Sessions.
+ * @returns Frozen RemoteSessionDisplay with option label, detail line, and normalized device name.
+ */
+export function formatRemoteSessionSummary(
+    session: JellyfinSessionSummary
+): RemoteSessionDisplay {
+    const rawDeviceName = session.DeviceName?.trim() ?? '';
+    const hasDeviceName = rawDeviceName.length > 0;
+    const deviceName = hasDeviceName ? rawDeviceName : 'Chromecast';
+    const version = session.ApplicationVersion?.trim() ?? '';
+    const label = version ? `${deviceName} (v${version})` : deviceName;
+    const rawTitle = session.NowPlayingItem?.Name?.trim() ?? '';
+    const rawSeries = session.NowPlayingItem?.SeriesName?.trim() ?? '';
+    const nowPlayingTitle =
+        rawSeries && rawTitle ? `${rawSeries} — ${rawTitle}` : rawTitle;
+    let playStateText: string;
+
+    if (nowPlayingTitle) {
+        playStateText =
+            session.PlayState?.IsPaused === true
+                ? `Paused: ${nowPlayingTitle}`
+                : `Playing: ${nowPlayingTitle}`;
+    } else {
+        playStateText = 'Idle / Ready';
+    }
+
+    const detail = version
+        ? `${deviceName} · v${version} · ${playStateText}`
+        : `${deviceName} · ${playStateText}`;
+
+    return Object.freeze({
+        detail,
+        deviceName,
+        hasDeviceName,
+        label
+    });
 }

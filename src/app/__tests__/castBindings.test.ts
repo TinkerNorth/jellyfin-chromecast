@@ -206,6 +206,12 @@ describe('bindCastRuntime', () => {
                             DeliveryUrl: '/subs/5.ass',
                             Index: 5,
                             Type: 'Subtitle'
+                        },
+                        {
+                            Codec: 'vtt',
+                            DeliveryMethod: 'Hls',
+                            Index: 6,
+                            Type: 'Subtitle'
                         }
                     ]
                 },
@@ -234,10 +240,16 @@ describe('bindCastRuntime', () => {
                 subtitleStreamIndex: null
             }
         };
-        expect(runtime.triggerEditTracksInterceptor([10, 2])).toBe(false);
+        expect(runtime.triggerEditTracksInterceptor([10, 2])).toBe(true);
         expect(events.at(-1)).toStrictEqual({
             currentMediaTimeSec: 22,
             index: 2,
+            type: 'SetSubtitleStreamIndexRequested'
+        });
+        expect(runtime.triggerEditTracksInterceptor([10, 6])).toBe(false);
+        expect(events.at(-1)).toStrictEqual({
+            currentMediaTimeSec: 22,
+            index: 6,
             type: 'SetSubtitleStreamIndexRequested'
         });
         expect(runtime.triggerEditTracksInterceptor([3])).toBe(true);
@@ -381,6 +393,12 @@ describe('bindCastRuntime', () => {
                             DeliveryMethod: 'External',
                             DeliveryUrl: '/subs/5.ass',
                             Index: 5,
+                            Type: 'Subtitle'
+                        },
+                        {
+                            Codec: 'vtt',
+                            DeliveryMethod: 'Hls',
+                            Index: 6,
                             Type: 'Subtitle'
                         }
                     ]
@@ -885,5 +903,214 @@ describe('bindCastRuntime', () => {
         ]);
 
         unbindNoCallback();
+    });
+
+    test('resolves Shaka HLS in-band CAF text tracks without clobbering to -1 or colliding with audio track IDs', () => {
+        const runtime = new FakeCastRuntime();
+        const events: ReceiverEvent[] = [];
+        let state: ReceiverState = {
+            ...createInitialState(),
+            auth: {
+                accessToken: 'tok-hls-sub',
+                clientVersion: '4.4.0',
+                deviceId: 'dev-1',
+                deviceName: 'Cast Ultra',
+                serverAddress: 'https://jf.example'
+            },
+            session: {
+                ...createInitialState().session,
+                audioStreamIndex: 1,
+                canClientSeek: true,
+                itemId: 'movie-hls',
+                mediaSource: {
+                    Id: 'ms-hls',
+                    MediaStreams: [
+                        {
+                            Codec: 'aac',
+                            Index: 1,
+                            Language: 'eng',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 2,
+                            Language: 'jpn',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'vtt',
+                            DeliveryMethod: 'Hls',
+                            Index: 6,
+                            Language: 'en',
+                            Type: 'Subtitle'
+                        },
+                        {
+                            Codec: 'vtt',
+                            DeliveryMethod: 'Hls',
+                            Index: 8,
+                            Language: null,
+                            Type: 'Subtitle'
+                        },
+                        {
+                            Codec: 'vtt',
+                            DeliveryMethod: 'Hls',
+                            Index: 7,
+                            Language: 'fr',
+                            Type: 'Subtitle'
+                        },
+                        {
+                            Codec: 'vtt',
+                            DeliveryMethod: 'Hls',
+                            Index: null,
+                            Language: 'de',
+                            Type: 'Subtitle'
+                        }
+                    ]
+                },
+                playMethod: 'Transcode',
+                subtitleStreamIndex: null
+            }
+        };
+
+        const unbind = bindCastRuntime({
+            castRuntime: runtime,
+            clientVersion: '4.4.0',
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getState: () => state,
+            nowMs: () => 50_000,
+            onReady: vi.fn(),
+            onShutdown: vi.fn()
+        });
+
+        runtime.currentTimeSec = 42;
+        runtime.setTextTracks([
+            { language: 'en-US', trackId: 2 },
+            { language: 'fr-CA', trackId: 101 },
+            { language: 'es', trackId: 102 },
+            { trackId: 103 }
+        ]);
+
+        // Shaka trackId 2 collides numerically with Audio stream Index 2 -> treated as text track, not audio switch!
+        expect(runtime.triggerEditTracksInterceptor([2])).toBe(false);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 42,
+                index: 6,
+                type: 'SetSubtitleStreamIndexRequested'
+            }
+        ]);
+
+        // Shaka trackId 101 matches Jellyfin HLS Subtitle Index 7 via RFC 5646 language prefix (fr-CA -> fr)
+        events.length = 0;
+        expect(runtime.triggerEditTracksInterceptor([101])).toBe(false);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 42,
+                index: 7,
+                type: 'SetSubtitleStreamIndexRequested'
+            }
+        ]);
+
+        // Unmatched language or missing language on CAF text track falls back to first HLS subtitle stream
+        events.length = 0;
+        expect(runtime.triggerEditTracksInterceptor([102])).toBe(false);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 42,
+                index: 6,
+                type: 'SetSubtitleStreamIndexRequested'
+            }
+        ]);
+
+        events.length = 0;
+        expect(runtime.triggerEditTracksInterceptor([103])).toBe(false);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 42,
+                index: 6,
+                type: 'SetSubtitleStreamIndexRequested'
+            }
+        ]);
+
+        // Empty activeTrackIds explicitly disables subtitles
+        events.length = 0;
+        expect(runtime.triggerEditTracksInterceptor([])).toBe(false);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 42,
+                index: -1,
+                type: 'SetSubtitleStreamIndexRequested'
+            }
+        ]);
+
+        // CAF text track selected when MediaSource has NO HLS subtitle streams resolves to -1
+        state = {
+            ...state,
+            session: {
+                ...state.session,
+                mediaSource: {
+                    Id: 'ms-no-hls',
+                    MediaStreams: [
+                        {
+                            Codec: 'aac',
+                            Index: 1,
+                            Language: 'eng',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'srt',
+                            DeliveryMethod: 'Encode',
+                            Index: 3,
+                            Language: 'en',
+                            Type: 'Subtitle'
+                        }
+                    ]
+                }
+            }
+        };
+        events.length = 0;
+        expect(runtime.triggerEditTracksInterceptor([101])).toBe(false);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 42,
+                index: -1,
+                type: 'SetSubtitleStreamIndexRequested'
+            }
+        ]);
+
+        unbind();
+
+        // Runtime without optional getTextTracks degrades gracefully
+        const runtimeWithoutTextTracks = new FakeCastRuntime();
+
+        Reflect.set(runtimeWithoutTextTracks, 'getTextTracks', undefined);
+        events.length = 0;
+
+        const unbindNoText = bindCastRuntime({
+            castRuntime: runtimeWithoutTextTracks,
+            clientVersion: '4.4.0',
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getState: () => state,
+            nowMs: () => 50_000,
+            onReady: vi.fn(),
+            onShutdown: vi.fn()
+        });
+
+        expect(
+            runtimeWithoutTextTracks.triggerEditTracksInterceptor([99])
+        ).toBe(false);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 0,
+                index: -1,
+                type: 'SetSubtitleStreamIndexRequested'
+            }
+        ]);
+
+        unbindNoText();
     });
 });

@@ -1,4 +1,5 @@
 import { resolveLocale, t } from '../i18n';
+import { isPhotoItem } from '../mediaSource';
 import {
     parseReceiverPreferences,
     type ReceiverPreferences
@@ -21,9 +22,15 @@ import {
     maybeCloseLiveStreamEffect,
     OSD_STATUS_TOAST_DURATION_MS,
     OSD_TOAST_DURATION_MS,
+    pausePhoto,
+    recordBreadcrumb,
     type ReduceResult,
     transition
 } from './helpers';
+
+const MS_PER_MINUTE = 60_000;
+const SLEEP_TIMER_MAX_MINUTES = 240;
+const SLEEP_TIMER_MIN_MINUTES = 1;
 
 const EMPTY_SYNC_PLAY: SyncPlayUiState = Object.freeze({
     groupId: null,
@@ -75,6 +82,10 @@ export function handleAuthenticate(
         effects.push(
             { serverKey, type: 'ReportCapabilities' },
             { type: 'FetchPreferences' },
+            {
+                feedSource: state.preferences.ambientFeedSource,
+                type: 'FetchBrowseItems'
+            },
             { auth: event.auth, type: 'ConnectWebSocket' }
         );
     }
@@ -140,15 +151,21 @@ function didProfilePreferencesChange(
     next: ReceiverPreferences
 ): boolean {
     return (
+        prev.disableDolbyVision !== next.disableDolbyVision ||
+        prev.disableHevc !== next.disableHevc ||
+        prev.enableAssSubtitles !== next.enableAssSubtitles ||
         prev.enableClientSubtitles !== next.enableClientSubtitles ||
         prev.enableHdr !== next.enableHdr ||
+        prev.enablePgsSubtitles !== next.enablePgsSubtitles ||
         prev.enableSurroundSound !== next.enableSurroundSound ||
-        prev.maxBitrateCap !== next.maxBitrateCap
+        prev.forceStereoDownmix !== next.forceStereoDownmix ||
+        prev.maxBitrateCap !== next.maxBitrateCap ||
+        prev.maxResolutionCap !== next.maxResolutionCap
     );
 }
 
 /**
- * Store loaded Jellyfin DisplayPreferences, sync statsVisible, and re-report capabilities if profile overrides changed.
+ * Store loaded Jellyfin DisplayPreferences, apply buffer profile, refresh ambient browse items when authenticated, sync statsVisible, and re-report capabilities if profile overrides changed.
  * @param state - Current ReceiverState.
  * @param event - Incoming PreferencesLoaded event.
  * @returns Frozen ReduceResult.
@@ -160,15 +177,24 @@ export function handlePreferencesLoaded(
     const statsChanged =
         event.preferences.showStatsOverlay !==
         state.preferences.showStatsOverlay;
-    const effects: ReceiverEffect[] = [];
+    const effects: ReceiverEffect[] = [
+        {
+            profile: event.preferences.bufferProfile,
+            type: 'ApplyBufferProfile'
+        }
+    ];
 
-    if (
-        state.auth &&
-        didProfilePreferencesChange(state.preferences, event.preferences)
-    ) {
+    if (state.auth) {
+        if (didProfilePreferencesChange(state.preferences, event.preferences)) {
+            effects.push({
+                serverKey: `${state.auth.serverAddress}|${state.auth.accessToken}`,
+                type: 'ReportCapabilities'
+            });
+        }
+
         effects.push({
-            serverKey: `${state.auth.serverAddress}|${state.auth.accessToken}`,
-            type: 'ReportCapabilities'
+            feedSource: event.preferences.ambientFeedSource,
+            type: 'FetchBrowseItems'
         });
     }
 
@@ -185,14 +211,101 @@ export function handlePreferencesLoaded(
 }
 
 /**
- * Merge a partial preferences patch from a Cast sender, sync statsVisible, broadcast the update, and re-report capabilities if needed.
+ * Store ambient browse shelf items loaded from the user's configured Jellyfin feed source.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming BrowseItemsLoaded event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleBrowseItemsLoaded(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'BrowseItemsLoaded' }>
+): ReduceResult {
+    return transition({
+        ...state,
+        browseItems: Object.freeze([...event.items])
+    });
+}
+
+/**
+ * Request a fresh Jellyfin DisplayPreferences fetch when authenticated.
+ * @param state - Current ReceiverState.
+ * @returns Frozen ReduceResult.
+ */
+export function handleReloadPreferencesRequested(
+    state: ReceiverState
+): ReduceResult {
+    if (!state.auth) {
+        return transition(state);
+    }
+
+    return transition(state, [{ type: 'FetchPreferences' }]);
+}
+
+/**
+ * Apply an in-memory live preference preview without persisting, updating buffer profile or idle ambient browse shelf when changed.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming PreviewPreferencesRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handlePreviewPreferencesRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'PreviewPreferencesRequested' }>,
+    nowMs: number
+): ReduceResult {
+    const nextPrefs = parseReceiverPreferences(event.patch, state.preferences);
+    const statsChanged =
+        nextPrefs.showStatsOverlay !== state.preferences.showStatsOverlay;
+    const effects: ReceiverEffect[] = [];
+
+    if (nextPrefs.bufferProfile !== state.preferences.bufferProfile) {
+        effects.push({
+            profile: nextPrefs.bufferProfile,
+            type: 'ApplyBufferProfile'
+        });
+    }
+
+    if (
+        state.auth !== null &&
+        nextPrefs.ambientFeedSource !== state.preferences.ambientFeedSource
+    ) {
+        effects.push({
+            feedSource: nextPrefs.ambientFeedSource,
+            type: 'FetchBrowseItems'
+        });
+    }
+
+    const changedKeys = Object.keys(event.patch).sort().join(',');
+
+    return transition(
+        {
+            ...state,
+            breadcrumbs: recordBreadcrumb(
+                state,
+                'prefs_preview',
+                changedKeys || 'none',
+                nowMs
+            ),
+            preferences: nextPrefs,
+            statsVisible: statsChanged
+                ? nextPrefs.showStatsOverlay
+                : state.statsVisible
+        },
+        effects
+    );
+}
+
+/**
+ * Merge a partial preferences patch from a Cast sender, sync statsVisible, broadcast the update, and emit profile/buffer/browse effects as needed.
  * @param state - Current ReceiverState.
  * @param event - Incoming UpdatePreferencesRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleUpdatePreferencesRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'UpdatePreferencesRequested' }>
+    event: Extract<ReceiverEvent, { type: 'UpdatePreferencesRequested' }>,
+    nowMs: number
 ): ReduceResult {
     const nextPrefs = parseReceiverPreferences(event.patch, state.preferences);
     const statsChanged =
@@ -217,15 +330,276 @@ export function handleUpdatePreferencesRequested(
         });
     }
 
+    if (nextPrefs.bufferProfile !== state.preferences.bufferProfile) {
+        effects.push({
+            profile: nextPrefs.bufferProfile,
+            type: 'ApplyBufferProfile'
+        });
+    }
+
+    if (
+        state.auth &&
+        nextPrefs.ambientFeedSource !== state.preferences.ambientFeedSource
+    ) {
+        effects.push({
+            feedSource: nextPrefs.ambientFeedSource,
+            type: 'FetchBrowseItems'
+        });
+    }
+
+    const changedKeys = Object.keys(event.patch).sort().join(',');
+
     return transition(
         {
             ...state,
+            breadcrumbs: recordBreadcrumb(
+                state,
+                'prefs_updated',
+                changedKeys || 'none',
+                nowMs
+            ),
             preferences: nextPrefs,
             statsVisible: statsChanged
                 ? nextPrefs.showStatsOverlay
                 : state.statsVisible
         },
         effects
+    );
+}
+
+/**
+ * Configure, update, or cancel the receiver sleep timer and emit the matching timer effect and OSD toast.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SleepTimerRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSleepTimerRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SleepTimerRequested' }>,
+    nowMs: number
+): ReduceResult {
+    if (event.mode === 'end_of_item') {
+        const osd = createOsdToast(
+            'sleep',
+            'violet',
+            t('sleepTimerEndOfItem', state.locale),
+            nowMs,
+            OSD_STATUS_TOAST_DURATION_MS
+        );
+
+        return transition(
+            {
+                ...state,
+                breadcrumbs: recordBreadcrumb(
+                    state,
+                    'sleep_timer',
+                    'end_of_item',
+                    nowMs
+                ),
+                osdToast: osd.toast,
+                sleepTimer: Object.freeze({
+                    expiresAtMs: null,
+                    mode: 'end_of_item',
+                    totalMinutes: null
+                })
+            },
+            [{ type: 'CancelSleepTimer' }, osd.effect]
+        );
+    }
+
+    const rawMinutes = event.minutes;
+
+    if (
+        event.mode === 'off' ||
+        typeof rawMinutes !== 'number' ||
+        !Number.isFinite(rawMinutes) ||
+        rawMinutes <= 0
+    ) {
+        const osd = createOsdToast(
+            'sleep',
+            'frost',
+            t('sleepTimerCancelled', state.locale),
+            nowMs,
+            OSD_STATUS_TOAST_DURATION_MS
+        );
+
+        return transition(
+            {
+                ...state,
+                breadcrumbs: recordBreadcrumb(
+                    state,
+                    'sleep_timer',
+                    'off',
+                    nowMs
+                ),
+                osdToast: osd.toast,
+                sleepTimer: null
+            },
+            [{ type: 'CancelSleepTimer' }, osd.effect]
+        );
+    }
+
+    const minutes = Math.min(
+        SLEEP_TIMER_MAX_MINUTES,
+        Math.max(SLEEP_TIMER_MIN_MINUTES, Math.round(rawMinutes))
+    );
+    const delayMs = minutes * MS_PER_MINUTE;
+    const osd = createOsdToast(
+        'sleep',
+        'violet',
+        t('sleepTimerMinutes', state.locale, { minutes }),
+        nowMs,
+        OSD_STATUS_TOAST_DURATION_MS
+    );
+
+    return transition(
+        {
+            ...state,
+            breadcrumbs: recordBreadcrumb(
+                state,
+                'sleep_timer',
+                `${minutes}m`,
+                nowMs
+            ),
+            osdToast: osd.toast,
+            sleepTimer: Object.freeze({
+                expiresAtMs: nowMs + delayMs,
+                mode: 'minutes',
+                totalMinutes: minutes
+            })
+        },
+        [{ delayMs, type: 'ScheduleSleepTimer' }, osd.effect]
+    );
+}
+
+/**
+ * Handle sleep timer expiration by clearing timer state, emitting an amber OSD toast, cancelling pending loads, or pausing active playback/slideshows.
+ * @param state - Current ReceiverState.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSleepTimerExpired(
+    state: ReceiverState,
+    nowMs: number
+): ReduceResult {
+    const breadcrumbs = recordBreadcrumb(
+        state,
+        'sleep_timer',
+        'expired',
+        nowMs
+    );
+    const osd = createOsdToast(
+        'sleep',
+        'amber',
+        t('sleepTimerTriggered', state.locale),
+        nowMs,
+        OSD_STATUS_TOAST_DURATION_MS
+    );
+
+    if (state.phase === 'loading' || state.phase === 'resolving') {
+        const stopEffects: ReceiverEffect[] = [
+            ...cancelErrorTimers(),
+            { timerId: 'buffering', type: 'CancelOverlayTimer' },
+            { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
+            { timerId: 'photo_slide', type: 'CancelOverlayTimer' },
+            { timerId: 'photo_caption', type: 'CancelOverlayTimer' },
+            { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
+            { type: 'CancelSleepTimer' },
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
+            { type: 'ClearTrickplayCache' }
+        ];
+
+        if (
+            state.session.playMethod === 'Transcode' &&
+            state.session.playSessionId
+        ) {
+            stopEffects.push({
+                playSessionId: state.session.playSessionId,
+                type: 'StopActiveEncodings'
+            });
+        }
+
+        const closeLive = maybeCloseLiveStreamEffect(
+            state.session.liveStreamId
+        );
+
+        if (closeLive) {
+            stopEffects.push(closeLive);
+        }
+
+        if (state.session.itemId && state.session.playSessionId) {
+            const { params, senderData } = buildProgressPair(
+                state,
+                state.currentMediaTimeSec
+            );
+
+            stopEffects.push({ params, senderData, type: 'ReportStopped' });
+        }
+
+        if (!isPhotoItem(state.session.item)) {
+            stopEffects.push({ type: 'PlayerStop' });
+        }
+
+        if (state.auth !== null) {
+            stopEffects.push({ type: 'StartBackdropRotation' });
+        }
+
+        stopEffects.push(osd.effect);
+
+        return transition(
+            {
+                ...state,
+                ...createClearedPlaybackFields(),
+                breadcrumbs,
+                loadGeneration: state.loadGeneration + 1,
+                osdToast: osd.toast,
+                overlayIntent: 'waiting',
+                pendingItem: null,
+                phase: 'idle',
+                queue: createEmptyQueue(),
+                session: createEmptySession(),
+                sleepTimer: null
+            },
+            stopEffects
+        );
+    }
+
+    if (state.phase === 'playing' || state.phase === 'buffering') {
+        if (isPhotoItem(state.session.item)) {
+            return pausePhoto(
+                {
+                    ...state,
+                    breadcrumbs,
+                    osdToast: osd.toast,
+                    sleepTimer: null
+                },
+                nowMs,
+                [{ type: 'CancelSleepTimer' }, osd.effect]
+            );
+        }
+
+        return transition(
+            {
+                ...state,
+                breadcrumbs,
+                osdToast: osd.toast,
+                sleepTimer: null
+            },
+            [{ type: 'CancelSleepTimer' }, osd.effect, { type: 'PlayerPause' }]
+        );
+    }
+
+    return transition(
+        {
+            ...state,
+            breadcrumbs,
+            osdToast: osd.toast,
+            sleepTimer: null
+        },
+        [{ type: 'CancelSleepTimer' }, osd.effect]
     );
 }
 
@@ -649,15 +1023,21 @@ export function handleSyncPlayCommandPending(
  * Record Jellyfin WebSocket connectivity status and reconnection attempt counter.
  * @param state - Current ReceiverState.
  * @param event - Incoming WebSocketStatusChanged event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleWebSocketStatusChanged(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'WebSocketStatusChanged' }>
+    event: Extract<ReceiverEvent, { type: 'WebSocketStatusChanged' }>,
+    nowMs: number
 ): ReduceResult {
+    const attempt = Math.max(0, event.attempt);
+    const detail = attempt > 0 ? `${event.status} (#${attempt})` : event.status;
+
     return transition({
         ...state,
-        wsReconnectAttempt: Math.max(0, event.attempt),
+        breadcrumbs: recordBreadcrumb(state, 'ws', detail, nowMs),
+        wsReconnectAttempt: attempt,
         wsStatus: event.status
     });
 }
@@ -800,6 +1180,7 @@ export function handleShutdownRequested(
     const effects: ReceiverEffect[] = [
         ...cancelErrorTimers(),
         { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
+        { type: 'CancelSleepTimer' },
         { type: 'StopBackdropRotation' },
         { type: 'StopTranscoderPing' },
         { type: 'ClearClientSubtitle' },
@@ -853,6 +1234,7 @@ export function handleShutdownRequested(
             playbackRate: 1,
             queue: createEmptyQueue(),
             session: createEmptySession(),
+            sleepTimer: null,
             syncPlay: EMPTY_SYNC_PLAY,
             syncPlayGroupId: null
         },

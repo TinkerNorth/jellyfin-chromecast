@@ -239,8 +239,11 @@ class MockPlaybackConfig {
  */
 class MockCastReceiverOptions {
     public disableIdleTimeout?: boolean;
+    public mediaElement?: unknown;
     public playbackConfig?: MockPlaybackConfig;
+    public skipMplLoad?: boolean;
     public supportedCommands?: number;
+    public useShakaForHls?: boolean;
 }
 
 interface InsertedQueueBatch {
@@ -302,6 +305,9 @@ interface MockCafHarness {
         >;
         readonly sendLocalMediaRequest: ReturnType<
             typeof vi.fn<(request: unknown) => void>
+        >;
+        readonly setApplicationState: ReturnType<
+            typeof vi.fn<(statusText: string) => void>
         >;
         readonly stop: ReturnType<typeof vi.fn<() => void>>;
     };
@@ -416,6 +422,7 @@ function installMockCaf(): MockCafHarness {
             localMediaRequests.push(request);
         }
     );
+    const setApplicationState = vi.fn<(statusText: string) => void>();
     const stop = vi.fn<() => void>();
 
     /**
@@ -576,6 +583,7 @@ function installMockCaf(): MockCafHarness {
             removeListener(systemListeners, type, listener);
         },
         sendCustomMessage,
+        setApplicationState,
         start: (options: MockCastReceiverOptions): void => {
             startOptions = options;
         }
@@ -767,6 +775,7 @@ function installMockCaf(): MockCafHarness {
             seek,
             sendCustomMessage,
             sendLocalMediaRequest,
+            setApplicationState,
             stop
         },
         playerListeners,
@@ -901,7 +910,7 @@ afterEach(() => {
 });
 
 describe('createCafRuntime', () => {
-    test('configures PlaybackConfig, Controls, supportedCommands, and auth header injection on start()', () => {
+    test('configures PlaybackConfig, pure video options, supportedCommands, and auth header injection on start()', () => {
         const env = installMockCaf();
         const runtime = createCafRuntime();
 
@@ -911,6 +920,9 @@ describe('createCafRuntime', () => {
 
         expect(options).not.toBeNull();
         expect(options?.disableIdleTimeout).toBe(false);
+        expect(options?.mediaElement).toBeUndefined();
+        expect(options?.skipMplLoad).toBe(true);
+        expect(options?.useShakaForHls).toBe(true);
         expect(options?.supportedCommands).toBe(
             12303 | 64 | 128 | 262144 | 4096 | 8192
         );
@@ -935,13 +947,8 @@ describe('createCafRuntime', () => {
                 stallThreshold: 1
             }
         });
-        expect(env.clearedDefaultSlots()).toBe(true);
-        expect(env.assignedButtons).toStrictEqual([
-            { button: 'queue-prev', slot: 'slot-secondary-1' },
-            { button: 'seek-backward-30', slot: 'slot-primary-1' },
-            { button: 'seek-forward-30', slot: 'slot-primary-2' },
-            { button: 'queue-next', slot: 'slot-secondary-2' }
-        ]);
+        expect(env.clearedDefaultSlots()).toBe(false);
+        expect(env.assignedButtons).toStrictEqual([]);
 
         const manifestHandler = options?.playbackConfig?.manifestRequestHandler;
         const segmentHandler = options?.playbackConfig?.segmentRequestHandler;
@@ -1011,7 +1018,188 @@ describe('createCafRuntime', () => {
         expect(afterClearReq.headers).toBeUndefined();
     });
 
-    test('assigns touch captions button on touch-enabled devices and sizes Shaka buffer/bandwidth dynamically per load', () => {
+    test('attaches pure <video id="video-player"> via options.mediaElement and falls back to <cast-media-player>', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+
+        /**
+         * Stub HTMLMediaElement base class for instanceof checks in Node.
+         */
+        class FakeHtmlMediaElement {
+            public readonly paused = false;
+        }
+
+        vi.stubGlobal('HTMLMediaElement', FakeHtmlMediaElement);
+
+        const realVideo = new FakeHtmlMediaElement();
+        let byIdResult: unknown = realVideo;
+        let queryResult: unknown = null;
+
+        vi.stubGlobal('document', {
+            getElementById: (id: string): unknown =>
+                id === 'video-player' ? byIdResult : null,
+            querySelector: (): unknown => queryResult
+        });
+
+        runtime.start();
+        expect(env.getStartOptions()?.mediaElement).toBe(realVideo);
+
+        // Non-HTMLMediaElement stub with play() method
+        const playStubVideo = { play: vi.fn() };
+
+        byIdResult = playStubVideo;
+        runtime.start();
+        expect(env.getStartOptions()?.mediaElement).toBe(playStubVideo);
+
+        // Non-HTMLMediaElement stub with tagName === 'VIDEO'
+        const tagVideo = { tagName: 'VIDEO' };
+
+        byIdResult = tagVideo;
+        runtime.start();
+        expect(env.getStartOptions()?.mediaElement).toBe(tagVideo);
+
+        // Non-video element with id="video-player" (e.g. legacy <cast-media-player>) falls back
+        const innerVideo = { tagName: 'VIDEO' };
+
+        byIdResult = { tagName: 'CAST-MEDIA-PLAYER' };
+        queryResult = { getMediaElement: (): unknown => innerVideo };
+        runtime.start();
+        expect(env.getStartOptions()?.mediaElement).toBe(innerVideo);
+
+        // Missing both #video-player and <cast-media-player> leaves mediaElement unset
+        byIdResult = null;
+        queryResult = null;
+        runtime.start();
+        expect(env.getStartOptions()?.mediaElement).toBeUndefined();
+    });
+
+    test('updates CAF application state safely and ignores empty strings or CAF errors', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+
+        runtime.setApplicationState?.('');
+        runtime.setApplicationState?.('   ');
+        expect(env.mocks.setApplicationState).not.toHaveBeenCalled();
+
+        runtime.setApplicationState?.('  Playing Dune: Part Two  ');
+        expect(env.mocks.setApplicationState).toHaveBeenCalledTimes(1);
+        expect(env.mocks.setApplicationState).toHaveBeenCalledWith(
+            'Playing Dune: Part Two'
+        );
+
+        env.mocks.setApplicationState.mockImplementationOnce(() => {
+            throw new Error('Context unavailable');
+        });
+        expect(() => {
+            runtime.setApplicationState?.('Ready to cast');
+        }).not.toThrow();
+    });
+
+    test('applies fast, balanced, and stable buffer profiles before and after start() across standard and high-bitrate loads', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+
+        const makeLoadReq = (bitrate: number): MockLoadRequestData => {
+            const media = new MockMediaInformation();
+
+            media.contentId = 'https://jf.example/Videos/1/stream.mp4';
+            media.customData = { bitrate };
+
+            const req = new MockLoadRequestData();
+
+            req.media = media;
+
+            return req;
+        };
+
+        // Calling setBufferProfile before start() configures initial PlaybackConfig.shakaConfig
+        runtime.setBufferProfile?.('fast');
+        runtime.start();
+
+        expect(
+            env.getStartOptions()?.playbackConfig?.shakaConfig
+        ).toMatchObject({
+            streaming: {
+                bufferBehind: 6,
+                bufferingGoal: 12,
+                rebufferingGoal: 1
+            }
+        });
+
+        const handler = env.getMediaPlaybackInfoHandler();
+
+        expect(
+            handler?.(makeLoadReq(20_000_000), new MockPlaybackConfig())
+                .shakaConfig
+        ).toMatchObject({
+            streaming: {
+                bufferBehind: 3,
+                bufferingGoal: 6,
+                rebufferingGoal: 1
+            }
+        });
+
+        // Respects Math.max(profileGoal, autoResumeDurationSec)
+        runtime.setAutoResumeDuration(15);
+        expect(
+            handler?.(makeLoadReq(20_000_000), new MockPlaybackConfig())
+                .shakaConfig
+        ).toMatchObject({
+            streaming: {
+                bufferBehind: 3,
+                bufferingGoal: 15,
+                rebufferingGoal: 1
+            }
+        });
+
+        // Switch to 'stable' after start() updates activePlaybackConfig.shakaConfig and future loads
+        runtime.setAutoResumeDuration(5);
+        runtime.setBufferProfile?.('stable');
+
+        expect(
+            env.getStartOptions()?.playbackConfig?.shakaConfig
+        ).toMatchObject({
+            streaming: {
+                bufferBehind: 12,
+                bufferingGoal: 24,
+                rebufferingGoal: 3
+            }
+        });
+        expect(
+            handler?.(makeLoadReq(25_000_000), new MockPlaybackConfig())
+                .shakaConfig
+        ).toMatchObject({
+            streaming: {
+                bufferBehind: 4,
+                bufferingGoal: 10,
+                rebufferingGoal: 3
+            }
+        });
+
+        // Switch back to 'balanced' after start()
+        runtime.setBufferProfile?.('balanced');
+        expect(
+            env.getStartOptions()?.playbackConfig?.shakaConfig
+        ).toMatchObject({
+            streaming: {
+                bufferBehind: 10,
+                bufferingGoal: 20,
+                rebufferingGoal: 2
+            }
+        });
+        expect(
+            handler?.(makeLoadReq(25_000_000), new MockPlaybackConfig())
+                .shakaConfig
+        ).toMatchObject({
+            streaming: {
+                bufferBehind: 4,
+                bufferingGoal: 8,
+                rebufferingGoal: 2
+            }
+        });
+    });
+
+    test('sizes Shaka buffer and bandwidth dynamically per load without legacy CAF Controls slots', () => {
         const env = installMockCaf();
         const runtime = createCafRuntime();
 
@@ -1027,12 +1215,8 @@ describe('createCafRuntime', () => {
         runtime.setAutoResumeDuration(2);
         runtime.start();
 
-        expect(env.assignedButtons).toStrictEqual([
-            { button: 'captions', slot: 'slot-secondary-1' },
-            { button: 'seek-backward-30', slot: 'slot-primary-1' },
-            { button: 'seek-forward-30', slot: 'slot-primary-2' },
-            { button: 'queue-next', slot: 'slot-secondary-2' }
-        ]);
+        expect(env.clearedDefaultSlots()).toBe(false);
+        expect(env.assignedButtons).toStrictEqual([]);
         expect(env.getStartOptions()?.playbackConfig?.initialBandwidth).toBe(
             12_000_000
         );
@@ -1089,7 +1273,7 @@ describe('createCafRuntime', () => {
         expect(explicitHighConfig?.initialBandwidth).toBe(12_000_000);
         expect(explicitHighConfig?.shakaConfig).toMatchObject({
             abr: { defaultBandwidthEstimate: 12_000_000 },
-            streaming: { bufferBehind: 6, bufferingGoal: 12 }
+            streaming: { bufferBehind: 4, bufferingGoal: 8 }
         });
 
         const missingMediaConfig = handler?.(
@@ -1111,7 +1295,7 @@ describe('createCafRuntime', () => {
         );
 
         expect(hlsMid4kConfig?.shakaConfig).toMatchObject({
-            streaming: { bufferBehind: 6, bufferingGoal: 12 }
+            streaming: { bufferBehind: 4, bufferingGoal: 8 }
         });
 
         const hlsHighConfig = handler?.(
@@ -1123,7 +1307,7 @@ describe('createCafRuntime', () => {
         );
 
         expect(hlsHighConfig?.shakaConfig).toMatchObject({
-            streaming: { bufferBehind: 6, bufferingGoal: 12 }
+            streaming: { bufferBehind: 4, bufferingGoal: 8 }
         });
 
         const hlsLowConfig = handler?.(
@@ -1155,7 +1339,7 @@ describe('createCafRuntime', () => {
         expect(hintHighConfig?.initialBandwidth).toBe(40_000_000);
         expect(hintHighConfig?.shakaConfig).toMatchObject({
             abr: { defaultBandwidthEstimate: 40_000_000 },
-            streaming: { bufferBehind: 6, bufferingGoal: 12 }
+            streaming: { bufferBehind: 4, bufferingGoal: 8 }
         });
 
         const envNoHint = installMockCaf();
@@ -1559,6 +1743,17 @@ describe('createCafRuntime', () => {
             { isInband: true, language: 'pt', trackId: 103, type: 'TEXT' }
         ]);
 
+        const listedTracks = runtime.getTextTracks?.();
+
+        expect(listedTracks).toStrictEqual([
+            { trackId: 2 },
+            { language: 'fr-CA', trackId: 5 },
+            { language: 'en-US', trackId: 101 },
+            { language: 'en', trackId: 102 },
+            { language: 'pt', trackId: 103 }
+        ]);
+        expect(Object.isFrozen(listedTracks)).toBe(true);
+
         runtime.applyTextTrack(null, createStyleSpec('NONE'));
         expect(env.getActiveTrackCalls()).toStrictEqual([null]);
         expect(env.getAppliedStyles()).toHaveLength(0);
@@ -1611,6 +1806,7 @@ describe('createCafRuntime', () => {
         });
 
         env.setTextManagerError(new Error('TextTracksManager unavailable'));
+        expect(runtime.getTextTracks?.()).toStrictEqual([]);
         expect(() => {
             runtime.applyTextTrack(5, createStyleSpec('OUTLINE'), 'en');
         }).not.toThrow();
@@ -2369,7 +2565,10 @@ describe('createCafRuntime', () => {
         expect(onPlaying).toHaveBeenLastCalledWith(1.25);
 
         // isBuffering: false while PAUSED or IDLE does not spuriously emit onPlaying
+        // and isBuffering: true while PAUSED does not hijack paused state into buffering
         env.setPlayerState('PAUSED');
+        env.dispatchPlayerEvent('BUFFERING', { isBuffering: true });
+        expect(onBuffering).toHaveBeenCalledTimes(1);
         env.dispatchPlayerEvent('BUFFERING', { isBuffering: false });
         env.setPlayerState('IDLE');
         env.dispatchPlayerEvent('BUFFERING', { isBuffering: false });
@@ -2388,6 +2587,7 @@ describe('createCafRuntime', () => {
         let queriedPlayer: unknown = null;
 
         vi.stubGlobal('document', {
+            getElementById: (): unknown => null,
             querySelector: (): unknown => queriedPlayer
         });
 

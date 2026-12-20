@@ -1,12 +1,20 @@
 import {
     formatClockTime,
     formatDisplayName,
+    formatMiscInfo,
     resolveBackdropImageUrl,
+    resolveItemPosterUrl,
     resolveLogoImageUrl,
-    resolvePrimaryImageUrl
+    resolvePrimaryImageUrl,
+    resolveProgressBarState
 } from '../domain/formatting';
 import { resolveLocale, t } from '../domain/i18n';
-import type { ReceiverEvent } from '../domain/state';
+import type { AmbientFeedSource } from '../domain/preferences';
+import type {
+    BrowseShelfItem,
+    ReceiverEvent,
+    WaitingBackdropState
+} from '../domain/state';
 import type { JellyfinClient } from '../jellyfin/client';
 import type { JellyfinItem } from '../jellyfin/types';
 import type { DomRenderer } from '../ui/renderer';
@@ -15,9 +23,14 @@ export const BACKDROP_POOL_TTL_MS = 300_000;
 export const BACKDROP_ROTATION_MS = 30_000;
 export const CLOCK_MIN_DELAY_MS = 1_000;
 export const CLOCK_MINUTE_MS = 60_000;
+export const MAX_BROWSE_SHELF_ITEMS = 8;
 
 const FALLBACK_BACKDROP_LIMIT = 5;
-const RESUME_BACKDROP_LIMIT = 5;
+const EMPTY_WAITING_BACKDROP: WaitingBackdropState = Object.freeze({
+    imageUrl: null,
+    label: '',
+    title: ''
+});
 
 interface BackdropCandidate {
     readonly isResume: boolean;
@@ -27,6 +40,8 @@ interface BackdropCandidate {
 
 export interface OverlayResolverDependencies {
     readonly dispatch: (event: ReceiverEvent) => void;
+    readonly getAmbientFeedSource?: () => AmbientFeedSource;
+    readonly getAmbientRotationMs?: () => number;
     readonly getClient: () => JellyfinClient | null;
     readonly getClock24h: () => boolean;
     readonly getDisplaySupported: () => boolean;
@@ -41,6 +56,7 @@ export interface OverlayResolverDependencies {
 }
 
 export interface OverlayResolver {
+    readonly fetchBrowseItems: (feedSource: AmbientFeedSource) => Promise<void>;
     readonly refreshClock: () => void;
     readonly resolveDetails: (itemId: string) => Promise<void>;
     readonly startClock: () => void;
@@ -89,11 +105,35 @@ export function createOverlayResolver(
 ): OverlayResolver {
     let activeAbort: AbortController | null = null;
     let backdropTimer: ReturnType<typeof setInterval> | null = null;
+    let browseAbort: AbortController | null = null;
     let cachedCandidates: readonly BackdropCandidate[] = [];
     let cachedClient: JellyfinClient | null = null;
+    let cachedFeedSource: AmbientFeedSource | null = null;
     let cachedPoolAtMs = 0;
     let candidateCursor = 0;
     let clockTimer: ReturnType<typeof setTimeout> | null = null;
+
+    /**
+     * Resolve the configured ambient feed source, defaulting to 'resume'.
+     * @returns Active AmbientFeedSource.
+     */
+    function getAmbientFeedSource(): AmbientFeedSource {
+        return deps.getAmbientFeedSource
+            ? deps.getAmbientFeedSource()
+            : 'resume';
+    }
+
+    /**
+     * Resolve the ambient backdrop rotation interval in milliseconds, defaulting to 30s.
+     * @returns Positive finite rotation interval in milliseconds.
+     */
+    function getAmbientRotationMs(): number {
+        const raw = deps.getAmbientRotationMs?.();
+
+        return raw !== undefined && Number.isFinite(raw) && raw > 0
+            ? raw
+            : BACKDROP_ROTATION_MS;
+    }
 
     /**
      * Cancel and replace the active overlay AbortController.
@@ -203,29 +243,34 @@ export function createOverlayResolver(
     }
 
     /**
-     * Stop waiting-backdrop rotation, ambient wall-clock ticks, and any in-flight overlay requests.
+     * Stop waiting-backdrop rotation, ambient wall-clock ticks, browse shelf fetches, and any in-flight overlay requests.
      */
     function stopAll(): void {
         stopBackdropRotation();
         clearClockTimer();
+        browseAbort?.abort();
+        browseAbort = null;
     }
 
     /**
-     * Fetch Continue Watching backdrop candidates, enriching with random PG-13 library items when fewer than 2 unique candidates exist.
+     * Fetch ambient backdrop candidates for the selected feed source, enriching with random PG-13 library items when fewer than 2 unique candidates exist.
      * @param client - Active JellyfinClient.
+     * @param feedSource - Active non-branded ambient feed source.
      * @param signal - AbortSignal for the active overlay refresh.
      * @returns Candidate list or null when aborted/disposed.
      */
     async function populateCandidatePool(
         client: JellyfinClient,
+        feedSource: Exclude<AmbientFeedSource, 'branded'>,
         signal: AbortSignal
     ): Promise<readonly BackdropCandidate[] | null> {
         const candidates: BackdropCandidate[] = [];
         const seenUrls = new Set<string>();
 
         try {
-            const resumeResponse = await client.getResumeItems(
-                RESUME_BACKDROP_LIMIT,
+            const feedItems = await client.getAmbientItems(
+                feedSource,
+                null,
                 signal
             );
 
@@ -233,7 +278,7 @@ export function createOverlayResolver(
                 return null;
             }
 
-            for (const item of resumeResponse.Items ?? []) {
+            for (const item of feedItems) {
                 const url = resolveBackdropImageUrl(
                     item,
                     client.auth.serverAddress
@@ -242,7 +287,7 @@ export function createOverlayResolver(
                 if (url && !seenUrls.has(url)) {
                     seenUrls.add(url);
                     candidates.push({
-                        isResume: true,
+                        isResume: feedSource === 'resume',
                         title: formatDisplayName(item),
                         url
                     });
@@ -298,7 +343,7 @@ export function createOverlayResolver(
     }
 
     /**
-     * Rotate across the cached waiting-backdrop candidate pool (refreshed every 5 minutes or on empty/client change), keeping the last good backdrop on preload failure.
+     * Rotate across the cached waiting-backdrop candidate pool (refreshed every 5 minutes or on empty/client/feed change), keeping the last good backdrop on preload failure.
      */
     async function fetchWaitingBackdrop(): Promise<void> {
         if (
@@ -310,6 +355,17 @@ export function createOverlayResolver(
             return;
         }
 
+        const feedSource = getAmbientFeedSource();
+
+        if (feedSource === 'branded') {
+            deps.dispatch({
+                backdrop: EMPTY_WAITING_BACKDROP,
+                type: 'WaitingBackdropLoaded'
+            });
+
+            return;
+        }
+
         const client = deps.getClient();
 
         if (!client) {
@@ -318,22 +374,33 @@ export function createOverlayResolver(
 
         const signal = resetAbort();
         const clientChanged = cachedClient !== client;
+        const feedSourceChanged = cachedFeedSource !== feedSource;
         const poolExpired =
             deps.nowMs() - cachedPoolAtMs >= BACKDROP_POOL_TTL_MS;
 
-        if (clientChanged || cachedCandidates.length === 0 || poolExpired) {
-            const refreshed = await populateCandidatePool(client, signal);
+        if (
+            clientChanged ||
+            feedSourceChanged ||
+            cachedCandidates.length === 0 ||
+            poolExpired
+        ) {
+            const refreshed = await populateCandidatePool(
+                client,
+                feedSource,
+                signal
+            );
 
             if (refreshed === null) {
                 return;
             }
 
-            if (clientChanged) {
+            if (clientChanged || feedSourceChanged) {
                 candidateCursor = 0;
             }
 
             cachedCandidates = refreshed;
             cachedClient = client;
+            cachedFeedSource = feedSource;
             cachedPoolAtMs = deps.nowMs();
         }
 
@@ -374,24 +441,114 @@ export function createOverlayResolver(
     }
 
     /**
-     * Start rotating waiting backdrops every 30s and fetch one immediately when ambient fanart is enabled.
+     * Start rotating waiting backdrops at the configured interval and fetch one immediately when ambient fanart is enabled.
+     * Clears waiting backdrop without fetching artwork when ambientFeedSource is 'branded'.
      */
     function startWaitingBackdropRotation(): void {
         stopBackdropRotation();
 
-        if (
-            !deps.getDisplaySupported() ||
-            deps.isDisposed() ||
-            !isFanartEnabled() ||
-            !deps.getClient()
-        ) {
+        if (!deps.getDisplaySupported() || deps.isDisposed()) {
+            return;
+        }
+
+        if (getAmbientFeedSource() === 'branded') {
+            deps.dispatch({
+                backdrop: EMPTY_WAITING_BACKDROP,
+                type: 'WaitingBackdropLoaded'
+            });
+
+            return;
+        }
+
+        if (!isFanartEnabled() || !deps.getClient()) {
             return;
         }
 
         backdropTimer = setInterval(() => {
             void fetchWaitingBackdrop();
-        }, BACKDROP_ROTATION_MS);
+        }, getAmbientRotationMs());
         void fetchWaitingBackdrop();
+    }
+
+    /**
+     * Fetch up to 8 interactive browse shelf items for touch/D-pad idle browsing, falling back to 'resume' when feedSource is 'branded'.
+     * @param feedSource - Active AmbientFeedSource preference.
+     */
+    async function fetchBrowseItems(
+        feedSource: AmbientFeedSource
+    ): Promise<void> {
+        if (!deps.getDisplaySupported() || deps.isDisposed()) {
+            return;
+        }
+
+        const client = deps.getClient();
+
+        if (!client) {
+            return;
+        }
+
+        browseAbort?.abort();
+        browseAbort = new AbortController();
+
+        const { signal } = browseAbort;
+        const effectiveFeed = feedSource === 'branded' ? 'resume' : feedSource;
+
+        try {
+            const rawItems = await client.getAmbientItems(
+                effectiveFeed,
+                null,
+                signal
+            );
+
+            if (isAborted(signal) || deps.isDisposed()) {
+                return;
+            }
+
+            const { serverAddress } = client.auth;
+            const items: BrowseShelfItem[] = [];
+
+            for (const item of rawItems) {
+                if (items.length >= MAX_BROWSE_SHELF_ITEMS) {
+                    break;
+                }
+
+                const id = item.Id?.trim();
+
+                if (!id) {
+                    continue;
+                }
+
+                const progress = resolveProgressBarState(item);
+                const trimmedSeries = item.SeriesName?.trim() ?? '';
+                const subtitle =
+                    trimmedSeries.length > 0
+                        ? trimmedSeries
+                        : formatMiscInfo(item);
+                const imageUrl =
+                    resolveItemPosterUrl(item, serverAddress) ??
+                    resolveBackdropImageUrl(item, serverAddress);
+
+                items.push(
+                    Object.freeze({
+                        id,
+                        imageUrl,
+                        item,
+                        progressPct: progress.visible
+                            ? progress.percentage
+                            : null,
+                        subtitle,
+                        title: formatDisplayName(item)
+                    })
+                );
+            }
+
+            deps.dispatch({
+                items: Object.freeze(items),
+                type: 'BrowseItemsLoaded'
+            });
+        } catch {
+            return;
+        }
     }
 
     /**
@@ -464,6 +621,7 @@ export function createOverlayResolver(
     }
 
     return Object.freeze({
+        fetchBrowseItems,
         refreshClock: emitClockTick,
         resolveDetails,
         startClock,
