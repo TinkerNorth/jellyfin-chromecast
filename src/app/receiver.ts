@@ -17,7 +17,6 @@ import {
 } from '../domain/breadcrumbs';
 import { resolveDeliveredStream } from '../domain/deliveredStream';
 import { buildDeviceProfile } from '../domain/deviceProfile';
-import { shouldPrewarmHlsResume } from '../domain/hlsPrewarm';
 import {
     getStreamByIndex,
     isAudiobookItem,
@@ -441,7 +440,6 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     let lastTranscoderCheckInMs = 0;
     let pausedProgressTimer: ReturnType<typeof setInterval> | null = null;
     let photoPrefetchController: AbortController | null = null;
-    let prewarmingLoadGeneration: number | null = null;
     let shutdownDispatched = false;
     let sleepTimerHandle: ReturnType<typeof setTimeout> | null = null;
     let stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1823,48 +1821,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 break;
             }
             case 'LoadMediaOnPlayer': {
-                const prewarmStartSec = effect.loadSpec.currentTime;
-
-                prewarmingLoadGeneration = null;
-
                 void (async (): Promise<void> => {
-                    if (
-                        prewarmStartSec !== undefined &&
-                        shouldPrewarmHlsResume(effect.loadSpec)
-                    ) {
-                        const client = ensureApiClient();
-
-                        if (client) {
-                            const loadSignal = resetLoadAbort();
-
-                            prewarmingLoadGeneration = effect.generation;
-
-                            try {
-                                deps.castRuntime.stop();
-                                await client.prewarmHlsResume(
-                                    effect.loadSpec.contentId,
-                                    prewarmStartSec,
-                                    loadSignal
-                                );
-                            } finally {
-                                if (
-                                    prewarmingLoadGeneration ===
-                                    effect.generation
-                                ) {
-                                    prewarmingLoadGeneration = null;
-                                }
-                            }
-
-                            if (
-                                disposed ||
-                                loadSignal.aborted ||
-                                state.loadGeneration !== effect.generation
-                            ) {
-                                return;
-                            }
-                        }
-                    }
-
                     try {
                         await deps.castRuntime.loadMedia(effect.loadSpec);
                     } catch {
@@ -1894,7 +1851,6 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 activeLoadAbort = null;
                 mediaEnricher.cancelPlaybackEnrichments();
                 deps.castRuntime.stop();
-                prewarmingLoadGeneration = null;
                 break;
             case 'PlayerSeek':
                 deps.castRuntime.seek(effect.positionSec);
@@ -2257,8 +2213,6 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             clientVersion: deps.clientVersion,
             dispatch,
             getState: (): ReceiverState => state,
-            isPlayerEventSuppressed: (): boolean =>
-                prewarmingLoadGeneration !== null,
             nowMs,
             onDeviceUiCapabilities: applyDeviceUiCapabilities,
             onReady: (): void => {
@@ -2300,7 +2254,6 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         }
 
         disposed = true;
-        prewarmingLoadGeneration = null;
         activeLoadAbort?.abort();
         activeLoadAbort = null;
         cancelPhotoPrefetch();

@@ -207,7 +207,6 @@ describe('probeDeviceCapabilities', () => {
         expect(snapshot.hlsFmp4VideoCodecs).toStrictEqual([
             'av1',
             'hevc',
-            'vp9',
             'h264'
         ]);
         expect(snapshot.hlsTsVideoCodecs).toStrictEqual(['h264']);
@@ -1138,5 +1137,43 @@ describe('probeDeviceCapabilities', () => {
             findCodec(unboundedResolution.videoCodecs, 'vp8')?.profiles[0]
                 ?.maxResolution.width
         ).toBeGreaterThanOrEqual(30720);
+    });
+
+    test('keeps vp9 in mp4VideoCodecs and webmVideoCodecs for DirectPlay while excluding vp9 from hlsFmp4VideoCodecs on Chromecast Ultra', () => {
+        const chromecastUltraCanDisplay: CanDisplayTypeFn = (
+            mimeType,
+            codec = '',
+            width = 0,
+            height = 0
+        ): boolean => {
+            if (width > 3840 || height > 2160) {
+                return false;
+            }
+
+            if (mimeType === 'video/mp4') {
+                return (
+                    codec.startsWith('avc1') ||
+                    codec.startsWith('hev1') ||
+                    codec.startsWith('vp09')
+                );
+            }
+
+            if (mimeType === 'video/webm') {
+                return codec === 'vp8' || codec.startsWith('vp09');
+            }
+
+            return false;
+        };
+
+        const ultra = probeDeviceCapabilities(chromecastUltraCanDisplay, {
+            displaySupported: true,
+            dvSupported: true,
+            hdrSupported: true
+        });
+
+        expect(ultra.mp4VideoCodecs).toStrictEqual(['hevc', 'vp9', 'h264']);
+        expect(ultra.webmVideoCodecs).toStrictEqual(['vp9', 'vp8']);
+        expect(ultra.hlsFmp4VideoCodecs).toStrictEqual(['hevc', 'h264']);
+        expect(ultra.hlsFmp4VideoCodecs).not.toContain('vp9');
     });
 });

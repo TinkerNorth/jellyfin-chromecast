@@ -1180,7 +1180,13 @@ describe('capabilityProbe and deviceProfile', () => {
                 ?.Value
         ).toBe('62');
 
-        expect(videoHlsProfiles(standardAudio)[0]?.VideoCodec).toBe('vp9,h264');
+        expect(
+            standardAudio.DirectPlayProfiles.find(
+                (entry) =>
+                    entry.Type === 'Video' && entry.Container.includes('mp4')
+            )?.VideoCodec
+        ).toBe('vp9,h264');
+        expect(videoHlsProfiles(standardAudio)[0]?.VideoCodec).toBe('h264');
 
         const tv30Fps = buildMockProfile({
             hdr: true,
@@ -1518,5 +1524,89 @@ describe('capabilityProbe and deviceProfile', () => {
         expect(
             eightKSnapshot.videoCodecs[0]?.profiles[0]?.maxResolution
         ).toStrictEqual({ height: 4320, width: 7680 });
+    });
+
+    test('keeps vp9 in MP4/WebM DirectPlayProfiles, excludes vp9 from HLS fMP4 TranscodingProfiles, and falls back to h264 when disableHevc is set on Chromecast Ultra', () => {
+        const ultraCaps = probeMockCapabilities({
+            ac3: true,
+            dovi: true,
+            dvSupported: true,
+            eac3: true,
+            hdr: true,
+            hevc: true,
+            maxHeight: 2160,
+            maxWidth: 3840,
+            vp9: true,
+            vp9InMp4: true
+        });
+
+        expect(ultraCaps.mp4VideoCodecs).toStrictEqual(['hevc', 'vp9', 'h264']);
+        expect(ultraCaps.webmVideoCodecs).toStrictEqual(['vp9', 'vp8']);
+        expect(ultraCaps.hlsFmp4VideoCodecs).toStrictEqual(['hevc', 'h264']);
+
+        const normalUltraProfile = buildDeviceProfile(ultraCaps, 40_000_000);
+        const normalMp4Direct = normalUltraProfile.DirectPlayProfiles.find(
+            (entry) => entry.Type === 'Video' && entry.Container.includes('mp4')
+        );
+        const normalWebmDirect = normalUltraProfile.DirectPlayProfiles.filter(
+            (entry) => entry.Type === 'Video' && entry.Container === 'webm'
+        ).map((entry) => entry.VideoCodec);
+        const normalFmp4Hls = videoHlsProfiles(normalUltraProfile).find(
+            (entry) => entry.Container === 'mp4'
+        );
+
+        expect(normalMp4Direct?.VideoCodec).toBe('hevc,vp9,h264');
+        expect(normalWebmDirect).toStrictEqual(['vp9', 'vp8']);
+        expect(normalFmp4Hls?.VideoCodec).toBe('hevc,h264');
+
+        // Recovery disables HEVC -> HLS fMP4 must fall back straight to h264 (never vp9,h264)
+        const noHevcUltraProfile = buildDeviceProfile(ultraCaps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableHevc: true
+        });
+        const noHevcMp4Direct = noHevcUltraProfile.DirectPlayProfiles.find(
+            (entry) => entry.Type === 'Video' && entry.Container.includes('mp4')
+        );
+        const noHevcWebmDirect = noHevcUltraProfile.DirectPlayProfiles.filter(
+            (entry) => entry.Type === 'Video' && entry.Container === 'webm'
+        ).map((entry) => entry.VideoCodec);
+        const noHevcFmp4Hls = videoHlsProfiles(noHevcUltraProfile).find(
+            (entry) => entry.Container === 'mp4'
+        );
+
+        expect(noHevcMp4Direct?.VideoCodec).toBe('vp9,h264');
+        expect(noHevcWebmDirect).toStrictEqual(['vp9', 'vp8']);
+        expect(noHevcFmp4Hls?.VideoCodec).toBe('h264');
+
+        // Defense-in-depth: custom snapshots containing vp9 in hlsFmp4VideoCodecs never emit vp9 in HLS TranscodingProfiles
+        const customSnapshotWithVp9: DeviceCapabilitiesSnapshot = Object.freeze(
+            {
+                ...ultraCaps,
+                hlsFmp4VideoCodecs: Object.freeze(['vp9', 'h264'] as const)
+            }
+        );
+        const customProfile = buildDeviceProfile(
+            customSnapshotWithVp9,
+            40_000_000
+        );
+
+        expect(
+            videoHlsProfiles(customProfile).find(
+                (entry) => entry.Container === 'mp4'
+            )?.VideoCodec
+        ).toBe('h264');
+
+        const vp9OnlyHlsSnapshot: DeviceCapabilitiesSnapshot = Object.freeze({
+            ...ultraCaps,
+            hlsFmp4VideoCodecs: Object.freeze(['vp9'] as const)
+        });
+        const vp9OnlyHlsProfile = buildDeviceProfile(
+            vp9OnlyHlsSnapshot,
+            40_000_000
+        );
+
+        expect(
+            videoHlsProfiles(vp9OnlyHlsProfile).map((entry) => entry.Container)
+        ).toStrictEqual(['ts']);
     });
 });
