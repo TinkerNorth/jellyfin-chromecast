@@ -1016,7 +1016,7 @@ describe('createCafRuntime', () => {
         runtime.setStreamingBandwidthHint(-5_000_000);
         runtime.setStreamingBandwidthHint(Number.NaN);
         runtime.setStreamingBandwidthHint(Number.POSITIVE_INFINITY);
-        runtime.setStreamingBandwidthHint(22_000_000);
+        runtime.setStreamingBandwidthHint(12_000_000);
         runtime.setAutoResumeDuration(2);
         runtime.start();
 
@@ -1027,12 +1027,12 @@ describe('createCafRuntime', () => {
             { button: 'queue-next', slot: 'slot-secondary-2' }
         ]);
         expect(env.getStartOptions()?.playbackConfig?.initialBandwidth).toBe(
-            22_000_000
+            12_000_000
         );
         expect(
             env.getStartOptions()?.playbackConfig?.shakaConfig
         ).toMatchObject({
-            abr: { defaultBandwidthEstimate: 22_000_000 },
+            abr: { defaultBandwidthEstimate: 12_000_000 },
             streaming: { bufferBehind: 10, bufferingGoal: 20 }
         });
 
@@ -1079,9 +1079,9 @@ describe('createCafRuntime', () => {
         expect(sharedConfig.autoResumeDuration).toBeUndefined();
         expect(explicitHighConfig?.autoResumeDuration).toBe(2);
         expect(explicitHighConfig?.enableSmoothLiveRefresh).toBe(true);
-        expect(explicitHighConfig?.initialBandwidth).toBe(22_000_000);
+        expect(explicitHighConfig?.initialBandwidth).toBe(12_000_000);
         expect(explicitHighConfig?.shakaConfig).toMatchObject({
-            abr: { defaultBandwidthEstimate: 22_000_000 },
+            abr: { defaultBandwidthEstimate: 12_000_000 },
             streaming: { bufferBehind: 6, bufferingGoal: 12 }
         });
 
@@ -1090,9 +1090,21 @@ describe('createCafRuntime', () => {
             new MockPlaybackConfig()
         );
 
-        expect(missingMediaConfig?.initialBandwidth).toBe(22_000_000);
+        expect(missingMediaConfig?.initialBandwidth).toBe(12_000_000);
         expect(missingMediaConfig?.shakaConfig).toMatchObject({
             streaming: { bufferBehind: 10, bufferingGoal: 20 }
+        });
+
+        const hlsMid4kConfig = handler?.(
+            makeLoadReq(
+                'https://jf.example/videos/1/main.m3u8?VideoCodec=hevc&VideoBitrate=23049771',
+                { bitrate: 0 }
+            ),
+            new MockPlaybackConfig()
+        );
+
+        expect(hlsMid4kConfig?.shakaConfig).toMatchObject({
+            streaming: { bufferBehind: 6, bufferingGoal: 12 }
         });
 
         const hlsHighConfig = handler?.(
