@@ -161,6 +161,10 @@ describe('reduceReceiver FSM', () => {
             },
             {
                 type: 'FetchPreferences'
+            },
+            {
+                auth: AUTH,
+                type: 'ConnectWebSocket'
             }
         ]);
         expect(r1.state.maxBitrateOverride).toBe(25_000_000);
@@ -410,7 +414,8 @@ describe('reduceReceiver FSM', () => {
         expect(subOn.state.session.subtitleStreamIndex).toBe(2);
         expect(subOn.effects).toStrictEqual([
             { appearance: null, trackIndex: 2, type: 'ApplyTextTrack' },
-            { type: 'ClearClientSubtitle' }
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' }
         ]);
 
         const subOff = reduceReceiver(
@@ -426,7 +431,8 @@ describe('reduceReceiver FSM', () => {
         expect(subOff.state.session.subtitleStreamIndex).toBe(-1);
         expect(subOff.effects).toStrictEqual([
             { appearance: null, trackIndex: null, type: 'ApplyTextTrack' },
-            { type: 'ClearClientSubtitle' }
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' }
         ]);
 
         const subBurn = reduceReceiver(
@@ -693,6 +699,7 @@ describe('reduceReceiver FSM', () => {
         expect(connFail.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
             {
                 message: {
@@ -937,7 +944,7 @@ describe('reduceReceiver FSM', () => {
         expect(activeShutdown.state.queue.items).toStrictEqual([]);
         expect(activeShutdown.state.session.itemId).toBeNull();
         expect(activeShutdown.state.loadGeneration).toBe(preShutdownGen + 1);
-        expect(activeShutdown.effects).toHaveLength(6);
+        expect(activeShutdown.effects).toHaveLength(8);
         expect(activeShutdown.effects[0]).toStrictEqual({
             type: 'StopBackdropRotation'
         });
@@ -948,9 +955,15 @@ describe('reduceReceiver FSM', () => {
             type: 'ClearClientSubtitle'
         });
         expect(activeShutdown.effects[3]).toStrictEqual({
+            type: 'ClearFontAttachments'
+        });
+        expect(activeShutdown.effects[4]).toStrictEqual({
             type: 'ClearTrickplayCache'
         });
-        expect(activeShutdown.effects[4]).toMatchObject({
+        expect(activeShutdown.effects[5]).toStrictEqual({
+            type: 'DisconnectWebSocket'
+        });
+        expect(activeShutdown.effects[6]).toMatchObject({
             keepalive: true,
             params: {
                 IsPaused: false,
@@ -960,7 +973,7 @@ describe('reduceReceiver FSM', () => {
             },
             type: 'ReportStopped'
         });
-        expect(activeShutdown.effects[5]).toStrictEqual({
+        expect(activeShutdown.effects[7]).toStrictEqual({
             keepalive: true,
             playSessionId: 'ps-prog-shutdown',
             type: 'StopActiveEncodings'
@@ -993,12 +1006,12 @@ describe('reduceReceiver FSM', () => {
             3_100
         );
 
-        expect(pausedShutdown.effects[4]).toMatchObject({
+        expect(pausedShutdown.effects[6]).toMatchObject({
             keepalive: true,
             params: { IsPaused: true, PositionTicks: 400_000_000 },
             type: 'ReportStopped'
         });
-        expect(pausedShutdown.effects[5]).toStrictEqual({
+        expect(pausedShutdown.effects[7]).toStrictEqual({
             keepalive: true,
             playSessionId: 'ps-dp-shut',
             type: 'StopActiveEncodings'
@@ -1015,7 +1028,9 @@ describe('reduceReceiver FSM', () => {
             'StopBackdropRotation',
             'StopTranscoderPing',
             'ClearClientSubtitle',
+            'ClearFontAttachments',
             'ClearTrickplayCache',
+            'DisconnectWebSocket',
             'ReportStopped'
         ]);
 
@@ -1048,7 +1063,9 @@ describe('reduceReceiver FSM', () => {
             { type: 'StopBackdropRotation' },
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
-            { type: 'ClearTrickplayCache' }
+            { type: 'ClearFontAttachments' },
+            { type: 'ClearTrickplayCache' },
+            { type: 'DisconnectWebSocket' }
         ]);
 
         const resolving = reduceReceiver(
@@ -1075,7 +1092,9 @@ describe('reduceReceiver FSM', () => {
             { type: 'StopBackdropRotation' },
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
-            { type: 'ClearTrickplayCache' }
+            { type: 'ClearFontAttachments' },
+            { type: 'ClearTrickplayCache' },
+            { type: 'DisconnectWebSocket' }
         ]);
     });
 
@@ -1265,8 +1284,10 @@ describe('reduceReceiver FSM', () => {
         expect(nativeCafStop.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
-            { playSessionId: 'ps-prog2', type: 'StopActiveEncodings' }
+            { playSessionId: 'ps-prog2', type: 'StopActiveEncodings' },
+            { liveStreamId: 'live-1', type: 'CloseLiveStream' }
         ]);
 
         const stoppedFinishNoNext = reduceReceiver(
@@ -1389,6 +1410,7 @@ describe('reduceReceiver FSM', () => {
         expect(idleError.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
             {
                 message: { message: 'PlaybackError', type: 'playbackerror' },
@@ -1665,6 +1687,10 @@ describe('reduceReceiver FSM', () => {
             },
             {
                 type: 'FetchPreferences'
+            },
+            {
+                auth: { ...AUTH, accessToken: 'token-2' },
+                type: 'ConnectWebSocket'
             }
         ]);
 
@@ -1714,7 +1740,9 @@ describe('reduceReceiver FSM', () => {
         expect(directFallbackFailed.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
+            { liveStreamId: 'live-dp', type: 'CloseLiveStream' },
             {
                 message: { message: 'PlaybackError', type: 'playbackerror' },
                 type: 'BroadcastBus'
@@ -1743,7 +1771,9 @@ describe('reduceReceiver FSM', () => {
         expect(activePlaybackFail.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
+            { liveStreamId: 'live-dp', type: 'CloseLiveStream' },
             {
                 message: {
                     message: 'NoCompatibleStream',
@@ -1883,7 +1913,6 @@ describe('reduceReceiver FSM', () => {
 
         expect(patchedStatsOn.state.statsVisible).toBe(true);
 
-        // Authenticated PreferencesLoaded and UpdatePreferencesRequested re-report capabilities only when profile overrides change
         const authed = reduceReceiver(
             patchedStatsOn.state,
             { auth: AUTH, type: 'Authenticate' },
@@ -2086,7 +2115,7 @@ describe('reduceReceiver FSM', () => {
             AUTH.serverAddress
         );
 
-        expect(loadSpec.tracks.map((t) => t.trackId)).toStrictEqual([2]);
+        expect(loadSpec.tracks.map((t) => t.trackId)).toStrictEqual([2, 5, 6]);
         expect(loadSpec.activeTrackIds).toStrictEqual([]);
 
         const readyPgs = reduceReceiver(
@@ -2150,7 +2179,8 @@ describe('reduceReceiver FSM', () => {
                 format: 'ass',
                 type: 'LoadClientSubtitle',
                 url: 'https://jellyfin.example/subs/jp.ass'
-            }
+            },
+            { type: 'ClearFontAttachments' }
         ]);
 
         const switchToVtt = reduceReceiver(
@@ -2166,7 +2196,8 @@ describe('reduceReceiver FSM', () => {
         expect(switchToVtt.state.session.subtitleStreamIndex).toBe(2);
         expect(switchToVtt.effects).toStrictEqual([
             { appearance: null, trackIndex: 2, type: 'ApplyTextTrack' },
-            { type: 'ClearClientSubtitle' }
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' }
         ]);
 
         const loadCompleteVtt = reduceReceiver(
@@ -3005,6 +3036,7 @@ describe('reduceReceiver FSM', () => {
         expect(loopbackFail.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
             {
                 message: {
@@ -3037,6 +3069,7 @@ describe('reduceReceiver FSM', () => {
         expect(timeoutFail.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
             {
                 message: {
@@ -3069,6 +3102,7 @@ describe('reduceReceiver FSM', () => {
         expect(httpAuthFail.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
             {
                 message: {
@@ -3099,6 +3133,7 @@ describe('reduceReceiver FSM', () => {
         expect(codeFail.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
             {
                 message: {
@@ -3162,6 +3197,7 @@ describe('reduceReceiver FSM', () => {
         expect(activeTxFail.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
             { playSessionId: 'ps-tx-fail', type: 'StopActiveEncodings' },
             {
@@ -3196,6 +3232,7 @@ describe('reduceReceiver FSM', () => {
         expect(txNoSessionFail.effects).toStrictEqual([
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
             {
                 message: {
@@ -3309,10 +3346,26 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(secondStall.state.phase).toBe('resolving');
-        expect(secondStall.state.recovery.overrides.disableHdr).toBe(true);
+        expect(secondStall.state.recovery.overrides.disableDolbyVision).toBe(
+            true
+        );
+        expect(secondStall.state.recovery.overrides.disableHdr).toBe(false);
+
+        const hdrFallback = reduceReceiver(
+            secondStall.state,
+            {
+                currentMediaTimeSec: 43,
+                detailedErrorCode: '905',
+                recoverable: false,
+                type: 'PlayerError'
+            },
+            2_350
+        );
+
+        expect(hdrFallback.state.recovery.overrides.disableHdr).toBe(true);
 
         const hevcFallback = reduceReceiver(
-            secondStall.state,
+            hdrFallback.state,
             {
                 currentMediaTimeSec: 43,
                 detailedErrorCode: '905',
@@ -3573,5 +3626,2056 @@ describe('reduceReceiver FSM', () => {
         ).state;
 
         expect(resumed.mediaBadgesVisibleUntilMs).toBe(14_500);
+    });
+
+    test('handles PlayNext insertion, full queue management, RepeatAll PreviousTrack, and Live TV CloseLiveStream lifecycle', () => {
+        const movieC: JellyfinItem = {
+            Id: 'movie-c',
+            MediaType: 'Video',
+            Name: 'Movie C',
+            RunTimeTicks: 30_000_000_000,
+            Type: 'Movie'
+        };
+        const movieD: JellyfinItem = {
+            Id: 'movie-d',
+            MediaType: 'Video',
+            Name: 'Movie D',
+            RunTimeTicks: 30_000_000_000,
+            Type: 'Movie'
+        };
+        const base = playingState(MOVIE_A, DIRECT_SOURCE, 'ps-q', [
+            MOVIE_A,
+            MOVIE_B
+        ]);
+
+        expect(
+            reduceReceiver(
+                base,
+                { items: [], type: 'QueueItemsAppended' },
+                2_000
+            ).effects
+        ).toStrictEqual([]);
+        expect(
+            reduceReceiver(
+                base,
+                { items: [], type: 'QueueItemsInsertedNext' },
+                2_010
+            ).effects
+        ).toStrictEqual([]);
+
+        const appended = reduceReceiver(
+            base,
+            { items: [movieC], type: 'QueueItemsAppended' },
+            2_020
+        );
+
+        expect(appended.state.queue.items.map((i) => i.Id)).toStrictEqual([
+            'movie-a',
+            'movie-b',
+            'movie-c'
+        ]);
+        expect(appended.effects).toStrictEqual([
+            {
+                currentIndex: 0,
+                items: [MOVIE_A, MOVIE_B, movieC],
+                type: 'SyncCastQueue'
+            }
+        ]);
+
+        const insertedNext = reduceReceiver(
+            appended.state,
+            { items: [movieD], type: 'QueueItemsInsertedNext' },
+            2_030
+        );
+
+        expect(insertedNext.state.queue.items.map((i) => i.Id)).toStrictEqual([
+            'movie-a',
+            'movie-d',
+            'movie-b',
+            'movie-c'
+        ]);
+        expect(insertedNext.state.prefetchedNext).toBeNull();
+        expect(insertedNext.effects).toStrictEqual([
+            {
+                currentIndex: 0,
+                items: [MOVIE_A, movieD, MOVIE_B, movieC],
+                type: 'SyncCastQueue'
+            }
+        ]);
+
+        expect(
+            reduceReceiver(
+                insertedNext.state,
+                { fromIndex: 0, toIndex: 0, type: 'ReorderQueueItemRequested' },
+                2_040
+            ).effects
+        ).toStrictEqual([]);
+
+        const reordered = reduceReceiver(
+            insertedNext.state,
+            { fromIndex: 3, toIndex: 1, type: 'ReorderQueueItemRequested' },
+            2_050
+        );
+
+        expect(reordered.state.queue.items.map((i) => i.Id)).toStrictEqual([
+            'movie-a',
+            'movie-c',
+            'movie-d',
+            'movie-b'
+        ]);
+        expect(reordered.effects).toStrictEqual([
+            {
+                currentIndex: 0,
+                items: [MOVIE_A, movieC, movieD, MOVIE_B],
+                type: 'SyncCastQueue'
+            }
+        ]);
+
+        const shuffled = reduceReceiver(
+            reordered.state,
+            { type: 'ShuffleQueueRequested' },
+            2_060
+        );
+
+        expect(shuffled.state.queue.currentIndex).toBe(0);
+        expect(shuffled.state.queue.items[0]?.Id).toBe('movie-a');
+        expect(shuffled.effects[0]?.type).toBe('SyncCastQueue');
+
+        expect(
+            reduceReceiver(
+                createInitialState(),
+                { type: 'ShuffleQueueRequested' },
+                2_070
+            ).effects
+        ).toStrictEqual([]);
+
+        expect(
+            reduceReceiver(
+                reordered.state,
+                { index: 99, type: 'JumpToQueueIndexRequested' },
+                2_080
+            ).effects
+        ).toStrictEqual([]);
+
+        const jumped = reduceReceiver(
+            reordered.state,
+            { index: 2, type: 'JumpToQueueIndexRequested' },
+            2_090
+        );
+
+        expect(jumped.state.phase).toBe('resolving');
+        expect(jumped.state.queue.currentIndex).toBe(2);
+        expect(jumped.effects.some((e) => e.type === 'SyncCastQueue')).toBe(
+            false
+        );
+        expect(jumped.effects[0]).toStrictEqual({
+            type: 'StopBackdropRotation'
+        });
+        expect(jumped.effects[1]).toMatchObject({
+            item: movieD,
+            type: 'ResolvePlayback'
+        });
+
+        const jumpedReady = reduceReceiver(
+            jumped.state,
+            {
+                currentMediaTimeSec: 0,
+                generation: jumped.state.loadGeneration,
+                item: movieD,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-jump-d',
+                    movieD,
+                    buildStreamInfo(
+                        movieD,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            2_095
+        );
+
+        expect(jumpedReady.effects).toContainEqual({
+            currentIndex: 2,
+            items: [MOVIE_A, movieC, movieD, MOVIE_B],
+            type: 'SyncCastQueue'
+        });
+
+        expect(
+            reduceReceiver(
+                reordered.state,
+                { index: 99, type: 'RemoveQueueItemRequested' },
+                2_100
+            ).effects
+        ).toStrictEqual([]);
+
+        const removedNonActive = reduceReceiver(
+            reordered.state,
+            { index: 3, type: 'RemoveQueueItemRequested' },
+            2_110
+        );
+
+        expect(
+            removedNonActive.state.queue.items.map((i) => i.Id)
+        ).toStrictEqual(['movie-a', 'movie-c', 'movie-d']);
+        expect(removedNonActive.state.phase).toBe('playing');
+        expect(removedNonActive.effects).toStrictEqual([
+            {
+                currentIndex: 0,
+                items: [MOVIE_A, movieC, movieD],
+                type: 'SyncCastQueue'
+            }
+        ]);
+
+        const removedActiveWithNext = reduceReceiver(
+            removedNonActive.state,
+            { index: 0, type: 'RemoveQueueItemRequested' },
+            2_120
+        );
+
+        expect(removedActiveWithNext.state.phase).toBe('resolving');
+        expect(
+            removedActiveWithNext.state.queue.items.map((i) => i.Id)
+        ).toStrictEqual(['movie-c', 'movie-d']);
+        expect(removedActiveWithNext.effects[2]).toMatchObject({
+            item: movieC,
+            type: 'ResolvePlayback'
+        });
+
+        const singleItemPlaying = playingState(MOVIE_A, DIRECT_SOURCE, 'ps-1', [
+            MOVIE_A
+        ]);
+        const removedLastActive = reduceReceiver(
+            singleItemPlaying,
+            { index: 0, type: 'RemoveQueueItemRequested' },
+            2_130
+        );
+
+        expect(removedLastActive.state.phase).toBe('idle');
+        expect(removedLastActive.effects).toContainEqual({
+            type: 'PlayerStop'
+        });
+        expect(removedLastActive.effects).toContainEqual({
+            currentIndex: -1,
+            items: [],
+            type: 'SyncCastQueue'
+        });
+
+        const repeatAllStart = reduceReceiver(
+            base,
+            {
+                currentMediaTimeSec: 5,
+                repeatMode: 'RepeatAll',
+                type: 'SetRepeatModeRequested'
+            },
+            2_140
+        ).state;
+        const wrappedPrev = reduceReceiver(
+            repeatAllStart,
+            { type: 'PreviousTrackRequested' },
+            2_150
+        );
+
+        expect(wrappedPrev.state.queue.currentIndex).toBe(1);
+        expect(wrappedPrev.effects[1]).toMatchObject({
+            item: MOVIE_B,
+            type: 'ResolvePlayback'
+        });
+
+        const liveSourceA: MediaSourceInfo = {
+            ...DIRECT_SOURCE,
+            Id: 'src-live-a',
+            IsInfiniteStream: true,
+            LiveStreamId: 'tuner-a'
+        };
+        const liveSourceB: MediaSourceInfo = {
+            ...DIRECT_SOURCE,
+            Id: 'src-live-b',
+            IsInfiniteStream: true,
+            LiveStreamId: 'tuner-b'
+        };
+        const livePlaying = playingState(MOVIE_A, liveSourceA, 'ps-live-a');
+
+        const liveSwitch = reduceReceiver(
+            livePlaying,
+            {
+                currentMediaTimeSec: 10,
+                generation: livePlaying.loadGeneration,
+                item: MOVIE_B,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-live-b',
+                    MOVIE_B,
+                    buildStreamInfo(
+                        MOVIE_B,
+                        liveSourceB,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: liveSourceB,
+                type: 'PlaybackReady'
+            },
+            2_200
+        );
+
+        expect(liveSwitch.effects).toContainEqual({
+            liveStreamId: 'tuner-a',
+            type: 'CloseLiveStream'
+        });
+
+        const sameLiveReload = reduceReceiver(
+            livePlaying,
+            {
+                currentMediaTimeSec: 12,
+                generation: livePlaying.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-live-a2',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        liveSourceA,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: liveSourceA,
+                type: 'PlaybackReady'
+            },
+            2_210
+        );
+
+        expect(
+            sameLiveReload.effects.some((e) => e.type === 'CloseLiveStream')
+        ).toBe(false);
+
+        const liveShutdown = reduceReceiver(
+            livePlaying,
+            { currentMediaTimeSec: 15, type: 'ShutdownRequested' },
+            2_220
+        );
+
+        expect(liveShutdown.effects).toContainEqual({
+            keepalive: true,
+            liveStreamId: 'tuner-a',
+            type: 'CloseLiveStream'
+        });
+
+        const liveFinished = reduceReceiver(
+            livePlaying,
+            {
+                currentMediaTimeSec: 20,
+                endedReason: 'END_OF_STREAM',
+                playSessionId: 'ps-live-a',
+                type: 'MediaFinished'
+            },
+            2_230
+        );
+
+        expect(liveFinished.effects).toContainEqual({
+            liveStreamId: 'tuner-a',
+            type: 'CloseLiveStream'
+        });
+    });
+
+    test('handles chapters, NativeSeekPerformed, progressive segment skip, music prefetch, audiobook lyric skip, playback rate, in-place audio, and multi-version switch', () => {
+        const chapteredMovie: JellyfinItem = {
+            ...MOVIE_A,
+            Chapters: [
+                { Name: 'Act 2', StartPositionTicks: 600_000_000 },
+                { Name: 'Act 1', StartPositionTicks: 100_000_000 },
+                { Name: 'Act 3', StartPositionTicks: 1_200_000_000 },
+                { Name: 'Invalid', StartPositionTicks: -1 }
+            ],
+            Trickplay: {
+                'src-direct': {
+                    '320': {
+                        Height: 180,
+                        Interval: 10_000,
+                        ThumbnailCount: 50,
+                        TileHeight: 5,
+                        TileWidth: 5,
+                        Width: 320
+                    }
+                }
+            }
+        };
+
+        expect(
+            reduceReceiver(
+                createInitialState(),
+                { currentMediaTimeSec: 5, type: 'NextChapterRequested' },
+                1_000
+            ).effects
+        ).toStrictEqual([]);
+        expect(
+            reduceReceiver(
+                createInitialState(),
+                { currentMediaTimeSec: 5, type: 'PreviousChapterRequested' },
+                1_010
+            ).effects
+        ).toStrictEqual([]);
+        expect(
+            reduceReceiver(
+                createInitialState(),
+                { positionSec: 20, type: 'NativeSeekPerformed' },
+                1_020
+            ).effects
+        ).toStrictEqual([]);
+
+        const noChapterActive = playingState(
+            MOVIE_A,
+            DIRECT_SOURCE,
+            'ps-nochap'
+        );
+
+        expect(
+            reduceReceiver(
+                noChapterActive,
+                { currentMediaTimeSec: 15, type: 'NextChapterRequested' },
+                1_030
+            ).effects
+        ).toStrictEqual([]);
+        expect(
+            reduceReceiver(
+                noChapterActive,
+                { currentMediaTimeSec: 15, type: 'PreviousChapterRequested' },
+                1_040
+            ).effects
+        ).toStrictEqual([]);
+
+        const chapterActive = playingState(
+            chapteredMovie,
+            DIRECT_SOURCE,
+            'ps-chap'
+        );
+
+        const nextChap1 = reduceReceiver(
+            chapterActive,
+            { currentMediaTimeSec: 5, type: 'NextChapterRequested' },
+            1_100
+        );
+
+        expect(nextChap1.effects[0]).toStrictEqual({
+            positionSec: 10,
+            type: 'PlayerSeek'
+        });
+        expect(nextChap1.effects[1]?.type).toBe('ReportProgress');
+
+        expect(
+            reduceReceiver(
+                chapterActive,
+                { currentMediaTimeSec: 130, type: 'NextChapterRequested' },
+                1_110
+            ).effects
+        ).toStrictEqual([]);
+
+        expect(
+            reduceReceiver(
+                chapterActive,
+                { currentMediaTimeSec: 5, type: 'PreviousChapterRequested' },
+                1_120
+            ).effects
+        ).toStrictEqual([]);
+
+        const prevRestart = reduceReceiver(
+            chapterActive,
+            { currentMediaTimeSec: 70, type: 'PreviousChapterRequested' },
+            1_130
+        );
+
+        expect(prevRestart.effects[0]).toStrictEqual({
+            positionSec: 60,
+            type: 'PlayerSeek'
+        });
+
+        const prevEarlier = reduceReceiver(
+            chapterActive,
+            { currentMediaTimeSec: 62, type: 'PreviousChapterRequested' },
+            1_140
+        );
+
+        expect(prevEarlier.effects[0]).toStrictEqual({
+            positionSec: 10,
+            type: 'PlayerSeek'
+        });
+
+        const prevAtFirst = reduceReceiver(
+            chapterActive,
+            { currentMediaTimeSec: 11, type: 'PreviousChapterRequested' },
+            1_150
+        );
+
+        expect(prevAtFirst.effects[0]).toStrictEqual({
+            positionSec: 10,
+            type: 'PlayerSeek'
+        });
+
+        const progSource: MediaSourceInfo = {
+            Container: 'mkv',
+            Id: 'src-prog-chap',
+            MediaStreams: [],
+            RunTimeTicks: 3_000_000_000,
+            SupportsDirectPlay: false,
+            SupportsDirectStream: false,
+            SupportsTranscoding: true,
+            TranscodingContainer: 'mp4',
+            TranscodingSubProtocol: 'http',
+            TranscodingUrl: '/videos/movie-a/stream.mp4'
+        };
+        const progChapActive = playingState(
+            chapteredMovie,
+            progSource,
+            'ps-pchap'
+        );
+        const progNextChap = reduceReceiver(
+            progChapActive,
+            { currentMediaTimeSec: 15, type: 'NextChapterRequested' },
+            1_160
+        );
+
+        expect(progNextChap.state.phase).toBe('resolving');
+        expect(progNextChap.effects[1]).toMatchObject({
+            options: { startPositionTicks: 600_000_000 },
+            type: 'ResolvePlayback'
+        });
+
+        const nativeSeek = reduceReceiver(
+            chapterActive,
+            { positionSec: 45, type: 'NativeSeekPerformed' },
+            2_000
+        );
+
+        expect(nativeSeek.state.currentMediaTimeSec).toBe(45);
+        expect(nativeSeek.state.trickplayPreview?.timestampSec).toBe(45);
+        expect(nativeSeek.effects).toStrictEqual([
+            {
+                type: 'FetchTrickplayTile',
+                url: 'https://jellyfin.example/Videos/movie-a/Trickplay/320/0.jpg?mediaSourceId=src-direct'
+            }
+        ]);
+
+        const nativeSeekNeg = reduceReceiver(
+            noChapterActive,
+            { positionSec: -5, type: 'NativeSeekPerformed' },
+            2_010
+        );
+
+        expect(nativeSeekNeg.state.currentMediaTimeSec).toBe(0);
+        expect(nativeSeekNeg.effects).toStrictEqual([]);
+
+        const progWithSegs = reduceReceiver(
+            progChapActive,
+            {
+                itemId: 'movie-a',
+                segments: [
+                    { endSec: 60, id: 'intro-p', startSec: 10, type: 'Intro' },
+                    {
+                        endSec: 120,
+                        id: 'recap-p',
+                        startSec: 90,
+                        type: 'Recap'
+                    }
+                ],
+                type: 'MediaSegmentsLoaded'
+            },
+            3_000
+        ).state;
+        const progAutoSkip = reduceReceiver(
+            progWithSegs,
+            { currentMediaTimeSec: 15, type: 'PlayerTimeUpdate' },
+            3_100
+        );
+
+        expect(progAutoSkip.state.phase).toBe('resolving');
+        expect(progAutoSkip.state.skippedSegmentIds).toStrictEqual(['intro-p']);
+        expect(progAutoSkip.state.segmentToast?.label).toBe('Skipped Intro');
+        expect(progAutoSkip.effects[1]).toMatchObject({
+            options: { startPositionTicks: 600_000_000 },
+            type: 'ResolvePlayback'
+        });
+
+        const progReloaded = reduceReceiver(
+            progAutoSkip.state,
+            {
+                currentMediaTimeSec: 15,
+                generation: progAutoSkip.state.loadGeneration,
+                item: chapteredMovie,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-pchap-2',
+                    chapteredMovie,
+                    buildStreamInfo(
+                        chapteredMovie,
+                        progSource,
+                        600_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: progSource,
+                type: 'PlaybackReady'
+            },
+            3_200
+        ).state;
+
+        expect(progReloaded.skippedSegmentIds).toStrictEqual(['intro-p']);
+        expect(progReloaded.segmentToast?.label).toBe('Skipped Intro');
+
+        const progManualSkip = reduceReceiver(
+            progWithSegs,
+            { currentMediaTimeSec: 95, type: 'SkipActiveSegmentRequested' },
+            3_300
+        );
+
+        expect(progManualSkip.state.phase).toBe('resolving');
+        expect(progManualSkip.effects[1]).toMatchObject({
+            options: { startPositionTicks: 1_200_000_000 },
+            type: 'ResolvePlayback'
+        });
+
+        const song1: JellyfinItem = {
+            Id: 'song-1',
+            MediaType: 'Audio',
+            Name: 'Song 1',
+            RunTimeTicks: 2_000_000_000,
+            Type: 'Audio'
+        };
+        const song2: JellyfinItem = {
+            Id: 'song-2',
+            MediaType: 'Audio',
+            Name: 'Song 2',
+            RunTimeTicks: 2_000_000_000,
+            Type: 'Audio'
+        };
+        const audioPlaying = playingState(
+            song1,
+            { ...DIRECT_SOURCE, RunTimeTicks: 2_000_000_000 },
+            'ps-audio-1',
+            [song1, song2]
+        );
+        const audioTailTick = reduceReceiver(
+            audioPlaying,
+            { currentMediaTimeSec: 180, type: 'PlayerTimeUpdate' },
+            6_000
+        );
+
+        expect(audioTailTick.state.upNextCountdownSec).toBeNull();
+        expect(audioTailTick.effects).toContainEqual({
+            item: song2,
+            type: 'PrefetchNextItem'
+        });
+
+        const audiobookItem: JellyfinItem = {
+            Id: 'ab-1',
+            MediaType: 'Audio',
+            Name: 'Chapter 1',
+            Type: 'AudioBook'
+        };
+        const abReady = reduceReceiver(
+            audioPlaying,
+            {
+                currentMediaTimeSec: 10,
+                generation: audioPlaying.loadGeneration,
+                item: audiobookItem,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-ab',
+                    audiobookItem,
+                    buildStreamInfo(
+                        audiobookItem,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            6_100
+        );
+
+        expect(
+            abReady.effects.some(
+                (e) =>
+                    e.type === 'FetchLyrics' || e.type === 'FetchMediaSegments'
+            )
+        ).toBe(false);
+
+        const bookItem: JellyfinItem = {
+            Id: 'bk-1',
+            MediaType: 'Book',
+            Name: 'Book 1',
+            Type: 'Book'
+        };
+        const bkReady = reduceReceiver(
+            abReady.state,
+            {
+                currentMediaTimeSec: 0,
+                generation: abReady.state.loadGeneration,
+                item: bookItem,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-bk',
+                    bookItem,
+                    buildStreamInfo(
+                        bookItem,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            6_150
+        );
+
+        expect(bkReady.effects.some((e) => e.type === 'FetchLyrics')).toBe(
+            false
+        );
+
+        const clampedSlow = reduceReceiver(
+            chapterActive,
+            { playbackRate: 0.1, type: 'SetPlaybackRateRequested' },
+            7_000
+        );
+
+        expect(clampedSlow.state.playbackRate).toBe(0.25);
+        expect(clampedSlow.state.session.playbackRate).toBe(0.25);
+        expect(clampedSlow.effects).toStrictEqual([
+            { playbackRate: 0.25, type: 'SetPlayerPlaybackRate' }
+        ]);
+
+        const clampedFast = reduceReceiver(
+            clampedSlow.state,
+            { playbackRate: 8, type: 'SetPlaybackRateRequested' },
+            7_010
+        );
+
+        expect(clampedFast.state.playbackRate).toBe(4);
+
+        const nanRate = reduceReceiver(
+            clampedFast.state,
+            { playbackRate: Number.NaN, type: 'SetPlaybackRateRequested' },
+            7_020
+        );
+
+        expect(nanRate.state.playbackRate).toBe(1);
+
+        const idleRateEvent = reduceReceiver(
+            createInitialState(),
+            {
+                currentMediaTimeSec: 0,
+                playbackRate: 1.5,
+                type: 'PlayerRateChanged'
+            },
+            7_030
+        );
+
+        expect(idleRateEvent.state.playbackRate).toBe(1.5);
+        expect(idleRateEvent.effects).toStrictEqual([]);
+
+        const activeRateEvent = reduceReceiver(
+            chapterActive,
+            {
+                currentMediaTimeSec: 25,
+                playbackRate: 1.75,
+                type: 'PlayerRateChanged'
+            },
+            7_040
+        );
+
+        expect(activeRateEvent.state.playbackRate).toBe(1.75);
+        expect(activeRateEvent.effects[0]).toMatchObject({
+            broadcastType: 'playstatechange',
+            params: { PlaybackRate: 1.75 },
+            reportToServer: true,
+            type: 'ReportProgress'
+        });
+
+        const ratePersistedLoad = reduceReceiver(
+            activeRateEvent.state,
+            {
+                currentMediaTimeSec: 25,
+                generation: activeRateEvent.state.loadGeneration,
+                item: MOVIE_B,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-rate-next',
+                    MOVIE_B,
+                    buildStreamInfo(
+                        MOVIE_B,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            7_050
+        );
+
+        expect(ratePersistedLoad.state.session.playbackRate).toBe(1.75);
+        expect(ratePersistedLoad.effects).toContainEqual({
+            playbackRate: 1.75,
+            type: 'SetPlayerPlaybackRate'
+        });
+
+        expect(
+            reduceReceiver(
+                createInitialState(),
+                {
+                    currentMediaTimeSec: 0,
+                    index: 1,
+                    inPlaceTrackId: 10,
+                    type: 'SetAudioStreamIndexRequested'
+                },
+                8_000
+            ).effects
+        ).toStrictEqual([]);
+
+        const multiAudioSource: MediaSourceInfo = {
+            ...DIRECT_SOURCE,
+            MediaStreams: [
+                { Index: 1, Language: 'eng', Type: 'Audio' },
+                { Index: 2, Type: 'Audio' }
+            ]
+        };
+        const multiAudioPlaying = playingState(
+            MOVIE_A,
+            multiAudioSource,
+            'ps-maudio'
+        );
+        const inPlaceWithLang = reduceReceiver(
+            multiAudioPlaying,
+            {
+                currentMediaTimeSec: 30,
+                index: 1,
+                inPlaceTrackId: 101,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            8_010
+        );
+
+        expect(inPlaceWithLang.state.phase).toBe('playing');
+        expect(inPlaceWithLang.state.session.audioStreamIndex).toBe(1);
+        expect(inPlaceWithLang.effects[0]).toStrictEqual({
+            language: 'eng',
+            trackId: 101,
+            type: 'ApplyAudioTrack'
+        });
+        expect(inPlaceWithLang.effects[1]?.type).toBe('ReportProgress');
+
+        const inPlaceNoLang = reduceReceiver(
+            {
+                ...multiAudioPlaying,
+                session: {
+                    ...multiAudioPlaying.session,
+                    mediaSource: null
+                }
+            },
+            {
+                currentMediaTimeSec: 32,
+                index: 2,
+                inPlaceTrackId: 102,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            8_020
+        );
+
+        expect(inPlaceNoLang.effects[0]).toStrictEqual({
+            trackId: 102,
+            type: 'ApplyAudioTrack'
+        });
+
+        expect(
+            reduceReceiver(
+                multiAudioPlaying,
+                {
+                    currentMediaTimeSec: 40,
+                    mediaSourceId: '   ',
+                    type: 'SetMediaSourceIdRequested'
+                },
+                8_030
+            ).effects
+        ).toStrictEqual([]);
+
+        const versionSwitch = reduceReceiver(
+            multiAudioPlaying,
+            {
+                currentMediaTimeSec: 40,
+                mediaSourceId: 'src-1080p',
+                type: 'SetMediaSourceIdRequested'
+            },
+            8_040
+        );
+
+        expect(versionSwitch.state.phase).toBe('resolving');
+        expect(versionSwitch.effects[1]).toMatchObject({
+            options: {
+                items: [],
+                mediaSourceId: 'src-1080p',
+                startPositionTicks: 400_000_000
+            },
+            skipItemLookup: true,
+            type: 'ResolvePlayback'
+        });
+    });
+
+    test('handles MKV font attachments, ClientSubtitleLoadFailed recovery, locale auth, SyncPlay, and STREAM_TRANSFER ResumeSessionRequested', () => {
+        const fontAttachments = [
+            {
+                Codec: 'ttf',
+                DeliveryUrl: '/Videos/movie-a/src-ass/Attachments/0',
+                FileName: 'OpenSans.ttf',
+                Index: 0,
+                MimeType: 'application/x-truetype-font'
+            }
+        ];
+        const assWithFontsSource: MediaSourceInfo = {
+            Container: 'mkv',
+            DefaultSubtitleStreamIndex: 6,
+            Id: 'src-ass',
+            MediaAttachments: fontAttachments,
+            MediaStreams: [
+                {
+                    Codec: 'ass',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/jp.ass',
+                    Index: 6,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.sup',
+                    Index: 5,
+                    Type: 'Subtitle'
+                }
+            ],
+            Protocol: 'Http',
+            SupportsDirectPlay: true
+        };
+
+        const authedLocale = reduceReceiver(
+            createInitialState(),
+            {
+                auth: AUTH,
+                locale: 'fr-CA',
+                type: 'Authenticate'
+            },
+            1_000
+        );
+
+        expect(authedLocale.state.locale).toBe('fr');
+        expect(authedLocale.effects).toContainEqual({
+            auth: AUTH,
+            type: 'ConnectWebSocket'
+        });
+
+        const readyAss = reduceReceiver(
+            {
+                ...authedLocale.state,
+                loadGeneration: 1
+            },
+            {
+                currentMediaTimeSec: 0,
+                generation: 1,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-ass',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        assWithFontsSource,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: assWithFontsSource,
+                type: 'PlaybackReady'
+            },
+            1_100
+        );
+
+        expect(readyAss.effects).toContainEqual({
+            attachments: fontAttachments,
+            itemId: 'movie-a',
+            mediaSourceId: 'src-ass',
+            type: 'LoadFontAttachments'
+        });
+
+        const switchToPgs = reduceReceiver(
+            readyAss.state,
+            {
+                currentMediaTimeSec: 10,
+                index: 5,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            1_200
+        );
+
+        expect(switchToPgs.effects).toContainEqual({
+            type: 'ClearFontAttachments'
+        });
+
+        const switchBackToAss = reduceReceiver(
+            switchToPgs.state,
+            {
+                currentMediaTimeSec: 12,
+                index: 6,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            1_300
+        );
+
+        expect(switchBackToAss.effects).toContainEqual({
+            attachments: fontAttachments,
+            itemId: 'movie-a',
+            mediaSourceId: 'src-ass',
+            type: 'LoadFontAttachments'
+        });
+
+        expect(
+            reduceReceiver(
+                createInitialState(),
+                { currentMediaTimeSec: 0, type: 'ClientSubtitleLoadFailed' },
+                1_350
+            ).effects
+        ).toStrictEqual([]);
+
+        const subFailedRecovery = reduceReceiver(
+            switchBackToAss.state,
+            { currentMediaTimeSec: 15, type: 'ClientSubtitleLoadFailed' },
+            1_400
+        );
+
+        expect(subFailedRecovery.state.phase).toBe('resolving');
+        expect(
+            subFailedRecovery.state.recovery.overrides.disableClientSubtitles
+        ).toBe(true);
+        expect(
+            subFailedRecovery.state.recovery.overrides.disableDolbyVision
+        ).toBe(false);
+        expect(subFailedRecovery.state.recovery.overrides.disableHdr).toBe(
+            false
+        );
+        expect(subFailedRecovery.effects[0]).toStrictEqual({
+            type: 'ClearClientSubtitle'
+        });
+        expect(subFailedRecovery.effects[1]).toStrictEqual({
+            type: 'ClearFontAttachments'
+        });
+        expect(subFailedRecovery.effects[2]).toStrictEqual({
+            type: 'StopBackdropRotation'
+        });
+        expect(subFailedRecovery.effects[3]).toMatchObject({
+            options: { startPositionTicks: 150_000_000 },
+            type: 'ResolvePlayback'
+        });
+
+        const unauthNoStreamsSubFail = reduceReceiver(
+            {
+                ...switchBackToAss.state,
+                auth: null,
+                session: {
+                    ...switchBackToAss.state.session,
+                    mediaSource: null,
+                    subtitleStreamIndex: 6
+                }
+            },
+            { currentMediaTimeSec: 15, type: 'ClientSubtitleLoadFailed' },
+            1_410
+        );
+
+        expect(unauthNoStreamsSubFail.state.phase).toBe('loading');
+        expect(unauthNoStreamsSubFail.state.recovery.usedForceTranscode).toBe(
+            false
+        );
+        expect(unauthNoStreamsSubFail.effects).toStrictEqual([
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' }
+        ]);
+
+        const unauthPlayerError = reduceReceiver(
+            {
+                ...switchBackToAss.state,
+                auth: null,
+                session: {
+                    ...switchBackToAss.state.session,
+                    mediaSource: null,
+                    subtitleStreamIndex: 6
+                }
+            },
+            {
+                currentMediaTimeSec: 15,
+                detailedErrorCode: '905',
+                recoverable: false,
+                type: 'PlayerError'
+            },
+            1_415
+        );
+
+        expect(unauthPlayerError.state.recovery.usedForceTranscode).toBe(true);
+
+        const syncJoined = reduceReceiver(
+            switchBackToAss.state,
+            { groupId: 'sync-group-1', type: 'SyncPlayStateChanged' },
+            1_500
+        );
+
+        expect(syncJoined.state.syncPlayGroupId).toBe('sync-group-1');
+
+        const syncLeft = reduceReceiver(
+            syncJoined.state,
+            { groupId: null, type: 'SyncPlayStateChanged' },
+            1_510
+        );
+
+        expect(syncLeft.state.syncPlayGroupId).toBeNull();
+
+        const resumed = reduceReceiver(
+            createInitialState(),
+            {
+                transferState: {
+                    auth: AUTH,
+                    currentIndex: 1,
+                    playbackRate: 1.5,
+                    preferences: {
+                        ...createInitialState().preferences,
+                        showStatsOverlay: true
+                    },
+                    queueItems: [MOVIE_A, MOVIE_B],
+                    repeatMode: 'RepeatAll',
+                    startPositionTicks: 900_000_000
+                },
+                type: 'ResumeSessionRequested'
+            },
+            2_000
+        );
+
+        expect(resumed.state.auth).toBe(AUTH);
+        expect(resumed.state.phase).toBe('resolving');
+        expect(resumed.state.playbackRate).toBe(1.5);
+        expect(resumed.state.repeatMode).toBe('RepeatAll');
+        expect(resumed.state.statsVisible).toBe(true);
+        expect(resumed.state.queue.currentIndex).toBe(1);
+        expect(resumed.effects).toStrictEqual([
+            { auth: AUTH, type: 'ConnectWebSocket' },
+            {
+                serverKey: 'https://jellyfin.example|token-1',
+                type: 'ReportCapabilities'
+            },
+            {
+                currentIndex: 1,
+                items: [MOVIE_A, MOVIE_B],
+                type: 'SyncCastQueue'
+            },
+            { type: 'StopBackdropRotation' },
+            {
+                generation: 1,
+                item: MOVIE_B,
+                options: {
+                    items: [MOVIE_A, MOVIE_B],
+                    startIndex: 1,
+                    startPositionTicks: 900_000_000
+                },
+                skipItemLookup: false,
+                type: 'ResolvePlayback'
+            }
+        ]);
+
+        const resumedEmpty = reduceReceiver(
+            createInitialState(),
+            {
+                transferState: {
+                    auth: AUTH,
+                    currentIndex: 0,
+                    playbackRate: 1,
+                    preferences: createInitialState().preferences,
+                    queueItems: [],
+                    repeatMode: 'RepeatNone',
+                    startPositionTicks: -10
+                },
+                type: 'ResumeSessionRequested'
+            },
+            2_100
+        );
+
+        expect(resumedEmpty.state.phase).toBe('idle');
+        expect(resumedEmpty.effects).toStrictEqual([
+            { auth: AUTH, type: 'ConnectWebSocket' },
+            {
+                serverKey: 'https://jellyfin.example|token-1',
+                type: 'ReportCapabilities'
+            },
+            {
+                currentIndex: -1,
+                items: [],
+                type: 'SyncCastQueue'
+            }
+        ]);
+    });
+
+    test('prevents SetPlaybackRateRequested re-entrancy from native CAF, deduplicates chapter timestamps, and handles empty QueueItemsInsertedNext', () => {
+        const dupChaptersMovie: JellyfinItem = {
+            ...MOVIE_A,
+            Chapters: [
+                { Name: 'Intro', StartPositionTicks: 0 },
+                { Name: 'Scene 2 (dup A)', StartPositionTicks: 600_000_000 },
+                { Name: 'Scene 2 (dup B)', StartPositionTicks: 600_000_000 },
+                { Name: 'Scene 3', StartPositionTicks: 1_200_000_000 }
+            ]
+        };
+        const active = playingState(dupChaptersMovie, DIRECT_SOURCE, 'ps-dup');
+
+        const nativeRate = reduceReceiver(
+            active,
+            {
+                fromNativeCaf: true,
+                playbackRate: 1.5,
+                type: 'SetPlaybackRateRequested'
+            },
+            1_000
+        );
+
+        expect(nativeRate.state.playbackRate).toBe(1.5);
+        expect(nativeRate.state.session.playbackRate).toBe(1.5);
+        expect(nativeRate.effects).toStrictEqual([]);
+
+        const senderRate = reduceReceiver(
+            nativeRate.state,
+            {
+                fromNativeCaf: false,
+                playbackRate: 2,
+                type: 'SetPlaybackRateRequested'
+            },
+            1_050
+        );
+
+        expect(senderRate.state.playbackRate).toBe(2);
+        expect(senderRate.effects).toStrictEqual([
+            { playbackRate: 2, type: 'SetPlayerPlaybackRate' }
+        ]);
+
+        const prevPastDuplicate = reduceReceiver(
+            active,
+            { currentMediaTimeSec: 61, type: 'PreviousChapterRequested' },
+            1_100
+        );
+
+        expect(prevPastDuplicate.effects[0]).toStrictEqual({
+            positionSec: 0,
+            type: 'PlayerSeek'
+        });
+
+        const insertedOnIdle = reduceReceiver(
+            createInitialState(),
+            { items: [MOVIE_A, MOVIE_B], type: 'QueueItemsInsertedNext' },
+            1_200
+        );
+
+        expect(insertedOnIdle.state.queue.currentIndex).toBe(-1);
+        expect(insertedOnIdle.effects).toStrictEqual([
+            {
+                currentIndex: -1,
+                items: [MOVIE_A, MOVIE_B],
+                type: 'SyncCastQueue'
+            }
+        ]);
+
+        const startedFromInserted = reduceReceiver(
+            insertedOnIdle.state,
+            { type: 'NextTrackRequested' },
+            1_250
+        );
+
+        expect(startedFromInserted.state.queue.currentIndex).toBe(0);
+        expect(startedFromInserted.effects[1]).toMatchObject({
+            item: MOVIE_A,
+            type: 'ResolvePlayback'
+        });
+    });
+
+    test('handles Outro and EOF segment skips cleanly across next-item, prefetched, clamped seek, progressive stop, and localized toasts', () => {
+        const ep1: JellyfinItem = {
+            Id: 'ep-outro-1',
+            MediaType: 'Video',
+            Name: 'Episode 1',
+            RunTimeTicks: 3_000_000_000,
+            Type: 'Episode'
+        };
+        const ep2: JellyfinItem = {
+            Id: 'ep-outro-2',
+            MediaType: 'Video',
+            Name: 'Episode 2',
+            RunTimeTicks: 3_000_000_000,
+            Type: 'Episode'
+        };
+        const epSource: MediaSourceInfo = {
+            ...DIRECT_SOURCE,
+            RunTimeTicks: 3_000_000_000
+        };
+        const progEpSource: MediaSourceInfo = {
+            ...TRANSCODE_SOURCE,
+            RunTimeTicks: 3_000_000_000,
+            TranscodingSubProtocol: 'http',
+            TranscodingUrl: '/videos/ep-outro-1/stream.mp4'
+        };
+
+        const basePlaying = playingState(ep1, epSource, 'ps-o1', [ep1, ep2]);
+        const localizedState = reduceReceiver(
+            {
+                ...basePlaying,
+                locale: 'de'
+            },
+            {
+                itemId: 'ep-outro-1',
+                segments: [
+                    { endSec: 40, id: 'intro-de', startSec: 5, type: 'Intro' },
+                    {
+                        endSec: 300,
+                        id: 'outro-de',
+                        startSec: 260,
+                        type: 'Outro'
+                    }
+                ],
+                type: 'MediaSegmentsLoaded'
+            },
+            2_000
+        ).state;
+
+        const autoSkipDe = reduceReceiver(
+            localizedState,
+            { currentMediaTimeSec: 10, type: 'PlayerTimeUpdate' },
+            2_100
+        );
+
+        expect(autoSkipDe.state.segmentToast?.label).toBe('Intro übersprungen');
+
+        const skipOutroNext = reduceReceiver(
+            autoSkipDe.state,
+            { currentMediaTimeSec: 270, type: 'SkipActiveSegmentRequested' },
+            2_200
+        );
+
+        expect(skipOutroNext.state.phase).toBe('resolving');
+        expect(skipOutroNext.state.queue.currentIndex).toBe(1);
+        expect(skipOutroNext.state.segmentToast?.label).toBe(
+            'Abspann übersprungen'
+        );
+        expect(skipOutroNext.effects.some((e) => e.type === 'PlayerSeek')).toBe(
+            false
+        );
+        expect(skipOutroNext.effects[1]).toMatchObject({
+            item: ep2,
+            type: 'ResolvePlayback'
+        });
+
+        const ep2PrefetchSpec = buildMediaLoadSpec(
+            'ps-o2-pf',
+            ep2,
+            buildStreamInfo(
+                ep2,
+                epSource,
+                0,
+                AUTH.serverAddress,
+                AUTH.accessToken
+            ),
+            AUTH.serverAddress
+        );
+        const withPrefetch = reduceReceiver(
+            autoSkipDe.state,
+            {
+                prefetched: {
+                    item: ep2,
+                    itemId: 'ep-outro-2',
+                    loadSpec: ep2PrefetchSpec,
+                    mediaSource: epSource
+                },
+                type: 'NextItemPrefetched'
+            },
+            2_250
+        ).state;
+        const skipOutroPrefetched = reduceReceiver(
+            withPrefetch,
+            { currentMediaTimeSec: 275, type: 'SkipActiveSegmentRequested' },
+            2_300
+        );
+
+        expect(skipOutroPrefetched.state.phase).toBe('loading');
+        expect(skipOutroPrefetched.state.session.itemId).toBe('ep-outro-2');
+        expect(skipOutroPrefetched.state.segmentToast?.label).toBe(
+            'Abspann übersprungen'
+        );
+        expect(
+            skipOutroPrefetched.effects.some(
+                (e) => e.type === 'LoadMediaOnPlayer'
+            )
+        ).toBe(true);
+
+        const eofCommercialState = reduceReceiver(
+            basePlaying,
+            {
+                itemId: 'ep-outro-1',
+                segments: [
+                    {
+                        endSec: 299.5,
+                        id: 'ad-eof',
+                        startSec: 280,
+                        type: 'Commercial'
+                    }
+                ],
+                type: 'MediaSegmentsLoaded'
+            },
+            2_400
+        ).state;
+        const skipEofCommercial = reduceReceiver(
+            eofCommercialState,
+            { currentMediaTimeSec: 285, type: 'SkipActiveSegmentRequested' },
+            2_450
+        );
+
+        expect(skipEofCommercial.state.phase).toBe('resolving');
+        expect(skipEofCommercial.state.queue.currentIndex).toBe(1);
+        expect(skipEofCommercial.state.segmentToast?.label).toBe('Skipped Ad');
+
+        const soloDirect = reduceReceiver(
+            playingState(ep1, epSource, 'ps-solo-outro', [ep1]),
+            {
+                itemId: 'ep-outro-1',
+                segments: [
+                    {
+                        endSec: 300,
+                        id: 'outro-solo',
+                        startSec: 260,
+                        type: 'Outro'
+                    }
+                ],
+                type: 'MediaSegmentsLoaded'
+            },
+            3_000
+        ).state;
+        const skipSoloDirect = reduceReceiver(
+            soloDirect,
+            { currentMediaTimeSec: 270, type: 'SkipActiveSegmentRequested' },
+            3_100
+        );
+
+        expect(skipSoloDirect.effects).toStrictEqual([
+            { positionSec: 299.5, type: 'PlayerSeek' }
+        ]);
+        expect(skipSoloDirect.state.segmentToast?.label).toBe(
+            'Skipped Credits'
+        );
+
+        const soloZeroDuration = reduceReceiver(
+            playingState(
+                { Id: 'ep-zero', MediaType: 'Video', Name: 'Zero' },
+                { ...DIRECT_SOURCE, RunTimeTicks: 0 },
+                'ps-zero',
+                [{ Id: 'ep-zero', MediaType: 'Video', Name: 'Zero' }]
+            ),
+            {
+                itemId: 'ep-zero',
+                segments: [
+                    {
+                        endSec: 120,
+                        id: 'outro-zero',
+                        startSec: 90,
+                        type: 'Outro'
+                    }
+                ],
+                type: 'MediaSegmentsLoaded'
+            },
+            3_200
+        ).state;
+        const skipSoloZero = reduceReceiver(
+            soloZeroDuration,
+            { currentMediaTimeSec: 100, type: 'SkipActiveSegmentRequested' },
+            3_250
+        );
+
+        expect(skipSoloZero.effects).toStrictEqual([
+            { positionSec: 120, type: 'PlayerSeek' }
+        ]);
+
+        const soloProgressive = reduceReceiver(
+            playingState(ep1, progEpSource, 'ps-prog-outro', [ep1]),
+            {
+                itemId: 'ep-outro-1',
+                segments: [
+                    {
+                        endSec: 300,
+                        id: 'outro-prog',
+                        startSec: 260,
+                        type: 'Outro'
+                    }
+                ],
+                type: 'MediaSegmentsLoaded'
+            },
+            3_300
+        ).state;
+        const skipSoloProgressive = reduceReceiver(
+            soloProgressive,
+            { currentMediaTimeSec: 270, type: 'SkipActiveSegmentRequested' },
+            3_350
+        );
+
+        expect(skipSoloProgressive.state.phase).toBe('idle');
+        expect(skipSoloProgressive.effects).toContainEqual({
+            type: 'PlayerStop'
+        });
+        expect(
+            skipSoloProgressive.effects.some(
+                (e) => e.type === 'ResolvePlayback'
+            )
+        ).toBe(false);
+    });
+
+    test('preserves segments, skippedSegmentIds, and lyrics on same-item stream reload without re-fetching', () => {
+        const progSource: MediaSourceInfo = {
+            ...TRANSCODE_SOURCE,
+            TranscodingSubProtocol: 'http',
+            TranscodingUrl: '/videos/movie-a/stream.mp4'
+        };
+        const activeVideo = reduceReceiver(
+            playingState(MOVIE_A, progSource, 'ps-same-v1'),
+            {
+                itemId: 'movie-a',
+                segments: [
+                    {
+                        endSec: 60,
+                        id: 'intro-once',
+                        startSec: 10,
+                        type: 'Intro'
+                    }
+                ],
+                type: 'MediaSegmentsLoaded'
+            },
+            1_000
+        ).state;
+        const autoSkipped = reduceReceiver(
+            activeVideo,
+            { currentMediaTimeSec: 15, type: 'PlayerTimeUpdate' },
+            1_100
+        );
+
+        expect(autoSkipped.state.skippedSegmentIds).toStrictEqual([
+            'intro-once'
+        ]);
+
+        const reloadedVideo = reduceReceiver(
+            autoSkipped.state,
+            {
+                currentMediaTimeSec: 15,
+                generation: autoSkipped.state.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-same-v2',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        progSource,
+                        600_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: progSource,
+                type: 'PlaybackReady'
+            },
+            1_200
+        );
+
+        expect(
+            reloadedVideo.effects.some((e) => e.type === 'FetchMediaSegments')
+        ).toBe(false);
+        expect(reloadedVideo.state.segments).toHaveLength(1);
+        expect(reloadedVideo.state.skippedSegmentIds).toStrictEqual([
+            'intro-once'
+        ]);
+
+        const playingAfterReload = reduceReceiver(
+            reloadedVideo.state,
+            { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+            1_300
+        ).state;
+        const noLoopTick = reduceReceiver(
+            {
+                ...playingAfterReload,
+                session: {
+                    ...playingAfterReload.session,
+                    startPositionTicks: 150_000_000
+                }
+            },
+            { currentMediaTimeSec: 0, type: 'PlayerTimeUpdate' },
+            1_400
+        );
+
+        expect(
+            noLoopTick.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(false);
+
+        const songItem: JellyfinItem = {
+            Id: 'song-reload',
+            MediaType: 'Audio',
+            Name: 'Reloadable Song',
+            RunTimeTicks: 2_000_000_000,
+            Type: 'Audio'
+        };
+        const activeSong = reduceReceiver(
+            playingState(songItem, DIRECT_SOURCE, 'ps-song-1'),
+            {
+                itemId: 'song-reload',
+                lines: [{ startSec: 5, text: 'Keep these lyrics' }],
+                type: 'LyricsLoaded'
+            },
+            2_000
+        ).state;
+        const reloadedSong = reduceReceiver(
+            activeSong,
+            {
+                currentMediaTimeSec: 10,
+                generation: activeSong.loadGeneration,
+                item: songItem,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-song-2',
+                    songItem,
+                    buildStreamInfo(
+                        songItem,
+                        TRANSCODE_SOURCE,
+                        100_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: TRANSCODE_SOURCE,
+                type: 'PlaybackReady'
+            },
+            2_100
+        );
+
+        expect(reloadedSong.effects.some((e) => e.type === 'FetchLyrics')).toBe(
+            false
+        );
+        expect(reloadedSong.state.lyrics).toStrictEqual([
+            { startSec: 5, text: 'Keep these lyrics' }
+        ]);
+    });
+
+    test('never downgrades DV/HDR/HEVC or kills playback on ClientSubtitleLoadFailed and escalates non-seekable PlaybackStalled directly', () => {
+        const dvAssSource: MediaSourceInfo = {
+            Container: 'mkv',
+            DefaultSubtitleStreamIndex: 6,
+            Id: 'src-dv-ass',
+            MediaStreams: [
+                {
+                    Codec: 'hevc',
+                    Height: 2160,
+                    Index: 0,
+                    Type: 'Video',
+                    VideoRangeType: 'DOVIWithHDR10',
+                    Width: 3840
+                },
+                {
+                    Codec: 'ass',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/jp.ass',
+                    Index: 6,
+                    Type: 'Subtitle'
+                }
+            ],
+            Protocol: 'Http',
+            SupportsDirectPlay: true
+        };
+        const dvPlaying = playingState(MOVIE_A, dvAssSource, 'ps-dv-ass');
+
+        const firstSubFail = reduceReceiver(
+            dvPlaying,
+            { currentMediaTimeSec: 20, type: 'ClientSubtitleLoadFailed' },
+            1_000
+        );
+
+        expect(firstSubFail.state.phase).toBe('resolving');
+        expect(
+            firstSubFail.state.recovery.overrides.disableClientSubtitles
+        ).toBe(true);
+        expect(firstSubFail.state.recovery.overrides.disableDolbyVision).toBe(
+            false
+        );
+
+        const resumedWithSubDisabled = reduceReceiver(
+            firstSubFail.state,
+            { currentMediaTimeSec: 20, type: 'PlayerPlaying' },
+            1_100
+        ).state;
+        const secondSubFail = reduceReceiver(
+            resumedWithSubDisabled,
+            { currentMediaTimeSec: 22, type: 'ClientSubtitleLoadFailed' },
+            1_200
+        );
+
+        expect(secondSubFail.state).toBe(resumedWithSubDisabled);
+        expect(secondSubFail.state.phase).toBe('playing');
+        expect(secondSubFail.state.recovery.overrides.disableDolbyVision).toBe(
+            false
+        );
+        expect(secondSubFail.state.recovery.overrides.disableHdr).toBe(false);
+        expect(secondSubFail.state.recovery.overrides.disableHevc).toBe(false);
+        expect(secondSubFail.state.recovery.usedForceTranscode).toBe(false);
+        expect(secondSubFail.effects).toStrictEqual([
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' }
+        ]);
+
+        const nullItemSubFail = reduceReceiver(
+            {
+                ...dvPlaying,
+                session: {
+                    ...dvPlaying.session,
+                    item: null
+                }
+            },
+            { currentMediaTimeSec: 25, type: 'ClientSubtitleLoadFailed' },
+            1_300
+        );
+
+        expect(nullItemSubFail.state.phase).toBe('playing');
+        expect(nullItemSubFail.effects).toStrictEqual([
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' }
+        ]);
+
+        const progStallSource: MediaSourceInfo = {
+            Container: 'mkv',
+            Id: 'src-prog-stall',
+            MediaStreams: [
+                {
+                    Codec: 'hevc',
+                    Height: 2160,
+                    Index: 0,
+                    Type: 'Video',
+                    VideoRangeType: 'HDR10',
+                    Width: 3840
+                }
+            ],
+            RunTimeTicks: 3_600_000_000,
+            SupportsDirectPlay: false,
+            SupportsDirectStream: false,
+            SupportsTranscoding: true,
+            TranscodingContainer: 'mp4',
+            TranscodingSubProtocol: 'http',
+            TranscodingUrl: '/videos/movie-a/stream.mp4'
+        };
+        const progPlaying = playingState(MOVIE_A, progStallSource, 'ps-pstall');
+        const firstProgStall = reduceReceiver(
+            progPlaying,
+            { currentMediaTimeSec: 30, type: 'PlaybackStalled' },
+            2_000
+        );
+
+        expect(firstProgStall.state.recovery.stallNudgeUsed).toBe(false);
+        expect(firstProgStall.state.phase).toBe('resolving');
+        expect(firstProgStall.state.recovery.overrides.disableHdr).toBe(true);
+        expect(
+            firstProgStall.effects.some((e) => e.type === 'PlayerSeek')
+        ).toBe(false);
+        expect(
+            firstProgStall.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(true);
+    });
+
+    test('never emits duplicate CloseLiveStream after stop/failure/finish and tears down active sessions on ResumeSessionRequested', () => {
+        const liveTranscodeSource: MediaSourceInfo = {
+            ...TRANSCODE_SOURCE,
+            Id: 'src-live-tx',
+            IsInfiniteStream: true,
+            LiveStreamId: 'live-tuner-1'
+        };
+        const liveDirectSource: MediaSourceInfo = {
+            ...DIRECT_SOURCE,
+            Id: 'src-live-dp',
+            IsInfiniteStream: true,
+            LiveStreamId: 'live-tuner-2'
+        };
+
+        const liveActive = playingState(
+            MOVIE_A,
+            liveTranscodeSource,
+            'ps-ltx-1',
+            [MOVIE_A, MOVIE_B]
+        );
+        const stoppedLive = reduceReceiver(
+            liveActive,
+            { fromNativeCaf: false, type: 'StopRequested' },
+            1_000
+        );
+
+        expect(stoppedLive.state.session.liveStreamId).toBeNull();
+        expect(
+            stoppedLive.effects.filter((e) => e.type === 'CloseLiveStream')
+        ).toStrictEqual([
+            { liveStreamId: 'live-tuner-1', type: 'CloseLiveStream' }
+        ]);
+
+        const finishedAfterStop = reduceReceiver(
+            stoppedLive.state,
+            {
+                currentMediaTimeSec: 10,
+                endedReason: 'STOPPED',
+                playSessionId: 'ps-ltx-1',
+                type: 'MediaFinished'
+            },
+            1_050
+        );
+
+        expect(
+            finishedAfterStop.effects.some((e) => e.type === 'CloseLiveStream')
+        ).toBe(false);
+
+        const shutdownAfterStop = reduceReceiver(
+            finishedAfterStop.state,
+            { currentMediaTimeSec: 10, type: 'ShutdownRequested' },
+            1_100
+        );
+
+        expect(
+            shutdownAfterStop.effects.some((e) => e.type === 'CloseLiveStream')
+        ).toBe(false);
+
+        const resolvingLive = reduceReceiver(
+            liveActive,
+            {
+                currentMediaTimeSec: 12,
+                index: 1,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            1_200
+        ).state;
+        const resolutionFailed = reduceReceiver(
+            resolvingLive,
+            {
+                errorCode: 'NoCompatibleStream',
+                generation: resolvingLive.loadGeneration,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            },
+            1_250
+        );
+
+        expect(resolutionFailed.state.session.liveStreamId).toBeNull();
+        expect(
+            resolutionFailed.effects.filter((e) => e.type === 'CloseLiveStream')
+        ).toHaveLength(1);
+        expect(
+            reduceReceiver(
+                resolutionFailed.state,
+                { currentMediaTimeSec: 12, type: 'ShutdownRequested' },
+                1_300
+            ).effects.some((e) => e.type === 'CloseLiveStream')
+        ).toBe(false);
+
+        const exhaustedLive = reduceReceiver(
+            liveActive,
+            {
+                currentMediaTimeSec: 15,
+                detailedErrorCode: '905',
+                recoverable: false,
+                type: 'PlayerError'
+            },
+            1_400
+        );
+
+        expect(exhaustedLive.state.phase).toBe('idle');
+        expect(exhaustedLive.state.session.liveStreamId).toBeNull();
+        expect(
+            exhaustedLive.effects.filter((e) => e.type === 'CloseLiveStream')
+        ).toHaveLength(1);
+        expect(
+            reduceReceiver(
+                exhaustedLive.state,
+                { currentMediaTimeSec: 15, type: 'ShutdownRequested' },
+                1_450
+            ).effects.some((e) => e.type === 'CloseLiveStream')
+        ).toBe(false);
+
+        const finishedLiveWithNext = reduceReceiver(
+            liveActive,
+            {
+                currentMediaTimeSec: 20,
+                endedReason: 'STOPPED',
+                playSessionId: 'ps-ltx-1',
+                type: 'MediaFinished'
+            },
+            1_500
+        );
+
+        expect(finishedLiveWithNext.state.session.liveStreamId).toBeNull();
+        expect(
+            finishedLiveWithNext.effects.filter(
+                (e) => e.type === 'CloseLiveStream'
+            )
+        ).toHaveLength(1);
+        expect(
+            reduceReceiver(
+                finishedLiveWithNext.state,
+                { currentMediaTimeSec: 20, type: 'ShutdownRequested' },
+                1_550
+            ).effects.some((e) => e.type === 'CloseLiveStream')
+        ).toBe(false);
+
+        const resumeToIdleFromLiveTx = reduceReceiver(
+            liveActive,
+            {
+                transferState: {
+                    auth: AUTH,
+                    currentIndex: 0,
+                    playbackRate: 1,
+                    preferences: createInitialState().preferences,
+                    queueItems: [],
+                    repeatMode: 'RepeatNone',
+                    startPositionTicks: 0
+                },
+                type: 'ResumeSessionRequested'
+            },
+            2_000
+        );
+
+        expect(resumeToIdleFromLiveTx.state.phase).toBe('idle');
+        expect(resumeToIdleFromLiveTx.state.session.itemId).toBeNull();
+        expect(resumeToIdleFromLiveTx.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
+            { type: 'ClearTrickplayCache' },
+            { playSessionId: 'ps-ltx-1', type: 'StopActiveEncodings' },
+            { liveStreamId: 'live-tuner-1', type: 'CloseLiveStream' },
+            { auth: AUTH, type: 'ConnectWebSocket' },
+            {
+                serverKey: 'https://jellyfin.example|token-1',
+                type: 'ReportCapabilities'
+            },
+            { currentIndex: -1, items: [], type: 'SyncCastQueue' }
+        ]);
+
+        const resumeToItemFromLiveTx = reduceReceiver(
+            liveActive,
+            {
+                transferState: {
+                    auth: AUTH,
+                    currentIndex: 0,
+                    playbackRate: 1,
+                    preferences: createInitialState().preferences,
+                    queueItems: [MOVIE_B],
+                    repeatMode: 'RepeatNone',
+                    startPositionTicks: 500_000_000
+                },
+                type: 'ResumeSessionRequested'
+            },
+            2_100
+        );
+
+        expect(resumeToItemFromLiveTx.state.phase).toBe('resolving');
+        expect(resumeToItemFromLiveTx.state.session.itemId).toBeNull();
+        expect(resumeToItemFromLiveTx.effects.slice(0, 6)).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
+            { type: 'ClearTrickplayCache' },
+            { playSessionId: 'ps-ltx-1', type: 'StopActiveEncodings' },
+            { liveStreamId: 'live-tuner-1', type: 'CloseLiveStream' }
+        ]);
+
+        const resumedItemReady = reduceReceiver(
+            resumeToItemFromLiveTx.state,
+            {
+                currentMediaTimeSec: 0,
+                generation: resumeToItemFromLiveTx.state.loadGeneration,
+                item: MOVIE_B,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-resumed-b',
+                    MOVIE_B,
+                    buildStreamInfo(
+                        MOVIE_B,
+                        DIRECT_SOURCE,
+                        500_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            2_150
+        );
+
+        expect(
+            resumedItemReady.effects.some(
+                (e) =>
+                    e.type === 'CloseLiveStream' ||
+                    e.type === 'StopActiveEncodings'
+            )
+        ).toBe(false);
+
+        const directActive = playingState(
+            MOVIE_A,
+            liveDirectSource,
+            'ps-ldp-1'
+        );
+        const resumeFromDirectNoTx = reduceReceiver(
+            {
+                ...directActive,
+                session: {
+                    ...directActive.session,
+                    liveStreamId: null
+                }
+            },
+            {
+                transferState: {
+                    auth: AUTH,
+                    currentIndex: 0,
+                    playbackRate: 1,
+                    preferences: createInitialState().preferences,
+                    queueItems: [],
+                    repeatMode: 'RepeatNone',
+                    startPositionTicks: 0
+                },
+                type: 'ResumeSessionRequested'
+            },
+            2_200
+        );
+
+        expect(resumeFromDirectNoTx.effects).toStrictEqual([
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
+            { type: 'ClearTrickplayCache' },
+            { auth: AUTH, type: 'ConnectWebSocket' },
+            {
+                serverKey: 'https://jellyfin.example|token-1',
+                type: 'ReportCapabilities'
+            },
+            { currentIndex: -1, items: [], type: 'SyncCastQueue' }
+        ]);
     });
 });

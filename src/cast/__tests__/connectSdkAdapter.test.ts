@@ -11,7 +11,6 @@ describe('connectSdkAdapter', () => {
     test('exposes legacy ConnectSDK namespace and parses object/JSON payloads while rejecting malformed inputs', () => {
         expect(LEGACY_CONNECTSDK_NAMESPACE).toBe('urn:x-cast:com.connectsdk');
 
-        // Non-object and malformed JSON inputs
         expect(parseLegacyMessage(null)).toBeNull();
         expect(parseLegacyMessage(undefined)).toBeNull();
         expect(parseLegacyMessage(42)).toBeNull();
@@ -22,11 +21,11 @@ describe('connectSdkAdapter', () => {
         expect(parseLegacyMessage('[1,2]')).toBeNull();
         expect(parseLegacyMessage('"plain-string"')).toBeNull();
 
-        // JSON string payload with full subtitleAppearance and null receiverName
         const fromString = parseLegacyMessage(
             JSON.stringify({
                 accessToken: 'tok-1',
                 command: 'PlayNow',
+                locale: 'de-DE',
                 maxBitrate: 15_000_000,
                 options: { items: [{ Id: 'm-1' }] },
                 receiverName: null,
@@ -44,6 +43,7 @@ describe('connectSdkAdapter', () => {
         expect(fromString).toStrictEqual({
             accessToken: 'tok-1',
             command: 'PlayNow',
+            locale: 'de-DE',
             maxBitrate: 15_000_000,
             options: { items: [{ Id: 'm-1' }] },
             receiverName: null,
@@ -60,10 +60,10 @@ describe('connectSdkAdapter', () => {
         expect(Object.isFrozen(fromString?.options)).toBe(true);
         expect(Object.isFrozen(fromString?.subtitleAppearance)).toBe(true);
 
-        // Plain object payload with invalid/missing optional fields
         const fromObject = parseLegacyMessage({
             accessToken: 123,
             command: 'Identify',
+            locale: 456,
             maxBitrate: Number.POSITIVE_INFINITY,
             options: ['not-a-record'],
             receiverName: 999,
@@ -74,6 +74,7 @@ describe('connectSdkAdapter', () => {
         expect(fromObject).toStrictEqual({
             accessToken: undefined,
             command: 'Identify',
+            locale: undefined,
             maxBitrate: undefined,
             options: {},
             receiverName: undefined,
@@ -81,7 +82,6 @@ describe('connectSdkAdapter', () => {
             subtitleAppearance: undefined
         });
 
-        // NaN maxBitrate and invalid nested subtitleAppearance property types
         const withInvalidNested = parseLegacyMessage({
             accessToken: 'tok-2',
             command: 'Stop',
@@ -100,6 +100,7 @@ describe('connectSdkAdapter', () => {
         expect(withInvalidNested).toStrictEqual({
             accessToken: 'tok-2',
             command: 'Stop',
+            locale: undefined,
             maxBitrate: undefined,
             options: {},
             receiverName: 'Bedroom TV',
@@ -114,7 +115,7 @@ describe('connectSdkAdapter', () => {
         });
     });
 
-    test('validates required auth fields and resolves receiverName fallback to sender ID', () => {
+    test('validates required auth fields, forwards locale, and resolves receiverName fallback to sender ID', () => {
         const missingAuthCases = [
             {
                 accessToken: 'tok-1',
@@ -142,10 +143,37 @@ describe('connectSdkAdapter', () => {
             });
         }
 
+        for (const badServerAddress of [
+            'javascript:alert(1)',
+            'data:text/plain,x',
+            'file:///etc/passwd',
+            'ftp://jf.local',
+            'not-a-valid-url'
+        ]) {
+            const res = translateLegacyMessage(
+                {
+                    accessToken: 'tok-1',
+                    command: 'PlayNow',
+                    options: {},
+                    serverAddress: badServerAddress
+                },
+                'sender-1',
+                '3.0.0',
+                0
+            );
+
+            expect(res).toStrictEqual({
+                error: 'Invalid serverAddress protocol',
+                kind: 'error'
+            });
+            expect(Object.isFrozen(res)).toBe(true);
+        }
+
         const withFallback = translateLegacyMessage(
             {
                 accessToken: 'tok-1',
                 command: 'Identify',
+                locale: 'fr-FR',
                 options: {},
                 receiverName: null,
                 serverAddress: 'https://jf.local'
@@ -166,6 +194,7 @@ describe('connectSdkAdapter', () => {
                     deviceName: 'Google Cast',
                     serverAddress: 'https://jf.local'
                 },
+                locale: 'fr-FR',
                 maxBitrate: undefined,
                 subtitleAppearance: undefined,
                 type: 'Authenticate'
@@ -185,7 +214,6 @@ describe('connectSdkAdapter', () => {
             serverAddress: 'https://jf.local'
         };
 
-        // Queue modes: PlayNow, PlayNext, PlayLast with full PlayOptions + non-record item filtering
         for (const mode of ['PlayNow', 'PlayNext', 'PlayLast'] as const) {
             const res = translateLegacyMessage(
                 {
@@ -225,7 +253,6 @@ describe('connectSdkAdapter', () => {
             }
         }
 
-        // Non-array items defaults to empty items list
         const nonArrayItems = translateLegacyMessage(
             {
                 ...base,
@@ -247,7 +274,6 @@ describe('connectSdkAdapter', () => {
             });
         }
 
-        // Shuffle & InstantMix with valid item vs empty items
         const shuffleValid = translateLegacyMessage(
             {
                 ...base,
@@ -294,7 +320,6 @@ describe('connectSdkAdapter', () => {
             1
         );
 
-        // DisplayContent with ItemId vs missing/empty ItemId
         const displayValid = translateLegacyMessage(
             {
                 ...base,
@@ -323,14 +348,13 @@ describe('connectSdkAdapter', () => {
         ).toHaveLength(1);
     });
 
-    test('translates transport, track selection, repeat mode, sender-managed, and unknown commands', () => {
+    test('translates transport, track selection, playback rate, media source, chapter, queue management, repeat mode, sender-managed, and unknown commands', () => {
         const base = {
             accessToken: 'tok-1',
             receiverName: 'Living Room',
             serverAddress: 'https://jf.local'
         };
 
-        // Audio stream index: valid (including 0) vs missing/invalid
         const audioZero = translateLegacyMessage(
             { ...base, command: 'SetAudioStreamIndex', options: { index: 0 } },
             'sender-1',
@@ -359,7 +383,6 @@ describe('connectSdkAdapter', () => {
             audioMissing.kind === 'events' ? audioMissing.events : []
         ).toHaveLength(1);
 
-        // Subtitle stream index: finite number vs null/invalid/non-finite
         const subValid = translateLegacyMessage(
             {
                 ...base,
@@ -413,7 +436,175 @@ describe('connectSdkAdapter', () => {
             type: 'SetSubtitleStreamIndexRequested'
         });
 
-        // Seek: numeric position vs missing position defaulting to 0
+        const rateFromRate = translateLegacyMessage(
+            { ...base, command: 'SetPlaybackRate', options: { rate: 1.5 } },
+            'sender-1',
+            '3.0.0',
+            10
+        );
+        const rateFromPlaybackRate = translateLegacyMessage(
+            {
+                ...base,
+                command: 'SetPlaybackRate',
+                options: { playbackRate: 0.75 }
+            },
+            'sender-1',
+            '3.0.0',
+            10
+        );
+        const rateInvalid = translateLegacyMessage(
+            { ...base, command: 'SetPlaybackRate', options: { rate: 0 } },
+            'sender-1',
+            '3.0.0',
+            10
+        );
+        const rateMissing = translateLegacyMessage(
+            { ...base, command: 'SetPlaybackRate', options: {} },
+            'sender-1',
+            '3.0.0',
+            10
+        );
+
+        expect(
+            rateFromRate.kind === 'events' ? rateFromRate.events[1] : null
+        ).toStrictEqual({
+            playbackRate: 1.5,
+            type: 'SetPlaybackRateRequested'
+        });
+        expect(
+            rateFromPlaybackRate.kind === 'events'
+                ? rateFromPlaybackRate.events[1]
+                : null
+        ).toStrictEqual({
+            playbackRate: 0.75,
+            type: 'SetPlaybackRateRequested'
+        });
+        expect(
+            rateInvalid.kind === 'events' ? rateInvalid.events : []
+        ).toHaveLength(1);
+        expect(
+            rateMissing.kind === 'events' ? rateMissing.events : []
+        ).toHaveLength(1);
+
+        const mediaSourceValid = translateLegacyMessage(
+            {
+                ...base,
+                command: 'SetMediaSourceId',
+                options: { mediaSourceId: 'src-4k' }
+            },
+            'sender-1',
+            '3.0.0',
+            44
+        );
+        const mediaSourceEmpty = translateLegacyMessage(
+            {
+                ...base,
+                command: 'SetMediaSourceId',
+                options: { mediaSourceId: '' }
+            },
+            'sender-1',
+            '3.0.0',
+            44
+        );
+
+        expect(
+            mediaSourceValid.kind === 'events'
+                ? mediaSourceValid.events[1]
+                : null
+        ).toStrictEqual({
+            currentMediaTimeSec: 44,
+            mediaSourceId: 'src-4k',
+            type: 'SetMediaSourceIdRequested'
+        });
+        expect(
+            mediaSourceEmpty.kind === 'events' ? mediaSourceEmpty.events : []
+        ).toHaveLength(1);
+
+        const removeValid = translateLegacyMessage(
+            { ...base, command: 'RemoveFromQueue', options: { index: 2 } },
+            'sender-1',
+            '3.0.0',
+            0
+        );
+        const removeInvalid = translateLegacyMessage(
+            { ...base, command: 'RemoveFromQueue', options: { index: 'bad' } },
+            'sender-1',
+            '3.0.0',
+            0
+        );
+
+        expect(
+            removeValid.kind === 'events' ? removeValid.events[1] : null
+        ).toStrictEqual({
+            index: 2,
+            type: 'RemoveQueueItemRequested'
+        });
+        expect(
+            removeInvalid.kind === 'events' ? removeInvalid.events : []
+        ).toHaveLength(1);
+
+        const reorderValid = translateLegacyMessage(
+            {
+                ...base,
+                command: 'ReorderQueue',
+                options: { fromIndex: 0, toIndex: 3 }
+            },
+            'sender-1',
+            '3.0.0',
+            0
+        );
+        const reorderMissingFrom = translateLegacyMessage(
+            { ...base, command: 'ReorderQueue', options: { toIndex: 3 } },
+            'sender-1',
+            '3.0.0',
+            0
+        );
+        const reorderMissingTo = translateLegacyMessage(
+            { ...base, command: 'ReorderQueue', options: { fromIndex: 0 } },
+            'sender-1',
+            '3.0.0',
+            0
+        );
+
+        expect(
+            reorderValid.kind === 'events' ? reorderValid.events[1] : null
+        ).toStrictEqual({
+            fromIndex: 0,
+            toIndex: 3,
+            type: 'ReorderQueueItemRequested'
+        });
+        expect(
+            reorderMissingFrom.kind === 'events'
+                ? reorderMissingFrom.events
+                : []
+        ).toHaveLength(1);
+        expect(
+            reorderMissingTo.kind === 'events' ? reorderMissingTo.events : []
+        ).toHaveLength(1);
+
+        const jumpValid = translateLegacyMessage(
+            { ...base, command: 'JumpToQueueIndex', options: { index: 1 } },
+            'sender-1',
+            '3.0.0',
+            0
+        );
+        const jumpInvalid = translateLegacyMessage(
+            { ...base, command: 'JumpToQueueIndex', options: {} },
+            'sender-1',
+            '3.0.0',
+            0
+        );
+
+        expect(
+            jumpValid.kind === 'events' ? jumpValid.events[1] : null
+        ).toStrictEqual({
+            index: 1,
+            type: 'JumpToQueueIndexRequested'
+        });
+        expect(
+            jumpInvalid.kind === 'events' ? jumpInvalid.events : []
+        ).toHaveLength(1);
+
         const seekAt45 = translateLegacyMessage(
             { ...base, command: 'Seek', options: { position: 45 } },
             'sender-1',
@@ -442,7 +633,6 @@ describe('connectSdkAdapter', () => {
             type: 'SeekRequested'
         });
 
-        // Repeat modes: RepeatAll, RepeatOne, RepeatNone, unrecognized, omitted
         const repeatCases: readonly [unknown, string][] = [
             ['RepeatAll', 'RepeatAll'],
             ['RepeatOne', 'RepeatOne'],
@@ -470,10 +660,18 @@ describe('connectSdkAdapter', () => {
             });
         }
 
-        // Remaining direct commands & unknown command
         const directCases: readonly [string, Record<string, unknown>][] = [
             ['NextTrack', { type: 'NextTrackRequested' }],
             ['PreviousTrack', { type: 'PreviousTrackRequested' }],
+            [
+                'NextChapter',
+                { currentMediaTimeSec: 12, type: 'NextChapterRequested' }
+            ],
+            [
+                'PreviousChapter',
+                { currentMediaTimeSec: 12, type: 'PreviousChapterRequested' }
+            ],
+            ['ShuffleQueue', { type: 'ShuffleQueueRequested' }],
             ['Stop', { fromNativeCaf: false, type: 'StopRequested' }],
             ['PlayPause', { type: 'PlayPauseRequested' }],
             ['Pause', { type: 'PauseRequested' }],
@@ -505,7 +703,6 @@ describe('connectSdkAdapter', () => {
             );
         }
 
-        // Sender-managed volume commands emit only Authenticate
         for (const senderCmd of [
             'Mute',
             'Unmute',
@@ -535,7 +732,6 @@ describe('connectSdkAdapter', () => {
             'urn:x-cast:com.tinkernorth.jellyfin'
         );
 
-        // Malformed payloads (primitives, arrays, broken JSON, non-object JSON)
         for (const badPayload of [
             null,
             undefined,
@@ -555,7 +751,6 @@ describe('connectSdkAdapter', () => {
             expect(Object.isFrozen(result)).toBe(true);
         }
 
-        // Missing or non-string command
         expect(translateTinkerNorthMessage({}, 10)).toStrictEqual({
             error: 'Missing TinkerNorth command',
             kind: 'error'
@@ -567,7 +762,6 @@ describe('connectSdkAdapter', () => {
             }
         );
 
-        // Unknown command
         expect(
             translateTinkerNorthMessage({ command: 'UnknownAction' }, 10)
         ).toStrictEqual({
@@ -575,7 +769,6 @@ describe('connectSdkAdapter', () => {
             kind: 'error'
         });
 
-        // UpdatePreferences: plain object, JSON string, immutability, and invalid preferences field
         const mutablePrefs = {
             autoSkipIntro: false,
             maxBitrateCap: 20_000_000
@@ -642,7 +835,6 @@ describe('connectSdkAdapter', () => {
             });
         }
 
-        // SkipSegment from object and JSON string
         expect(
             translateTinkerNorthMessage({ command: 'SkipSegment' }, 77.5)
         ).toStrictEqual({
@@ -669,7 +861,6 @@ describe('connectSdkAdapter', () => {
             kind: 'events'
         });
 
-        // ToggleStats from object and JSON string
         expect(
             translateTinkerNorthMessage({ command: 'ToggleStats' }, 15)
         ).toStrictEqual({
@@ -683,6 +874,149 @@ describe('connectSdkAdapter', () => {
             )
         ).toStrictEqual({
             events: [{ type: 'ToggleStatsRequested' }],
+            kind: 'events'
+        });
+
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'SetPlaybackRate', rate: 1.5 },
+                15
+            )
+        ).toStrictEqual({
+            events: [{ playbackRate: 1.5, type: 'SetPlaybackRateRequested' }],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'SetPlaybackRate', options: { playbackRate: 2 } },
+                15
+            )
+        ).toStrictEqual({
+            events: [{ playbackRate: 2, type: 'SetPlaybackRateRequested' }],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'SetPlaybackRate', rate: 0 },
+                15
+            )
+        ).toStrictEqual({
+            error: 'SetPlaybackRate requires a positive numeric rate',
+            kind: 'error'
+        });
+        expect(
+            translateTinkerNorthMessage({ command: 'SetPlaybackRate' }, 15)
+        ).toStrictEqual({
+            error: 'SetPlaybackRate requires a positive numeric rate',
+            kind: 'error'
+        });
+
+        expect(
+            translateTinkerNorthMessage({ command: 'NextChapter' }, 33)
+        ).toStrictEqual({
+            events: [{ currentMediaTimeSec: 33, type: 'NextChapterRequested' }],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage({ command: 'PreviousChapter' }, 33)
+        ).toStrictEqual({
+            events: [
+                { currentMediaTimeSec: 33, type: 'PreviousChapterRequested' }
+            ],
+            kind: 'events'
+        });
+
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'SetMediaSourceId', mediaSourceId: 'ver-hdr' },
+                55
+            )
+        ).toStrictEqual({
+            events: [
+                {
+                    currentMediaTimeSec: 55,
+                    mediaSourceId: 'ver-hdr',
+                    type: 'SetMediaSourceIdRequested'
+                }
+            ],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'SetMediaSourceId', mediaSourceId: '' },
+                55
+            )
+        ).toStrictEqual({
+            error: 'SetMediaSourceId requires a mediaSourceId string',
+            kind: 'error'
+        });
+
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'RemoveFromQueue', index: 4 },
+                0
+            )
+        ).toStrictEqual({
+            events: [{ index: 4, type: 'RemoveQueueItemRequested' }],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage({ command: 'RemoveFromQueue' }, 0)
+        ).toStrictEqual({
+            error: 'RemoveFromQueue requires a numeric index',
+            kind: 'error'
+        });
+
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'ReorderQueue', fromIndex: 1, toIndex: 4 },
+                0
+            )
+        ).toStrictEqual({
+            events: [
+                { fromIndex: 1, toIndex: 4, type: 'ReorderQueueItemRequested' }
+            ],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'ReorderQueue', fromIndex: 1 },
+                0
+            )
+        ).toStrictEqual({
+            error: 'ReorderQueue requires numeric fromIndex and toIndex',
+            kind: 'error'
+        });
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'ReorderQueue', toIndex: 4 },
+                0
+            )
+        ).toStrictEqual({
+            error: 'ReorderQueue requires numeric fromIndex and toIndex',
+            kind: 'error'
+        });
+
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'JumpToQueueIndex', index: 2 },
+                0
+            )
+        ).toStrictEqual({
+            events: [{ index: 2, type: 'JumpToQueueIndexRequested' }],
+            kind: 'events'
+        });
+        expect(
+            translateTinkerNorthMessage({ command: 'JumpToQueueIndex' }, 0)
+        ).toStrictEqual({
+            error: 'JumpToQueueIndex requires a numeric index',
+            kind: 'error'
+        });
+
+        expect(
+            translateTinkerNorthMessage({ command: 'ShuffleQueue' }, 0)
+        ).toStrictEqual({
+            events: [{ type: 'ShuffleQueueRequested' }],
             kind: 'events'
         });
     });

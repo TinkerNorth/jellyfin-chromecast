@@ -1,9 +1,21 @@
-import { getStreamByIndex, ticksToSeconds } from '../mediaSource';
+import type { ChapterInfo } from '../../jellyfin/types';
+import {
+    getStreamByIndex,
+    secondsToTicks,
+    ticksToSeconds
+} from '../mediaSource';
 import {
     advanceQueue,
     createEmptyQueue,
     enqueueItems,
-    retreatQueue
+    getCurrentQueueItem,
+    getNextQueueItem,
+    insertNextItems,
+    jumpToQueueIndex,
+    removeQueueItem,
+    reorderQueueItem,
+    retreatQueue,
+    shuffleRemainingQueue
 } from '../queue';
 import { computePositionTicks, patchPlaybackSession } from '../reporting';
 import { evaluateMediaSegments, formatSegmentSkipLabel } from '../segments';
@@ -13,16 +25,123 @@ import { resolveTrickplayPreview } from '../trickplay';
 import {
     beginQueueStep,
     beginStreamReload,
+    buildFontAttachmentEffect,
     buildProgressPair,
     buildReloadOptions,
+    clampPlaybackRate,
     commitPlaybackLoad,
     createClearedPlaybackFields,
+    maybeCloseLiveStreamEffect,
     type ReduceResult,
     transition
 } from './helpers';
 
+const PREVIOUS_CHAPTER_RESTART_THRESHOLD_TICKS = secondsToTicks(3);
 const SEGMENT_TOAST_DURATION_MS = 3_500;
 const TRICKPLAY_VISIBLE_DURATION_MS = 3_000;
+
+/**
+ * Compute updated Trickplay preview state and tile-fetch effect for a target seek position.
+ * @param state - Current ReceiverState.
+ * @param positionSec - Target seek position in seconds.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Updated ReceiverState fragment and optional FetchTrickplayTile effects.
+ */
+function resolveSeekTrickplayUpdate(
+    state: ReceiverState,
+    positionSec: number,
+    nowMs: number
+): Readonly<{
+    nextState: ReceiverState;
+    trickplayEffects: readonly ReceiverEffect[];
+}> {
+    const preview = resolveTrickplayPreview(
+        state.session.item,
+        state.session.mediaSourceId,
+        positionSec,
+        state.auth?.serverAddress ?? ''
+    );
+    const nextTrickplayBlobUrl =
+        preview && state.trickplayPreview?.url === preview.url
+            ? state.trickplayBlobUrl
+            : null;
+    const nextState: ReceiverState = {
+        ...state,
+        trickplayBlobUrl: nextTrickplayBlobUrl,
+        trickplayPreview: preview,
+        trickplayVisibleUntilMs: preview
+            ? nowMs + TRICKPLAY_VISIBLE_DURATION_MS
+            : 0
+    };
+    const trickplayEffects: readonly ReceiverEffect[] = preview
+        ? [{ type: 'FetchTrickplayTile', url: preview.url }]
+        : [];
+
+    return { nextState, trickplayEffects };
+}
+
+/**
+ * Extract valid, unique, non-negative chapter start timestamps sorted in ascending order.
+ * @param chapters - Optional Jellyfin ChapterInfo list.
+ * @returns Sorted unique list of chapter StartPositionTicks values.
+ */
+function extractSortedChapterStarts(
+    chapters: readonly ChapterInfo[] | null | undefined
+): readonly number[] {
+    if (!chapters || chapters.length === 0) {
+        return [];
+    }
+
+    const uniqueStarts = new Set<number>();
+
+    for (const chapter of chapters) {
+        const start = chapter.StartPositionTicks;
+
+        if (typeof start === 'number' && Number.isFinite(start) && start >= 0) {
+            uniqueStarts.add(start);
+        }
+    }
+
+    return [...uniqueStarts].sort((a, b) => a - b);
+}
+
+/**
+ * Seek directly on CAF when client-seekable, or reload the server-transcoded stream at targetTicks.
+ * @param state - Current ReceiverState.
+ * @param targetTicks - Target playback position in Jellyfin ticks.
+ * @returns Frozen ReduceResult.
+ */
+function seekOrReloadTicks(
+    state: ReceiverState,
+    targetTicks: number
+): ReduceResult {
+    const positionSec = ticksToSeconds(targetTicks);
+
+    if (state.session.canClientSeek) {
+        const { params, senderData } = buildProgressPair(state, positionSec);
+
+        return transition(state, [
+            {
+                positionSec,
+                type: 'PlayerSeek'
+            },
+            {
+                broadcastType: 'playbackprogress',
+                params,
+                reportToServer: true,
+                senderData,
+                type: 'ReportProgress'
+            }
+        ]);
+    }
+
+    return beginStreamReload(
+        state,
+        buildReloadOptions(state.session, {
+            startPositionTicks: targetTicks
+        })
+    );
+}
 
 /**
  * Handle PlayNow, PlayNext, and PlayLast requests from senders.
@@ -144,6 +263,7 @@ export function handleStopRequested(
     const effects: ReceiverEffect[] = [
         { type: 'StopTranscoderPing' },
         { type: 'ClearClientSubtitle' },
+        { type: 'ClearFontAttachments' },
         { type: 'ClearTrickplayCache' }
     ];
 
@@ -157,9 +277,20 @@ export function handleStopRequested(
         });
     }
 
+    const closeLive = maybeCloseLiveStreamEffect(state.session.liveStreamId);
+
+    if (closeLive) {
+        effects.push(closeLive);
+    }
+
     if (!event.fromNativeCaf) {
         effects.push({ type: 'PlayerStop' });
     }
+
+    const nextSession = patchPlaybackSession(state.session, {
+        isChangingStream: false,
+        ...(closeLive ? { liveStreamId: null } : {})
+    });
 
     return transition(
         {
@@ -169,7 +300,8 @@ export function handleStopRequested(
             overlayIntent: 'waiting',
             pendingItem: null,
             phase: 'idle',
-            queue: createEmptyQueue()
+            queue: createEmptyQueue(),
+            session: nextSession
         },
         effects
     );
@@ -213,18 +345,18 @@ export function handleNextTrackRequested(
 }
 
 /**
- * Retreat the playback queue to the previous item when available.
+ * Retreat the playback queue to the previous item when available, honoring RepeatAll wrap-around.
  * @param state - Current ReceiverState.
  * @returns Frozen ReduceResult.
  */
 export function handlePreviousTrackRequested(
     state: ReceiverState
 ): ReduceResult {
-    return beginQueueStep(state, retreatQueue(state.queue));
+    return beginQueueStep(state, retreatQueue(state.queue, state.repeatMode));
 }
 
 /**
- * Append resolved items to the active playback queue.
+ * Append resolved PlayLast items to the end of the active playback queue and sync CAF queue metadata.
  * @param state - Current ReceiverState.
  * @param event - Incoming QueueItemsAppended event.
  * @returns Frozen ReduceResult.
@@ -233,10 +365,356 @@ export function handleQueueItemsAppended(
     state: ReceiverState,
     event: Extract<ReceiverEvent, { type: 'QueueItemsAppended' }>
 ): ReduceResult {
-    return transition({
+    const nextQueue = enqueueItems(state.queue, event.items);
+
+    if (nextQueue === state.queue) {
+        return transition(state);
+    }
+
+    return transition(
+        {
+            ...state,
+            prefetchedNext: null,
+            queue: nextQueue
+        },
+        [
+            {
+                currentIndex: nextQueue.currentIndex,
+                items: nextQueue.items,
+                type: 'SyncCastQueue'
+            }
+        ]
+    );
+}
+
+/**
+ * Insert resolved PlayNext items immediately after the currently active queue item and sync CAF queue metadata.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming QueueItemsInsertedNext event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleQueueItemsInsertedNext(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'QueueItemsInsertedNext' }>
+): ReduceResult {
+    const nextQueue = insertNextItems(state.queue, event.items);
+
+    if (nextQueue === state.queue) {
+        return transition(state);
+    }
+
+    return transition(
+        {
+            ...state,
+            prefetchedNext: null,
+            queue: nextQueue
+        },
+        [
+            {
+                currentIndex: nextQueue.currentIndex,
+                items: nextQueue.items,
+                type: 'SyncCastQueue'
+            }
+        ]
+    );
+}
+
+/**
+ * Remove a queue item by zero-based index, invalidating prefetch and syncing CAF queue metadata.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming RemoveQueueItemRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleRemoveQueueItemRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'RemoveQueueItemRequested' }>
+): ReduceResult {
+    const nextQueue = removeQueueItem(state.queue, event.index);
+
+    if (nextQueue === state.queue) {
+        return transition(state);
+    }
+
+    const syncEffect: ReceiverEffect = {
+        currentIndex: nextQueue.currentIndex,
+        items: nextQueue.items,
+        type: 'SyncCastQueue'
+    };
+
+    if (event.index === state.queue.currentIndex && state.session.itemId) {
+        const replacement = getCurrentQueueItem(nextQueue);
+
+        if (replacement) {
+            return beginQueueStep(
+                state,
+                Object.freeze({
+                    item: replacement,
+                    queue: nextQueue
+                }),
+                [syncEffect]
+            );
+        }
+
+        const stopResult = handleStopRequested(state, {
+            fromNativeCaf: false,
+            type: 'StopRequested'
+        });
+
+        return transition(stopResult.state, [
+            ...stopResult.effects,
+            syncEffect
+        ]);
+    }
+
+    return transition(
+        {
+            ...state,
+            prefetchedNext: null,
+            queue: nextQueue
+        },
+        [syncEffect]
+    );
+}
+
+/**
+ * Reorder a queue item from fromIndex to toIndex, invalidating prefetch and syncing CAF queue metadata.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming ReorderQueueItemRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleReorderQueueItemRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'ReorderQueueItemRequested' }>
+): ReduceResult {
+    const nextQueue = reorderQueueItem(
+        state.queue,
+        event.fromIndex,
+        event.toIndex
+    );
+
+    if (nextQueue === state.queue) {
+        return transition(state);
+    }
+
+    return transition(
+        {
+            ...state,
+            prefetchedNext: null,
+            queue: nextQueue
+        },
+        [
+            {
+                currentIndex: nextQueue.currentIndex,
+                items: nextQueue.items,
+                type: 'SyncCastQueue'
+            }
+        ]
+    );
+}
+
+/**
+ * Jump directly to an arbitrary valid zero-based queue index and begin resolving playback.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming JumpToQueueIndexRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleJumpToQueueIndexRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'JumpToQueueIndexRequested' }>
+): ReduceResult {
+    return beginQueueStep(state, jumpToQueueIndex(state.queue, event.index));
+}
+
+/**
+ * Shuffle all remaining upcoming queue items without interrupting the currently playing item.
+ * @param state - Current ReceiverState.
+ * @returns Frozen ReduceResult.
+ */
+export function handleShuffleQueueRequested(
+    state: ReceiverState
+): ReduceResult {
+    const nextQueue = shuffleRemainingQueue(state.queue);
+
+    if (nextQueue === state.queue) {
+        return transition(state);
+    }
+
+    return transition(
+        {
+            ...state,
+            prefetchedNext: null,
+            queue: nextQueue
+        },
+        [
+            {
+                currentIndex: nextQueue.currentIndex,
+                items: nextQueue.items,
+                type: 'SyncCastQueue'
+            }
+        ]
+    );
+}
+
+/**
+ * Clamp and apply a requested playback speed multiplier on state/session, and on CAF when not originating from native CAF.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SetPlaybackRateRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSetPlaybackRateRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SetPlaybackRateRequested' }>
+): ReduceResult {
+    const playbackRate = clampPlaybackRate(event.playbackRate);
+    const nextState: ReceiverState = {
         ...state,
-        queue: enqueueItems(state.queue, event.items)
+        playbackRate,
+        session: patchPlaybackSession(state.session, { playbackRate })
+    };
+
+    if (event.fromNativeCaf) {
+        return transition(nextState);
+    }
+
+    return transition(nextState, [
+        {
+            playbackRate,
+            type: 'SetPlayerPlaybackRate'
+        }
+    ]);
+}
+
+/**
+ * Switch the active media version (MediaSourceId) for the currently playing item at the active position.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SetMediaSourceIdRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSetMediaSourceIdRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SetMediaSourceIdRequested' }>
+): ReduceResult {
+    if (!event.mediaSourceId.trim()) {
+        return transition(state);
+    }
+
+    const positionTicks = computePositionTicks(
+        state.session,
+        event.currentMediaTimeSec
+    );
+
+    return beginStreamReload(state, {
+        items: [],
+        mediaSourceId: event.mediaSourceId,
+        startPositionTicks: positionTicks
     });
+}
+
+/**
+ * Jump to the next chapter whose start timestamp strictly follows the current position.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming NextChapterRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleNextChapterRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'NextChapterRequested' }>
+): ReduceResult {
+    if (!state.session.itemId) {
+        return transition(state);
+    }
+
+    const starts = extractSortedChapterStarts(state.session.item?.Chapters);
+    const currentTicks = computePositionTicks(
+        state.session,
+        event.currentMediaTimeSec
+    );
+    const targetTicks = starts.find((start) => start > currentTicks);
+
+    if (targetTicks === undefined) {
+        return transition(state);
+    }
+
+    return seekOrReloadTicks(state, targetTicks);
+}
+
+/**
+ * Jump to the previous chapter (going one chapter earlier when within 3 seconds of current chapter start, else restarting current chapter).
+ * @param state - Current ReceiverState.
+ * @param event - Incoming PreviousChapterRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handlePreviousChapterRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'PreviousChapterRequested' }>
+): ReduceResult {
+    if (!state.session.itemId) {
+        return transition(state);
+    }
+
+    const starts = extractSortedChapterStarts(state.session.item?.Chapters);
+    const currentTicks = computePositionTicks(
+        state.session,
+        event.currentMediaTimeSec
+    );
+    let currentChapterIdx = -1;
+
+    for (let i = 0; i < starts.length; i += 1) {
+        const start = starts[i];
+
+        if (start !== undefined && start <= currentTicks) {
+            currentChapterIdx = i;
+        } else {
+            break;
+        }
+    }
+
+    const currentStart = starts[currentChapterIdx];
+
+    if (currentStart === undefined) {
+        return transition(state);
+    }
+
+    const previousStart = starts[currentChapterIdx - 1];
+    const targetTicks =
+        previousStart !== undefined &&
+        currentTicks - currentStart <= PREVIOUS_CHAPTER_RESTART_THRESHOLD_TICKS
+            ? previousStart
+            : currentStart;
+
+    return seekOrReloadTicks(state, targetTicks);
+}
+
+/**
+ * Show a Trickplay preview for a native CAF seek without re-invoking PlayerSeek.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming NativeSeekPerformed event.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handleNativeSeekPerformed(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'NativeSeekPerformed' }>,
+    nowMs: number
+): ReduceResult {
+    if (!state.session.itemId) {
+        return transition(state);
+    }
+
+    const positionSec =
+        Number.isFinite(event.positionSec) && event.positionSec >= 0
+            ? event.positionSec
+            : 0;
+    const { nextState, trickplayEffects } = resolveSeekTrickplayUpdate(
+        {
+            ...state,
+            currentMediaTimeSec: positionSec
+        },
+        positionSec,
+        nowMs
+    );
+
+    return transition(nextState, trickplayEffects);
 }
 
 /**
@@ -257,27 +735,11 @@ export function handleSeekRequested(
 
     const targetTicks = Math.max(0, event.positionTicks);
     const positionSec = ticksToSeconds(targetTicks);
-    const preview = resolveTrickplayPreview(
-        state.session.item,
-        state.session.mediaSourceId,
+    const { nextState, trickplayEffects } = resolveSeekTrickplayUpdate(
+        state,
         positionSec,
-        state.auth?.serverAddress ?? ''
+        nowMs
     );
-    const nextTrickplayBlobUrl =
-        preview && state.trickplayPreview?.url === preview.url
-            ? state.trickplayBlobUrl
-            : null;
-    const nextState: ReceiverState = {
-        ...state,
-        trickplayBlobUrl: nextTrickplayBlobUrl,
-        trickplayPreview: preview,
-        trickplayVisibleUntilMs: preview
-            ? nowMs + TRICKPLAY_VISIBLE_DURATION_MS
-            : 0
-    };
-    const trickplayEffects: readonly ReceiverEffect[] = preview
-        ? [{ type: 'FetchTrickplayTile', url: preview.url }]
-        : [];
 
     if (state.session.canClientSeek) {
         const { params, senderData } = buildProgressPair(
@@ -308,13 +770,13 @@ export function handleSeekRequested(
         })
     );
 
-    return preview
+    return trickplayEffects.length > 0
         ? transition(reload.state, [...reload.effects, ...trickplayEffects])
         : reload;
 }
 
 /**
- * Switch the active audio stream by reloading the current item at the active playback position.
+ * Switch the active audio stream in-place when CAF exposes a matching audio track, or reload at the active position.
  * @param state - Current ReceiverState.
  * @param event - Incoming SetAudioStreamIndexRequested event.
  * @returns Frozen ReduceResult.
@@ -323,6 +785,44 @@ export function handleSetAudioStreamIndexRequested(
     state: ReceiverState,
     event: Extract<ReceiverEvent, { type: 'SetAudioStreamIndexRequested' }>
 ): ReduceResult {
+    if (event.inPlaceTrackId !== undefined) {
+        if (!state.session.itemId) {
+            return transition(state);
+        }
+
+        const audioStream = getStreamByIndex(
+            state.session.mediaSource?.MediaStreams ?? [],
+            'Audio',
+            event.index
+        );
+        const language = audioStream?.Language ?? undefined;
+        const nextState: ReceiverState = {
+            ...state,
+            session: patchPlaybackSession(state.session, {
+                audioStreamIndex: event.index
+            })
+        };
+        const { params, senderData } = buildProgressPair(
+            nextState,
+            event.currentMediaTimeSec
+        );
+
+        return transition(nextState, [
+            {
+                ...(language ? { language } : {}),
+                trackId: event.inPlaceTrackId,
+                type: 'ApplyAudioTrack'
+            },
+            {
+                broadcastType: 'playbackprogress',
+                params,
+                reportToServer: true,
+                senderData,
+                type: 'ReportProgress'
+            }
+        ]);
+    }
+
     const positionTicks = computePositionTicks(
         state.session,
         event.currentMediaTimeSec
@@ -338,7 +838,7 @@ export function handleSetAudioStreamIndexRequested(
 }
 
 /**
- * Switch subtitle tracks in-place for external VTT or client-rendered PGS/ASS tracks, or reload for burned-in streams.
+ * Switch subtitle tracks in-place for external VTT/TTML, HLS VTT, or client-rendered PGS/ASS tracks, or reload for burned-in streams.
  * @param state - Current ReceiverState.
  * @param event - Incoming SetSubtitleStreamIndexRequested event.
  * @returns Frozen ReduceResult.
@@ -388,7 +888,8 @@ export function handleSetSubtitleStreamIndexRequested(
                         trackIndex: null,
                         type: 'ApplyTextTrack'
                     },
-                    { type: 'ClearClientSubtitle' }
+                    { type: 'ClearClientSubtitle' },
+                    { type: 'ClearFontAttachments' }
                 ]
             );
         case 'apply-vtt':
@@ -405,7 +906,8 @@ export function handleSetSubtitleStreamIndexRequested(
                         trackIndex: action.trackIndex,
                         type: 'ApplyTextTrack'
                     },
-                    { type: 'ClearClientSubtitle' }
+                    { type: 'ClearClientSubtitle' },
+                    { type: 'ClearFontAttachments' }
                 ]
             );
         case 'apply-client':
@@ -426,7 +928,13 @@ export function handleSetSubtitleStreamIndexRequested(
                         format: action.format,
                         type: 'LoadClientSubtitle',
                         url: action.url
-                    }
+                    },
+                    buildFontAttachmentEffect(
+                        action.format,
+                        state.session.itemId,
+                        state.session.mediaSourceId,
+                        state.session.mediaSource?.MediaAttachments
+                    )
                 ]
             );
         case 'reload-stream': {
@@ -442,7 +950,10 @@ export function handleSetSubtitleStreamIndexRequested(
                     subtitleStreamIndex: action.targetIndex
                 }),
                 false,
-                [{ type: 'ClearClientSubtitle' }]
+                [
+                    { type: 'ClearClientSubtitle' },
+                    { type: 'ClearFontAttachments' }
+                ]
             );
         }
     }
@@ -487,22 +998,66 @@ export function handleSkipActiveSegmentRequested(
     const skippedSegmentIds = state.skippedSegmentIds.includes(target.id)
         ? state.skippedSegmentIds
         : Object.freeze([...state.skippedSegmentIds, target.id]);
+    const segmentToast = Object.freeze({
+        expiresAtMs: nowMs + SEGMENT_TOAST_DURATION_MS,
+        label: formatSegmentSkipLabel(target.type, state.locale)
+    });
+    const nextState: ReceiverState = {
+        ...state,
+        segmentToast,
+        skippedSegmentIds
+    };
+    const isOutroOrEof =
+        target.type === 'Outro' ||
+        (durationSec > 0 && target.endSec >= durationSec - 1);
 
-    return transition(
-        {
-            ...state,
-            segmentToast: Object.freeze({
-                expiresAtMs: nowMs + SEGMENT_TOAST_DURATION_MS,
-                label: formatSegmentSkipLabel(target.type)
-            }),
-            skippedSegmentIds
-        },
-        [
+    if (isOutroOrEof) {
+        if (getNextQueueItem(state.queue, state.repeatMode)) {
+            const nextResult = handleNextTrackRequested(nextState, nowMs);
+
+            return transition(
+                {
+                    ...nextResult.state,
+                    segmentToast
+                },
+                nextResult.effects
+            );
+        }
+
+        if (state.session.canClientSeek) {
+            const clampedEndSec =
+                durationSec > 0
+                    ? Math.min(target.endSec, Math.max(0, durationSec - 0.5))
+                    : target.endSec;
+
+            return transition(nextState, [
+                {
+                    positionSec: clampedEndSec,
+                    type: 'PlayerSeek'
+                }
+            ]);
+        }
+
+        return handleStopRequested(state, {
+            fromNativeCaf: false,
+            type: 'StopRequested'
+        });
+    }
+
+    if (state.session.canClientSeek) {
+        return transition(nextState, [
             {
                 positionSec: target.endSec,
                 type: 'PlayerSeek'
             }
-        ]
+        ]);
+    }
+
+    return beginStreamReload(
+        nextState,
+        buildReloadOptions(state.session, {
+            startPositionTicks: secondsToTicks(target.endSec)
+        })
     );
 }
 

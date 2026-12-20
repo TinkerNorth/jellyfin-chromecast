@@ -52,6 +52,21 @@ const LOCAL_ONLY_SUFFIXES = [
 ] as const;
 
 /**
+ * Strip all trailing dot characters from a normalized hostname in linear time.
+ * @param value - Lowercase hostname string.
+ * @returns Hostname without trailing '.' characters.
+ */
+function stripTrailingDots(value: string): string {
+    let end = value.length;
+
+    while (end > 0 && value[end - 1] === '.') {
+        end -= 1;
+    }
+
+    return value.slice(0, end);
+}
+
+/**
  * Parse and classify a Jellyfin server URL for Cast reachability diagnostics.
  * @param serverAddress - Candidate Jellyfin server URL string.
  * @returns Frozen ServerAddressDiagnostics classification.
@@ -84,10 +99,9 @@ export function classifyServerAddress(
         return INVALID_SERVER_DIAGNOSTICS;
     }
 
-    const hostname = parsed.hostname
-        .toLowerCase()
-        .replace(/^\[|\]$/g, '')
-        .replace(/\.+$/, '');
+    const hostname = stripTrailingDots(
+        parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    );
 
     if (!hostname) {
         return INVALID_SERVER_DIAGNOSTICS;

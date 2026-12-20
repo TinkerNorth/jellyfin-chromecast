@@ -1,6 +1,7 @@
 export interface CapabilityOverrides {
     readonly disableAv1: boolean;
     readonly disableClientSubtitles: boolean;
+    readonly disableDolbyVision?: boolean;
     readonly disableHdr: boolean;
     readonly disableHevc: boolean;
     readonly disableSurround: boolean;
@@ -28,6 +29,7 @@ export type RecoveryStep =
 export const EMPTY_CAPABILITY_OVERRIDES: CapabilityOverrides = Object.freeze({
     disableAv1: false,
     disableClientSubtitles: false,
+    disableDolbyVision: false,
     disableHdr: false,
     disableHevc: false,
     disableSurround: false
@@ -65,6 +67,7 @@ export function mergeCapabilityOverrides(
         disableClientSubtitles:
             recoveryOverrides.disableClientSubtitles ||
             !prefs.enableClientSubtitles,
+        disableDolbyVision: Boolean(recoveryOverrides.disableDolbyVision),
         disableHdr: recoveryOverrides.disableHdr || !prefs.enableHdr,
         disableHevc: recoveryOverrides.disableHevc,
         disableSurround:
@@ -79,7 +82,7 @@ export function mergeCapabilityOverrides(
  */
 export function classifyPlaybackError(
     code?: string
-): 'audio' | 'network' | 'video' {
+): 'audio' | 'network' | 'subtitle' | 'video' {
     const normalized = (code ?? '').toLowerCase();
 
     if (
@@ -94,6 +97,17 @@ export function classifyPlaybackError(
     }
 
     if (
+        normalized.includes('subtitle') ||
+        normalized.includes('caption') ||
+        normalized.includes('text_track') ||
+        normalized.includes('pgs') ||
+        normalized.includes('ass') ||
+        normalized.includes('ssa')
+    ) {
+        return 'subtitle';
+    }
+
+    if (
         normalized === '301' ||
         normalized === '302' ||
         normalized.includes('audio')
@@ -102,6 +116,26 @@ export function classifyPlaybackError(
     }
 
     return 'video';
+}
+
+/**
+ * Create a recovery step disabling client-rendered subtitles in favor of server-rendered subtitles.
+ * @param recovery - Current RecoveryState.
+ * @returns Frozen retry RecoveryStep.
+ */
+function createSubtitleFallbackStep(recovery: RecoveryState): RecoveryStep {
+    return Object.freeze({
+        forceTranscode: false,
+        kind: 'retry',
+        nextRecovery: Object.freeze({
+            ...recovery,
+            overrides: Object.freeze({
+                ...recovery.overrides,
+                disableClientSubtitles: true
+            })
+        }),
+        reason: 'Falling back to server-rendered subtitles'
+    });
 }
 
 /**
@@ -114,6 +148,8 @@ export function computeNextRecoveryStep(
     recovery: RecoveryState,
     context: Readonly<{
         detailedErrorCode?: string;
+        isClientSubtitleActive?: boolean;
+        isDolbyVisionActive?: boolean;
         isHdrActive: boolean;
         isHevcOrAv1Active: boolean;
         isSurroundActive: boolean;
@@ -135,6 +171,14 @@ export function computeNextRecoveryStep(
     }
 
     if (
+        category === 'subtitle' &&
+        context.isClientSubtitleActive &&
+        !recovery.overrides.disableClientSubtitles
+    ) {
+        return createSubtitleFallbackStep(recovery);
+    }
+
+    if (
         category === 'audio' &&
         context.isSurroundActive &&
         !recovery.overrides.disableSurround
@@ -150,6 +194,25 @@ export function computeNextRecoveryStep(
                 })
             }),
             reason: 'Falling back to stereo audio'
+        });
+    }
+
+    if (
+        context.isDolbyVisionActive &&
+        !recovery.overrides.disableDolbyVision &&
+        !recovery.overrides.disableHdr
+    ) {
+        return Object.freeze({
+            forceTranscode: false,
+            kind: 'retry',
+            nextRecovery: Object.freeze({
+                ...recovery,
+                overrides: Object.freeze({
+                    ...recovery.overrides,
+                    disableDolbyVision: true
+                })
+            }),
+            reason: 'Falling back from Dolby Vision to HDR10'
         });
     }
 
@@ -185,6 +248,13 @@ export function computeNextRecoveryStep(
             }),
             reason: 'Falling back to H.264 video'
         });
+    }
+
+    if (
+        context.isClientSubtitleActive &&
+        !recovery.overrides.disableClientSubtitles
+    ) {
+        return createSubtitleFallbackStep(recovery);
     }
 
     if (!context.isTranscoding && !recovery.usedForceTranscode) {

@@ -3,6 +3,7 @@ import {
     LEGACY_CONNECTSDK_NAMESPACE,
     TINKERNORTH_CUSTOM_NAMESPACE
 } from '../../cast/connectSdkAdapter';
+import { createQueue } from '../../domain/queue';
 import {
     createInitialState,
     type ReceiverEvent,
@@ -40,6 +41,7 @@ describe('bindCastRuntime', () => {
         runtime.emitError(true, 'RECOVERABLE_1');
         runtime.emitPaused(20);
         runtime.emitPlaying(21);
+        runtime.emitRateChange(1.5, 21.5);
         runtime.emitTimeUpdate(22);
         runtime.emitMediaFinished('END_OF_STREAM', 25, 'ps-1');
         runtime.autoEmitOnLoad = true;
@@ -77,12 +79,19 @@ describe('bindCastRuntime', () => {
             'PlayerError',
             'PlayerPaused',
             'PlayerPlaying',
+            'PlayerRateChanged',
             'PlayerTimeUpdate',
             'MediaFinished',
             'PlayerLoadComplete'
         ]);
+        expect(events[5]).toStrictEqual({
+            currentMediaTimeSec: 21.5,
+            playbackRate: 1.5,
+            type: 'PlayerRateChanged'
+        });
 
         expect(runtime.triggerEditTracksInterceptor([2])).toBe(false);
+        expect(runtime.invokeEditAudioTracks('en')).toBe(false);
         expect(runtime.triggerSeekInterceptor(50)).toBe(false);
         expect(runtime.triggerQueueJumpInterceptor(0)).toBe(false);
         expect(runtime.triggerQueueJumpInterceptor(1)).toBe(true);
@@ -106,12 +115,19 @@ describe('bindCastRuntime', () => {
             }
         };
         expect(runtime.triggerSeekInterceptor(40)).toBe(false);
+        expect(events.at(-1)).toStrictEqual({
+            positionSec: 40,
+            type: 'NativeSeekPerformed'
+        });
         expect(runtime.triggerEditTracksInterceptor([])).toBe(false);
+        expect(runtime.invokeEditAudioTracks()).toBe(false);
+        expect(runtime.invokeEditAudioTracks('   ')).toBe(false);
+        expect(runtime.invokeEditAudioTracks('en')).toBe(false);
 
         state = {
             ...state,
             auth: {
-                accessToken: 'tok-1',
+                accessToken: 'token-1',
                 clientVersion: '4.0.0',
                 deviceId: 'dev-1',
                 deviceName: 'Cast',
@@ -119,11 +135,42 @@ describe('bindCastRuntime', () => {
             },
             session: {
                 ...state.session,
+                audioStreamIndex: 10,
                 canClientSeek: false,
                 itemId: 'movie-1',
                 mediaSource: {
                     Id: 'ms-1',
                     MediaStreams: [
+                        {
+                            Codec: 'aac',
+                            Index: 10,
+                            Language: 'eng',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 11,
+                            Language: 'jpn',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 12,
+                            Language: 'en',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 13,
+                            Language: null,
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: null,
+                            Language: 'deu',
+                            Type: 'Audio'
+                        },
                         {
                             Codec: 'vtt',
                             DeliveryMethod: 'External',
@@ -177,7 +224,12 @@ describe('bindCastRuntime', () => {
                 subtitleStreamIndex: null
             }
         };
-        expect(runtime.triggerEditTracksInterceptor([2])).toBe(false);
+        expect(runtime.triggerEditTracksInterceptor([10, 2])).toBe(false);
+        expect(events.at(-1)).toStrictEqual({
+            currentMediaTimeSec: 22,
+            index: 2,
+            type: 'SetSubtitleStreamIndexRequested'
+        });
         expect(runtime.triggerEditTracksInterceptor([3])).toBe(true);
         expect(runtime.triggerEditTracksInterceptor([4])).toBe(true);
         expect(runtime.triggerEditTracksInterceptor([5])).toBe(true);
@@ -202,7 +254,7 @@ describe('bindCastRuntime', () => {
         runtime.receiveCustomMessage(
             LEGACY_CONNECTSDK_NAMESPACE,
             {
-                accessToken: 'tok-1',
+                accessToken: 'token-1',
                 command: 'Pause',
                 options: {},
                 serverAddress: 'https://jf.example'
@@ -263,6 +315,389 @@ describe('bindCastRuntime', () => {
         expect(runtime.playerSubscriberCount()).toBe(0);
         expect(runtime.systemSubscriberCount()).toBe(0);
         expect(runtime.hasInterceptors()).toBe(false);
+    });
+
+    test('handles in-place vs reload audio switching across EDIT_TRACKS_INFO, EDIT_AUDIO_TRACKS, and ConnectSDK', () => {
+        const runtime = new FakeCastRuntime();
+        const events: ReceiverEvent[] = [];
+        let state: ReceiverState = {
+            ...createInitialState(),
+            auth: {
+                accessToken: 'token-audio-1',
+                clientVersion: '4.2.0',
+                deviceId: 'dev-1',
+                deviceName: 'Cast',
+                serverAddress: 'https://jf.example'
+            },
+            session: {
+                ...createInitialState().session,
+                audioStreamIndex: 1,
+                canClientSeek: true,
+                itemId: 'movie-audio',
+                mediaSource: {
+                    Id: 'ms-audio',
+                    MediaStreams: [
+                        {
+                            Codec: 'h264',
+                            Index: 0,
+                            Type: 'Video'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 1,
+                            Language: 'eng',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 2,
+                            Language: 'jpn',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 3,
+                            Language: 'es',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 4,
+                            Language: 'de-DE',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'ass',
+                            DeliveryMethod: 'External',
+                            DeliveryUrl: '/subs/5.ass',
+                            Index: 5,
+                            Type: 'Subtitle'
+                        }
+                    ]
+                },
+                playMethod: 'DirectStream',
+                subtitleStreamIndex: null
+            }
+        };
+
+        const unbind = bindCastRuntime({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getState: () => state,
+            nowMs: () => 50_000,
+            onReady: vi.fn(),
+            onShutdown: vi.fn()
+        });
+
+        runtime.currentTimeSec = 30;
+        runtime.setAudioTracks([
+            { language: 'eng', trackId: 101 },
+            { language: 'jpn', trackId: 102 }
+        ]);
+
+        expect(runtime.triggerEditTracksInterceptor([2])).toBe(false);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 30,
+                index: 2,
+                inPlaceTrackId: 102,
+                type: 'SetAudioStreamIndexRequested'
+            }
+        ]);
+
+        events.length = 0;
+        expect(runtime.triggerEditTracksInterceptor([2, 5])).toBe(true);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 30,
+                index: 2,
+                inPlaceTrackId: 102,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            {
+                currentMediaTimeSec: 30,
+                index: 5,
+                type: 'SetSubtitleStreamIndexRequested'
+            }
+        ]);
+
+        events.length = 0;
+        expect(runtime.triggerEditTracksInterceptor([3])).toBe(true);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 30,
+                index: 3,
+                type: 'SetAudioStreamIndexRequested'
+            }
+        ]);
+
+        events.length = 0;
+        expect(runtime.invokeEditAudioTracks('JPN')).toBe(true);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 30,
+                index: 2,
+                inPlaceTrackId: 102,
+                type: 'SetAudioStreamIndexRequested'
+            }
+        ]);
+
+        events.length = 0;
+        expect(runtime.invokeEditAudioTracks('de')).toBe(true);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 30,
+                index: 4,
+                type: 'SetAudioStreamIndexRequested'
+            }
+        ]);
+
+        events.length = 0;
+        expect(runtime.invokeEditAudioTracks('es_MX')).toBe(true);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 30,
+                index: 3,
+                type: 'SetAudioStreamIndexRequested'
+            }
+        ]);
+
+        events.length = 0;
+        expect(runtime.invokeEditAudioTracks('fra')).toBe(false);
+        expect(events).toStrictEqual([]);
+
+        // Regression test: exact / hyphen-delimited matching must not confuse es with est or ar with arm
+        state = {
+            ...state,
+            session: {
+                ...state.session,
+                mediaSource: {
+                    Id: 'ms-lang-boundary',
+                    MediaStreams: [
+                        {
+                            Codec: 'aac',
+                            Index: 1,
+                            Language: 'est',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 2,
+                            Language: 'arm',
+                            Type: 'Audio'
+                        }
+                    ]
+                }
+            }
+        };
+        expect(runtime.invokeEditAudioTracks('es')).toBe(false);
+        expect(runtime.invokeEditAudioTracks('ar')).toBe(false);
+        expect(events).toStrictEqual([]);
+
+        // Restore multi-audio mediaSource and verify ConnectSDK + Transcode reload guards
+        state = {
+            ...state,
+            session: {
+                ...state.session,
+                mediaSource: {
+                    Id: 'ms-audio',
+                    MediaStreams: [
+                        {
+                            Codec: 'aac',
+                            Index: 1,
+                            Language: 'eng',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 2,
+                            Language: 'jpn',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            Index: 3,
+                            Language: 'es',
+                            Type: 'Audio'
+                        }
+                    ]
+                },
+                playMethod: 'DirectStream'
+            }
+        };
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-audio-1',
+            command: 'SetAudioStreamIndex',
+            options: { index: 2 },
+            serverAddress: 'https://jf.example'
+        });
+        expect(events.at(-1)).toStrictEqual({
+            currentMediaTimeSec: 30,
+            index: 2,
+            inPlaceTrackId: 102,
+            type: 'SetAudioStreamIndexRequested'
+        });
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-audio-1',
+            command: 'SetAudioStreamIndex',
+            options: { index: 3 },
+            serverAddress: 'https://jf.example'
+        });
+        expect(events.at(-1)).toStrictEqual({
+            currentMediaTimeSec: 30,
+            index: 3,
+            type: 'SetAudioStreamIndexRequested'
+        });
+
+        // Regression test: Transcode streams NEVER switch audio in-place (always reload)
+        state = {
+            ...state,
+            session: {
+                ...state.session,
+                playMethod: 'Transcode'
+            }
+        };
+        events.length = 0;
+        expect(runtime.triggerEditTracksInterceptor([2])).toBe(true);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 30,
+                index: 2,
+                type: 'SetAudioStreamIndexRequested'
+            }
+        ]);
+
+        events.length = 0;
+        expect(runtime.invokeEditAudioTracks('jpn')).toBe(true);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 30,
+                index: 2,
+                type: 'SetAudioStreamIndexRequested'
+            }
+        ]);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-audio-1',
+            command: 'SetAudioStreamIndex',
+            options: { index: 2 },
+            serverAddress: 'https://jf.example'
+        });
+        expect(events.at(-1)).toStrictEqual({
+            currentMediaTimeSec: 30,
+            index: 2,
+            type: 'SetAudioStreamIndexRequested'
+        });
+
+        state = {
+            ...state,
+            session: {
+                ...state.session,
+                mediaSource: null,
+                playMethod: 'DirectPlay'
+            }
+        };
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-audio-1',
+            command: 'SetAudioStreamIndex',
+            options: { index: 2 },
+            serverAddress: 'https://jf.example'
+        });
+        expect(events.at(-1)).toStrictEqual({
+            currentMediaTimeSec: 30,
+            index: 2,
+            type: 'SetAudioStreamIndexRequested'
+        });
+
+        unbind();
+    });
+
+    test('handles SET_PLAYBACK_RATE and STREAM_TRANSFER store/resume interceptors', () => {
+        const runtime = new FakeCastRuntime();
+        const events: ReceiverEvent[] = [];
+        let state: ReceiverState = createInitialState();
+
+        const unbind = bindCastRuntime({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getState: () => state,
+            nowMs: () => 50_000,
+            onReady: vi.fn(),
+            onShutdown: vi.fn()
+        });
+
+        expect(runtime.invokeSetPlaybackRate(1.75)).toBe(false);
+        expect(events.at(-1)).toStrictEqual({
+            fromNativeCaf: true,
+            playbackRate: 1.75,
+            type: 'SetPlaybackRateRequested'
+        });
+
+        expect(runtime.invokeStoreSession()).toBeNull();
+
+        state = {
+            ...state,
+            auth: {
+                accessToken: 'token-transfer-1',
+                clientVersion: '4.2.0',
+                deviceId: 'dev-1',
+                deviceName: 'Living Room TV',
+                serverAddress: 'https://jf.example'
+            }
+        };
+        expect(runtime.invokeStoreSession()).toBeNull();
+
+        state = {
+            ...state,
+            playbackRate: 1.25,
+            queue: createQueue(
+                [
+                    { Id: 'item-1', Name: 'First' },
+                    { Id: 'item-2', Name: 'Second' }
+                ],
+                1
+            ),
+            repeatMode: 'RepeatAll',
+            session: {
+                ...state.session,
+                canClientSeek: false,
+                startPositionTicks: 100_000_000
+            }
+        };
+        runtime.currentTimeSec = 15;
+
+        const stored = runtime.invokeStoreSession();
+
+        expect(stored).toStrictEqual({
+            auth: state.auth,
+            currentIndex: 1,
+            playbackRate: 1.25,
+            preferences: state.preferences,
+            queueItems: state.queue.items,
+            repeatMode: 'RepeatAll',
+            startPositionTicks: 250_000_000
+        });
+        expect(Object.isFrozen(stored)).toBe(true);
+
+        if (!stored) {
+            throw new Error('Expected stored SessionTransferState');
+        }
+
+        expect(runtime.invokeResumeSession(stored)).toBe(true);
+        expect(events.at(-1)).toStrictEqual({
+            transferState: stored,
+            type: 'ResumeSessionRequested'
+        });
+
+        unbind();
     });
 
     test('dispatches ShutdownRequested, unbinds all listeners, and invokes onShutdown once on Cast SHUTDOWN', () => {
@@ -330,7 +765,7 @@ describe('bindCastRuntime', () => {
 
         capturedListener?.({
             data: {
-                accessToken: 'tok-1',
+                accessToken: 'token-1',
                 command: 'ToggleStats',
                 options: {},
                 serverAddress: 'https://jf.example'

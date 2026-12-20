@@ -15,6 +15,7 @@ export default defineConfig({
         },
         target: 'es2022'
     },
+    cacheDir: '../node_modules/.vite',
     root: 'src',
     server: {
         port: 9000

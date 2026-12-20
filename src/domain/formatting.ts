@@ -4,6 +4,7 @@ import {
     resolveDeliveredStream,
     type PlaybackTelemetryInput
 } from './deliveredStream';
+import { formatLocaleClock } from './i18n';
 import {
     resolveActiveLyricsWindow,
     type ActiveLyricsWindow,
@@ -112,6 +113,11 @@ const TRANSCODE_REASON_LABELS: Readonly<Record<string, string>> = Object.freeze(
     }
 );
 
+const PRIMARY_IMAGE_OPTIONS = Object.freeze({ maxWidth: 600, quality: 85 });
+const BACKDROP_IMAGE_OPTIONS = Object.freeze({ maxWidth: 1920, quality: 85 });
+const LOGO_IMAGE_OPTIONS = Object.freeze({ maxWidth: 800, quality: 85 });
+const THUMBNAIL_IMAGE_OPTIONS = Object.freeze({ maxWidth: 320, quality: 80 });
+
 /**
  * Resolve the primary poster URL for a Jellyfin item.
  * @param item - Jellyfin item.
@@ -125,7 +131,14 @@ export function resolvePrimaryImageUrl(
     const primaryTag = item.ImageTags?.['Primary'];
 
     if (primaryTag && item.Id) {
-        return buildImageUrl(serverAddress, item.Id, 'Primary', primaryTag);
+        return buildImageUrl(
+            serverAddress,
+            item.Id,
+            'Primary',
+            primaryTag,
+            0,
+            PRIMARY_IMAGE_OPTIONS
+        );
     }
 
     if (item.AlbumPrimaryImageTag && item.AlbumId) {
@@ -133,7 +146,9 @@ export function resolvePrimaryImageUrl(
             serverAddress,
             item.AlbumId,
             'Primary',
-            item.AlbumPrimaryImageTag
+            item.AlbumPrimaryImageTag,
+            0,
+            PRIMARY_IMAGE_OPTIONS
         );
     }
 
@@ -142,7 +157,9 @@ export function resolvePrimaryImageUrl(
             serverAddress,
             item.SeriesId,
             'Primary',
-            item.SeriesPrimaryImageTag
+            item.SeriesPrimaryImageTag,
+            0,
+            PRIMARY_IMAGE_OPTIONS
         );
     }
 
@@ -168,7 +185,9 @@ export function resolveBackdropImageUrl(
             serverAddress,
             item.Id,
             'Backdrop',
-            item.BackdropImageTags[0]
+            item.BackdropImageTags[0],
+            0,
+            BACKDROP_IMAGE_OPTIONS
         );
     }
 
@@ -177,7 +196,9 @@ export function resolveBackdropImageUrl(
             serverAddress,
             item.ParentBackdropItemId,
             'Backdrop',
-            item.ParentBackdropImageTags[0]
+            item.ParentBackdropImageTags[0],
+            0,
+            BACKDROP_IMAGE_OPTIONS
         );
     }
 
@@ -197,7 +218,14 @@ export function resolveLogoImageUrl(
     const logoTag = item.ImageTags?.['Logo'];
 
     if (logoTag && item.Id) {
-        return buildImageUrl(serverAddress, item.Id, 'Logo', logoTag);
+        return buildImageUrl(
+            serverAddress,
+            item.Id,
+            'Logo',
+            logoTag,
+            0,
+            LOGO_IMAGE_OPTIONS
+        );
     }
 
     if (item.ParentLogoImageTag && item.ParentLogoItemId) {
@@ -205,11 +233,129 @@ export function resolveLogoImageUrl(
             serverAddress,
             item.ParentLogoItemId,
             'Logo',
-            item.ParentLogoImageTag
+            item.ParentLogoImageTag,
+            0,
+            LOGO_IMAGE_OPTIONS
         );
     }
 
     return null;
+}
+
+/**
+ * Resolve a compact 320px thumbnail artwork URL for Up-Next cards (preferring backdrop over primary artwork).
+ * @param item - Jellyfin item, or null.
+ * @param serverAddress - Jellyfin server base URL.
+ * @returns Resized thumbnail URL or null.
+ */
+export function resolveThumbnailImageUrl(
+    item: JellyfinItem | null,
+    serverAddress: string
+): string | null {
+    if (!item) {
+        return null;
+    }
+
+    if (item.BackdropImageTags?.[0] && item.Id) {
+        return buildImageUrl(
+            serverAddress,
+            item.Id,
+            'Backdrop',
+            item.BackdropImageTags[0],
+            0,
+            THUMBNAIL_IMAGE_OPTIONS
+        );
+    }
+
+    if (item.ParentBackdropImageTags?.[0] && item.ParentBackdropItemId) {
+        return buildImageUrl(
+            serverAddress,
+            item.ParentBackdropItemId,
+            'Backdrop',
+            item.ParentBackdropImageTags[0],
+            0,
+            THUMBNAIL_IMAGE_OPTIONS
+        );
+    }
+
+    const primaryTag = item.ImageTags?.['Primary'];
+
+    if (primaryTag && item.Id) {
+        return buildImageUrl(
+            serverAddress,
+            item.Id,
+            'Primary',
+            primaryTag,
+            0,
+            THUMBNAIL_IMAGE_OPTIONS
+        );
+    }
+
+    if (item.AlbumPrimaryImageTag && item.AlbumId) {
+        return buildImageUrl(
+            serverAddress,
+            item.AlbumId,
+            'Primary',
+            item.AlbumPrimaryImageTag,
+            0,
+            THUMBNAIL_IMAGE_OPTIONS
+        );
+    }
+
+    if (item.SeriesPrimaryImageTag && item.SeriesId) {
+        return buildImageUrl(
+            serverAddress,
+            item.SeriesId,
+            'Primary',
+            item.SeriesPrimaryImageTag,
+            0,
+            THUMBNAIL_IMAGE_OPTIONS
+        );
+    }
+
+    return null;
+}
+
+/**
+ * Resolve the trimmed chapter title active at a given Jellyfin tick position.
+ * @param item - Jellyfin item with optional Chapters metadata.
+ * @param positionTicks - Playback or seek position in Jellyfin ticks.
+ * @returns Trimmed chapter name or null when no matching named chapter exists.
+ */
+export function resolveCurrentChapterName(
+    item: JellyfinItem | null | undefined,
+    positionTicks: number
+): string | null {
+    const chapters = item?.Chapters;
+
+    if (!chapters || chapters.length === 0 || !Number.isFinite(positionTicks)) {
+        return null;
+    }
+
+    let bestStart = -1;
+    let bestName: string | null = null;
+
+    for (const chapter of chapters) {
+        const start = chapter.StartPositionTicks;
+
+        if (
+            typeof start !== 'number' ||
+            !Number.isFinite(start) ||
+            start < 0 ||
+            start > positionTicks
+        ) {
+            continue;
+        }
+
+        if (start >= bestStart) {
+            const trimmed = chapter.Name?.trim() ?? '';
+
+            bestStart = start;
+            bestName = trimmed.length > 0 ? trimmed : null;
+        }
+    }
+
+    return bestName;
 }
 
 /**
@@ -557,11 +703,20 @@ function formatResolutionTier(
  * Format an epoch millisecond timestamp as a concise ambient clock label.
  * @param dateMs - Epoch timestamp in milliseconds.
  * @param use24h - True for 24-hour formatting (HH:MM), false for 12-hour (H:MM AM/PM).
+ * @param locale - Optional BCP-47 locale tag delegating to Intl locale formatting.
  * @returns Formatted clock string, or empty string when non-finite.
  */
-export function formatClockTime(dateMs: number, use24h: boolean): string {
+export function formatClockTime(
+    dateMs: number,
+    use24h: boolean,
+    locale?: string | null
+): string {
     if (!Number.isFinite(dateMs)) {
         return '';
+    }
+
+    if (locale) {
+        return formatLocaleClock(dateMs, use24h, locale);
     }
 
     const date = new Date(dateMs);
@@ -865,7 +1020,9 @@ export function buildMusicViewModel(
                   serverAddress,
                   item.AlbumId,
                   'Primary',
-                  item.AlbumPrimaryImageTag
+                  item.AlbumPrimaryImageTag,
+                  0,
+                  PRIMARY_IMAGE_OPTIONS
               )
             : resolvePrimaryImageUrl(item, serverAddress);
     const effectivePosSec = ticksToSeconds(
@@ -897,7 +1054,7 @@ export function buildMusicViewModel(
         artworkUrl,
         audioBadge,
         durationLabel: formatDurationMmSs(durationSec),
-        lyrics: resolveActiveLyricsWindow(lyrics, effectivePosSec),
+        lyrics: resolveActiveLyricsWindow(lyrics, effectivePosSec, durationSec),
         positionLabel: formatDurationMmSs(effectivePosSec),
         progressPercent,
         title: item.Name ?? ''

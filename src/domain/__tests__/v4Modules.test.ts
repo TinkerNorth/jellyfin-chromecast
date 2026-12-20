@@ -167,6 +167,15 @@ describe('recovery module', () => {
         expect(classifyPlaybackError('AUDIO_DECODER_INIT_FAILED')).toBe(
             'audio'
         );
+        expect(classifyPlaybackError('SUBTITLE_LOAD_ERROR')).toBe('subtitle');
+        expect(classifyPlaybackError('CAPTION_PARSE_FAILED')).toBe('subtitle');
+        expect(classifyPlaybackError('TEXT_TRACK_TIMEOUT')).toBe('network');
+        expect(classifyPlaybackError('TEXT_TRACK_PARSE_ERROR')).toBe(
+            'subtitle'
+        );
+        expect(classifyPlaybackError('PGS_DECODER_FAILED')).toBe('subtitle');
+        expect(classifyPlaybackError('ASS_RENDER_FAILED')).toBe('subtitle');
+        expect(classifyPlaybackError('SSA_FONT_ERROR')).toBe('subtitle');
 
         const initial = createInitialRecoveryState();
 
@@ -193,6 +202,7 @@ describe('recovery module', () => {
         expect(mergedDisabledByPrefs).toStrictEqual({
             disableAv1: false,
             disableClientSubtitles: true,
+            disableDolbyVision: false,
             disableHdr: true,
             disableHevc: false,
             disableSurround: true
@@ -202,6 +212,7 @@ describe('recovery module', () => {
             Object.freeze({
                 disableAv1: true,
                 disableClientSubtitles: true,
+                disableDolbyVision: true,
                 disableHdr: true,
                 disableHevc: true,
                 disableSurround: true
@@ -216,6 +227,7 @@ describe('recovery module', () => {
         expect(mergedDisabledByRecovery).toStrictEqual({
             disableAv1: true,
             disableClientSubtitles: true,
+            disableDolbyVision: true,
             disableHdr: true,
             disableHevc: true,
             disableSurround: true
@@ -347,6 +359,123 @@ describe('recovery module', () => {
             expect(directHevc.nextRecovery.overrides.disableAv1).toBe(true);
         }
     });
+
+    test('steps Dolby Vision down to HDR10 before SDR and falls back to server-rendered subtitles on subtitle errors', () => {
+        let recovery = createInitialRecoveryState();
+
+        const subStep = computeNextRecoveryStep(recovery, {
+            detailedErrorCode: 'SUBTITLE_RENDER_FAILED',
+            isClientSubtitleActive: true,
+            isDolbyVisionActive: true,
+            isHdrActive: true,
+            isHevcOrAv1Active: true,
+            isSurroundActive: true,
+            isTranscoding: false
+        });
+
+        expect(subStep.kind).toBe('retry');
+
+        if (subStep.kind === 'retry') {
+            expect(subStep.reason).toBe(
+                'Falling back to server-rendered subtitles'
+            );
+            expect(subStep.nextRecovery.overrides.disableClientSubtitles).toBe(
+                true
+            );
+            expect(subStep.nextRecovery.overrides.disableDolbyVision).toBe(
+                false
+            );
+            expect(subStep.nextRecovery.overrides.disableHdr).toBe(false);
+            recovery = subStep.nextRecovery;
+        }
+
+        const dvStep = computeNextRecoveryStep(recovery, {
+            detailedErrorCode: '905',
+            isClientSubtitleActive: true,
+            isDolbyVisionActive: true,
+            isHdrActive: true,
+            isHevcOrAv1Active: true,
+            isSurroundActive: false,
+            isTranscoding: false
+        });
+
+        expect(dvStep.kind).toBe('retry');
+
+        if (dvStep.kind === 'retry') {
+            expect(dvStep.reason).toBe(
+                'Falling back from Dolby Vision to HDR10'
+            );
+            expect(dvStep.nextRecovery.overrides.disableDolbyVision).toBe(true);
+            expect(dvStep.nextRecovery.overrides.disableHdr).toBe(false);
+            recovery = dvStep.nextRecovery;
+        }
+
+        const hdrStep = computeNextRecoveryStep(recovery, {
+            detailedErrorCode: '905',
+            isClientSubtitleActive: false,
+            isDolbyVisionActive: true,
+            isHdrActive: true,
+            isHevcOrAv1Active: true,
+            isSurroundActive: false,
+            isTranscoding: false
+        });
+
+        expect(hdrStep.kind).toBe('retry');
+
+        if (hdrStep.kind === 'retry') {
+            expect(hdrStep.reason).toBe('Falling back to SDR video');
+            expect(hdrStep.nextRecovery.overrides.disableHdr).toBe(true);
+        }
+
+        const genericErrorSubFallback = computeNextRecoveryStep(
+            createInitialRecoveryState(),
+            {
+                detailedErrorCode: '905',
+                isClientSubtitleActive: true,
+                isDolbyVisionActive: false,
+                isHdrActive: false,
+                isHevcOrAv1Active: false,
+                isSurroundActive: false,
+                isTranscoding: false
+            }
+        );
+
+        expect(genericErrorSubFallback.kind).toBe('retry');
+
+        if (genericErrorSubFallback.kind === 'retry') {
+            expect(genericErrorSubFallback.reason).toBe(
+                'Falling back to server-rendered subtitles'
+            );
+            expect(
+                genericErrorSubFallback.nextRecovery.overrides
+                    .disableClientSubtitles
+            ).toBe(true);
+        }
+
+        const hdrAlreadyDisabled = computeNextRecoveryStep(
+            Object.freeze({
+                ...createInitialRecoveryState(),
+                overrides: Object.freeze({
+                    ...EMPTY_CAPABILITY_OVERRIDES,
+                    disableHdr: true
+                })
+            }),
+            {
+                detailedErrorCode: '905',
+                isDolbyVisionActive: true,
+                isHdrActive: true,
+                isHevcOrAv1Active: false,
+                isSurroundActive: false,
+                isTranscoding: false
+            }
+        );
+
+        expect(hdrAlreadyDisabled.kind).toBe('retry');
+
+        if (hdrAlreadyDisabled.kind === 'retry') {
+            expect(hdrAlreadyDisabled.forceTranscode).toBe(true);
+        }
+    });
 });
 
 describe('segments module', () => {
@@ -396,6 +525,28 @@ describe('segments module', () => {
         expect(formatSegmentSkipLabel('Preview')).toBe('Skipped Preview');
         expect(formatSegmentSkipLabel('Outro')).toBe('Skipped Credits');
         expect(formatSegmentSkipLabel('Unknown')).toBe('Skipped Segment');
+
+        expect(formatSegmentSkipLabel('Intro', 'de')).toBe(
+            'Intro übersprungen'
+        );
+        expect(formatSegmentSkipLabel('Recap', 'de')).toBe(
+            'Rückblick übersprungen'
+        );
+        expect(formatSegmentSkipLabel('Commercial', 'de')).toBe(
+            'Werbung übersprungen'
+        );
+        expect(formatSegmentSkipLabel('Preview', 'de')).toBe(
+            'Vorschau übersprungen'
+        );
+        expect(formatSegmentSkipLabel('Outro', 'de')).toBe(
+            'Abspann übersprungen'
+        );
+        expect(formatSegmentSkipLabel('Unknown', 'de')).toBe('Skipped Segment');
+
+        expect(formatSegmentSkipLabel('Intro', 'es')).toBe('Intro omitida');
+        expect(formatSegmentSkipLabel('Outro', 'es')).toBe('Créditos omitidos');
+        expect(formatSegmentSkipLabel('Intro', 'fr')).toBe('Intro ignorée');
+        expect(formatSegmentSkipLabel('Outro', 'fr')).toBe('Générique ignoré');
     });
 
     test('evaluates auto-skip preferences, manual skippable windows, overlaps, and outro countdowns', () => {
@@ -516,19 +667,24 @@ describe('segments module', () => {
             autoSkipSegment: null,
             inOutro: true,
             outroRemainingSec: 20,
-            skippableSegment: null
+            skippableSegment: {
+                endSec: 300,
+                id: 'outro-1',
+                startSec: 270,
+                type: 'Outro'
+            }
         });
 
-        const outroZeroDuration = evaluateMediaSegments(
-            segments,
-            [],
-            290,
-            0,
-            DEFAULT_RECEIVER_PREFERENCES
-        );
+        const outroZeroDuration = evaluateMediaSegments(segments, [], 290, 0, {
+            ...DEFAULT_RECEIVER_PREFERENCES,
+            autoSkipIntro: true,
+            autoSkipRecap: true
+        });
 
+        expect(outroZeroDuration.autoSkipSegment).toBeNull();
         expect(outroZeroDuration.inOutro).toBe(true);
         expect(outroZeroDuration.outroRemainingSec).toBe(10);
+        expect(outroZeroDuration.skippableSegment?.id).toBe('outro-1');
 
         const endBoundary = evaluateMediaSegments(
             segments,
@@ -600,36 +756,101 @@ describe('lyrics module', () => {
             synced: false
         });
 
-        const mixed = normalizeLyrics([
+        const mixedUnsorted = normalizeLyrics([
+            { Start: 200_000_000, Text: 'Gamma' },
             { Start: null, Text: 'Header note' },
             { Start: 50_000_000, Text: 'Alpha' },
-            { Start: 120_000_000, Text: 'Beta' },
-            { Start: 200_000_000, Text: 'Gamma' }
+            { Start: 120_000_000, Text: 'Beta' }
         ]);
 
-        expect(resolveActiveLyricsWindow(mixed, 2)).toStrictEqual({
+        expect(mixedUnsorted).toStrictEqual([
+            { startSec: null, text: 'Header note' },
+            { startSec: 5, text: 'Alpha' },
+            { startSec: 12, text: 'Beta' },
+            { startSec: 20, text: 'Gamma' }
+        ]);
+
+        expect(resolveActiveLyricsWindow(mixedUnsorted, 2)).toStrictEqual({
             active: '',
             next: 'Alpha',
             previous: '',
             synced: true
         });
-        expect(resolveActiveLyricsWindow(mixed, 5)).toStrictEqual({
+        expect(resolveActiveLyricsWindow(mixedUnsorted, 5)).toStrictEqual({
             active: 'Alpha',
             next: 'Beta',
             previous: '',
             synced: true
         });
-        expect(resolveActiveLyricsWindow(mixed, 15)).toStrictEqual({
+        expect(resolveActiveLyricsWindow(mixedUnsorted, 15)).toStrictEqual({
             active: 'Beta',
             next: 'Gamma',
             previous: 'Alpha',
             synced: true
         });
-        expect(resolveActiveLyricsWindow(mixed, 25)).toStrictEqual({
+        expect(resolveActiveLyricsWindow(mixedUnsorted, 25)).toStrictEqual({
             active: 'Gamma',
             next: '',
             previous: 'Beta',
             synced: true
+        });
+
+        const fourUnsynced = normalizeLyrics([
+            { Text: 'Line 1' },
+            { Text: 'Line 2' },
+            { Text: 'Line 3' },
+            { Text: 'Line 4' }
+        ]);
+
+        expect(resolveActiveLyricsWindow(fourUnsynced, 50, 0)).toStrictEqual({
+            active: 'Line 1',
+            next: 'Line 2',
+            previous: '',
+            synced: false
+        });
+        expect(resolveActiveLyricsWindow(fourUnsynced, -10, 100)).toStrictEqual(
+            {
+                active: 'Line 1',
+                next: 'Line 2',
+                previous: '',
+                synced: false
+            }
+        );
+        expect(resolveActiveLyricsWindow(fourUnsynced, 30, 100)).toStrictEqual({
+            active: 'Line 2',
+            next: 'Line 3',
+            previous: 'Line 1',
+            synced: false
+        });
+        expect(resolveActiveLyricsWindow(fourUnsynced, 55, 100)).toStrictEqual({
+            active: 'Line 3',
+            next: 'Line 4',
+            previous: 'Line 2',
+            synced: false
+        });
+        expect(resolveActiveLyricsWindow(fourUnsynced, 120, 100)).toStrictEqual(
+            {
+                active: 'Line 4',
+                next: '',
+                previous: 'Line 3',
+                synced: false
+            }
+        );
+        expect(
+            resolveActiveLyricsWindow(fourUnsynced, Number.NaN, 100)
+        ).toStrictEqual({
+            active: 'Line 1',
+            next: 'Line 2',
+            previous: '',
+            synced: false
+        });
+        expect(
+            resolveActiveLyricsWindow(singleStatic, Number.NaN, 100)
+        ).toStrictEqual({
+            active: 'Only line',
+            next: '',
+            previous: '',
+            synced: false
         });
     });
 });

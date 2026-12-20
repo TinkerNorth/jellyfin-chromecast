@@ -5,7 +5,7 @@ Thank you for your interest in contributing. This repository follows TinkerNorth
 ## Prerequisites
 
 - **Node.js 24+** (matching `.nvmrc`)
-- **Python 3.12+** (for repository consistency, suppression, and security helper scripts)
+- **Python 3.12+** with **PyYAML** (`pip install pyyaml`, required by `scripts/security-allowlist.py` during git hooks and local CI checks)
 - **Playwright Chromium** (installed via `npx playwright install chromium` for E2E tests)
 - Optional local security scanners: `osv-scanner` and `gitleaks`
 
@@ -58,7 +58,12 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
 1. Build the receiver (`npm run build`) and serve `dist/` over HTTPS.
 2. Register your receiver URL in the [Google Cast SDK Developer Console](https://cast.google.com/publish/) and register your Chromecast's serial number as a test device (or publish the receiver).
 3. Add your Cast Receiver Application ID to your Jellyfin server's `CastReceiverApplications` list and select it under **User Settings → Playback → Google Cast version**.
-4. Open `chrome://inspect/#devices` in Chrome on the same network while casting to inspect live console logs, network requests, and DOM state on the Chromecast.
+4. Open `chrome://inspect/#devices` in Chrome on the same network while casting to inspect live console logs, network requests, and DOM state on the Chromecast. **Note:** `chrome://inspect/#devices` only works on developer-registered test Cast Application IDs; Google Cast disables remote DevTools inspection on published production App IDs such as `B6A716E6`.
+
+## Self-Hosting and Cloudflare Pages Deployment
+
+- **GitHub Pages (default)**: `npm run build` outputs the static site to `dist/` (including `CNAME`).
+- **Cloudflare Pages**: `src/public/_headers` is copied automatically to `dist/_headers` during `vite build`. It configures HTTP security headers (HSTS, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, and strict HTTP `Content-Security-Policy` with `frame-ancestors 'none'`) alongside split caching (`Cache-Control: no-cache` on HTML entrypoints and `public, max-age=31536000, immutable` on hashed `/assets/*`). GitHub Pages ignores `_headers` harmlessly, while Cloudflare Pages enforces it automatically when deploying `dist/`.
 
 ## Pull Requests
 
@@ -76,4 +81,14 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
     git tag -a vX.Y.Z -m "Release vX.Y.Z"
     git push origin vX.Y.Z
     ```
-4. GitHub Actions (`.github/workflows/release.yml`) automatically verifies security gates, builds the version-stamped bundle, runs E2E tests, deploys `dist/` to GitHub Pages, and publishes the GitHub Release with archive, CycloneDX SBOM, and `SHA256SUMS.txt`.
+4. GitHub Actions (`.github/workflows/release.yml`) automatically verifies security gates, stamps `package.json` and `package-lock.json`, runs all checks and Playwright E2E tests, builds a reproducible release archive (`SOURCE_DATE_EPOCH` + deterministic `zip -X`), generates runtime and full build-toolchain CycloneDX SBOMs plus `SHA256SUMS.txt`, signs SLSA build provenance attestations (`actions/attest-build-provenance`), deploys `dist/` to GitHub Pages for stable tags, and publishes the GitHub Release.
+5. **Prereleases**: Pushing a prerelease tag containing `-` (e.g., `v4.2.0-rc.1`) publishes a GitHub Pre-release with all verified assets and provenance attestations while **skipping** live GitHub Pages deployment so production App ID `B6A716E6` is never exposed to prerelease builds.
+
+## Emergency Rollback (Maintainers)
+
+If a production release introduces a critical regression on GitHub Pages, trigger `.github/workflows/rollback.yml` manually from the **Actions → Rollback Pages** tab with:
+
+- `tag`: a prior stable SemVer tag (e.g., `v4.1.0`; prerelease tags are rejected)
+- `reason`: a brief explanation logged to the workflow summary
+
+The rollback workflow downloads the immutable `jellyfin-chromecast-<version>.zip` and `SHA256SUMS.txt` directly from the existing GitHub Release (read-only; historical releases are never modified), verifies the SHA-256 checksum, extracts `dist/`, and redeploys directly to GitHub Pages without running `npm ci` or security scanners that could delay recovery.

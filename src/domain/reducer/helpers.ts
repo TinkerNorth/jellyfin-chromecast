@@ -1,4 +1,8 @@
-import type { JellyfinItem, MediaSourceInfo } from '../../jellyfin/types';
+import type {
+    JellyfinItem,
+    MediaAttachment,
+    MediaSourceInfo
+} from '../../jellyfin/types';
 import { getStreamByIndex, ticksToSeconds } from '../mediaSource';
 import type { MediaLoadSpec } from '../metadata';
 import { getNextQueueItem, type QueueStepResult } from '../queue';
@@ -26,6 +30,75 @@ export interface PlaybackCommitPayload {
 }
 
 export const MEDIA_BADGES_DURATION_MS = 4_500;
+
+const MIN_PLAYBACK_RATE = 0.25;
+const MAX_PLAYBACK_RATE = 4.0;
+
+/**
+ * Clamp a playback speed multiplier into the supported [0.25, 4.0] range.
+ * @param rate - Candidate playback rate.
+ * @returns Clamped finite playback rate, defaulting to 1 when non-finite.
+ */
+export function clampPlaybackRate(rate: number): number {
+    if (!Number.isFinite(rate)) {
+        return 1;
+    }
+
+    return Math.max(MIN_PLAYBACK_RATE, Math.min(MAX_PLAYBACK_RATE, rate));
+}
+
+/**
+ * Build a CloseLiveStream effect when an active LiveStreamId is present.
+ * @param liveStreamId - Active Jellyfin LiveStreamId, or null/undefined.
+ * @param keepalive - True when closing during unload/shutdown.
+ * @returns CloseLiveStream effect or null.
+ */
+export function maybeCloseLiveStreamEffect(
+    liveStreamId: string | null | undefined,
+    keepalive?: boolean
+): ReceiverEffect | null {
+    if (!liveStreamId) {
+        return null;
+    }
+
+    return {
+        ...(keepalive ? { keepalive: true } : {}),
+        liveStreamId,
+        type: 'CloseLiveStream'
+    };
+}
+
+/**
+ * Build a LoadFontAttachments effect when ASS subtitles have embedded font attachments, or ClearFontAttachments otherwise.
+ * @param format - Active client subtitle format, or null.
+ * @param itemId - Active Jellyfin item identifier.
+ * @param mediaSourceId - Active MediaSource identifier.
+ * @param attachments - Optional MediaSource.MediaAttachments array.
+ * @returns LoadFontAttachments or ClearFontAttachments effect.
+ */
+export function buildFontAttachmentEffect(
+    format: 'ass' | 'pgs' | null,
+    itemId: string | null,
+    mediaSourceId: string | null,
+    attachments: readonly MediaAttachment[] | null | undefined
+): ReceiverEffect {
+    if (
+        format === 'ass' &&
+        itemId &&
+        mediaSourceId &&
+        attachments &&
+        attachments.length > 0
+    ) {
+        return {
+            attachments,
+            itemId,
+            mediaSourceId,
+            type: 'LoadFontAttachments'
+        };
+    }
+
+    return { type: 'ClearFontAttachments' };
+}
 
 /**
  * Freeze and return a ReduceResult pair.
@@ -196,15 +269,28 @@ export function commitPlaybackLoad(
         );
     }
 
+    const closePrevLive =
+        prev.liveStreamId !== payload.loadSpec.customData.liveStreamId
+            ? maybeCloseLiveStreamEffect(prev.liveStreamId)
+            : null;
+
+    if (closePrevLive) {
+        effects.push(closePrevLive);
+    }
+
     const nextSession = createPlaybackSession(
         payload.loadSpec.customData,
         payload.item,
         payload.mediaSource,
         wasChangingStream,
-        prev.hasFallenBackToTranscode && wasChangingStream
+        prev.hasFallenBackToTranscode && wasChangingStream,
+        state.playbackRate
     );
     const isSameItem = Boolean(
-        prev.itemId && nextSession.itemId && prev.itemId === nextSession.itemId
+        (wasChangingStream || state.phase !== 'resolving') &&
+        prev.itemId &&
+        nextSession.itemId &&
+        prev.itemId === nextSession.itemId
     );
 
     if (!isSameItem) {
@@ -243,6 +329,12 @@ export function commitPlaybackLoad(
                   url: clientSub.url
               }
             : { type: 'ClearClientSubtitle' },
+        buildFontAttachmentEffect(
+            clientSub?.format ?? null,
+            nextSession.itemId,
+            nextSession.mediaSourceId,
+            payload.mediaSource.MediaAttachments
+        ),
         {
             currentIndex: state.queue.currentIndex,
             items: state.queue.items,
@@ -250,9 +342,18 @@ export function commitPlaybackLoad(
         }
     );
 
-    const mediaType = payload.item.MediaType?.toLowerCase();
+    if (state.playbackRate !== 1) {
+        effects.push({
+            playbackRate: state.playbackRate,
+            type: 'SetPlayerPlaybackRate'
+        });
+    }
 
-    if (nextSession.itemId) {
+    const mediaType = payload.item.MediaType?.toLowerCase();
+    const isAudioBook =
+        payload.item.Type === 'AudioBook' || mediaType === 'book';
+
+    if (!isSameItem && nextSession.itemId && !isAudioBook) {
         if (mediaType === 'audio') {
             effects.push({
                 itemId: nextSession.itemId,
@@ -273,7 +374,7 @@ export function commitPlaybackLoad(
                 payload.loadSpec.customData.startPositionTicks
             ),
             errorBanner: null,
-            lyrics: Object.freeze([]),
+            lyrics: isSameItem ? state.lyrics : Object.freeze([]),
             mediaBadgesVisibleUntilMs: nowMs + MEDIA_BADGES_DURATION_MS,
             pendingItem: payload.item,
             phase: 'loading',
@@ -281,10 +382,12 @@ export function commitPlaybackLoad(
             recovery: isSameItem
                 ? state.recovery
                 : createInitialRecoveryState(),
-            segments: Object.freeze([]),
-            segmentToast: null,
+            segments: isSameItem ? state.segments : Object.freeze([]),
+            segmentToast: isSameItem ? state.segmentToast : null,
             session: nextSession,
-            skippedSegmentIds: Object.freeze([]),
+            skippedSegmentIds: isSameItem
+                ? state.skippedSegmentIds
+                : Object.freeze([]),
             telemetry: null,
             trickplayBlobUrl: isSameItem ? state.trickplayBlobUrl : null,
             trickplayPreview: isSameItem ? state.trickplayPreview : null,
@@ -348,11 +451,13 @@ export function beginStreamReload(
  * Transition to resolving the next or previous queue item when a queue step yields an item.
  * @param state - Current ReceiverState.
  * @param step - Computed QueueStepResult.
+ * @param leadingEffects - Optional side effects to emit before playback resolution.
  * @returns ReduceResult scheduling playback resolution or no-op.
  */
 export function beginQueueStep(
     state: ReceiverState,
-    step: QueueStepResult
+    step: QueueStepResult,
+    leadingEffects: readonly ReceiverEffect[] = []
 ): ReduceResult {
     if (!step.item) {
         return transition(state);
@@ -367,9 +472,11 @@ export function beginQueueStep(
             loadGeneration: generation,
             pendingItem: step.item,
             phase: 'resolving',
+            prefetchedNext: null,
             queue: step.queue
         },
         [
+            ...leadingEffects,
             { type: 'StopBackdropRotation' },
             {
                 generation,

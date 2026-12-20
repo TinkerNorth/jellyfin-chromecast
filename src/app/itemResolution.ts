@@ -2,18 +2,20 @@ import type { JellyfinClient } from '../jellyfin/client';
 import type { ItemsQuery, JellyfinItem } from '../jellyfin/types';
 
 /**
- * Resolve containers, playlists, artists, genres, and smart episode continuations.
+ * Resolve containers, playlists, artists, genres, smart episode continuations, and optional Cinema Intros.
  * @param client - Active JellyfinClient.
  * @param items - Sender-requested item stubs.
- * @param smart - When true, expands a single Episode to the rest of its series if enabled.
+ * @param smart - When true, expands a single Episode to the rest of its series and optionally prepends Movie intros.
  * @param signal - Optional AbortSignal.
+ * @param enableCinemaIntros - When true alongside smart mode, prepends Jellyfin Cinema Intros before a single Movie.
  * @returns Playable item list.
  */
 export async function resolveRequestedItems(
     client: JellyfinClient,
     items: readonly JellyfinItem[],
     smart: boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    enableCinemaIntros = false
 ): Promise<readonly JellyfinItem[]> {
     const [first] = items;
 
@@ -61,7 +63,7 @@ export async function resolveRequestedItems(
         const res = await client.getItems(
             {
                 filters: ['IsNotFolder'],
-                mediaTypes: ['Audio', 'Video'],
+                mediaTypes: ['Audio', 'Photo', 'Video'],
                 parentId: first.Id,
                 recursive: true,
                 sortBy: ['SortName']
@@ -76,7 +78,39 @@ export async function resolveRequestedItems(
         return expandSmartEpisodeQueue(client, first, items, signal);
     }
 
+    if (smart && enableCinemaIntros) {
+        return resolveWithCinemaIntros(client, items, signal);
+    }
+
     return items;
+}
+
+/**
+ * Prepend optional Jellyfin Cinema Mode intro items before a single Movie item, falling back gracefully on empty responses or errors.
+ * @param client - Active JellyfinClient.
+ * @param items - Playable item list.
+ * @param signal - Optional AbortSignal.
+ * @returns Item list with any resolved Cinema Intros prepended before the Movie.
+ */
+export async function resolveWithCinemaIntros(
+    client: JellyfinClient,
+    items: readonly JellyfinItem[],
+    signal?: AbortSignal
+): Promise<readonly JellyfinItem[]> {
+    const [first] = items;
+
+    if (items.length !== 1 || first?.Type !== 'Movie' || !first.Id) {
+        return items;
+    }
+
+    try {
+        const result = await client.getIntros(first.Id, undefined, signal);
+        const intros = result.Items ?? [];
+
+        return intros.length > 0 ? [...intros, ...items] : items;
+    } catch {
+        return items;
+    }
 }
 
 /**

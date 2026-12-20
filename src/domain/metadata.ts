@@ -1,19 +1,27 @@
-import { buildImageUrl } from '../jellyfin/client';
-import type { JellyfinItem, PlayMethod } from '../jellyfin/types';
+import { buildImageUrl, type JellyfinAuthContext } from '../jellyfin/client';
+import type { JellyfinItem, PlayMethod, RepeatMode } from '../jellyfin/types';
 import {
     resolveInitialActiveTrackIds,
     ticksToSeconds,
+    type AudioTrackSpec,
     type ExternalSubtitleTrackSpec,
     type HlsSegmentFormat,
     type StreamInfo
 } from './mediaSource';
+import type { ReceiverPreferences } from './preferences';
+
+const POSTER_IMAGE_OPTIONS = Object.freeze({ maxWidth: 600, quality: 85 });
 
 export interface MediaMetadataSpec {
     readonly albumArtist?: string;
     readonly albumName?: string;
     readonly artist?: string;
+    readonly bookTitle?: string;
+    readonly chapterNumber?: number;
+    readonly chapterTitle?: string;
     readonly episode?: number;
-    readonly kind: 'generic' | 'movie' | 'music' | 'photo' | 'tvShow';
+    readonly kind:
+        'audiobook' | 'generic' | 'movie' | 'music' | 'photo' | 'tvShow';
     readonly posterUrl: string | null;
     readonly releaseDate?: string;
     readonly season?: number;
@@ -45,6 +53,7 @@ export interface MediaCustomData {
 
 export interface MediaLoadSpec {
     readonly activeTrackIds: readonly number[];
+    readonly audioTracks?: readonly AudioTrackSpec[];
     readonly autoplay: boolean;
     readonly contentId: string;
     readonly contentType: string;
@@ -53,8 +62,19 @@ export interface MediaLoadSpec {
     readonly duration?: number;
     readonly hlsSegmentFormat: HlsSegmentFormat | null;
     readonly metadata: MediaMetadataSpec;
+    readonly playbackRate?: number;
     readonly streamType: 'BUFFERED' | 'LIVE';
     readonly tracks: readonly ExternalSubtitleTrackSpec[];
+}
+
+export interface SessionTransferState {
+    readonly auth: JellyfinAuthContext;
+    readonly currentIndex: number;
+    readonly playbackRate: number;
+    readonly preferences: ReceiverPreferences;
+    readonly queueItems: readonly JellyfinItem[];
+    readonly repeatMode: RepeatMode;
+    readonly startPositionTicks: number;
 }
 
 /**
@@ -70,7 +90,14 @@ export function resolveMetadataPosterUrl(
     const primaryTag = item.ImageTags?.['Primary'];
 
     if (primaryTag && item.Id) {
-        return buildImageUrl(serverAddress, item.Id, 'Primary', primaryTag);
+        return buildImageUrl(
+            serverAddress,
+            item.Id,
+            'Primary',
+            primaryTag,
+            0,
+            POSTER_IMAGE_OPTIONS
+        );
     }
 
     if (item.AlbumPrimaryImageTag && item.AlbumId) {
@@ -78,7 +105,9 @@ export function resolveMetadataPosterUrl(
             serverAddress,
             item.AlbumId,
             'Primary',
-            item.AlbumPrimaryImageTag
+            item.AlbumPrimaryImageTag,
+            0,
+            POSTER_IMAGE_OPTIONS
         );
     }
 
@@ -87,7 +116,9 @@ export function resolveMetadataPosterUrl(
             serverAddress,
             item.SeriesId,
             'Primary',
-            item.SeriesPrimaryImageTag
+            item.SeriesPrimaryImageTag,
+            0,
+            POSTER_IMAGE_OPTIONS
         );
     }
 
@@ -107,6 +138,27 @@ export function buildMediaMetadataSpec(
     const posterUrl = resolveMetadataPosterUrl(item, serverAddress);
     const title = item.Name ?? '';
     const releaseDate = item.PremiereDate ?? undefined;
+
+    if (item.Type === 'AudioBook' || item.MediaType?.toLowerCase() === 'book') {
+        const rawChapterTitle = item.Chapters?.[0]?.Name?.trim() ?? '';
+        const chapterTitle =
+            rawChapterTitle.length > 0 ? rawChapterTitle : undefined;
+        const artist =
+            item.Artists && item.Artists.length > 0
+                ? item.Artists.join(', ')
+                : (item.AlbumArtist ?? undefined);
+
+        return Object.freeze({
+            artist,
+            bookTitle: item.Album ?? item.Name ?? undefined,
+            chapterNumber: item.IndexNumber ?? (chapterTitle ? 1 : undefined),
+            chapterTitle,
+            kind: 'audiobook',
+            posterUrl,
+            releaseDate,
+            title
+        });
+    }
 
     switch (item.Type) {
         case 'Episode':
@@ -160,6 +212,7 @@ export function buildMediaMetadataSpec(
  * @param streamInfo - Built StreamInfo.
  * @param serverAddress - Jellyfin server base URL.
  * @param outputCapabilities - Optional effective Cast/HDMI output capabilities negotiated for this session.
+ * @param playbackRate - Optional initial playback speed multiplier.
  * @returns Frozen MediaLoadSpec ready for the CAF player adapter.
  */
 export function buildMediaLoadSpec(
@@ -167,7 +220,8 @@ export function buildMediaLoadSpec(
     item: JellyfinItem,
     streamInfo: StreamInfo,
     serverAddress: string,
-    outputCapabilities?: EffectiveOutputCapabilities
+    outputCapabilities?: EffectiveOutputCapabilities,
+    playbackRate?: number
 ): MediaLoadSpec {
     const runtimeTicks =
         streamInfo.mediaSource.RunTimeTicks ?? item.RunTimeTicks ?? 0;
@@ -201,6 +255,7 @@ export function buildMediaLoadSpec(
             streamInfo.subtitleStreamIndex,
             streamInfo.tracks
         ),
+        audioTracks: streamInfo.audioTracks,
         autoplay: true,
         contentId: streamInfo.url,
         contentType: streamInfo.contentType,
@@ -209,6 +264,7 @@ export function buildMediaLoadSpec(
         duration,
         hlsSegmentFormat: streamInfo.hlsSegmentFormat,
         metadata: buildMediaMetadataSpec(item, serverAddress),
+        ...(playbackRate !== undefined ? { playbackRate } : {}),
         streamType: streamInfo.isLive ? 'LIVE' : 'BUFFERED',
         tracks: streamInfo.tracks
     });

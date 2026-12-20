@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
     createServer,
@@ -6,6 +7,7 @@ import {
     type ServerResponse
 } from 'node:http';
 import { extname, join, resolve as resolvePath } from 'node:path';
+import type { Duplex } from 'node:stream';
 import { expect, type Page, test } from '@playwright/test';
 
 interface CspViolationEntry {
@@ -39,7 +41,10 @@ interface TestServerHandle {
     readonly requests: RecordedApiRequest[];
     readonly savedPreferences: unknown[];
     readonly savedServerConfigs: unknown[];
+    readonly sendWsJson: (payload: unknown) => void;
     readonly settingsUrl: string;
+    readonly wsConnections: string[];
+    readonly wsReceivedMessages: unknown[];
 }
 
 interface E2eQueueItem {
@@ -53,19 +58,50 @@ interface E2eQueueItem {
     };
 }
 
+interface E2eLoadCall {
+    readonly activeTrackIds?: number[];
+    readonly currentTime?: number;
+    readonly media?: {
+        readonly customData?: { readonly itemId?: string };
+        readonly streamType?: string;
+        readonly tracks?: readonly {
+            readonly language?: string;
+            readonly name?: string;
+            readonly trackId?: number;
+            readonly type?: string;
+        }[];
+    };
+    readonly playbackRate?: number;
+}
+
+interface E2eTransferSnapshot {
+    readonly auth?: {
+        readonly accessToken?: string;
+        readonly clientVersion?: string;
+        readonly deviceId?: string;
+        readonly deviceName?: string;
+        readonly serverAddress?: string;
+    };
+    readonly currentIndex?: number;
+    readonly playbackRate?: number;
+    readonly preferences?: Readonly<Record<string, unknown>>;
+    readonly queueItems?: readonly { readonly Id?: string }[];
+    readonly repeatMode?: string;
+    readonly startPositionTicks?: number;
+}
+
 interface E2eBridge {
     readonly emitMediaFinished: (endedReason: string) => void;
     readonly emitShutdown: () => void;
     readonly emitTimeUpdate: (sec: number) => void;
     readonly getActiveTrackIds: () => number[];
-    readonly getLoadCalls: () => {
-        readonly activeTrackIds?: number[];
-        readonly media?: {
-            readonly customData?: { readonly itemId?: string };
-        };
-    }[];
+    readonly getLoadCalls: () => E2eLoadCall[];
+    readonly getPlaybackRate: () => number;
+    readonly getPlayerState: () => string;
     readonly getQueueItems: () => E2eQueueItem[];
     readonly getSeekCalls: () => number[];
+    readonly invokeResumeSession: (state: unknown) => unknown;
+    readonly invokeStoreSession: () => E2eTransferSnapshot | null;
     readonly probeManifestAuth: (url: string) => string | null;
     readonly sendLegacy: (payload: Record<string, unknown>) => void;
     readonly sendTinkerNorth: (payload: Record<string, unknown>) => void;
@@ -121,17 +157,64 @@ const CAF_BROWSER_STUB = `
     const loadCalls = [];
     const seekCalls = [];
     let queueItems = [];
+    let currentPlaybackRate = 1;
     let currentTimeSec = 0;
     let mediaInfo = null;
+    let mediaPlaybackInfoHandler = null;
     let playerState = 'IDLE';
+    let loadedAudioTracks = [];
     let loadedTracks = [];
+    let activeAudioTrackId = null;
     let activeTrackIds = [];
     let startOptions = null;
+
+    class SimpleBox {}
+    class SetPlaybackRateRequestData {}
+    class StoreSessionResponseData {
+        constructor(sessionState = {}) {
+            this.sessionState = sessionState;
+        }
+    }
+    class Track {
+        constructor(trackId, type) {
+            this.trackId = trackId;
+            this.type = type;
+        }
+    }
+    class CastImage {
+        constructor(url) {
+            this.url = url;
+        }
+    }
+    class QueueItem {
+        constructor(itemId) {
+            this.itemId = itemId;
+            this.media = null;
+        }
+    }
 
     const emitPlayer = (type, payload = {}) => {
         const event = { type, ...payload };
         for (const fn of [...(playerListeners.get(type) ?? [])]) {
             fn(event);
+        }
+    };
+
+    const audioTracksManager = {
+        getActiveId: () => activeAudioTrackId,
+        getTrackById: (id) =>
+            loadedAudioTracks.find((t) => t.trackId === id) ?? null,
+        getTracks: () => [...loadedAudioTracks],
+        getTracksByLanguage: (lang) =>
+            loadedAudioTracks.filter((t) => t.language === lang),
+        setActiveById: (id) => {
+            activeAudioTrackId = id;
+        },
+        setActiveByLanguage: (lang) => {
+            const match = loadedAudioTracks.find((t) => t.language === lang);
+            if (match) {
+                activeAudioTrackId = match.trackId;
+            }
         }
     };
 
@@ -146,11 +229,32 @@ const CAF_BROWSER_STUB = `
     };
 
     const queueManager = {
-        getItems: () => [...queueItems],
-        insertItems: (items) => {
-            if (Array.isArray(items)) {
-                queueItems.push(...items);
+        getCurrentItem: () => {
+            if (playerState === 'IDLE' || !mediaInfo) {
+                return null;
             }
+            const activeItemId = mediaInfo.customData?.itemId;
+            return (
+                queueItems.find(
+                    (entry) => entry.media?.contentId === activeItemId
+                ) ?? null
+            );
+        },
+        getItems: () => [...queueItems],
+        insertItems: (items, insertBefore) => {
+            if (!Array.isArray(items) || items.length === 0) {
+                return;
+            }
+            if (typeof insertBefore === 'number') {
+                const idx = queueItems.findIndex(
+                    (entry) => entry.itemId === insertBefore
+                );
+                if (idx >= 0) {
+                    queueItems.splice(idx, 0, ...items);
+                    return;
+                }
+            }
+            queueItems.push(...items);
         },
         removeItems: (itemIds) => {
             const toRemove = new Set(itemIds ?? []);
@@ -166,8 +270,10 @@ const CAF_BROWSER_STUB = `
                 playerListeners.get(t).add(fn);
             }
         },
+        getAudioTracksManager: () => audioTracksManager,
         getCurrentTimeSec: () => currentTimeSec,
         getMediaInformation: () => mediaInfo,
+        getPlaybackRate: () => currentPlaybackRate,
         getPlayerState: () => playerState,
         getQueueManager: () => queueManager,
         getStats: () => ({
@@ -181,8 +287,11 @@ const CAF_BROWSER_STUB = `
         }),
         getTextTracksManager: () => textTracksManager,
         load: async (req) => {
-            const hadMedia = mediaInfo !== null;
+            const hadMedia = mediaInfo !== null && playerState !== 'IDLE';
             const prevTime = currentTimeSec;
+            if (mediaPlaybackInfoHandler && startOptions?.playbackConfig) {
+                mediaPlaybackInfoHandler(req, startOptions.playbackConfig);
+            }
             loadCalls.push(req);
             if (hadMedia) {
                 emitPlayer('MEDIA_FINISHED', {
@@ -192,7 +301,16 @@ const CAF_BROWSER_STUB = `
             }
             mediaInfo = req.media ?? null;
             currentTimeSec = req.currentTime ?? 0;
-            loadedTracks = req.media?.tracks ?? [];
+            currentPlaybackRate =
+                typeof req.playbackRate === 'number' &&
+                Number.isFinite(req.playbackRate) &&
+                req.playbackRate > 0
+                    ? req.playbackRate
+                    : 1;
+            const allTracks = req.media?.tracks ?? [];
+            loadedTracks = allTracks.filter((t) => t.type === 'TEXT');
+            loadedAudioTracks = allTracks.filter((t) => t.type === 'AUDIO');
+            activeAudioTrackId = loadedAudioTracks[0]?.trackId ?? null;
             activeTrackIds = req.activeTrackIds ? [...req.activeTrackIds] : [];
             playerState = 'BUFFERING';
             emitPlayer('PLAYER_LOADING', { media: mediaInfo });
@@ -220,6 +338,23 @@ const CAF_BROWSER_STUB = `
         seek: (time) => {
             seekCalls.push(time);
             currentTimeSec = time;
+        },
+        sendLocalMediaRequest: (req) => {
+            if (
+                req instanceof SetPlaybackRateRequestData &&
+                typeof req.playbackRate === 'number' &&
+                Number.isFinite(req.playbackRate) &&
+                req.playbackRate > 0
+            ) {
+                currentPlaybackRate = req.playbackRate;
+                emitPlayer('RATE_CHANGE', {
+                    currentMediaTime: currentTimeSec,
+                    playbackRate: currentPlaybackRate
+                });
+            }
+        },
+        setMediaPlaybackInfoHandler: (fn) => {
+            mediaPlaybackInfoHandler = fn;
         },
         setMessageInterceptor: (type, fn) => {
             if (fn === null) interceptors.delete(type);
@@ -251,11 +386,16 @@ const CAF_BROWSER_STUB = `
             (mime === 'video/mp4' && (!codec || codec.startsWith('avc1'))) ||
             (mime === 'audio/mp4' && (codec === 'ec-3' || codec === 'ac-3')),
         getDeviceCapabilities: () => ({
+            cast_lite_only: false,
             display_supported: true,
+            dpad_input_supported: false,
             hi_res_audio_supported: true,
             is_dolby_atmos_supported: true,
             is_dv_supported: true,
-            is_hdr_supported: false
+            is_group: false,
+            is_hdr_supported: false,
+            sleep_timer_overlay_supported: false,
+            touch_input_supported: false
         }),
         getPlayerManager: () => playerManager,
         getSenders: () => [{ id: 'phone-sender', userAgent: 'JellyfinAndroid' }],
@@ -282,25 +422,6 @@ const CAF_BROWSER_STUB = `
         clearDefaultSlotAssignments: () => {}
     };
 
-    class SimpleBox {}
-    class Track {
-        constructor(trackId, type) {
-            this.trackId = trackId;
-            this.type = type;
-        }
-    }
-    class CastImage {
-        constructor(url) {
-            this.url = url;
-        }
-    }
-    class QueueItem {
-        constructor(itemId) {
-            this.itemId = itemId;
-            this.media = null;
-        }
-    }
-
     window.cast = {
         framework: {
             CastReceiverContext: { getInstance: () => context },
@@ -316,16 +437,19 @@ const CAF_BROWSER_STUB = `
                     PLAYER_LOAD_COMPLETE: 'PLAYER_LOAD_COMPLETE',
                     PLAYER_LOADING: 'PLAYER_LOADING',
                     PLAYING: 'PLAYING',
+                    RATE_CHANGE: 'RATE_CHANGE',
                     TIME_UPDATE: 'TIME_UPDATE'
                 }
             },
             messages: {
+                AudiobookChapterMediaMetadata: SimpleBox,
                 Command: {
                     ALL_BASIC_MEDIA: 12303,
                     EDIT_TRACKS: 4096,
+                    PLAYBACK_RATE: 8192,
                     QUEUE_NEXT: 64,
                     QUEUE_PREV: 128,
-                    STREAM_TRANSFER: 8192
+                    STREAM_TRANSFER: 262144
                 },
                 GenericMediaMetadata: SimpleBox,
                 HlsSegmentFormat: { FMP4: 'FMP4', TS: 'TS' },
@@ -334,9 +458,13 @@ const CAF_BROWSER_STUB = `
                 LoadRequestData: SimpleBox,
                 MediaInformation: SimpleBox,
                 MessageType: {
+                    EDIT_AUDIO_TRACKS: 'EDIT_AUDIO_TRACKS',
                     EDIT_TRACKS_INFO: 'EDIT_TRACKS_INFO',
                     QUEUE_UPDATE: 'QUEUE_UPDATE',
+                    RESUME_SESSION: 'RESUME_SESSION',
                     SEEK: 'SEEK',
+                    SESSION_STATE: 'SESSION_STATE',
+                    SET_PLAYBACK_RATE: 'SET_PLAYBACK_RATE',
                     STOP: 'STOP'
                 },
                 MovieMediaMetadata: SimpleBox,
@@ -349,6 +477,8 @@ const CAF_BROWSER_STUB = `
                     PLAYING: 'PLAYING'
                 },
                 QueueItem,
+                SetPlaybackRateRequestData,
+                StoreSessionResponseData,
                 StreamType: { BUFFERED: 'BUFFERED', LIVE: 'LIVE' },
                 TextTrackEdgeType: {
                     DEPRESSED: 'DEPRESSED',
@@ -361,16 +491,21 @@ const CAF_BROWSER_STUB = `
                 TextTrackType: { SUBTITLES: 'SUBTITLES' },
                 TextTrackWindowType: { NONE: 'NONE' },
                 Track,
-                TrackType: { TEXT: 'TEXT' },
+                TrackType: { AUDIO: 'AUDIO', TEXT: 'TEXT' },
                 TvShowMediaMetadata: SimpleBox
             },
             system: {
                 DeviceCapabilities: {
+                    CAST_LITE_ONLY: 'cast_lite_only',
                     DISPLAY_SUPPORTED: 'display_supported',
+                    DPAD_INPUT_SUPPORTED: 'dpad_input_supported',
                     HI_RES_AUDIO_SUPPORTED: 'hi_res_audio_supported',
                     IS_DOLBY_ATMOS_SUPPORTED: 'is_dolby_atmos_supported',
                     IS_DV_SUPPORTED: 'is_dv_supported',
-                    IS_HDR_SUPPORTED: 'is_hdr_supported'
+                    IS_GROUP: 'is_group',
+                    IS_HDR_SUPPORTED: 'is_hdr_supported',
+                    SLEEP_TIMER_OVERLAY_SUPPORTED: 'sleep_timer_overlay_supported',
+                    TOUCH_INPUT_SUPPORTED: 'touch_input_supported'
                 },
                 EventType: {
                     READY: 'ready',
@@ -381,6 +516,7 @@ const CAF_BROWSER_STUB = `
             ui: {
                 Controls: { getInstance: () => controls },
                 ControlsButton: {
+                    CAPTIONS: 'captions',
                     QUEUE_NEXT: 'QUEUE_NEXT',
                     QUEUE_PREV: 'QUEUE_PREV',
                     SEEK_BACKWARD_30: 'SEEK_BACKWARD_30',
@@ -415,8 +551,25 @@ const CAF_BROWSER_STUB = `
         },
         getActiveTrackIds: () => [...activeTrackIds],
         getLoadCalls: () => loadCalls,
+        getPlaybackRate: () => currentPlaybackRate,
+        getPlayerState: () => playerState,
         getQueueItems: () => [...queueItems],
         getSeekCalls: () => [...seekCalls],
+        invokeResumeSession: (state) => {
+            const interceptor = interceptors.get('RESUME_SESSION');
+            const sessionState =
+                state && typeof state === 'object' && 'customData' in state
+                    ? state
+                    : { customData: { jellyfinTransfer: state } };
+            const request = { sessionState };
+            return interceptor ? interceptor(request) : request;
+        },
+        invokeStoreSession: () => {
+            const interceptor = interceptors.get('SESSION_STATE');
+            const response = new StoreSessionResponseData({ customData: {} });
+            const result = interceptor ? interceptor(response) : response;
+            return result?.sessionState?.customData?.jellyfinTransfer ?? null;
+        },
         probeManifestAuth: (url) => {
             const req = { headers: {}, url };
             startOptions?.playbackConfig?.manifestRequestHandler?.(req);
@@ -621,6 +774,161 @@ function sendText(
     res.end(text);
 }
 
+const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+/**
+ * Encode a UTF-8 string into an unmasked RFC 6455 server-to-client WebSocket text frame.
+ * @param text - UTF-8 text payload to frame.
+ * @returns Binary WebSocket frame buffer.
+ */
+function encodeWsTextFrame(text: string): Buffer {
+    const payload = Buffer.from(text, 'utf8');
+    const len = payload.length;
+
+    if (len < 126) {
+        return Buffer.concat([Buffer.from([0x81, len]), payload]);
+    }
+
+    const header = Buffer.alloc(4);
+
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+
+    return Buffer.concat([header, payload]);
+}
+
+/**
+ * Attach an RFC 6455 WebSocket upgrade handler on /api/socket to a Node HTTP server.
+ * @param server - Node HTTP Server instance.
+ * @param wsConnections - Array recording upgraded WebSocket request URLs.
+ * @param wsReceivedMessages - Array recording decoded client JSON payloads.
+ * @param wsSockets - Active upgraded socket set tracked for clean teardown.
+ */
+function attachWebSocketHandler(
+    server: Server,
+    wsConnections: string[],
+    wsReceivedMessages: unknown[],
+    wsSockets: Set<Duplex>
+): void {
+    server.on('upgrade', (req: IncomingMessage, socket: Duplex) => {
+        const url = req.url ?? '/';
+        const pathname = url.split('?')[0] ?? url;
+        const wsKey = req.headers['sec-websocket-key'];
+
+        if (pathname !== '/api/socket' || typeof wsKey !== 'string') {
+            socket.destroy();
+
+            return;
+        }
+
+        const acceptKey = createHash('sha1')
+            .update(`${wsKey}${WS_MAGIC_GUID}`)
+            .digest('base64');
+
+        socket.write(
+            [
+                'HTTP/1.1 101 Switching Protocols',
+                'Upgrade: websocket',
+                'Connection: Upgrade',
+                `Sec-WebSocket-Accept: ${acceptKey}`,
+                '',
+                ''
+            ].join('\r\n')
+        );
+
+        wsConnections.push(url);
+        wsSockets.add(socket);
+
+        let rxBuffer: Buffer = Buffer.alloc(0);
+
+        socket.on('data', (chunk: Buffer) => {
+            rxBuffer = Buffer.concat([rxBuffer, chunk]);
+
+            while (rxBuffer.length >= 2) {
+                const byte0 = rxBuffer[0] ?? 0;
+                const byte1 = rxBuffer[1] ?? 0;
+                const opcode = byte0 & 0x0f;
+                const masked = (byte1 & 0x80) !== 0;
+                let payloadLen = byte1 & 0x7f;
+                let offset = 2;
+
+                if (payloadLen === 126) {
+                    if (rxBuffer.length < 4) {
+                        break;
+                    }
+
+                    payloadLen = rxBuffer.readUInt16BE(2);
+                    offset = 4;
+                } else if (payloadLen === 127) {
+                    if (rxBuffer.length < 10) {
+                        break;
+                    }
+
+                    payloadLen = Number(rxBuffer.readBigUInt64BE(2));
+                    offset = 10;
+                }
+
+                const maskLen = masked ? 4 : 0;
+                const frameLen = offset + maskLen + payloadLen;
+
+                if (rxBuffer.length < frameLen) {
+                    break;
+                }
+
+                const payload = Buffer.alloc(payloadLen);
+
+                if (masked) {
+                    const mask = rxBuffer.subarray(offset, offset + 4);
+                    const dataStart = offset + 4;
+
+                    for (let i = 0; i < payloadLen; i += 1) {
+                        const maskedByte = rxBuffer[dataStart + i] ?? 0;
+                        const maskByte = mask[i % 4] ?? 0;
+
+                        payload[i] = maskedByte ^ maskByte;
+                    }
+                } else {
+                    rxBuffer.copy(payload, 0, offset, offset + payloadLen);
+                }
+
+                rxBuffer = rxBuffer.subarray(frameLen);
+
+                if (opcode === 0x8) {
+                    socket.write(Buffer.from([0x88, 0x00]));
+                    socket.end();
+
+                    return;
+                }
+
+                if (opcode === 0x9) {
+                    const pongHeader = Buffer.from([0x8a, payload.length]);
+
+                    socket.write(Buffer.concat([pongHeader, payload]));
+                    continue;
+                }
+
+                if (opcode === 0x1) {
+                    const text = payload.toString('utf8');
+
+                    try {
+                        wsReceivedMessages.push(JSON.parse(text));
+                    } catch {
+                        wsReceivedMessages.push(text);
+                    }
+                }
+            }
+        });
+
+        socket.on('close', () => {
+            wsSockets.delete(socket);
+        });
+        socket.on('error', () => {
+            wsSockets.delete(socket);
+        });
+    });
+}
+
 /**
  * Start a local HTTP server serving compiled dist/ assets and mock Jellyfin API routes.
  * @param delayMovieAMs - Optional artificial delay on /Items/movie-a for race testing.
@@ -630,6 +938,9 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
     const requests: RecordedApiRequest[] = [];
     const savedPreferences: unknown[] = [];
     const savedServerConfigs: unknown[] = [];
+    const wsConnections: string[] = [];
+    const wsReceivedMessages: unknown[] = [];
+    const wsSockets = new Set<Duplex>();
     let quickConnectPolls = 0;
     const server: Server = createServer((req, res) => {
         void (async (): Promise<void> => {
@@ -1237,6 +1548,18 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
             if (pathname === '/api/Items/ep-1') {
                 sendJson(res, {
                     BackdropImageTags: ['ep1-bd'],
+                    Chapters: [
+                        { Name: 'Cold Open', StartPositionTicks: 0 },
+                        {
+                            Name: 'Opening Titles',
+                            StartPositionTicks: 100_000_000
+                        },
+                        { Name: 'Act One', StartPositionTicks: 1_200_000_000 },
+                        {
+                            Name: 'Final Confrontation',
+                            StartPositionTicks: 2_400_000_000
+                        }
+                    ],
                     Id: 'ep-1',
                     ImageTags: { Primary: 'ep1-primary' },
                     IndexNumber: 1,
@@ -1260,6 +1583,83 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                     },
                     Type: 'Episode'
                 });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/live-tv-1/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Container: 'ts',
+                            Id: 'src-live-1',
+                            IsInfiniteStream: true,
+                            MediaStreams: [
+                                {
+                                    Codec: 'h264',
+                                    Height: 1080,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    Width: 1920
+                                }
+                            ],
+                            OpenToken: 'token-open-e2e-1',
+                            Protocol: 'Http',
+                            RequiresOpening: true,
+                            SupportsDirectPlay: false,
+                            SupportsDirectStream: false,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-live-1'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/live-tv-1') {
+                sendJson(res, {
+                    Id: 'live-tv-1',
+                    MediaType: 'Video',
+                    Name: 'News 24 Live',
+                    Type: 'TvChannel'
+                });
+
+                return;
+            }
+
+            if (method === 'POST' && pathname === '/api/LiveStreams/Open') {
+                sendJson(res, {
+                    MediaSource: {
+                        Container: 'ts',
+                        Id: 'src-live-1',
+                        IsInfiniteStream: true,
+                        LiveStreamId: 'ls-e2e-1',
+                        MediaStreams: [
+                            {
+                                Codec: 'h264',
+                                Height: 1080,
+                                Index: 0,
+                                Type: 'Video',
+                                Width: 1920
+                            }
+                        ],
+                        Protocol: 'Http',
+                        RequiresClosing: true,
+                        SupportsDirectPlay: false,
+                        SupportsDirectStream: false,
+                        SupportsTranscoding: true,
+                        TranscodingContainer: 'mp4',
+                        TranscodingSubProtocol: 'hls',
+                        TranscodingUrl: '/api/videos/live-tv-1/live.m3u8'
+                    }
+                });
+
+                return;
+            }
+
+            if (method === 'POST' && pathname === '/api/LiveStreams/Close') {
+                sendNoContent(res);
 
                 return;
             }
@@ -1327,6 +1727,13 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
         })();
     });
 
+    attachWebSocketHandler(
+        server,
+        wsConnections,
+        wsReceivedMessages,
+        wsSockets
+    );
+
     await new Promise<void>((resolve) => {
         server.listen(0, '127.0.0.1', () => {
             resolve();
@@ -1345,6 +1752,11 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
         apiBaseUrl: `${baseUrl}/api`,
         close: (): Promise<void> =>
             new Promise((resolve) => {
+                for (const wsSocket of wsSockets) {
+                    wsSocket.destroy();
+                }
+
+                wsSockets.clear();
                 server.close(() => {
                     resolve();
                 });
@@ -1354,7 +1766,18 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
         requests,
         savedPreferences,
         savedServerConfigs,
-        settingsUrl: `${baseUrl}/receiver/settings.html`
+        sendWsJson: (payload: unknown): void => {
+            const frame = encodeWsTextFrame(JSON.stringify(payload));
+
+            for (const wsSocket of wsSockets) {
+                if (!wsSocket.destroyed) {
+                    wsSocket.write(frame);
+                }
+            }
+        },
+        settingsUrl: `${baseUrl}/receiver/settings.html`,
+        wsConnections,
+        wsReceivedMessages
     };
 }
 
@@ -1383,7 +1806,18 @@ test('compiled dist/ bundle keeps player visible across movie switch, uses auth 
         expect(securityMeta.csp).toContain(
             "img-src 'self' http: https: data: blob:"
         );
+        expect(securityMeta.csp).toContain(
+            "connect-src 'self' http: https: ws: wss: blob:"
+        );
+        expect(securityMeta.csp).toContain(
+            "font-src 'self' data: blob: http: https:"
+        );
         expect(securityMeta.csp).toContain("object-src 'none'");
+
+        const headersContent = readFileSync(join(DIST_DIR, '_headers'), 'utf8');
+
+        expect(headersContent).toContain('X-Frame-Options: DENY');
+        expect(headersContent).toContain("frame-ancestors 'none'");
 
         const initialHit = await page.evaluate(() => {
             const topEl = document.elementFromPoint(640, 360);
@@ -1731,12 +2165,15 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
             const badges = Array.from(
                 document.querySelectorAll('#media-badges .mediaBadge')
             ).map((el) => el.textContent);
+            const loadedTracks =
+                window.__testCast?.getLoadCalls()[0]?.media?.tracks ?? [];
 
             return {
                 badges,
                 badgesVisible:
                     badgesContainer !== null &&
                     !badgesContainer.classList.contains('d-none'),
+                loadedTracks,
                 queueLength: window.__testCast?.getQueueItems().length ?? 0
             };
         });
@@ -1748,6 +2185,20 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
         expect(initialPlaybackView.badges).toContain('5.1 E-AC-3');
         expect(initialPlaybackView.badges).toContain('Direct Play');
         expect(initialPlaybackView.queueLength).toBe(2);
+        expect(initialPlaybackView.loadedTracks).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    name: 'English (ASS)',
+                    trackId: 3,
+                    type: 'TEXT'
+                }),
+                expect.objectContaining({
+                    name: 'English 5.1 E-AC-3',
+                    trackId: 1,
+                    type: 'AUDIO'
+                })
+            ])
+        );
 
         await expect
             .poll(() =>
@@ -1888,6 +2339,7 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
 
             return {
                 backgroundImage: preview?.style.backgroundImage ?? '',
+                chapterLabel: preview?.textContent ?? '',
                 height: preview?.style.height ?? '',
                 seekCalls: window.__testCast?.getSeekCalls() ?? [],
                 visible:
@@ -1900,6 +2352,7 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
         expect(trickplayCheck.backgroundImage).toMatch(
             /^url\("blob:http:\/\/127\.0\.0\.1:/
         );
+        expect(trickplayCheck.chapterLabel).toBe('Act One');
         expect(trickplayCheck.width).toBe('320px');
         expect(trickplayCheck.height).toBe('180px');
         expect(trickplayCheck.seekCalls).toContain(150);
@@ -2031,12 +2484,16 @@ test('v4.0.0 music now playing: FLAC badge, synchronized LRC lyrics, and TinkerN
                 overlayDisplay: overlay
                     ? getComputedStyle(overlay).display
                     : '',
+                overlayPointerEvents: overlay
+                    ? getComputedStyle(overlay).pointerEvents
+                    : '',
                 title: document.getElementById('music-title')?.textContent ?? ''
             };
         });
 
         expect(initialMusicView.bodyClass).toBe('music');
         expect(initialMusicView.overlayDisplay).toBe('block');
+        expect(initialMusicView.overlayPointerEvents).toBe('none');
         expect(initialMusicView.title).toBe('Starlight Overture');
         expect(initialMusicView.artist).toBe('Nova Ensemble');
         expect(initialMusicView.album).toBe('Midnight Echoes');
@@ -2128,12 +2585,27 @@ test('v4.0.0 hosted settings companion page authenticates, loads preferences, pe
 
         await expect(page.locator('#preferences-section')).toBeHidden();
 
+        await page.click('#connect-button');
+        await expect(page.locator('#status-banner')).toHaveAttribute(
+            'role',
+            'alert'
+        );
+        await expect(page.locator('#status-banner')).toHaveAttribute(
+            'aria-live',
+            'assertive'
+        );
+
         await page.fill('#server-url', server.apiBaseUrl);
         await page.fill('#username', 'alice');
         await page.fill('#password', 's3cr3t');
         await page.click('#connect-button');
 
         await expect(page.locator('#preferences-section')).toBeVisible();
+        await expect(page.locator('#preferences-heading')).toBeFocused();
+        await expect(page.locator('#status-banner')).toHaveAttribute(
+            'role',
+            'status'
+        );
         await expect(page.locator('#server-setup-section')).toBeVisible();
         await expect(page.locator('#server-setup-status')).toContainText(
             'not registered on this server yet'
@@ -2265,7 +2737,7 @@ test('v4.0.3 transcode transparency: shows Source → Stream codec badges and 3-
             'Audio: TrueHD 7.1 → AAC 2.0 • MKV → MP4'
         );
         expect(view.statsText).toContain(
-            'Bitrate: 65.4 → 36.0 Mbps (Live: 35.0 Mbps)'
+            'Bitrate: 65.4 → 40.0 Mbps (Live: 35.0 Mbps)'
         );
         expect(view.statsText).toContain('TV Output: 3840×2160 •');
 
@@ -2392,10 +2864,16 @@ test('hosted settings companion page runs Cast reachability pre-check, completes
 
         await expect(page.locator('#quickconnect-code-box')).toBeVisible();
         await expect(page.locator('#quickconnect-code')).toHaveText('842917');
+        await expect(page.locator('#quickconnect-status')).toHaveAttribute(
+            'aria-live',
+            'polite'
+        );
+        await expect(page.locator('#quickconnect-code')).toBeFocused();
 
         await expect(page.locator('#preferences-section')).toBeVisible({
             timeout: 15_000
         });
+        await expect(page.locator('#preferences-heading')).toBeFocused();
         await expect(page.locator('#connection-summary')).toContainText(
             'Connected as Alex'
         );
@@ -2454,6 +2932,337 @@ test('hosted settings companion page runs Cast reachability pre-check, completes
         expect(logoutReq).toBeDefined();
         expect(logoutReq?.authorization).toContain('Token="token-qc-e2e"');
         expect(externalRequests).toStrictEqual([]);
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, playback rate, NextChapter, Outro credits skip, PlayNext ordering, STREAM_TRANSFER, and Live TV cleanup', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'ep-1',
+                            IndexNumber: 1,
+                            MediaType: 'Video',
+                            Name: 'Pilot Episode',
+                            ParentIndexNumber: 1,
+                            SeriesName: 'Cosmic Frontier',
+                            Type: 'Episode'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 1
+        );
+
+        await expect
+            .poll(() =>
+                server.requests.some(
+                    (r) =>
+                        r.method === 'GET' &&
+                        r.url.includes('/MediaSegments/ep-1')
+                )
+            )
+            .toBe(true);
+
+        await expect.poll(() => server.wsConnections.length).toBe(1);
+        expect(server.wsConnections[0]).toContain('/api/socket?');
+        expect(server.wsConnections[0]).toContain('api_key=e2e-token');
+
+        server.sendWsJson({ Data: 60, MessageType: 'ForceKeepAlive' });
+
+        await expect
+            .poll(() =>
+                server.wsReceivedMessages.some(
+                    (msg) => isRecord(msg) && msg['MessageType'] === 'KeepAlive'
+                )
+            )
+            .toBe(true);
+
+        server.sendWsJson({
+            Data: { Command: 'Pause' },
+            MessageType: 'Playstate'
+        });
+
+        await expect
+            .poll(() =>
+                page.evaluate(() => window.__testCast?.getPlayerState() ?? '')
+            )
+            .toBe('PAUSED');
+
+        server.sendWsJson({
+            Data: { Command: 'Unpause' },
+            MessageType: 'Playstate'
+        });
+
+        await expect
+            .poll(() =>
+                page.evaluate(() => window.__testCast?.getPlayerState() ?? '')
+            )
+            .toBe('PLAYING');
+
+        await page.evaluate(() => {
+            window.__testCast?.sendTinkerNorth({
+                command: 'SetPlaybackRate',
+                rate: 1.5
+            });
+        });
+
+        const updatedRate = await page.evaluate(
+            () => window.__testCast?.getPlaybackRate() ?? 0
+        );
+
+        expect(updatedRate).toBe(1.5);
+
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(150);
+            window.__testCast?.sendTinkerNorth({ command: 'NextChapter' });
+        });
+
+        const chapterSeekCalls = await page.evaluate(
+            () => window.__testCast?.getSeekCalls() ?? []
+        );
+
+        expect(chapterSeekCalls).toContain(240);
+
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(340);
+            window.__testCast?.sendTinkerNorth({ command: 'SkipSegment' });
+        });
+
+        const outroSkipResult = await page.evaluate(() => {
+            const toast = document.getElementById('segment-toast');
+
+            return {
+                seekCalls: window.__testCast?.getSeekCalls() ?? [],
+                toastText: toast?.textContent ?? '',
+                toastVisible:
+                    toast !== null && !toast.classList.contains('d-none')
+            };
+        });
+
+        expect(outroSkipResult.seekCalls).toContain(359.5);
+        expect(outroSkipResult.toastVisible).toBe(true);
+        expect(outroSkipResult.toastText).toBe('Skipped Credits');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayLast',
+                options: { items: [{ Id: 'ep-2', Type: 'Episode' }] },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getQueueItems().length ?? 0) === 2
+        );
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNext',
+                options: { items: [{ Id: 'movie-a', Type: 'Movie' }] },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getQueueItems().length ?? 0) === 3
+        );
+
+        const queueOrder = await page.evaluate(() =>
+            (window.__testCast?.getQueueItems() ?? []).map(
+                (item) => item.media?.contentId ?? ''
+            )
+        );
+
+        expect(queueOrder).toStrictEqual(['ep-1', 'movie-a', 'ep-2']);
+
+        const transferSnapshot = await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(180);
+
+            return window.__testCast?.invokeStoreSession() ?? null;
+        });
+
+        expect(transferSnapshot).not.toBeNull();
+        expect(transferSnapshot?.auth?.accessToken).toBe('e2e-token');
+        expect(transferSnapshot?.auth?.serverAddress).toBe(server.apiBaseUrl);
+        expect(transferSnapshot?.currentIndex).toBe(0);
+        expect(transferSnapshot?.playbackRate).toBe(1.5);
+        expect(transferSnapshot?.startPositionTicks).toBe(1_800_000_000);
+        expect(
+            (transferSnapshot?.queueItems ?? []).map((item) => item.Id)
+        ).toStrictEqual(['ep-1', 'movie-a', 'ep-2']);
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'NextTrack',
+                options: {},
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 2
+        );
+
+        const playNextLoad = await page.evaluate(() => {
+            const call = window.__testCast?.getLoadCalls()[1];
+
+            return {
+                itemId: call?.media?.customData?.itemId ?? '',
+                playbackRate: call?.playbackRate ?? 1
+            };
+        });
+
+        expect(playNextLoad.itemId).toBe('movie-a');
+        expect(playNextLoad.playbackRate).toBe(1.5);
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'NextTrack',
+                options: {},
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 3
+        );
+
+        const afterMovieALoadId = await page.evaluate(
+            () =>
+                window.__testCast?.getLoadCalls()[2]?.media?.customData
+                    ?.itemId ?? ''
+        );
+
+        expect(afterMovieALoadId).toBe('ep-2');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'Stop',
+                options: {},
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => document.body.className === 'waiting');
+
+        const resumeOutcome = await page.evaluate((snapshot) => {
+            return window.__testCast?.invokeResumeSession(snapshot);
+        }, transferSnapshot);
+
+        expect(resumeOutcome).toBeNull();
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 4
+        );
+
+        const resumedLoad = await page.evaluate(() => {
+            const call = window.__testCast?.getLoadCalls()[3];
+
+            return {
+                currentTime: call?.currentTime ?? 0,
+                itemId: call?.media?.customData?.itemId ?? '',
+                playbackRate: call?.playbackRate ?? 1,
+                playerRate: window.__testCast?.getPlaybackRate() ?? 0
+            };
+        });
+
+        expect(resumedLoad.itemId).toBe('ep-1');
+        expect(resumedLoad.currentTime).toBe(180);
+        expect(resumedLoad.playbackRate).toBe(1.5);
+        expect(resumedLoad.playerRate).toBe(1.5);
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'live-tv-1',
+                            MediaType: 'Video',
+                            Name: 'News 24 Live',
+                            Type: 'TvChannel'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 5
+        );
+
+        const liveLoad = await page.evaluate(() => {
+            const call = window.__testCast?.getLoadCalls()[4];
+
+            return {
+                itemId: call?.media?.customData?.itemId ?? '',
+                streamType: call?.media?.streamType ?? ''
+            };
+        });
+
+        expect(liveLoad.itemId).toBe('live-tv-1');
+        expect(liveLoad.streamType).toBe('LIVE');
+        expect(
+            server.requests.some(
+                (r) => r.method === 'POST' && r.url === '/api/LiveStreams/Open'
+            )
+        ).toBe(true);
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'Stop',
+                options: {},
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await expect
+            .poll(() =>
+                server.requests.some(
+                    (r) =>
+                        r.method === 'POST' &&
+                        r.url === '/api/LiveStreams/Close?liveStreamId=ls-e2e-1'
+                )
+            )
+            .toBe(true);
 
         await expectZeroBrowserErrors(diagnostics);
     } finally {

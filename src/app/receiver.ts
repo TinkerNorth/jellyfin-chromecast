@@ -8,15 +8,22 @@ import {
 } from '../cast/connectSdkAdapter';
 import type { CastQueueSyncItem, CastRuntimePort } from '../cast/types';
 import { buildDeviceProfile } from '../domain/deviceProfile';
+import {
+    getStreamByIndex,
+    secondsToTicks,
+    ticksToSeconds
+} from '../domain/mediaSource';
 import { buildMediaMetadataSpec } from '../domain/metadata';
 import {
     mergeCapabilityOverrides,
     type CapabilityOverrides
 } from '../domain/recovery';
 import { reduceReceiver } from '../domain/reducer';
+import { computePositionTicks } from '../domain/reporting';
 import {
     createInitialState,
     type PlaybackTelemetry,
+    type PlayOptions,
     type ReceiverEffect,
     type ReceiverEvent,
     type ReceiverState
@@ -30,6 +37,19 @@ import {
     type FetchFn,
     type JellyfinClient
 } from '../jellyfin/client';
+import type {
+    GeneralCommandData,
+    MediaStream,
+    PlayRequestData,
+    PlaystateRequestData,
+    RepeatMode,
+    SyncPlayCommandData,
+    SyncPlayGroupUpdateData
+} from '../jellyfin/types';
+import {
+    createJellyfinWebSocket,
+    type WebSocketFactory
+} from '../jellyfin/websocket';
 import {
     createCanvasSubtitleRenderer,
     type CanvasSubtitleRenderer
@@ -43,17 +63,26 @@ import {
     classifyFetchFailure,
     createBitrateResolver,
     isAbortError,
-    resolvePlaybackForItem
+    resolvePlaybackForItem,
+    type BitrateResolveParams,
+    type BitrateResolver
 } from './playbackResolver';
 
 export const STALL_WATCHDOG_MS = 15_000;
 
 export interface ReceiverDependencies {
+    readonly cancelAnimationFrame?: (id: number) => void;
     readonly castRuntime: CastRuntimePort;
     readonly clientVersion: string;
+    readonly createWebSocket?: WebSocketFactory;
     readonly fetchFn?: FetchFn;
     readonly nowMs?: () => number;
+    readonly registerFontFace?: (
+        family: string,
+        bytes: Uint8Array
+    ) => Promise<(() => void) | undefined>;
     readonly renderer: DomRenderer;
+    readonly requestAnimationFrame?: (cb: FrameRequestCallback) => number;
     readonly subtitleRenderer?: CanvasSubtitleRenderer;
 }
 
@@ -65,7 +94,8 @@ export interface ReceiverController {
     readonly start: () => void;
 }
 
-const TRANSCODER_PING_INTERVAL_MS = 1_000;
+const MAX_SYNC_PLAY_DELAY_MS = 10_000;
+const SEEK_STEP_TICKS = secondsToTicks(30);
 const TRANSCODER_PING_MIN_GAP_MS = 5_000;
 
 const TELEMETRY_KEYS: readonly (keyof PlaybackTelemetry)[] = Object.freeze([
@@ -100,6 +130,83 @@ function areTelemetryEqual(
 }
 
 /**
+ * Narrow an unknown value to a non-array plain object record.
+ * @param value - Candidate value.
+ * @returns True when value is a non-null plain object.
+ */
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Validate an untrusted numeric field, returning a finite number or undefined.
+ * @param value - Candidate numeric value.
+ * @returns Finite number or undefined.
+ */
+function readFiniteNumber(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value)
+        ? value
+        : undefined;
+}
+
+/**
+ * Validate an untrusted string field, returning a non-empty string or undefined.
+ * @param value - Candidate string value.
+ * @returns Non-empty string or undefined.
+ */
+function readNonEmptyString(value: unknown): string | undefined {
+    return typeof value === 'string' && value.trim().length > 0
+        ? value
+        : undefined;
+}
+
+/**
+ * Parse an integer argument (integer number or numeric string) from an untrusted Jellyfin GeneralCommand payload.
+ * @param raw - Candidate numeric argument value.
+ * @returns Truncated finite integer or undefined.
+ */
+function parseIntegerArg(raw: unknown): number | undefined {
+    if (typeof raw === 'number') {
+        return Number.isInteger(raw) ? raw : undefined;
+    }
+
+    if (typeof raw !== 'string' || raw.trim() === '') {
+        return undefined;
+    }
+
+    const parsed = Number(raw);
+
+    return Number.isFinite(parsed) ? Math.trunc(parsed) : undefined;
+}
+
+/**
+ * Resolve the active video aspect ratio (width / height) for subtitle viewport anchoring, or null when idle or audio-only.
+ * @param state - Current ReceiverState.
+ * @returns Positive finite aspect ratio or null.
+ */
+function resolveSessionVideoAspectRatio(state: ReceiverState): number | null {
+    if (
+        state.phase === 'idle' ||
+        state.session.item?.MediaType?.toLowerCase() === 'audio'
+    ) {
+        return null;
+    }
+
+    const videoStream = state.session.mediaSource?.MediaStreams?.find(
+        (stream) => stream.Type === 'Video'
+    );
+    const width = readFiniteNumber(videoStream?.Width);
+    const height = readFiniteNumber(videoStream?.Height);
+
+    return width !== undefined &&
+        height !== undefined &&
+        width > 0 &&
+        height > 0
+        ? width / height
+        : null;
+}
+
+/**
  * Execute an async side effect without propagating network errors to unhandled rejections.
  * @param task - Async operation to run safely.
  */
@@ -113,7 +220,7 @@ async function ignoreErrors(task: Promise<void>): Promise<void> {
 
 /**
  * Create a dependency-injected Cast receiver coordinator backed by the pure FSM reducer.
- * @param deps - Injected Cast runtime, DOM renderer, optional subtitle renderer, version, clock, and fetch.
+ * @param deps - Injected Cast runtime, DOM renderer, optional subtitle renderer, WebSocket/rAF/font hooks, version, clock, and fetch.
  * @returns Frozen ReceiverController handle with deterministic shutdown() and dispose().
  */
 export function createReceiver(deps: ReceiverDependencies): ReceiverController {
@@ -122,13 +229,16 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         deps.castRuntime.canDisplayType,
         deps.castRuntime.getRawDeviceCapabilities()
     );
-    const bitrateResolver = createBitrateResolver(
+    const baseBitrateResolver = createBitrateResolver(
         (): number => capabilities.maxDefaultBitrate,
         nowMs
     );
     const subtitleRenderer =
         deps.subtitleRenderer ??
-        createCanvasSubtitleRenderer(deps.renderer.getSubtitleCanvas());
+        createCanvasSubtitleRenderer(deps.renderer.getSubtitleCanvas(), {
+            cancelAnimationFrame: deps.cancelAnimationFrame,
+            requestAnimationFrame: deps.requestAnimationFrame
+        });
 
     let activeLoadAbort: AbortController | null = null;
     let apiClient: JellyfinClient | null = null;
@@ -137,8 +247,42 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     let shutdownDispatched = false;
     let stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
     let state: ReceiverState = createInitialState();
+    let syncPlayTimer: ReturnType<typeof setTimeout> | null = null;
     let transcoderPingTimer: ReturnType<typeof setInterval> | null = null;
     let unbindCast: (() => void) | null = null;
+
+    const bitrateResolver: BitrateResolver = Object.freeze({
+        resolve: async (params: BitrateResolveParams): Promise<number> => {
+            const bitrate = await baseBitrateResolver.resolve(params);
+
+            if (!disposed) {
+                deps.castRuntime.setStreamingBandwidthHint(bitrate);
+            }
+
+            return bitrate;
+        }
+    });
+
+    /**
+     * Compute the effective playback timestamp in seconds including server-side seek offsets.
+     * @returns Effective media playback position in seconds.
+     */
+    function getEffectiveTimeSec(): number {
+        return ticksToSeconds(
+            computePositionTicks(
+                state.session,
+                deps.castRuntime.getCurrentTimeSec()
+            )
+        );
+    }
+
+    /**
+     * Return the active MediaSource's MediaStreams list, or an empty array when unavailable.
+     * @returns Active MediaStream entries.
+     */
+    function getSessionMediaStreams(): readonly MediaStream[] {
+        return state.session.mediaSource?.MediaStreams ?? [];
+    }
 
     /**
      * Derive effective DeviceProfile capability overrides from active recovery downgrades and user preferences.
@@ -177,6 +321,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         getClient: (): JellyfinClient | null => ensureApiClient(),
         getClock24h: (): boolean => state.preferences.ambientClock24h,
         getDisplaySupported: (): boolean => capabilities.displaySupported,
+        getLocale: (): string => state.locale,
         isDisposed: (): boolean => disposed,
         isIdle: (): boolean => state.phase === 'idle',
         nowMs,
@@ -193,10 +338,345 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             getEffectiveCapabilityOverrides(),
         getClient: (): JellyfinClient | null => ensureApiClient(),
         getCurrentTimeSec: (): number => deps.castRuntime.getCurrentTimeSec(),
+        getEffectiveTimeSec,
         getMaxBitrateOverride: (): number | null =>
             getEffectiveMaxBitrateOverride(),
         isDisposed: (): boolean => disposed,
+        registerFontFace: deps.registerFontFace,
         subtitleRenderer
+    });
+
+    /**
+     * Clear any pending scheduled SyncPlay command timer.
+     */
+    function clearSyncPlayTimer(): void {
+        if (syncPlayTimer !== null) {
+            clearTimeout(syncPlayTimer);
+            syncPlayTimer = null;
+        }
+    }
+
+    /**
+     * Dispatch a Jellyfin WebSocket Playstate remote-control command.
+     * @param data - Incoming PlaystateRequestData payload.
+     */
+    function handleWebSocketPlaystate(data: PlaystateRequestData): void {
+        switch (data.Command) {
+            case 'Stop':
+                dispatch({ fromNativeCaf: false, type: 'StopRequested' });
+                break;
+            case 'Pause':
+                dispatch({ type: 'PauseRequested' });
+                break;
+            case 'Unpause':
+                dispatch({ type: 'UnpauseRequested' });
+                break;
+            case 'PlayPause':
+                dispatch({ type: 'PlayPauseRequested' });
+                break;
+            case 'NextTrack':
+                dispatch({ type: 'NextTrackRequested' });
+                break;
+            case 'PreviousTrack':
+                dispatch({ type: 'PreviousTrackRequested' });
+                break;
+            case 'Seek':
+                if (
+                    typeof data.SeekPositionTicks === 'number' &&
+                    Number.isFinite(data.SeekPositionTicks)
+                ) {
+                    dispatch({
+                        currentMediaTimeSec:
+                            deps.castRuntime.getCurrentTimeSec(),
+                        positionTicks: Math.max(0, data.SeekPositionTicks),
+                        type: 'SeekRequested'
+                    });
+                }
+
+                break;
+            case 'Rewind': {
+                const currentMediaTimeSec =
+                    deps.castRuntime.getCurrentTimeSec();
+                const currentTicks = computePositionTicks(
+                    state.session,
+                    currentMediaTimeSec
+                );
+
+                dispatch({
+                    currentMediaTimeSec,
+                    positionTicks: Math.max(0, currentTicks - SEEK_STEP_TICKS),
+                    type: 'SeekRequested'
+                });
+                break;
+            }
+            case 'FastForward': {
+                const currentMediaTimeSec =
+                    deps.castRuntime.getCurrentTimeSec();
+                const currentTicks = computePositionTicks(
+                    state.session,
+                    currentMediaTimeSec
+                );
+
+                dispatch({
+                    currentMediaTimeSec,
+                    positionTicks: currentTicks + SEEK_STEP_TICKS,
+                    type: 'SeekRequested'
+                });
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    /**
+     * Dispatch a Jellyfin WebSocket Play remote-control command.
+     * @param data - Incoming PlayRequestData payload.
+     */
+    function handleWebSocketPlay(data: PlayRequestData): void {
+        const rawItemIds: unknown = data.ItemIds;
+        const items = Array.isArray(rawItemIds)
+            ? rawItemIds
+                  .filter(
+                      (entry): entry is string =>
+                          typeof entry === 'string' && entry.trim().length > 0
+                  )
+                  .map((Id) => Object.freeze({ Id }))
+            : [];
+        const [firstItem] = items;
+
+        if (!firstItem) {
+            return;
+        }
+
+        const audioStreamIndex = readFiniteNumber(data.AudioStreamIndex);
+        const mediaSourceId = readNonEmptyString(data.MediaSourceId);
+        const startIndex = readFiniteNumber(data.StartIndex);
+        const startPositionTicks = readFiniteNumber(data.StartPositionTicks);
+        const subtitleStreamIndex = readFiniteNumber(data.SubtitleStreamIndex);
+
+        const options: PlayOptions = Object.freeze({
+            ...(audioStreamIndex !== undefined ? { audioStreamIndex } : {}),
+            items: Object.freeze(items),
+            ...(mediaSourceId !== undefined ? { mediaSourceId } : {}),
+            ...(startIndex !== undefined ? { startIndex } : {}),
+            ...(startPositionTicks !== undefined ? { startPositionTicks } : {}),
+            ...(subtitleStreamIndex !== undefined
+                ? { subtitleStreamIndex }
+                : {})
+        });
+
+        switch (data.PlayCommand) {
+            case 'PlayNow':
+            case 'PlayNext':
+            case 'PlayLast':
+                dispatch({
+                    mode: data.PlayCommand,
+                    options,
+                    type: 'PlayRequested'
+                });
+                break;
+            case 'PlayShuffle':
+                dispatch({
+                    item: firstItem,
+                    options,
+                    type: 'ShuffleRequested'
+                });
+                break;
+            case 'PlayInstantMix':
+                dispatch({
+                    item: firstItem,
+                    options,
+                    type: 'InstantMixRequested'
+                });
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * Dispatch a Jellyfin WebSocket GeneralCommand remote-control action.
+     * @param data - Incoming GeneralCommandData payload.
+     */
+    function handleWebSocketGeneralCommand(data: GeneralCommandData): void {
+        const rawArgs: unknown = data.Arguments;
+        const args = isRecord(rawArgs) ? rawArgs : undefined;
+
+        switch (data.Name) {
+            case 'SetAudioStreamIndex': {
+                const index = parseIntegerArg(args?.['Index']);
+
+                if (index !== undefined) {
+                    const audioStream = getStreamByIndex(
+                        getSessionMediaStreams(),
+                        'Audio',
+                        index
+                    );
+                    const inPlaceTrackId =
+                        state.session.playMethod !== 'Transcode'
+                            ? deps.castRuntime.findInPlaceAudioTrackId(
+                                  index,
+                                  audioStream?.Language
+                              )
+                            : undefined;
+
+                    dispatch({
+                        currentMediaTimeSec:
+                            deps.castRuntime.getCurrentTimeSec(),
+                        index,
+                        ...(inPlaceTrackId !== undefined
+                            ? { inPlaceTrackId }
+                            : {}),
+                        type: 'SetAudioStreamIndexRequested'
+                    });
+                }
+
+                break;
+            }
+            case 'SetSubtitleStreamIndex': {
+                const index = parseIntegerArg(args?.['Index']);
+
+                if (index !== undefined) {
+                    dispatch({
+                        currentMediaTimeSec:
+                            deps.castRuntime.getCurrentTimeSec(),
+                        index,
+                        type: 'SetSubtitleStreamIndexRequested'
+                    });
+                }
+
+                break;
+            }
+            case 'SetRepeatMode': {
+                const rawMode = args?.['RepeatMode'];
+                const repeatMode: RepeatMode =
+                    rawMode === 'RepeatAll' || rawMode === 'RepeatOne'
+                        ? rawMode
+                        : 'RepeatNone';
+
+                dispatch({
+                    currentMediaTimeSec: deps.castRuntime.getCurrentTimeSec(),
+                    repeatMode,
+                    type: 'SetRepeatModeRequested'
+                });
+                break;
+            }
+            case 'SetShuffleQueue':
+                dispatch({ type: 'ShuffleQueueRequested' });
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * Execute a parsed SyncPlay command immediately against the receiver FSM.
+     * @param data - Incoming SyncPlayCommandData payload.
+     */
+    function executeSyncPlayCommand(data: SyncPlayCommandData): void {
+        const rawPositionTicks = readFiniteNumber(data.PositionTicks);
+        const positionTicks =
+            rawPositionTicks !== undefined
+                ? Math.max(0, rawPositionTicks)
+                : null;
+
+        switch (data.Command) {
+            case 'Pause':
+                dispatch({ type: 'PauseRequested' });
+                break;
+            case 'Unpause':
+                if (positionTicks !== null) {
+                    dispatch({
+                        currentMediaTimeSec:
+                            deps.castRuntime.getCurrentTimeSec(),
+                        positionTicks,
+                        type: 'SeekRequested'
+                    });
+                }
+
+                dispatch({ type: 'UnpauseRequested' });
+                break;
+            case 'Stop':
+                dispatch({ fromNativeCaf: false, type: 'StopRequested' });
+                break;
+            case 'Seek':
+                if (positionTicks !== null) {
+                    dispatch({
+                        currentMediaTimeSec:
+                            deps.castRuntime.getCurrentTimeSec(),
+                        positionTicks,
+                        type: 'SeekRequested'
+                    });
+                }
+
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * Schedule or immediately execute a SyncPlay playback directive honoring its When timestamp.
+     * @param data - Incoming SyncPlayCommandData payload.
+     */
+    function handleWebSocketSyncPlayCommand(data: SyncPlayCommandData): void {
+        clearSyncPlayTimer();
+
+        const rawWhen: unknown = data.When;
+        const whenMs =
+            typeof rawWhen === 'string' ? Date.parse(rawWhen) : Number.NaN;
+        const rawDelayMs = Number.isFinite(whenMs) ? whenMs - nowMs() : 0;
+
+        if (rawDelayMs > 0) {
+            const delayMs = Math.min(MAX_SYNC_PLAY_DELAY_MS, rawDelayMs);
+
+            syncPlayTimer = setTimeout(() => {
+                syncPlayTimer = null;
+                executeSyncPlayCommand(data);
+            }, delayMs);
+
+            return;
+        }
+
+        executeSyncPlayCommand(data);
+    }
+
+    /**
+     * Track SyncPlay group membership changes broadcast over the Jellyfin WebSocket.
+     * @param data - Incoming SyncPlayGroupUpdateData payload.
+     */
+    function handleWebSocketSyncPlayGroupUpdate(
+        data: SyncPlayGroupUpdateData
+    ): void {
+        const rawGroupId: unknown = data.GroupId;
+
+        if (
+            data.Type === 'GroupJoined' &&
+            typeof rawGroupId === 'string' &&
+            rawGroupId.length > 0
+        ) {
+            dispatch({
+                groupId: rawGroupId,
+                type: 'SyncPlayStateChanged'
+            });
+        } else if (data.Type === 'GroupLeft' || data.Type === 'NotInGroup') {
+            dispatch({
+                groupId: null,
+                type: 'SyncPlayStateChanged'
+            });
+        }
+    }
+
+    const jellyfinWs = createJellyfinWebSocket({
+        createWebSocket: deps.createWebSocket,
+        handlers: {
+            onGeneralCommand: handleWebSocketGeneralCommand,
+            onPlay: handleWebSocketPlay,
+            onPlaystate: handleWebSocketPlaystate,
+            onSyncPlayCommand: handleWebSocketSyncPlayCommand,
+            onSyncPlayGroupUpdate: handleWebSocketSyncPlayGroupUpdate
+        }
     });
 
     /**
@@ -295,7 +775,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
             lastTranscoderCheckInMs = nowMs();
             void ignoreErrors(client.pingPlaybackSession(playSessionId));
-        }, TRANSCODER_PING_INTERVAL_MS);
+        }, TRANSCODER_PING_MIN_GAP_MS);
     }
 
     /**
@@ -332,6 +812,10 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 void mediaEnricher.prefetchNextItem(effect.item);
                 break;
             case 'LoadClientSubtitle':
+                if (state.phase === 'playing') {
+                    subtitleRenderer.startAnimationLoop?.(getEffectiveTimeSec);
+                }
+
                 void mediaEnricher.loadClientSubtitle(
                     effect.format,
                     effect.url
@@ -340,11 +824,37 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             case 'ClearClientSubtitle':
                 mediaEnricher.clearClientSubtitle();
                 break;
+            case 'LoadFontAttachments':
+                void mediaEnricher.loadFontAttachments(
+                    effect.itemId,
+                    effect.mediaSourceId,
+                    effect.attachments
+                );
+                break;
+            case 'ClearFontAttachments':
+                mediaEnricher.clearFontAttachments();
+                break;
             case 'ClearTrickplayCache':
                 mediaEnricher.clearTrickplayCache();
                 break;
+            case 'ConnectWebSocket':
+                jellyfinWs.connect(effect.auth);
+                break;
+            case 'DisconnectWebSocket':
+                clearSyncPlayTimer();
+                jellyfinWs.disconnect();
+                break;
             case 'SetAutoResumeDuration':
                 deps.castRuntime.setAutoResumeDuration(effect.seconds);
+                break;
+            case 'SetPlayerPlaybackRate':
+                deps.castRuntime.setPlaybackRate(effect.playbackRate);
+                break;
+            case 'ApplyAudioTrack':
+                deps.castRuntime.applyAudioTrack(
+                    effect.trackId,
+                    effect.language
+                );
                 break;
             case 'SyncCastQueue': {
                 const serverAddress = state.auth?.serverAddress ?? '';
@@ -390,7 +900,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                             await client.postFullCapabilities({
                                 DeviceProfile: deviceProfile,
-                                PlayableMediaTypes: ['Audio', 'Video'],
+                                PlayableMediaTypes: ['Audio', 'Photo', 'Video'],
                                 SupportsMediaControl: true,
                                 SupportsPersistentIdentifier: false
                             });
@@ -426,6 +936,11 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                                     options: effect.options,
                                     type: 'PlayItemsResolved'
                                 });
+                            } else if (effect.mode === 'PlayNext') {
+                                dispatch({
+                                    items,
+                                    type: 'QueueItemsInsertedNext'
+                                });
                             } else {
                                 dispatch({
                                     items,
@@ -459,9 +974,16 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                     void (async (): Promise<void> => {
                         try {
+                            const seedItem =
+                                !effect.item.Type && effect.item.Id
+                                    ? await client.getItem(
+                                          effect.item.Id,
+                                          signal
+                                      )
+                                    : effect.item;
                             const items = await resolveShuffleItems(
                                 client,
-                                effect.item,
+                                seedItem,
                                 signal
                             );
 
@@ -498,8 +1020,15 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                     void (async (): Promise<void> => {
                         try {
+                            const seedItem =
+                                !effect.item.Type && effect.item.Id
+                                    ? await client.getItem(
+                                          effect.item.Id,
+                                          signal
+                                      )
+                                    : effect.item;
                             const result = await client.getInstantMix(
-                                effect.item,
+                                seedItem,
                                 signal
                             );
 
@@ -531,7 +1060,10 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 break;
             }
             case 'ResolvePlayback': {
-                mediaEnricher.cancelPlaybackEnrichments();
+                if (!state.session.isChangingStream) {
+                    mediaEnricher.cancelPlaybackEnrichments();
+                }
+
                 withApiClient((client) => {
                     const signal = resetLoadAbort();
 
@@ -559,6 +1091,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                             maxBitrateOverride:
                                 getEffectiveMaxBitrateOverride(),
                             options: effect.options,
+                            playbackRate: state.playbackRate,
                             signal,
                             skipItemLookup: effect.skipItemLookup
                         });
@@ -575,7 +1108,6 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 break;
             }
             case 'LoadMediaOnPlayer': {
-                mediaEnricher.cancelPlaybackEnrichments();
                 void (async (): Promise<void> => {
                     try {
                         await deps.castRuntime.loadMedia(effect.loadSpec);
@@ -607,12 +1139,23 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             case 'PlayerSeek':
                 deps.castRuntime.seek(effect.positionSec);
                 break;
-            case 'ApplyTextTrack':
+            case 'ApplyTextTrack': {
+                const targetStream =
+                    effect.trackIndex != null
+                        ? getStreamByIndex(
+                              getSessionMediaStreams(),
+                              'Subtitle',
+                              effect.trackIndex
+                          )
+                        : undefined;
+
                 deps.castRuntime.applyTextTrack(
                     effect.trackIndex,
-                    resolveTextTrackStyle(effect.appearance)
+                    resolveTextTrackStyle(effect.appearance),
+                    targetStream?.Language
                 );
                 break;
+            }
             case 'ReportStart':
                 deps.castRuntime.sendCustomMessage(
                     LEGACY_CONNECTSDK_NAMESPACE,
@@ -667,6 +1210,17 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                     );
                 });
                 break;
+            case 'CloseLiveStream':
+                withApiClient((client) => {
+                    void ignoreErrors(
+                        client.closeLiveStream(
+                            effect.liveStreamId,
+                            undefined,
+                            effect.keepalive
+                        )
+                    );
+                });
+                break;
             case 'BroadcastBus':
                 deps.castRuntime.sendCustomMessage(
                     effect.message.type === 'preferenceschange'
@@ -705,6 +1259,10 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
         state = result.state;
 
+        if (event.type === 'StopRequested') {
+            clearSyncPlayTimer();
+        }
+
         if (state.phase !== 'buffering') {
             clearStallWatchdog();
         } else if (
@@ -719,16 +1277,6 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             armStallWatchdog();
         }
 
-        deps.renderer.render(deriveViewModel(state, currentNowMs));
-
-        for (const effect of result.effects) {
-            executeEffect(effect);
-        }
-
-        if (event.type === 'PlayerTimeUpdate') {
-            subtitleRenderer.renderAtTime(event.currentMediaTimeSec);
-        }
-
         const shouldSampleTelemetry =
             (event.type === 'PlayerTimeUpdate' && state.statsVisible) ||
             (state.session.itemId !== null &&
@@ -741,14 +1289,62 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             const telemetry = deps.castRuntime.getPlaybackTelemetry();
 
             if (!areTelemetryEqual(state.telemetry, telemetry)) {
-                dispatch({
-                    telemetry,
-                    type: 'TelemetryUpdated'
-                });
+                state = reduceReceiver(
+                    state,
+                    {
+                        telemetry,
+                        type: 'TelemetryUpdated'
+                    },
+                    currentNowMs
+                ).state;
             }
         }
 
-        if (prevState.phase !== 'idle' && state.phase === 'idle') {
+        const nextState = state;
+
+        deps.renderer.render(deriveViewModel(nextState, currentNowMs));
+
+        const prevVerticalPosition =
+            prevState.subtitleAppearance?.verticalPosition ?? null;
+        const nextVerticalPosition =
+            nextState.subtitleAppearance?.verticalPosition ?? null;
+
+        if (prevVerticalPosition !== nextVerticalPosition) {
+            subtitleRenderer.setVerticalPosition?.(nextVerticalPosition);
+        }
+
+        const prevVideoAspectRatio = resolveSessionVideoAspectRatio(prevState);
+        const nextVideoAspectRatio = resolveSessionVideoAspectRatio(nextState);
+
+        if (prevVideoAspectRatio !== nextVideoAspectRatio) {
+            subtitleRenderer.setVideoAspectRatio?.(nextVideoAspectRatio);
+        }
+
+        if (prevState.phase !== 'playing' && nextState.phase === 'playing') {
+            subtitleRenderer.startAnimationLoop?.(getEffectiveTimeSec);
+        } else if (
+            prevState.phase === 'playing' &&
+            nextState.phase !== 'playing'
+        ) {
+            subtitleRenderer.stopAnimationLoop?.();
+        }
+
+        if (
+            prevState.session.itemId !== null &&
+            prevState.session.itemId !== nextState.session.itemId
+        ) {
+            mediaEnricher.cancelPlaybackEnrichments();
+        }
+
+        for (const effect of result.effects) {
+            executeEffect(effect);
+        }
+
+        if (event.type === 'PlayerTimeUpdate') {
+            subtitleRenderer.renderAtTime(getEffectiveTimeSec());
+        }
+
+        if (prevState.phase !== 'idle' && nextState.phase === 'idle') {
             activeLoadAbort?.abort();
             activeLoadAbort = null;
             mediaEnricher.cancelPlaybackEnrichments();
@@ -759,7 +1355,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             (event.type === 'PreferencesLoaded' ||
                 event.type === 'UpdatePreferencesRequested') &&
             prevState.preferences.ambientClock24h !==
-                state.preferences.ambientClock24h
+                nextState.preferences.ambientClock24h
         ) {
             overlayResolver.refreshClock();
         }
@@ -811,7 +1407,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
-     * Tear down every listener, interceptor, timer, subtitle renderer, and AbortController cleanly and idempotently.
+     * Tear down every listener, interceptor, timer, WebSocket, subtitle renderer, and AbortController cleanly and idempotently.
      */
     function dispose(): void {
         if (disposed) {
@@ -822,6 +1418,10 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         activeLoadAbort?.abort();
         activeLoadAbort = null;
         clearStallWatchdog();
+        clearSyncPlayTimer();
+        jellyfinWs.dispose();
+        subtitleRenderer.stopAnimationLoop?.();
+        subtitleRenderer.setVideoAspectRatio?.(null);
         mediaEnricher.dispose();
         overlayResolver.stopAll();
         stopTranscoderPingTimer();

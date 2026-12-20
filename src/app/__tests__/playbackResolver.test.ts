@@ -1031,7 +1031,8 @@ describe('resolvePlaybackForItem', () => {
 
         expect(profile?.SubtitleProfiles.map((s) => s.Format)).toStrictEqual([
             'vtt',
-            'vtt'
+            'vtt',
+            'ttml'
         ]);
         expect(
             profile?.CodecProfiles.some(
@@ -1043,5 +1044,97 @@ describe('resolvePlaybackForItem', () => {
                 (p) => p.Type === 'Audio' && p.AudioCodec === 'ac3'
             )
         ).toBe(false);
+    });
+
+    test('honors preferred options.mediaSourceId across multi-version MediaSources, forwards playbackRate, and produces resized poster metadata', async () => {
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        const multiVersionMovie: JellyfinItem = {
+            ...MOVIE,
+            ImageTags: { Primary: 'poster-tag-1' }
+        };
+        const client = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.resolve({
+                    MediaSources: [
+                        {
+                            Container: 'mp4',
+                            Id: 'src-theatrical',
+                            MediaStreams: [],
+                            Protocol: 'Http',
+                            RunTimeTicks: 36_000_000_000,
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        },
+                        {
+                            Container: 'mkv',
+                            Id: 'src-directors-cut',
+                            MediaStreams: [],
+                            Protocol: 'Http',
+                            RunTimeTicks: 42_000_000_000,
+                            SupportsDirectPlay: false,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-multi'
+                })
+            )
+        });
+
+        const withOverrides = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 1,
+            getCurrentTimeSec: () => 0,
+            isCurrentGeneration: () => true,
+            item: multiVersionMovie,
+            maxBitrateOverride: 20_000_000,
+            options: {
+                items: [],
+                mediaSourceId: 'src-directors-cut'
+            },
+            playbackRate: 1.5,
+            signal: new AbortController().signal,
+            skipItemLookup: true
+        });
+
+        expect(withOverrides?.type).toBe('PlaybackReady');
+
+        if (withOverrides?.type === 'PlaybackReady') {
+            expect(withOverrides.mediaSource.Id).toBe('src-directors-cut');
+            expect(withOverrides.loadSpec.customData.mediaSourceId).toBe(
+                'src-directors-cut'
+            );
+            expect(withOverrides.loadSpec.playbackRate).toBe(1.5);
+            expect(withOverrides.loadSpec.metadata.posterUrl).toBe(
+                'https://jf.example/Items/movie-1/Images/Primary/0?tag=poster-tag-1&maxWidth=600&quality=85'
+            );
+        }
+
+        const defaultRate = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 2,
+            getCurrentTimeSec: () => 0,
+            isCurrentGeneration: () => true,
+            item: multiVersionMovie,
+            maxBitrateOverride: 20_000_000,
+            options: { items: [] },
+            signal: new AbortController().signal,
+            skipItemLookup: true
+        });
+
+        expect(defaultRate?.type).toBe('PlaybackReady');
+
+        if (defaultRate?.type === 'PlaybackReady') {
+            expect(defaultRate.mediaSource.Id).toBe('src-theatrical');
+            expect(defaultRate.loadSpec.playbackRate).toBeUndefined();
+        }
     });
 });

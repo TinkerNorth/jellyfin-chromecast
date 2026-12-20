@@ -1,4 +1,8 @@
-import type { MediaLoadSpec, MediaMetadataSpec } from '../domain/metadata';
+import type {
+    MediaLoadSpec,
+    MediaMetadataSpec,
+    SessionTransferState
+} from '../domain/metadata';
 import type { BusMessage, PlaybackTelemetry } from '../domain/state';
 import type { TextTrackStyleSpec } from '../domain/subtitles';
 import type {
@@ -30,14 +34,22 @@ export interface CastPlayerEventCallbacks {
     }) => void;
     readonly onPaused: (currentMediaTimeSec: number) => void;
     readonly onPlaying: (currentMediaTimeSec: number) => void;
+    readonly onRateChange?: (
+        playbackRate: number,
+        currentMediaTimeSec: number
+    ) => void;
     readonly onTimeUpdate: (currentMediaTimeSec: number) => void;
 }
 
 export interface CastInterceptorHandlers {
+    readonly onEditAudioTracks?: (language?: string) => boolean;
     readonly onEditTracksInfo: (activeTrackIds: readonly number[]) => boolean;
     readonly onQueueJump: (jump: number) => boolean;
+    readonly onResumeSession?: (transferState: SessionTransferState) => boolean;
     readonly onSeek: (currentTimeSec: number) => boolean;
+    readonly onSetPlaybackRate?: (playbackRate: number) => boolean;
     readonly onStop: () => void;
+    readonly onStoreSession?: () => SessionTransferState | null;
 }
 
 export interface CastSystemEventCallbacks {
@@ -60,12 +72,19 @@ export interface CastRuntimePort {
         namespace: string,
         listener: (event: CastCustomMessageEvent) => void
     ) => () => void;
+    readonly applyAudioTrack: (trackId: number, language?: string) => boolean;
     readonly applyTextTrack: (
         trackIndex: number | null,
-        style: TextTrackStyleSpec
+        style: TextTrackStyleSpec,
+        language?: string | null
     ) => void;
     readonly canDisplayType: CanDisplayTypeFn;
+    readonly findInPlaceAudioTrackId: (
+        audioStreamIndex: number,
+        language?: string | null
+    ) => number | undefined;
     readonly getCurrentTimeSec: () => number;
+    readonly getPlaybackRate: () => number;
     readonly getPlaybackTelemetry: () => PlaybackTelemetry | null;
     readonly getPrimarySenderId: () => string | null;
     readonly getRawDeviceCapabilities: () => RawDeviceCapabilities;
@@ -84,6 +103,8 @@ export interface CastRuntimePort {
         provider: CastAuthHeaderProvider | null
     ) => void;
     readonly setAutoResumeDuration: (seconds: number) => void;
+    readonly setPlaybackRate: (rate: number) => void;
+    readonly setStreamingBandwidthHint: (bitrateBps: number) => void;
     readonly start: () => void;
     readonly stop: () => void;
     readonly subscribePlayerEvents: (

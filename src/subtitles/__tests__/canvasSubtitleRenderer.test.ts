@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import * as assParser from '../assParser';
 import { parseAssSubtitles } from '../assParser';
 import { createCanvasSubtitleRenderer } from '../canvasSubtitleRenderer';
+import * as pgsParser from '../pgsParser';
 import type { PgsCue } from '../pgsParser';
 
 interface ClearRectCall {
@@ -25,6 +27,7 @@ interface DrawImageCall {
     readonly dw: number;
     readonly dx: number;
     readonly dy: number;
+    readonly globalAlpha: number;
     readonly sh: number;
     readonly sw: number;
     readonly sx: number;
@@ -32,6 +35,7 @@ interface DrawImageCall {
 }
 
 interface TextDrawCall {
+    readonly direction: string;
     readonly fillStyle: string;
     readonly font: string;
     readonly globalAlpha: number;
@@ -57,7 +61,18 @@ interface FillRectCall {
     readonly y: number;
 }
 
+interface ClipCall {
+    readonly fillRule: string;
+    readonly rects: readonly Readonly<{
+        h: number;
+        w: number;
+        x: number;
+        y: number;
+    }>[];
+}
+
 interface CanvasContextState {
+    direction: CanvasDirection;
     fillStyle: string;
     font: string;
     globalAlpha: number;
@@ -75,26 +90,36 @@ interface CanvasContextState {
 interface RecordedContext2D {
     asCanvasContext(): CanvasRenderingContext2D;
     readonly clearRectCalls: ClearRectCall[];
+    readonly clipCalls: ClipCall[];
     readonly drawImageCalls: DrawImageCall[];
     readonly fillRectCalls: FillRectCall[];
     readonly fillTextCalls: TextDrawCall[];
     readonly putImageDataCalls: PutImageDataCall[];
+    readonly rotateCalls: number[];
+    readonly scaleCalls: (readonly [number, number])[];
     readonly strokeTextCalls: TextDrawCall[];
+    readonly translateCalls: (readonly [number, number])[];
 }
 
 /**
- * Create a deterministic in-memory CanvasRenderingContext2D mock recording every draw call.
+ * Create a deterministic in-memory CanvasRenderingContext2D mock recording every draw and transform call.
  * @returns RecordedContext2D wrapper exposing call logs and typed context view.
  */
 function createRecordedContext2D(): RecordedContext2D {
     const clearRectCalls: ClearRectCall[] = [];
+    const clipCalls: ClipCall[] = [];
     const drawImageCalls: DrawImageCall[] = [];
     const fillRectCalls: FillRectCall[] = [];
     const fillTextCalls: TextDrawCall[] = [];
     const putImageDataCalls: PutImageDataCall[] = [];
+    const rotateCalls: number[] = [];
+    const scaleCalls: (readonly [number, number])[] = [];
     const strokeTextCalls: TextDrawCall[] = [];
+    const translateCalls: (readonly [number, number])[] = [];
     const stack: CanvasContextState[] = [];
+    let currentPathRects: { h: number; w: number; x: number; y: number }[] = [];
     const state: CanvasContextState = {
+        direction: 'ltr',
         fillStyle: '#000000',
         font: '10px sans-serif',
         globalAlpha: 1,
@@ -110,8 +135,17 @@ function createRecordedContext2D(): RecordedContext2D {
     };
 
     const mock = {
+        beginPath(): void {
+            currentPathRects = [];
+        },
         clearRect(x: number, y: number, w: number, h: number): void {
             clearRectCalls.push({ h, w, x, y });
+        },
+        clip(fillRule?: CanvasFillRule): void {
+            clipCalls.push({
+                fillRule: fillRule ?? 'nonzero',
+                rects: [...currentPathRects]
+            });
         },
         createImageData(width: number, height: number): ImageData {
             return {
@@ -120,6 +154,12 @@ function createRecordedContext2D(): RecordedContext2D {
                 height,
                 width
             };
+        },
+        get direction(): CanvasDirection {
+            return state.direction;
+        },
+        set direction(value: CanvasDirection) {
+            state.direction = value;
         },
         drawImage(
             _image: CanvasImageSource,
@@ -132,7 +172,17 @@ function createRecordedContext2D(): RecordedContext2D {
             dw: number,
             dh: number
         ): void {
-            drawImageCalls.push({ dh, dw, dx, dy, sh, sw, sx, sy });
+            drawImageCalls.push({
+                dh,
+                dw,
+                dx,
+                dy,
+                globalAlpha: state.globalAlpha,
+                sh,
+                sw,
+                sx,
+                sy
+            });
         },
         fillRect(x: number, y: number, w: number, h: number): void {
             fillRectCalls.push({
@@ -152,6 +202,7 @@ function createRecordedContext2D(): RecordedContext2D {
         },
         fillText(text: string, x: number, y: number): void {
             fillTextCalls.push({
+                direction: state.direction,
                 fillStyle: state.fillStyle,
                 font: state.font,
                 globalAlpha: state.globalAlpha,
@@ -193,7 +244,7 @@ function createRecordedContext2D(): RecordedContext2D {
             state.lineWidth = value;
         },
         measureText(text: string): Readonly<{ width: number }> {
-            return { width: text.length * 10 };
+            return { width: Array.from(text).length * 10 };
         },
         putImageData(imageData: ImageData, x: number, y: number): void {
             putImageDataCalls.push({
@@ -204,6 +255,9 @@ function createRecordedContext2D(): RecordedContext2D {
                 y
             });
         },
+        rect(x: number, y: number, w: number, h: number): void {
+            currentPathRects.push({ h, w, x, y });
+        },
         restore(): void {
             const previous = stack.pop();
 
@@ -211,8 +265,14 @@ function createRecordedContext2D(): RecordedContext2D {
                 Object.assign(state, previous);
             }
         },
+        rotate(angle: number): void {
+            rotateCalls.push(angle);
+        },
         save(): void {
             stack.push({ ...state });
+        },
+        scale(sx: number, sy: number): void {
+            scaleCalls.push([sx, sy]);
         },
         get shadowBlur(): number {
             return state.shadowBlur;
@@ -246,6 +306,7 @@ function createRecordedContext2D(): RecordedContext2D {
         },
         strokeText(text: string, x: number, y: number): void {
             strokeTextCalls.push({
+                direction: state.direction,
                 fillStyle: state.fillStyle,
                 font: state.font,
                 globalAlpha: state.globalAlpha,
@@ -273,6 +334,9 @@ function createRecordedContext2D(): RecordedContext2D {
         },
         set textBaseline(value: CanvasTextBaseline) {
             state.textBaseline = value;
+        },
+        translate(tx: number, ty: number): void {
+            translateCalls.push([tx, ty]);
         }
     };
 
@@ -281,20 +345,24 @@ function createRecordedContext2D(): RecordedContext2D {
             return mock as unknown as CanvasRenderingContext2D;
         },
         clearRectCalls,
+        clipCalls,
         drawImageCalls,
         fillRectCalls,
         fillTextCalls,
         putImageDataCalls,
-        strokeTextCalls
+        rotateCalls,
+        scaleCalls,
+        strokeTextCalls,
+        translateCalls
     };
 }
 
 /**
- * Create a happy-dom HTMLCanvasElement backed by a recorded 2D context mock and optional scratch canvas hook.
+ * Create a happy-dom HTMLCanvasElement backed by a recorded 2D context mock and spyable getContext/scratch canvas.
  * @param width - Initial canvas pixel width.
  * @param height - Initial canvas pixel height.
  * @param options - Optional context availability flags.
- * @returns Canvas element, primary recorded context, and captured scratch contexts.
+ * @returns Canvas element, primary recorded context, getContext spy, scratch canvas, and captured scratch contexts.
  */
 function createMockCanvas(
     width: number,
@@ -306,6 +374,8 @@ function createMockCanvas(
 ): Readonly<{
     canvas: HTMLCanvasElement;
     ctx: RecordedContext2D;
+    getContextSpy: ReturnType<typeof vi.fn>;
+    scratchCanvas: HTMLCanvasElement;
     scratchContexts: RecordedContext2D[];
 }> {
     const ctx = createRecordedContext2D();
@@ -317,10 +387,13 @@ function createMockCanvas(
     canvas.width = width;
     canvas.height = height;
 
+    const getContextSpy = vi.fn((): CanvasRenderingContext2D | null =>
+        options?.nullPrimaryContext ? null : ctx.asCanvasContext()
+    );
+
     Object.defineProperty(canvas, 'getContext', {
         configurable: true,
-        value: (): CanvasRenderingContext2D | null =>
-            options?.nullPrimaryContext ? null : ctx.asCanvasContext()
+        value: getContextSpy
     });
 
     Object.defineProperty(scratchCanvas, 'getContext', {
@@ -335,43 +408,77 @@ function createMockCanvas(
         return scratchCanvas;
     });
 
-    return { canvas, ctx, scratchContexts };
+    return { canvas, ctx, getContextSpy, scratchCanvas, scratchContexts };
 }
 
 /**
- * Create a synthetic frozen PgsCue for renderer testing.
- * @param options - Cue timing, video dimensions, and bitmap placement.
- * @returns Frozen PgsCue.
+ * Create a compact lazy PgsCue with RLE data for renderer testing.
+ * @param options - Cue timing, video dimensions, palette version, and object placements.
+ * @returns Frozen lazy PgsCue.
  */
-function makePgsCue(
+function makeLazyPgsCue(
     options: Readonly<{
         endSec: number;
-        height?: number;
+        objects?: readonly Readonly<{
+            height?: number;
+            width?: number;
+            x: number;
+            y: number;
+        }>[];
+        paletteVersion?: number;
         startSec: number;
         videoHeight?: number;
         videoWidth?: number;
-        width?: number;
-        x?: number;
-        y?: number;
     }>
 ): PgsCue {
-    const width = options.width ?? 2;
-    const height = options.height ?? 1;
-    const rgba = new Uint8ClampedArray(width * height * 4);
+    const paletteRgba = new Uint32Array(256);
 
-    rgba.set([255, 128, 64, 255], 0);
+    paletteRgba[1] = 0xff8040ff;
+
+    const placements = options.objects ?? [
+        { height: 1, width: 2, x: 100, y: 200 }
+    ];
 
     return Object.freeze({
-        bitmaps: Object.freeze([
-            Object.freeze({
-                height,
-                rgba,
-                width,
-                x: options.x ?? 100,
-                y: options.y ?? 200
-            })
-        ]),
         endSec: options.endSec,
+        objects: Object.freeze(
+            placements.map((placement, index) => {
+                const width = placement.width ?? 2;
+                const height = placement.height ?? 1;
+                const rle: number[] = [];
+
+                for (let row = 0; row < height; row += 1) {
+                    for (let col = 0; col < width; col += 1) {
+                        rle.push(1);
+                    }
+
+                    rle.push(0, 0);
+                }
+
+                return Object.freeze({
+                    cropHeight: 0,
+                    cropped: false,
+                    cropWidth: 0,
+                    cropX: 0,
+                    cropY: 0,
+                    height,
+                    objectId: index + 1,
+                    paletteId: 0,
+                    rleData: new Uint8Array(rle),
+                    width,
+                    window: null,
+                    windowId: 0,
+                    x: placement.x,
+                    y: placement.y
+                });
+            })
+        ),
+        palette: Object.freeze({
+            id: 0,
+            rgba: paletteRgba,
+            version: options.paletteVersion ?? 0
+        }),
+        paletteUpdateOnly: false,
         startSec: options.startSec,
         videoHeight: options.videoHeight ?? 1080,
         videoWidth: options.videoWidth ?? 1920
@@ -381,6 +488,38 @@ function makePgsCue(
 describe('createCanvasSubtitleRenderer', () => {
     afterEach(() => {
         vi.restoreAllMocks();
+    });
+
+    test('defers 2D context allocation lazily until first active draw and releases scratch canvas on clear/dispose', () => {
+        const { canvas, ctx, getContextSpy, scratchCanvas } = createMockCanvas(
+            1920,
+            1080
+        );
+        const renderer = createCanvasSubtitleRenderer(canvas);
+
+        expect(getContextSpy).toHaveBeenCalledTimes(0);
+
+        renderer.renderAtTime(1);
+        renderer.setPgsTrack([makeLazyPgsCue({ endSec: 5, startSec: 2 })]);
+        renderer.renderAtTime(0.5);
+        expect(getContextSpy).toHaveBeenCalledTimes(0);
+
+        renderer.clear();
+        expect(getContextSpy).toHaveBeenCalledTimes(0);
+
+        renderer.setPgsTrack([makeLazyPgsCue({ endSec: 5, startSec: 2 })]);
+        renderer.renderAtTime(3.0);
+        expect(getContextSpy).toHaveBeenCalledTimes(1);
+        expect(scratchCanvas.width).toBe(2);
+        expect(scratchCanvas.height).toBe(1);
+
+        renderer.clear();
+        expect(scratchCanvas.width).toBe(0);
+        expect(scratchCanvas.height).toBe(0);
+        expect(ctx.clearRectCalls).toHaveLength(2);
+
+        renderer.dispose();
+        expect(ctx.clearRectCalls).toHaveLength(3);
     });
 
     test('degrades safely to no-op when canvas.getContext("2d") returns null', () => {
@@ -393,7 +532,7 @@ describe('createCanvasSubtitleRenderer', () => {
         );
 
         expect(() => {
-            renderer.setPgsTrack([makePgsCue({ endSec: 5, startSec: 1 })]);
+            renderer.setPgsTrack([makeLazyPgsCue({ endSec: 5, startSec: 1 })]);
             renderer.renderAtTime(2);
             renderer.setAssTrack(assDoc);
             renderer.renderAtTime(2);
@@ -402,97 +541,131 @@ describe('createCanvasSubtitleRenderer', () => {
         }).not.toThrow();
     });
 
-    test('renders PGS bitmaps unscaled via putImageData, scales via scratch drawImage, and memoizes unchanged frames', () => {
+    test('composites overlapping PGS objects via scratch drawImage, preserves 4:3/ultrawide aspect ratios, and caches decoded bitmaps in an 8-entry LRU', () => {
         const { canvas, ctx, scratchContexts } = createMockCanvas(1920, 1080);
         const renderer = createCanvasSubtitleRenderer(canvas);
-        const cue1 = makePgsCue({
+        const decodeSpy = vi.spyOn(pgsParser, 'decodePgsCueBitmaps');
+        const overlapCue = makeLazyPgsCue({
+            endSec: 2,
+            objects: [
+                { height: 2, width: 4, x: 100, y: 900 },
+                { height: 2, width: 4, x: 101, y: 900 }
+            ],
+            startSec: 1
+        });
+        const pillarboxCue = makeLazyPgsCue({
             endSec: 4,
-            height: 2,
-            startSec: 1,
-            width: 4,
-            x: 100,
-            y: 900
+            objects: [{ height: 2, width: 4, x: 10, y: 20 }],
+            startSec: 3,
+            videoHeight: 1080,
+            videoWidth: 1440
         });
-        const cueZeroDims = makePgsCue({
-            endSec: 8,
-            height: 1,
-            startSec: 6,
+        const zeroDimsCue = makeLazyPgsCue({
+            endSec: 6,
+            objects: [{ height: 1, width: 2, x: 10, y: 20 }],
+            startSec: 5,
             videoHeight: 0,
-            videoWidth: 0,
-            width: 2,
-            x: 10,
-            y: 20
+            videoWidth: 0
         });
 
-        // Rendering with no track set does nothing
-        renderer.renderAtTime(2);
-        expect(ctx.clearRectCalls).toHaveLength(0);
+        renderer.setPgsTrack([overlapCue, pillarboxCue, zeroDimsCue]);
 
-        renderer.setPgsTrack([cue1, cueZeroDims]);
-        expect(ctx.clearRectCalls).toHaveLength(1);
-
-        // First render at 1.5s blits 1:1 via putImageData
         renderer.renderAtTime(1.5);
-        expect(ctx.clearRectCalls).toHaveLength(2);
-        expect(ctx.putImageDataCalls).toHaveLength(1);
-        expect(ctx.putImageDataCalls[0]?.x).toBe(100);
-        expect(ctx.putImageDataCalls[0]?.y).toBe(900);
-        expect(
-            Array.from(ctx.putImageDataCalls[0]?.data.slice(0, 4) ?? [])
-        ).toEqual([255, 128, 64, 255]);
-
-        // Repeated frame inside same cue performs ZERO clears and ZERO redraws
-        renderer.renderAtTime(2.0);
-        renderer.renderAtTime(3.9);
-        expect(ctx.clearRectCalls).toHaveLength(2);
-        expect(ctx.putImageDataCalls).toHaveLength(1);
-
-        // Resizing canvas invalidates memo key and switches to scaled scratch drawImage
-        canvas.width = 960;
-        canvas.height = 540;
-        renderer.renderAtTime(2.5);
-        expect(ctx.clearRectCalls).toHaveLength(3);
-        expect(ctx.drawImageCalls).toHaveLength(1);
-        expect(ctx.drawImageCalls[0]).toEqual({
-            dh: 1,
-            dw: 2,
-            dx: 50,
-            dy: 450,
-            sh: 2,
-            sw: 4,
-            sx: 0,
-            sy: 0
+        expect(ctx.putImageDataCalls).toHaveLength(0);
+        expect(ctx.drawImageCalls).toHaveLength(2);
+        expect(ctx.drawImageCalls[0]).toMatchObject({
+            dh: 2,
+            dw: 4,
+            dx: 100,
+            dy: 900
+        });
+        expect(ctx.drawImageCalls[1]).toMatchObject({
+            dh: 2,
+            dw: 4,
+            dx: 101,
+            dy: 900
         });
         expect(scratchContexts).toHaveLength(1);
-        expect(scratchContexts[0]?.putImageDataCalls).toHaveLength(1);
 
-        // Moving into inactive gap clears once, then memoizes empty state
-        renderer.renderAtTime(4.5);
-        expect(ctx.clearRectCalls).toHaveLength(4);
-        renderer.renderAtTime(5.0);
-        expect(ctx.clearRectCalls).toHaveLength(4);
+        renderer.renderAtTime(1.8);
+        expect(ctx.drawImageCalls).toHaveLength(2);
 
-        // Cue with videoWidth=0 / videoHeight=0 falls back to scale 1 (direct putImageData)
-        renderer.renderAtTime(6.5);
-        expect(ctx.putImageDataCalls).toHaveLength(2);
-        expect(ctx.putImageDataCalls[1]?.x).toBe(10);
-        expect(ctx.putImageDataCalls[1]?.y).toBe(20);
+        renderer.renderAtTime(3.5);
+        expect(ctx.drawImageCalls).toHaveLength(3);
+        expect(ctx.drawImageCalls[2]).toMatchObject({
+            dh: 2,
+            dw: 4,
+            dx: 250,
+            dy: 20
+        });
+
+        renderer.setVideoAspectRatio(2.4);
+        renderer.renderAtTime(3.5);
+        expect(ctx.drawImageCalls).toHaveLength(4);
+        expect(ctx.drawImageCalls[3]?.dy).toBeGreaterThan(140);
+
+        renderer.setVideoAspectRatio(null);
+        renderer.renderAtTime(5.5);
+        expect(ctx.drawImageCalls).toHaveLength(5);
+        expect(ctx.drawImageCalls[4]).toMatchObject({
+            dh: 1,
+            dw: 2,
+            dx: 10,
+            dy: 20
+        });
+
+        renderer.renderAtTime(7.0);
+        renderer.renderAtTime(7.5);
+        expect(ctx.clearRectCalls).toHaveLength(5);
+
+        decodeSpy.mockClear();
+
+        const manyCues: PgsCue[] = [];
+
+        for (let idx = 0; idx < 10; idx += 1) {
+            manyCues.push(
+                makeLazyPgsCue({
+                    endSec: idx * 2 + 1,
+                    startSec: idx * 2
+                })
+            );
+        }
+
+        renderer.setPgsTrack(manyCues);
+
+        for (let idx = 0; idx < 8; idx += 1) {
+            renderer.renderAtTime(idx * 2 + 0.5);
+        }
+
+        expect(decodeSpy).toHaveBeenCalledTimes(8);
+
+        renderer.renderAtTime(0.5);
+        expect(decodeSpy).toHaveBeenCalledTimes(8);
+
+        renderer.renderAtTime(16.5);
+        expect(decodeSpy).toHaveBeenCalledTimes(9);
+
+        renderer.renderAtTime(0.5);
+        expect(decodeSpy).toHaveBeenCalledTimes(9);
+
+        renderer.renderAtTime(2.5);
+        expect(decodeSpy).toHaveBeenCalledTimes(10);
     });
 
-    test('skips scaled PGS bitmap safely when scratch canvas 2D context is unavailable', () => {
+    test('skips PGS bitmaps safely when scratch canvas 2D context is unavailable', () => {
         const { canvas, ctx } = createMockCanvas(960, 540, {
             nullScratchContext: true
         });
         const renderer = createCanvasSubtitleRenderer(canvas);
 
-        renderer.setPgsTrack([makePgsCue({ endSec: 5, startSec: 1 })]);
+        renderer.setPgsTrack([makeLazyPgsCue({ endSec: 5, startSec: 1 })]);
         renderer.renderAtTime(2);
 
-        expect(ctx.clearRectCalls).toHaveLength(2);
+        expect(ctx.clearRectCalls).toHaveLength(1);
         expect(ctx.drawImageCalls).toHaveLength(0);
     });
 
-    test('renders ASS cues across all 9 numpad alignments at exact expected coordinates', () => {
+    test('renders ASS cues across all 9 numpad alignments, honors setVerticalPosition, and stacks overlapping cues cleanly', () => {
         const { canvas, ctx } = createMockCanvas(1280, 720);
         const renderer = createCanvasSubtitleRenderer(canvas);
         const lines = [
@@ -515,13 +688,19 @@ describe('createCanvasSubtitleRenderer', () => {
             );
         }
 
+        lines.push(
+            'Dialogue: 0,0:00:20.00,0:00:22.00,Default,{\\an2}BottomOne',
+            'Dialogue: 1,0:00:20.00,0:00:22.00,Default,{\\an2}BottomTwo',
+            'Dialogue: 0,0:00:23.00,0:00:25.00,Default,{\\an8}TopOne',
+            'Dialogue: 1,0:00:23.00,0:00:25.00,Default,{\\an8}TopTwo',
+            'Dialogue: 0,0:00:26.00,0:00:28.00,Default,{\\an5}MidOne',
+            'Dialogue: 1,0:00:26.00,0:00:28.00,Default,{\\an5}MidTwo'
+        );
+
         const doc = parseAssSubtitles(lines.join('\n'));
 
         renderer.setAssTrack(doc);
 
-        // Text width = 10 chars * 10px = 100px; line height = 20 * 1.25 = 25px
-        // Horizontal anchors: left=40, center=(40+1220)/2=630 (-> x=580), right=1220 (-> x=1120)
-        // Vertical tops: top=50, middle=360-12.5=347.5, bottom=720-50-25=645
         const expectedByAlignment: readonly (readonly [
             number,
             number,
@@ -543,15 +722,48 @@ describe('createCanvasSubtitleRenderer', () => {
 
             renderer.renderAtTime(alignment + 0.1);
             expect(ctx.fillTextCalls).toHaveLength(beforeCount + 1);
-
-            const draw = ctx.fillTextCalls[beforeCount];
-
-            expect(draw?.x).toBeCloseTo(expectedX, 5);
-            expect(draw?.y).toBeCloseTo(expectedY, 5);
+            expect(ctx.fillTextCalls[beforeCount]?.x).toBeCloseTo(expectedX, 5);
+            expect(ctx.fillTextCalls[beforeCount]?.y).toBeCloseTo(expectedY, 5);
         }
+
+        const beforeBottomStack = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(21.0);
+        expect(ctx.fillTextCalls[beforeBottomStack]?.y).toBeCloseTo(645, 5);
+        expect(ctx.fillTextCalls[beforeBottomStack + 1]?.y).toBeCloseTo(620, 5);
+
+        const beforeTopStack = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(24.0);
+        expect(ctx.fillTextCalls[beforeTopStack]?.y).toBeCloseTo(50, 5);
+        expect(ctx.fillTextCalls[beforeTopStack + 1]?.y).toBeCloseTo(75, 5);
+
+        const beforeMidStack = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(27.0);
+        expect(ctx.fillTextCalls[beforeMidStack]?.y).toBeCloseTo(347.5, 5);
+        expect(ctx.fillTextCalls[beforeMidStack + 1]?.y).toBeCloseTo(372.5, 5);
+
+        renderer.setVerticalPosition(80);
+        renderer.setVerticalPosition(80);
+
+        const beforeVertPos = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(2.1);
+        expect(ctx.fillTextCalls[beforeVertPos]?.y).toBeCloseTo(
+            720 * 0.8 - 25,
+            5
+        );
+
+        renderer.setVerticalPosition(Number.NaN);
+
+        const beforeResetVert = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(2.1);
+        expect(ctx.fillTextCalls[beforeResetVert]?.y).toBeCloseTo(645, 5);
     });
 
-    test('supports ASS \\pos(x,y), hard \\N line breaks, empty lines, and margin word wrapping', () => {
+    test('wraps CJK/long unbroken tokens at character boundaries, respects WrapStyle=2, and draws RTL Arabic/Hebrew cleanly', () => {
         const { canvas, ctx } = createMockCanvas(200, 100);
         const renderer = createCanvasSubtitleRenderer(canvas);
         const doc = parseAssSubtitles(
@@ -564,228 +776,490 @@ describe('createCanvasSubtitleRenderer', () => {
                 'Style: Default, Arial, 16, 20, 20, 10, 0, 0',
                 '[Events]',
                 'Format: Layer, Start, End, Style, Text',
-                // Positioned cue: wraps disabled, explicit \N + empty line \N\N
-                'Dialogue: 0,0:00:01.00,0:00:02.00,Default,{\\pos(100,50)\\an5}LongPositionedTextThatDoesNotWrap\\N\\NSecond',
-                // Non-positioned cue: maxWidth = 200 - 40 = 160px; wraps words, skips leading spaces, keeps \h together
-                'Dialogue: 0,0:00:03.00,0:00:04.00,Default,   AlphaBetaGamma DeltaEpsilon\\hZeta',
-                // Whitespace-only span (inside override tags so line trimming preserves spaces) emits no fillText
-                'Dialogue: 0,0:00:05.00,0:00:06.00,Default,{\\b1}   {\\b0}'
+                'Dialogue: 0,0:00:01.00,0:00:02.00,Default,{\\pos(100,50)\\an8}TopPos\\N\\NSecond',
+                'Dialogue: 0,0:00:01.50,0:00:02.00,Default,{\\pos(100,50)\\an5}MidPos',
+                'Dialogue: 0,0:00:02.00,0:00:03.00,Default,{\\pos(100,50)\\an2}BotPos',
+                'Dialogue: 0,0:00:03.00,0:00:04.00,Default,   AlphaBetaGamma Delta\\hZeta',
+                'Dialogue: 0,0:00:05.00,0:00:06.00,Default,A あいうえおかきくけこさしすせそたちつてと',
+                'Dialogue: 0,0:00:06.00,0:00:07.00,Default,{\\b1}あいうえおかきくけこさしすせそた{\\b0}ちつてとなにぬねのはひふへほまみむ',
+                'Dialogue: 0,0:00:07.00,0:00:08.00,Default,{\\fsp2}あいうえおかきくけこさしすせそ',
+                'Dialogue: 0,0:00:09.00,0:00:10.00,Default,123 {\\b1}שלום {\\b0}עולם',
+                'Dialogue: 0,0:00:11.00,0:00:12.00,Default,12345',
+                'Dialogue: 0,0:00:13.00,0:00:14.00,Default,{\\b1}   {\\b0}'
             ].join('\n')
         );
 
         renderer.setAssTrack(doc);
 
-        // Positioned cue with 3 visual lines (text, empty line, text)
-        renderer.renderAtTime(1.5);
-        expect(ctx.fillTextCalls.map((call) => call.text)).toEqual([
-            'LongPositionedTextThatDoesNotWrap',
-            'Second'
-        ]);
-        expect(ctx.fillTextCalls[0]?.x).toBeCloseTo(100 - (33 * 10) / 2, 5);
-        // Second line starts two visual line heights below first (due to empty middle line)
+        renderer.renderAtTime(1.2);
+        expect(ctx.fillTextCalls[0]?.y).toBeCloseTo(50, 5);
         expect(
             (ctx.fillTextCalls[1]?.y ?? 0) - (ctx.fillTextCalls[0]?.y ?? 0)
         ).toBeGreaterThan(35);
 
-        // Word-wrapped cue: 'AlphaBetaGamma' (140px) + ' ' (10px) + 'DeltaEpsilon\u00A0Zeta' (170px) > 160px -> wraps!
+        renderer.renderAtTime(1.7);
+        expect(ctx.fillTextCalls.at(-1)?.text).toBe('MidPos');
+        expect(ctx.fillTextCalls.at(-1)?.y).toBeCloseTo(40, 5);
+
+        const beforeBotPos = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(2.5);
+        expect(ctx.fillTextCalls[beforeBotPos]?.y).toBeCloseTo(30, 5);
+
         const beforeWrap = ctx.fillTextCalls.length;
 
         renderer.renderAtTime(3.5);
-
-        const wrappedTexts = ctx.fillTextCalls
-            .slice(beforeWrap)
-            .map((call) => call.text);
-
-        expect(wrappedTexts).toEqual([
-            'AlphaBetaGamma',
-            ' ',
-            'DeltaEpsilon\u00A0Zeta'
-        ]);
         expect(
-            (ctx.fillTextCalls[beforeWrap + 2]?.y ?? 0) >
-                (ctx.fillTextCalls[beforeWrap]?.y ?? 0)
-        ).toBe(true);
+            ctx.fillTextCalls.slice(beforeWrap).map((call) => call.text)
+        ).toEqual(['AlphaBetaGamma', ' ', 'Delta\u00A0Zeta']);
 
-        // Whitespace-only cue emits no text draws
-        const beforeEmpty = ctx.fillTextCalls.length;
+        const beforeCjk = ctx.fillTextCalls.length;
 
         renderer.renderAtTime(5.5);
-        expect(ctx.fillTextCalls).toHaveLength(beforeEmpty);
-    });
 
-    test('interpolates \\fad(inMs, outMs) opacity, respects span alpha, sorts layers, and memoizes steady frames', () => {
-        const { canvas, ctx } = createMockCanvas(640, 360);
-        const renderer = createCanvasSubtitleRenderer(canvas);
-        const doc = parseAssSubtitles(
+        const cjkLines = ctx.fillTextCalls.slice(beforeCjk);
+
+        expect(cjkLines.length).toBeGreaterThanOrEqual(3);
+        expect(cjkLines.map((call) => call.text).join('')).toBe(
+            'A あいうえおかきくけこさしすせそたちつてと'
+        );
+
+        const beforeMixedCjk = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(6.5);
+        expect(
+            ctx.fillTextCalls
+                .slice(beforeMixedCjk)
+                .map((call) => call.text)
+                .join('')
+        ).toBe(
+            'あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむ'
+        );
+
+        const beforeCjkSpacing = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(7.5);
+        expect(ctx.fillTextCalls.length).toBeGreaterThan(beforeCjkSpacing);
+
+        const beforeRtl = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(9.5);
+
+        const rtlDraws = ctx.fillTextCalls.slice(beforeRtl);
+
+        expect(rtlDraws.map((call) => call.text)).toEqual([
+            '123',
+            ' ',
+            'שלום',
+            ' ',
+            'עולם'
+        ]);
+        expect(rtlDraws[0]?.direction).toBe('rtl');
+        expect(rtlDraws[0]?.textAlign).toBe('right');
+        expect((rtlDraws[0]?.x ?? 0) > (rtlDraws[2]?.x ?? 0)).toBe(true);
+        expect((rtlDraws[2]?.x ?? 0) > (rtlDraws[4]?.x ?? 0)).toBe(true);
+
+        const beforeDigits = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(11.5);
+        expect(ctx.fillTextCalls[beforeDigits]?.direction).toBe('ltr');
+
+        const beforeSpaces = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(13.5);
+        expect(ctx.fillTextCalls).toHaveLength(beforeSpaces);
+
+        const noWrapDoc = parseAssSubtitles(
             [
                 '[Script Info]',
-                'PlayResX: 640',
-                'PlayResY: 360',
+                'PlayResX: 200',
+                'PlayResY: 100',
+                'WrapStyle: 2',
                 '[Events]',
-                'Format: Layer, Start, End, Style, Text',
-                'Dialogue: 10,0:00:01.00,0:00:05.00,Default,{\\fad(1000,1000)}Top',
-                'Dialogue: 0,0:00:01.00,0:00:05.00,Default,{\\alpha&HFF&}Hidden{\\alpha&H00&}Bottom',
-                'Dialogue: 0,0:00:06.00,0:00:08.00,Default,{\\fad(0,500)}OutOnly',
-                'Dialogue: 0,0:00:09.00,0:00:11.00,Default,{\\fad(500,0)}InOnly'
+                'Format: Start, End, Text',
+                'Dialogue: 0:00:01.00,0:00:02.00,VeryLongLineThatShouldNotAutoWrapAtAll'
             ].join('\n')
         );
 
-        renderer.setAssTrack(doc);
+        renderer.setAssTrack(noWrapDoc);
 
-        // t=1.0: Top fadeOpacity=0 (skipped), Bottom has no fade (drawn), Hidden span skipped
-        renderer.renderAtTime(1.0);
-        expect(ctx.fillTextCalls.map((c) => c.text)).toEqual(['Bottom']);
-
-        // t=1.5: Top fadeOpacity=0.5, Bottom drawn before Top (layer 0 < layer 10)
-        const beforeMidFade = ctx.fillTextCalls.length;
+        const beforeNoWrap = ctx.fillTextCalls.length;
 
         renderer.renderAtTime(1.5);
-        expect(
-            ctx.fillTextCalls.slice(beforeMidFade).map((c) => c.text)
-        ).toEqual(['Bottom', 'Top']);
-        expect(ctx.fillTextCalls[beforeMidFade + 1]?.globalAlpha).toBeCloseTo(
-            0.5,
-            4
-        );
-
-        // t=2.5 & t=3.0: Steady plateau -> first draws at alpha=1, second is memoized (ZERO redraws!)
-        const beforePlateau = ctx.clearRectCalls.length;
-
-        renderer.renderAtTime(2.5);
-        expect(ctx.clearRectCalls).toHaveLength(beforePlateau + 1);
-        expect(ctx.fillTextCalls.at(-1)?.globalAlpha).toBe(1);
-
-        renderer.renderAtTime(3.0);
-        expect(ctx.clearRectCalls).toHaveLength(beforePlateau + 1);
-
-        // t=4.5: Fade-out half way -> alpha=0.5
-        renderer.renderAtTime(4.5);
-        expect(ctx.fillTextCalls.at(-1)?.globalAlpha).toBeCloseTo(0.5, 4);
-
-        // t=5.5: No active cues -> clears once, second call memoized
-        const beforeGap = ctx.clearRectCalls.length;
-
-        renderer.renderAtTime(5.5);
-        expect(ctx.clearRectCalls).toHaveLength(beforeGap + 1);
-        renderer.renderAtTime(5.6);
-        expect(ctx.clearRectCalls).toHaveLength(beforeGap + 1);
-
-        // OutOnly (\fad(0,500)) at t=7.75 -> alpha=0.5
-        renderer.renderAtTime(7.75);
-        expect(ctx.fillTextCalls.at(-1)?.globalAlpha).toBeCloseTo(0.5, 4);
-
-        // InOnly (\fad(500,0)) at t=9.25 -> alpha=0.5
-        renderer.renderAtTime(9.25);
-        expect(ctx.fillTextCalls.at(-1)?.globalAlpha).toBeCloseTo(0.5, 4);
+        expect(ctx.fillTextCalls.slice(beforeNoWrap)).toHaveLength(1);
     });
 
-    test('renders outline stroke, drop shadow, opaque BorderStyle=3 box, bold/italic fonts, underline, and strikeout', () => {
-        const { canvas, ctx } = createMockCanvas(1280, 720);
+    test('renders alpha-safe stroke+fill via scratch canvas, opaque BorderStyle=3 boxes, escaped fonts, transforms, clip/iclip, and karaoke sweeps', () => {
+        const { canvas, ctx, scratchContexts } = createMockCanvas(1280, 720);
         const renderer = createCanvasSubtitleRenderer(canvas);
         const doc = parseAssSubtitles(
             [
                 '[Script Info]',
                 'PlayResX: 1280',
                 'PlayResY: 720',
+                'ScaledBorderAndShadow: no',
                 '[V4+ Styles]',
-                'Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, Alignment, MarginL, MarginR, MarginV, Outline, Shadow, BorderStyle',
-                'Style: Outlined, Inter, 30, &H00FFFFFF, &H000000FF, &H80000000, 1, 1, 1, 1, 2, 10, 10, 10, 3, 4, 1',
-                'Style: ShadowOnly, Inter, 30, &H00FFFFFF, &H00000000, &H80000000, 0, 0, 0, 0, 2, 10, 10, 10, 0, 4, 1',
-                'Style: OpaqueBox, Inter, 30, &H00FFFFFF, &H00000000, &H80000000, 0, 0, 0, 0, 2, 10, 10, 10, 2, 0, 3',
+                'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, Alignment, MarginL, MarginR, MarginV, Outline, Shadow, BorderStyle',
+                'Style: Outlined, Inter "Quote"\\Test, 30, &H00FFFFFF, &H0000FFFF, &H000000FF, &H80000000, 1, 1, 1, 1, 2, 10, 10, 10, 3, 4, 1',
+                'Style: BoxOutline, Inter, 30, &H00FFFFFF, &H0000FFFF, &H00112233, &H80000000, 0, 0, 0, 0, 2, 10, 10, 10, 2, 5, 3',
+                'Style: BoxFallback, Inter, 30, &H00FFFFFF, &H0000FFFF, &HFF000000, &H80445566, 0, 0, 0, 0, 2, 10, 10, 10, 2, 5, 3',
                 '[Events]',
                 'Format: Layer, Start, End, Style, Text',
-                'Dialogue: 0,0:00:01.00,0:00:02.00,Outlined,Styled',
-                'Dialogue: 0,0:00:03.00,0:00:04.00,ShadowOnly,{\\u1}Under{\\u0}{\\s1}Strike{\\s0}',
-                'Dialogue: 0,0:00:05.00,0:00:06.00,OpaqueBox,Boxed\\N\\NLine'
+                'Dialogue: 0,0:00:01.00,0:00:05.00,Outlined,{\\fad(1000,1000)\\frz30\\fscx120\\fscy80\\fsp2\\clip(10,20,300,400)}FadeRot',
+                'Dialogue: 0,0:00:06.00,0:00:07.00,BoxOutline,BoxWithOutline\\N\\NSecond',
+                'Dialogue: 0,0:00:08.00,0:00:09.00,BoxFallback,{\\iclip(10,20,300,400)\\fn   }FallbackBox',
+                'Dialogue: 0,0:00:10.00,0:00:14.00,Outlined,{\\kf100}Sweep{\\ko100\\u1}Later',
+                'Dialogue: 0,0:00:15.00,0:00:19.00,Outlined,{\\kf100}שלום',
+                'Dialogue: 0,0:00:20.00,0:00:22.00,Outlined,{\\alpha&HFF&}Invisible{\\alpha&H00&}Visible',
+                'Dialogue: 0,0:00:23.00,0:00:24.00,BoxOutline,{\\frz20\\u1}RotOnly{\\frz0\\u0\\fscy120\\s1}ScaleYStrike'
             ].join('\n')
         );
 
         renderer.setAssTrack(doc);
 
-        // Cue 1: Outline + shadow + bold + italic + underline + strikeout
+        renderer.renderAtTime(1.0);
+        expect(ctx.fillTextCalls).toHaveLength(0);
+
         renderer.renderAtTime(1.5);
-        expect(ctx.strokeTextCalls).toHaveLength(1);
-        expect(ctx.strokeTextCalls[0]?.font).toBe(
-            'italic bold 30px "Inter", sans-serif'
-        );
-        expect(ctx.strokeTextCalls[0]?.lineWidth).toBe(6);
-        expect(ctx.strokeTextCalls[0]?.strokeStyle).toBe('rgba(255, 0, 0, 1)');
-        expect(ctx.strokeTextCalls[0]?.shadowOffsetX).toBe(4);
-        expect(ctx.strokeTextCalls[0]?.shadowOffsetY).toBe(4);
-        expect(ctx.fillTextCalls[0]?.shadowColor).toBe('transparent');
-        // Two fillRect calls: underline + strikeout
-        expect(ctx.fillRectCalls).toHaveLength(2);
-        expect(ctx.fillRectCalls[0]?.w).toBe(60);
-        expect(ctx.fillRectCalls[1]?.w).toBe(60);
+        expect(ctx.clipCalls).toHaveLength(1);
+        expect(ctx.clipCalls[0]?.fillRule).toBe('nonzero');
+        expect(ctx.drawImageCalls).toHaveLength(1);
+        expect(ctx.drawImageCalls[0]?.globalAlpha).toBeCloseTo(0.5, 4);
 
-        // Cue 2: ShadowOnly (outline=0) with separate underline-only and strikeout-only spans
-        renderer.renderAtTime(3.5);
-        expect(ctx.strokeTextCalls).toHaveLength(1);
-        expect(ctx.fillTextCalls[1]?.text).toBe('Under');
-        expect(ctx.fillTextCalls[1]?.shadowOffsetX).toBe(4);
-        expect(ctx.fillTextCalls[1]?.shadowOffsetY).toBe(4);
-        expect(ctx.fillTextCalls[2]?.text).toBe('Strike');
-        expect(ctx.fillTextCalls[2]?.x).toBe(
-            (ctx.fillTextCalls[1]?.x ?? 0) + 50
-        );
-        // One underline rect for 'Under' (width 50) and one strikeout rect for 'Strike' (width 60)
-        expect(ctx.fillRectCalls).toHaveLength(4);
-        expect(ctx.fillRectCalls[2]?.w).toBe(50);
-        expect(ctx.fillRectCalls[3]?.w).toBe(60);
-        expect(
-            (ctx.fillRectCalls[2]?.y ?? 0) > (ctx.fillRectCalls[3]?.y ?? 0)
-        ).toBe(true);
+        const scratchCtx = scratchContexts[0];
 
-        // Cue 3: BorderStyle=3 -> opaque background fillRect for non-empty lines, no strokeText
+        expect(scratchCtx?.rotateCalls).toHaveLength(1);
+        expect(scratchCtx?.scaleCalls).toEqual([[1.2, 0.8]]);
+        expect(scratchCtx?.strokeTextCalls[0]?.font).toBe(
+            'italic bold 30px "Inter \\"Quote\\"\\\\Test", sans-serif'
+        );
+        expect(scratchCtx?.strokeTextCalls[0]?.globalAlpha).toBe(1);
+
+        renderer.renderAtTime(2.5);
+        expect(ctx.strokeTextCalls.length).toBeGreaterThan(0);
+
         const rectsBeforeBox = ctx.fillRectCalls.length;
 
-        renderer.renderAtTime(5.5);
-        expect(ctx.strokeTextCalls).toHaveLength(1);
-        expect(ctx.fillRectCalls).toHaveLength(rectsBeforeBox + 2);
+        renderer.renderAtTime(6.5);
         expect(ctx.fillRectCalls[rectsBeforeBox]?.fillStyle).toBe(
-            'rgba(0, 0, 0, 0.498)'
+            'rgba(51, 34, 17, 1)'
         );
+        expect(ctx.fillTextCalls.at(-1)?.shadowOffsetX).toBe(0);
+
+        const rectsBeforeFallback = ctx.fillRectCalls.length;
+
+        renderer.renderAtTime(8.5);
+        expect(ctx.fillRectCalls[rectsBeforeFallback]?.fillStyle).toBe(
+            'rgba(102, 85, 68, 0.498)'
+        );
+        expect(ctx.clipCalls.at(-1)?.fillRule).toBe('evenodd');
+        expect(ctx.fillTextCalls.at(-1)?.font).toBe('30px "Inter", sans-serif');
+
+        const baseCue = doc.cues[2];
+        const baseSpan = baseCue?.spans[0];
+
+        if (baseCue && baseSpan) {
+            renderer.setAssTrack(
+                Object.freeze({
+                    ...doc,
+                    cues: Object.freeze([
+                        Object.freeze({
+                            ...baseCue,
+                            spans: Object.freeze([
+                                Object.freeze({
+                                    ...baseSpan,
+                                    fontName: '   '
+                                })
+                            ])
+                        })
+                    ])
+                })
+            );
+            renderer.renderAtTime(8.5);
+            expect(ctx.fillTextCalls.at(-1)?.font).toBe(
+                '30px "Arial", sans-serif'
+            );
+            renderer.setAssTrack(doc);
+        }
+
+        const clipsBeforeKaraoke = ctx.clipCalls.length;
+
+        renderer.renderAtTime(10.5);
+        expect(ctx.clipCalls.length).toBeGreaterThan(clipsBeforeKaraoke);
+
+        const laterFill = ctx.fillTextCalls.at(-1);
+
+        expect(laterFill?.text).toBe('Later');
+        expect(laterFill?.fillStyle).toBe('rgba(255, 255, 0, 1)');
+
+        renderer.renderAtTime(15.5);
+        expect(ctx.fillTextCalls.at(-1)?.direction).toBe('rtl');
+
+        const fillsBeforeAlphaZero = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(21.0);
+        expect(
+            ctx.fillTextCalls
+                .slice(fillsBeforeAlphaZero)
+                .map((call) => call.text)
+        ).toEqual(['Visible']);
+
+        renderer.renderAtTime(23.5);
+        expect(ctx.rotateCalls.length).toBeGreaterThanOrEqual(1);
+        expect(ctx.scaleCalls.at(-1)).toEqual([1, 1.2]);
+
+        const clearsBeforeGap = ctx.clearRectCalls.length;
+
+        renderer.renderAtTime(99.0);
+        expect(ctx.clearRectCalls).toHaveLength(clearsBeforeGap + 1);
+        renderer.renderAtTime(100.0);
+        expect(ctx.clearRectCalls).toHaveLength(clearsBeforeGap + 1);
     });
 
-    test('handles track switching, clear(), and dispose() lifecycle cleanly', () => {
-        const { canvas, ctx } = createMockCanvas(1920, 1080);
+    test('falls back to direct draw for semi-transparent stroked ASS text when scratch context is null', () => {
+        const { canvas, ctx } = createMockCanvas(640, 360, {
+            nullScratchContext: true
+        });
         const renderer = createCanvasSubtitleRenderer(canvas);
-        const assDoc = parseAssSubtitles(
-            '[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:05.00,Hello'
+        const doc = parseAssSubtitles(
+            '[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:04.00,{\\fad(1000,0)}DirectFallback'
         );
-        const pgsCue = makePgsCue({ endSec: 5, startSec: 1 });
 
-        renderer.setPgsTrack([pgsCue]);
-        renderer.renderAtTime(2);
-        expect(ctx.putImageDataCalls).toHaveLength(1);
+        renderer.setAssTrack(doc);
+        renderer.renderAtTime(0.5);
 
-        renderer.setAssTrack(assDoc);
-        renderer.renderAtTime(2);
+        expect(ctx.drawImageCalls).toHaveLength(0);
+        expect(ctx.strokeTextCalls).toHaveLength(1);
         expect(ctx.fillTextCalls).toHaveLength(1);
+        expect(ctx.fillTextCalls[0]?.globalAlpha).toBeCloseTo(0.5, 4);
+    });
 
-        renderer.clear();
+    test('manages smooth rAF animation loops for animated ASS tracks and stops cleanly on pause, track switch, clear, and dispose', () => {
+        const { canvas, ctx } = createMockCanvas(640, 360);
+        const queuedFrames = new Map<number, FrameRequestCallback>();
+        let nextFrameId = 1;
+        const requestAnimationFrame = vi.fn(
+            (onFrame: FrameRequestCallback): number => {
+                const id = nextFrameId;
 
-        const clearsAfterClear = ctx.clearRectCalls.length;
+                nextFrameId += 1;
+                queuedFrames.set(id, onFrame);
 
-        renderer.renderAtTime(2);
-        expect(ctx.clearRectCalls).toHaveLength(clearsAfterClear);
-        expect(ctx.fillTextCalls).toHaveLength(1);
+                return id;
+            }
+        );
+        const cancelAnimationFrame = vi.fn((handle: number): void => {
+            queuedFrames.delete(handle);
+        });
+        const renderer = createCanvasSubtitleRenderer(canvas, {
+            cancelAnimationFrame,
+            requestAnimationFrame
+        });
+        const staticDoc = parseAssSubtitles(
+            '[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:05.00,StaticLine'
+        );
+        const animatedDoc = parseAssSubtitles(
+            '[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:05.00,{\\move(0,0,100,100)}Moving'
+        );
 
-        // Dispose clears once and permanently ignores further calls
+        let nowSec = 1.0;
+        const getTime = (): number => nowSec;
+
+        renderer.setAssTrack(staticDoc);
+        renderer.startAnimationLoop(getTime);
+        expect(requestAnimationFrame).toHaveBeenCalledTimes(0);
+
+        renderer.setAssTrack(animatedDoc);
+        expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
+
+        const firstFrame = queuedFrames.get(1);
+
+        nowSec = 2.0;
+        firstFrame?.(16);
+        expect(requestAnimationFrame).toHaveBeenCalledTimes(2);
+        expect(ctx.fillTextCalls.at(-1)?.text).toBe('Moving');
+
+        const staleFrame = queuedFrames.get(2);
+
+        renderer.stopAnimationLoop();
+        expect(cancelAnimationFrame).toHaveBeenCalledWith(2);
+
+        staleFrame?.(32);
+        expect(requestAnimationFrame).toHaveBeenCalledTimes(2);
+
+        renderer.startAnimationLoop(getTime);
+        expect(requestAnimationFrame).toHaveBeenCalledTimes(3);
+
+        renderer.setPgsTrack([makeLazyPgsCue({ endSec: 5, startSec: 0 })]);
+        expect(cancelAnimationFrame).toHaveBeenCalledWith(3);
+
+        renderer.setAssTrack(animatedDoc);
+        expect(requestAnimationFrame).toHaveBeenCalledTimes(4);
+
         renderer.dispose();
+        expect(cancelAnimationFrame).toHaveBeenCalledWith(4);
 
-        const clearsAfterDispose = ctx.clearRectCalls.length;
-
-        expect(clearsAfterDispose).toBe(clearsAfterClear + 1);
-
-        renderer.setPgsTrack([pgsCue]);
-        renderer.setAssTrack(assDoc);
-        renderer.renderAtTime(2);
+        renderer.setAssTrack(animatedDoc);
+        renderer.setPgsTrack([]);
+        renderer.setVerticalPosition(50);
+        renderer.setVideoAspectRatio(1.5);
+        renderer.invalidateCache();
+        renderer.startAnimationLoop(getTime);
+        renderer.renderAtTime(1.0);
         renderer.clear();
         renderer.dispose();
+        expect(requestAnimationFrame).toHaveBeenCalledTimes(4);
+    });
 
-        expect(ctx.clearRectCalls).toHaveLength(clearsAfterDispose);
-        expect(ctx.putImageDataCalls).toHaveLength(1);
-        expect(ctx.fillTextCalls).toHaveLength(1);
+    test('expands vertical scratch padding proportionally to scaleY for tall faded text, supports invalidateCache, and skips static span re-evaluation across rAF frames', () => {
+        const { canvas, ctx, scratchCanvas, scratchContexts } =
+            createMockCanvas(1280, 720);
+        const queuedFrames = new Map<number, FrameRequestCallback>();
+        let nextFrameId = 1;
+        const renderer = createCanvasSubtitleRenderer(canvas, {
+            cancelAnimationFrame: (handle: number): void => {
+                queuedFrames.delete(handle);
+            },
+            requestAnimationFrame: (onFrame: FrameRequestCallback): number => {
+                const id = nextFrameId;
+
+                nextFrameId += 1;
+                queuedFrames.set(id, onFrame);
+
+                return id;
+            }
+        });
+        const doc = parseAssSubtitles(
+            [
+                '[Script Info]',
+                'PlayResX: 1280',
+                'PlayResY: 720',
+                'ScaledBorderAndShadow: no',
+                '[V4+ Styles]',
+                'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, Alignment, MarginL, MarginR, MarginV, Outline, Shadow, BorderStyle',
+                'Style: Tall, Arial, 40, &H00FFFFFF, &H0000FFFF, &H00000000, &H80000000, 0, 0, 0, 0, 2, 20, 20, 40, 2, 2, 1',
+                '[Events]',
+                'Format: Layer, Start, End, Style, Text',
+                'Dialogue: 0,0:00:01.00,0:00:05.00,Tall,{\\fad(1000,0)\\fscy200}TallFade',
+                'Dialogue: 0,0:00:06.00,0:00:10.00,Tall,StaticLine',
+                'Dialogue: 1,0:00:08.00,0:00:10.00,Tall,SecondStatic',
+                'Dialogue: 0,0:00:11.00,0:00:14.00,Tall,DifferentStatic'
+            ].join('\n')
+        );
+        const evalSpanSpy = vi.spyOn(assParser, 'evaluateAssSpanStyle');
+
+        renderer.setAssTrack(doc);
+
+        // Tall \fad + \fscy200: fontSizePx=40, scaleY=200 (2x), lineHeight=40*2*1.25=100
+        // baseEdgePad = 2*2 + 2 + 4 = 10; verticalScaleOverhang = 40*(2-1)/2 = 20
+        // padY = ceil(10*2 + 20) = 40 -> scratch.height = 100 + 80 = 180 (zero top clip!)
+        renderer.renderAtTime(1.5);
+        expect(ctx.drawImageCalls).toHaveLength(1);
+        expect(scratchCanvas.height).toBe(180);
+        expect(ctx.drawImageCalls[0]?.sh).toBe(180);
+        expect(ctx.drawImageCalls[0]?.dh).toBe(180);
+        expect(scratchContexts[0]?.strokeTextCalls[0]?.y).toBe(40);
+
+        // Animated cue plateau (fadeOpacity=1 at t=2.5 and t=3.0) hits renderKey === lastRenderKey memoization
+        renderer.renderAtTime(2.5);
+
+        const clearsAfterPlateauFirst = ctx.clearRectCalls.length;
+
+        renderer.renderAtTime(3.0);
+        expect(ctx.clearRectCalls).toHaveLength(clearsAfterPlateauFirst);
+
+        // Static cue fast path during rAF loop: skips span evaluation and canvas redraw on unchanged cues
+        let nowSec = 6.5;
+
+        renderer.startAnimationLoop(() => nowSec);
+
+        const fillsAfterStaticFirst = ctx.fillTextCalls.length;
+        const evalCallsAfterStaticFirst = evalSpanSpy.mock.calls.length;
+
+        nowSec = 6.6;
+        queuedFrames.get(1)?.(16);
+        expect(ctx.fillTextCalls).toHaveLength(fillsAfterStaticFirst);
+        expect(evalSpanSpy).toHaveBeenCalledTimes(evalCallsAfterStaticFirst);
+
+        // Canvas resize invalidates viewportKey and forces redraw on the same static cue
+        canvas.width = 1920;
+        renderer.renderAtTime(6.6);
+        expect(ctx.fillTextCalls.length).toBeGreaterThan(fillsAfterStaticFirst);
+
+        // invalidateCache() forces immediate redraw (e.g. after async MKV font load) on same timestamp
+        const fillsBeforeInvalidate = ctx.fillTextCalls.length;
+
+        renderer.invalidateCache();
+        renderer.renderAtTime(6.6);
+        expect(ctx.fillTextCalls.length).toBeGreaterThan(fillsBeforeInvalidate);
+
+        // Adding an overlapping second static cue (length mismatch) triggers fresh redraw
+        const fillsBeforeOverlap = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(8.5);
+        expect(ctx.fillTextCalls.length).toBe(fillsBeforeOverlap + 2);
+
+        // Transitioning to a different single static cue (reference mismatch) triggers fresh redraw
+        renderer.renderAtTime(6.5);
+
+        const fillsBeforeDifferent = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(12.0);
+        expect(ctx.fillTextCalls.length).toBe(fillsBeforeDifferent + 1);
+        expect(ctx.fillTextCalls.at(-1)?.text).toBe('DifferentStatic');
+
+        renderer.dispose();
+    });
+
+    test('uses globalThis rAF defaults when options are omitted and handles missing globalThis rAF safely', () => {
+        const { canvas } = createMockCanvas(640, 360);
+        const animatedDoc = parseAssSubtitles(
+            '[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:05.00,{\\fad(500,500)}Fade'
+        );
+        const rafSpy = vi
+            .spyOn(globalThis, 'requestAnimationFrame')
+            .mockReturnValue(77);
+        const cafSpy = vi
+            .spyOn(globalThis, 'cancelAnimationFrame')
+            .mockImplementation(() => undefined);
+
+        const defaultRenderer = createCanvasSubtitleRenderer(canvas);
+
+        defaultRenderer.setAssTrack(animatedDoc);
+        defaultRenderer.startAnimationLoop(() => 0.25);
+        expect(rafSpy).toHaveBeenCalledTimes(1);
+        defaultRenderer.stopAnimationLoop();
+        expect(cafSpy).toHaveBeenCalledWith(77);
+        defaultRenderer.dispose();
+
+        const originalRaf = globalThis.requestAnimationFrame;
+        const originalCaf = globalThis.cancelAnimationFrame;
+
+        try {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', {
+                configurable: true,
+                value: undefined
+            });
+            Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+                configurable: true,
+                value: undefined
+            });
+
+            const noRafRenderer = createCanvasSubtitleRenderer(canvas);
+
+            noRafRenderer.setAssTrack(animatedDoc);
+            noRafRenderer.startAnimationLoop(() => 0.25);
+            noRafRenderer.stopAnimationLoop();
+            noRafRenderer.dispose();
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', {
+                configurable: true,
+                value: originalRaf
+            });
+            Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+                configurable: true,
+                value: originalCaf
+            });
+        }
     });
 });

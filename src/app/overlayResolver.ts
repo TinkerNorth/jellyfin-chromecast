@@ -5,21 +5,30 @@ import {
     resolveLogoImageUrl,
     resolvePrimaryImageUrl
 } from '../domain/formatting';
+import { resolveLocale, t } from '../domain/i18n';
 import type { ReceiverEvent } from '../domain/state';
 import type { JellyfinClient } from '../jellyfin/client';
-import type { JellyfinItem } from '../jellyfin/types';
 import type { DomRenderer } from '../ui/renderer';
 
+export const BACKDROP_POOL_TTL_MS = 300_000;
 export const BACKDROP_ROTATION_MS = 30_000;
 export const CLOCK_TICK_MS = 30_000;
 
+const FALLBACK_BACKDROP_LIMIT = 5;
 const RESUME_BACKDROP_LIMIT = 5;
+
+interface BackdropCandidate {
+    readonly isResume: boolean;
+    readonly title: string;
+    readonly url: string;
+}
 
 export interface OverlayResolverDependencies {
     readonly dispatch: (event: ReceiverEvent) => void;
     readonly getClient: () => JellyfinClient | null;
     readonly getClock24h: () => boolean;
     readonly getDisplaySupported: () => boolean;
+    readonly getLocale?: () => string | null;
     readonly isDisposed: () => boolean;
     readonly isIdle: () => boolean;
     readonly nowMs: () => number;
@@ -54,8 +63,11 @@ export function createOverlayResolver(
 ): OverlayResolver {
     let activeAbort: AbortController | null = null;
     let backdropTimer: ReturnType<typeof setInterval> | null = null;
+    let cachedCandidates: readonly BackdropCandidate[] = [];
+    let cachedClient: JellyfinClient | null = null;
+    let cachedPoolAtMs = 0;
+    let candidateCursor = 0;
     let clockTimer: ReturnType<typeof setInterval> | null = null;
-    let resumeCursor = 0;
 
     /**
      * Cancel and replace the active overlay AbortController.
@@ -81,7 +93,11 @@ export function createOverlayResolver(
         }
 
         deps.dispatch({
-            formattedTime: formatClockTime(deps.nowMs(), deps.getClock24h()),
+            formattedTime: formatClockTime(
+                deps.nowMs(),
+                deps.getClock24h(),
+                deps.getLocale?.()
+            ),
             type: 'ClockTick'
         });
     }
@@ -130,7 +146,94 @@ export function createOverlayResolver(
     }
 
     /**
-     * Fetch a Continue Watching backdrop (falling back to a random PG-13 library item), preload it, and dispatch WaitingBackdropLoaded.
+     * Fetch Continue Watching backdrop candidates, enriching with random PG-13 library items when fewer than 2 unique candidates exist.
+     * @param client - Active JellyfinClient.
+     * @param signal - AbortSignal for the active overlay refresh.
+     * @returns Candidate list or null when aborted/disposed.
+     */
+    async function populateCandidatePool(
+        client: JellyfinClient,
+        signal: AbortSignal
+    ): Promise<readonly BackdropCandidate[] | null> {
+        const candidates: BackdropCandidate[] = [];
+        const seenUrls = new Set<string>();
+
+        try {
+            const resumeResponse = await client.getResumeItems(
+                RESUME_BACKDROP_LIMIT,
+                signal
+            );
+
+            if (isAborted(signal) || deps.isDisposed()) {
+                return null;
+            }
+
+            for (const item of resumeResponse.Items ?? []) {
+                const url = resolveBackdropImageUrl(
+                    item,
+                    client.auth.serverAddress
+                );
+
+                if (url && !seenUrls.has(url)) {
+                    seenUrls.add(url);
+                    candidates.push({
+                        isResume: true,
+                        title: formatDisplayName(item),
+                        url
+                    });
+                }
+            }
+        } catch {
+            if (isAborted(signal) || deps.isDisposed()) {
+                return null;
+            }
+        }
+
+        if (candidates.length < 2) {
+            try {
+                const response = await client.getItems(
+                    {
+                        imageTypes: ['Backdrop'],
+                        includeItemTypes: ['Movie', 'Series'],
+                        limit: FALLBACK_BACKDROP_LIMIT,
+                        maxOfficialRating: 'PG-13',
+                        recursive: true,
+                        sortBy: ['Random']
+                    },
+                    signal
+                );
+
+                if (isAborted(signal) || deps.isDisposed()) {
+                    return null;
+                }
+
+                for (const item of response.Items ?? []) {
+                    const url = resolveBackdropImageUrl(
+                        item,
+                        client.auth.serverAddress
+                    );
+
+                    if (url && !seenUrls.has(url)) {
+                        seenUrls.add(url);
+                        candidates.push({
+                            isResume: false,
+                            title: formatDisplayName(item),
+                            url
+                        });
+                    }
+                }
+            } catch {
+                if (isAborted(signal) || deps.isDisposed()) {
+                    return null;
+                }
+            }
+        }
+
+        return candidates;
+    }
+
+    /**
+     * Rotate across the cached waiting-backdrop candidate pool (refreshed every 5 minutes or on empty/client change), keeping the last good backdrop on preload failure.
      */
     async function fetchWaitingBackdrop(): Promise<void> {
         if (!deps.getDisplaySupported() || deps.isDisposed()) {
@@ -144,88 +247,54 @@ export function createOverlayResolver(
         }
 
         const signal = resetAbort();
-        let candidate: JellyfinItem | null = null;
-        let label = '';
-        let rawUrl: string | null = null;
+        const clientChanged = cachedClient !== client;
+        const poolExpired =
+            deps.nowMs() - cachedPoolAtMs >= BACKDROP_POOL_TTL_MS;
 
-        try {
-            const resumeResponse = await client.getResumeItems(
-                RESUME_BACKDROP_LIMIT,
-                signal
-            );
+        if (clientChanged || cachedCandidates.length === 0 || poolExpired) {
+            const refreshed = await populateCandidatePool(client, signal);
 
-            if (isAborted(signal) || deps.isDisposed()) {
+            if (refreshed === null) {
                 return;
             }
 
-            const withBackdrops: { item: JellyfinItem; url: string }[] = [];
-
-            for (const item of resumeResponse.Items ?? []) {
-                const url = resolveBackdropImageUrl(
-                    item,
-                    client.auth.serverAddress
-                );
-
-                if (url) {
-                    withBackdrops.push({ item, url });
-                }
+            if (clientChanged) {
+                candidateCursor = 0;
             }
 
-            const idx =
-                withBackdrops.length > 0
-                    ? resumeCursor % withBackdrops.length
-                    : -1;
-            const chosen = withBackdrops[idx];
-
-            if (chosen) {
-                resumeCursor += 1;
-                candidate = chosen.item;
-                label = 'Continue Watching';
-                rawUrl = chosen.url;
-            }
-        } catch {
-            if (isAborted(signal) || deps.isDisposed()) {
-                return;
-            }
+            cachedCandidates = refreshed;
+            cachedClient = client;
+            cachedPoolAtMs = deps.nowMs();
         }
 
+        const chosen =
+            cachedCandidates.length > 0
+                ? cachedCandidates[candidateCursor % cachedCandidates.length]
+                : undefined;
+
+        if (!chosen) {
+            return;
+        }
+
+        candidateCursor += 1;
+
         try {
-            if (!candidate) {
-                const response = await client.getItems(
-                    {
-                        imageTypes: ['Backdrop'],
-                        includeItemTypes: ['Movie', 'Series'],
-                        limit: 1,
-                        maxOfficialRating: 'PG-13',
-                        recursive: true,
-                        sortBy: ['Random']
-                    },
-                    signal
-                );
+            const preloaded = await deps.preloadImage(chosen.url, signal);
 
-                if (isAborted(signal) || deps.isDisposed()) {
-                    return;
-                }
-
-                candidate = response.Items?.[0] ?? null;
-                label = '';
-                rawUrl = resolveBackdropImageUrl(
-                    candidate,
-                    client.auth.serverAddress
-                );
-            }
-
-            const preloaded = await deps.preloadImage(rawUrl, signal);
-
-            if (isAborted(signal) || deps.isDisposed()) {
+            if (isAborted(signal) || deps.isDisposed() || !preloaded) {
                 return;
             }
 
             deps.dispatch({
                 backdrop: Object.freeze({
                     imageUrl: preloaded,
-                    label,
-                    title: candidate ? formatDisplayName(candidate) : ''
+                    label: chosen.isResume
+                        ? t(
+                              'ambientContinueWatching',
+                              resolveLocale(deps.getLocale?.())
+                          )
+                        : '',
+                    title: chosen.title
                 }),
                 type: 'WaitingBackdropLoaded'
             });

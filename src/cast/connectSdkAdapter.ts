@@ -1,3 +1,5 @@
+import { secondsToTicks } from '../domain/mediaSource';
+import { classifyServerAddress } from '../domain/networkDiagnostics';
 import type { PlayOptions, ReceiverEvent } from '../domain/state';
 import type { SubtitleAppearance } from '../domain/subtitles';
 import {
@@ -5,7 +7,6 @@ import {
     type JellyfinAuthContext
 } from '../jellyfin/client';
 import type { JellyfinItem, RepeatMode } from '../jellyfin/types';
-import { secondsToTicks } from '../domain/mediaSource';
 
 export const LEGACY_CONNECTSDK_NAMESPACE = 'urn:x-cast:com.connectsdk';
 export const TINKERNORTH_CUSTOM_NAMESPACE =
@@ -18,6 +19,7 @@ export type LegacyTranslationResult =
 export interface ParsedLegacyMessage {
     readonly accessToken?: string;
     readonly command?: string;
+    readonly locale?: string;
     readonly maxBitrate?: number;
     readonly options: Readonly<Record<string, unknown>>;
     readonly receiverName?: string | null;
@@ -181,6 +183,7 @@ export function parseLegacyMessage(
     return Object.freeze({
         accessToken: readString(candidate, 'accessToken'),
         command: readString(candidate, 'command'),
+        locale: readString(candidate, 'locale'),
         maxBitrate: readNumber(candidate, 'maxBitrate'),
         options,
         receiverName,
@@ -212,6 +215,13 @@ export function translateLegacyMessage(
         });
     }
 
+    if (!classifyServerAddress(parsed.serverAddress).isValid) {
+        return Object.freeze({
+            error: 'Invalid serverAddress protocol',
+            kind: 'error'
+        });
+    }
+
     const identity = resolveDeviceIdentity(
         parsed.receiverName,
         fallbackDeviceId
@@ -227,6 +237,7 @@ export function translateLegacyMessage(
     const events: ReceiverEvent[] = [
         Object.freeze({
             auth,
+            locale: parsed.locale,
             maxBitrate: parsed.maxBitrate,
             subtitleAppearance: parsed.subtitleAppearance,
             type: 'Authenticate'
@@ -299,6 +310,100 @@ export function translateLegacyMessage(
         case 'PreviousTrack':
             events.push(Object.freeze({ type: 'PreviousTrackRequested' }));
             break;
+        case 'NextChapter':
+            events.push(
+                Object.freeze({
+                    currentMediaTimeSec,
+                    type: 'NextChapterRequested'
+                })
+            );
+            break;
+        case 'PreviousChapter':
+            events.push(
+                Object.freeze({
+                    currentMediaTimeSec,
+                    type: 'PreviousChapterRequested'
+                })
+            );
+            break;
+        case 'RemoveFromQueue': {
+            const index = readNumber(parsed.options, 'index');
+
+            if (index !== undefined) {
+                events.push(
+                    Object.freeze({
+                        index,
+                        type: 'RemoveQueueItemRequested'
+                    })
+                );
+            }
+
+            break;
+        }
+        case 'ReorderQueue': {
+            const fromIndex = readNumber(parsed.options, 'fromIndex');
+            const toIndex = readNumber(parsed.options, 'toIndex');
+
+            if (fromIndex !== undefined && toIndex !== undefined) {
+                events.push(
+                    Object.freeze({
+                        fromIndex,
+                        toIndex,
+                        type: 'ReorderQueueItemRequested'
+                    })
+                );
+            }
+
+            break;
+        }
+        case 'JumpToQueueIndex': {
+            const index = readNumber(parsed.options, 'index');
+
+            if (index !== undefined) {
+                events.push(
+                    Object.freeze({
+                        index,
+                        type: 'JumpToQueueIndexRequested'
+                    })
+                );
+            }
+
+            break;
+        }
+        case 'ShuffleQueue':
+            events.push(Object.freeze({ type: 'ShuffleQueueRequested' }));
+            break;
+        case 'SetPlaybackRate': {
+            const playbackRate =
+                readNumber(parsed.options, 'rate') ??
+                readNumber(parsed.options, 'playbackRate');
+
+            if (playbackRate !== undefined && playbackRate > 0) {
+                events.push(
+                    Object.freeze({
+                        playbackRate,
+                        type: 'SetPlaybackRateRequested'
+                    })
+                );
+            }
+
+            break;
+        }
+        case 'SetMediaSourceId': {
+            const mediaSourceId = readString(parsed.options, 'mediaSourceId');
+
+            if (mediaSourceId) {
+                events.push(
+                    Object.freeze({
+                        currentMediaTimeSec,
+                        mediaSourceId,
+                        type: 'SetMediaSourceIdRequested'
+                    })
+                );
+            }
+
+            break;
+        }
         case 'SetAudioStreamIndex': {
             const index = readNumber(parsed.options, 'index');
 
@@ -420,6 +525,8 @@ export function translateTinkerNorthMessage(
     }
 
     const command = readString(record, 'command');
+    const rawOptions = record['options'];
+    const params = isRecord(rawOptions) ? rawOptions : record;
 
     switch (command) {
         case 'UpdatePreferences': {
@@ -456,6 +563,138 @@ export function translateTinkerNorthMessage(
             return Object.freeze({
                 events: Object.freeze([
                     Object.freeze({ type: 'ToggleStatsRequested' })
+                ]),
+                kind: 'events'
+            });
+        case 'SetPlaybackRate': {
+            const playbackRate =
+                readNumber(params, 'rate') ??
+                readNumber(params, 'playbackRate');
+
+            if (playbackRate === undefined || playbackRate <= 0) {
+                return Object.freeze({
+                    error: 'SetPlaybackRate requires a positive numeric rate',
+                    kind: 'error'
+                });
+            }
+
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        playbackRate,
+                        type: 'SetPlaybackRateRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        }
+        case 'NextChapter':
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        currentMediaTimeSec,
+                        type: 'NextChapterRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        case 'PreviousChapter':
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        currentMediaTimeSec,
+                        type: 'PreviousChapterRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        case 'SetMediaSourceId': {
+            const mediaSourceId = readString(params, 'mediaSourceId');
+
+            if (!mediaSourceId) {
+                return Object.freeze({
+                    error: 'SetMediaSourceId requires a mediaSourceId string',
+                    kind: 'error'
+                });
+            }
+
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        currentMediaTimeSec,
+                        mediaSourceId,
+                        type: 'SetMediaSourceIdRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        }
+        case 'RemoveFromQueue': {
+            const index = readNumber(params, 'index');
+
+            if (index === undefined) {
+                return Object.freeze({
+                    error: 'RemoveFromQueue requires a numeric index',
+                    kind: 'error'
+                });
+            }
+
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        index,
+                        type: 'RemoveQueueItemRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        }
+        case 'ReorderQueue': {
+            const fromIndex = readNumber(params, 'fromIndex');
+            const toIndex = readNumber(params, 'toIndex');
+
+            if (fromIndex === undefined || toIndex === undefined) {
+                return Object.freeze({
+                    error: 'ReorderQueue requires numeric fromIndex and toIndex',
+                    kind: 'error'
+                });
+            }
+
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        fromIndex,
+                        toIndex,
+                        type: 'ReorderQueueItemRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        }
+        case 'JumpToQueueIndex': {
+            const index = readNumber(params, 'index');
+
+            if (index === undefined) {
+                return Object.freeze({
+                    error: 'JumpToQueueIndex requires a numeric index',
+                    kind: 'error'
+                });
+            }
+
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        index,
+                        type: 'JumpToQueueIndexRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        }
+        case 'ShuffleQueue':
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({ type: 'ShuffleQueueRequested' })
                 ]),
                 kind: 'events'
             });

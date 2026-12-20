@@ -1,19 +1,22 @@
+import { resolveLocale } from '../i18n';
 import {
     parseReceiverPreferences,
     type ReceiverPreferences
 } from '../preferences';
-import { createEmptyQueue } from '../queue';
+import { createEmptyQueue, createQueue, getCurrentQueueItem } from '../queue';
 import { createEmptySession } from '../reporting';
 import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
 import {
     buildProgressPair,
+    clampPlaybackRate,
     createClearedPlaybackFields,
+    maybeCloseLiveStreamEffect,
     type ReduceResult,
     transition
 } from './helpers';
 
 /**
- * Store Jellyfin auth credentials, optional overrides, and report capabilities/fetch preferences once per server/token pair.
+ * Store Jellyfin auth credentials, optional overrides, and report capabilities/fetch preferences/connect WebSocket once per server/token pair.
  * @param state - Current ReceiverState.
  * @param event - Incoming Authenticate event.
  * @returns Frozen ReduceResult.
@@ -28,6 +31,9 @@ export function handleAuthenticate(
         ...state,
         auth: event.auth,
         capabilitiesReportedKey: serverKey,
+        ...(event.locale !== undefined
+            ? { locale: resolveLocale(event.locale) }
+            : {}),
         maxBitrateOverride:
             event.maxBitrate != null && event.maxBitrate > 0
                 ? event.maxBitrate
@@ -40,7 +46,8 @@ export function handleAuthenticate(
         needsCapabilities
             ? [
                   { serverKey, type: 'ReportCapabilities' },
-                  { type: 'FetchPreferences' }
+                  { type: 'FetchPreferences' },
+                  { auth: event.auth, type: 'ConnectWebSocket' }
               ]
             : []
     );
@@ -325,7 +332,142 @@ export function handleToggleStatsRequested(state: ReceiverState): ReduceResult {
 }
 
 /**
- * Gracefully shut down the receiver, flushing keepalive stop/encoding requests if a session is active.
+ * Track active Jellyfin SyncPlay group membership changes.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SyncPlayStateChanged event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSyncPlayStateChanged(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SyncPlayStateChanged' }>
+): ReduceResult {
+    return transition({
+        ...state,
+        syncPlayGroupId: event.groupId
+    });
+}
+
+/**
+ * Restore transferred Cast session state (auth, preferences, queue, repeat mode, playback rate) and resume playback.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming ResumeSessionRequested event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleResumeSessionRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'ResumeSessionRequested' }>
+): ReduceResult {
+    const { transferState } = event;
+    const serverKey = `${transferState.auth.serverAddress}|${transferState.auth.accessToken}`;
+    const nextQueue = createQueue(
+        transferState.queueItems,
+        transferState.currentIndex
+    );
+    const activeItem = getCurrentQueueItem(nextQueue);
+    const playbackRate = clampPlaybackRate(transferState.playbackRate);
+    const startPositionTicks =
+        Number.isFinite(transferState.startPositionTicks) &&
+        transferState.startPositionTicks > 0
+            ? Math.round(transferState.startPositionTicks)
+            : 0;
+    const teardownEffects: ReceiverEffect[] = [];
+
+    if (state.session.itemId) {
+        teardownEffects.push(
+            { type: 'StopTranscoderPing' },
+            { type: 'ClearClientSubtitle' },
+            { type: 'ClearFontAttachments' },
+            { type: 'ClearTrickplayCache' }
+        );
+
+        if (
+            state.session.playMethod === 'Transcode' &&
+            state.session.playSessionId
+        ) {
+            teardownEffects.push({
+                playSessionId: state.session.playSessionId,
+                type: 'StopActiveEncodings'
+            });
+        }
+
+        const closeLive = maybeCloseLiveStreamEffect(
+            state.session.liveStreamId
+        );
+
+        if (closeLive) {
+            teardownEffects.push(closeLive);
+        }
+    }
+
+    const baseEffects: ReceiverEffect[] = [
+        ...teardownEffects,
+        { auth: transferState.auth, type: 'ConnectWebSocket' },
+        { serverKey, type: 'ReportCapabilities' },
+        {
+            currentIndex: nextQueue.currentIndex,
+            items: nextQueue.items,
+            type: 'SyncCastQueue'
+        }
+    ];
+    const generation = state.loadGeneration + 1;
+
+    if (!activeItem) {
+        return transition(
+            {
+                ...state,
+                ...createClearedPlaybackFields(),
+                auth: transferState.auth,
+                capabilitiesReportedKey: serverKey,
+                loadGeneration: generation,
+                pendingItem: null,
+                phase: 'idle',
+                playbackRate,
+                preferences: transferState.preferences,
+                queue: nextQueue,
+                repeatMode: transferState.repeatMode,
+                session: createEmptySession(),
+                statsVisible: transferState.preferences.showStatsOverlay
+            },
+            baseEffects
+        );
+    }
+
+    return transition(
+        {
+            ...state,
+            ...createClearedPlaybackFields(),
+            auth: transferState.auth,
+            capabilitiesReportedKey: serverKey,
+            loadGeneration: generation,
+            pendingItem: activeItem,
+            phase: 'resolving',
+            playbackRate,
+            preferences: transferState.preferences,
+            queue: nextQueue,
+            repeatMode: transferState.repeatMode,
+            session: createEmptySession(),
+            statsVisible: transferState.preferences.showStatsOverlay
+        },
+        [
+            ...baseEffects,
+            { type: 'StopBackdropRotation' },
+            {
+                generation,
+                item: activeItem,
+                options: {
+                    items: transferState.queueItems,
+                    startIndex: nextQueue.currentIndex,
+                    startPositionTicks
+                },
+                skipItemLookup: false,
+                type: 'ResolvePlayback'
+            }
+        ]
+    );
+}
+
+/**
+ * Gracefully shut down the receiver, flushing keepalive stop/encoding/live-stream requests if a session is active.
  * @param state - Current ReceiverState.
  * @param event - Incoming ShutdownRequested event.
  * @returns Frozen ReduceResult returning to idle with invalidated loadGeneration.
@@ -338,7 +480,9 @@ export function handleShutdownRequested(
         { type: 'StopBackdropRotation' },
         { type: 'StopTranscoderPing' },
         { type: 'ClearClientSubtitle' },
-        { type: 'ClearTrickplayCache' }
+        { type: 'ClearFontAttachments' },
+        { type: 'ClearTrickplayCache' },
+        { type: 'DisconnectWebSocket' }
     ];
 
     if (state.session.itemId) {
@@ -363,6 +507,15 @@ export function handleShutdownRequested(
         }
     }
 
+    const closeLive = maybeCloseLiveStreamEffect(
+        state.session.liveStreamId,
+        true
+    );
+
+    if (closeLive) {
+        effects.push(closeLive);
+    }
+
     return transition(
         {
             ...state,
@@ -372,8 +525,10 @@ export function handleShutdownRequested(
             overlayIntent: 'waiting',
             pendingItem: null,
             phase: 'idle',
+            playbackRate: 1,
             queue: createEmptyQueue(),
-            session: createEmptySession()
+            session: createEmptySession(),
+            syncPlayGroupId: null
         },
         effects
     );

@@ -22,6 +22,10 @@ import {
     TINKERNORTH_CAST_APP_NAME
 } from '../settingsApp';
 
+const SETTINGS_CSS = readFileSync(
+    resolve(import.meta.dirname, '../../css/settings.css'),
+    'utf8'
+);
 const SETTINGS_HTML = readFileSync(
     resolve(import.meta.dirname, '../../settings.html'),
     'utf8'
@@ -126,6 +130,12 @@ describe('settingsApp pure helpers', () => {
         );
         expect(normalizeServerUrl('  http://192.168.1.9/jellyfin/  ')).toBe(
             'http://192.168.1.9/jellyfin'
+        );
+        expect(normalizeServerUrl('https://jf.local:8096/jellyfin')).toBe(
+            'https://jf.local:8096/jellyfin'
+        );
+        expect(normalizeServerUrl('https://jf.local:8096/jellyfin/////')).toBe(
+            'https://jf.local:8096/jellyfin'
         );
         expect(normalizeServerUrl('')).toBeNull();
         expect(normalizeServerUrl('   ')).toBeNull();
@@ -3305,5 +3315,195 @@ describe('mountSettingsApp', () => {
         }
 
         reachabilityApp.dispose();
+    });
+
+    test('settings.html declares ARIA live regions, programmatic focus targets, and dir="auto" on dynamic text containers', () => {
+        const parsedDoc = new DOMParser().parseFromString(
+            SETTINGS_HTML,
+            'text/html'
+        );
+
+        expect(
+            parsedDoc
+                .querySelector('#quickconnect-code-box')
+                ?.getAttribute('aria-live')
+        ).toBe('polite');
+        expect(
+            parsedDoc
+                .querySelector('#quickconnect-status')
+                ?.getAttribute('aria-live')
+        ).toBe('polite');
+        expect(
+            parsedDoc
+                .querySelector('#reachability-results')
+                ?.getAttribute('aria-live')
+        ).toBe('polite');
+        expect(
+            parsedDoc
+                .querySelector('#preferences-heading')
+                ?.getAttribute('tabindex')
+        ).toBe('-1');
+        expect(
+            parsedDoc
+                .querySelector('#quickconnect-code')
+                ?.getAttribute('tabindex')
+        ).toBe('-1');
+        expect(
+            parsedDoc
+                .querySelector('#server-setup-status')
+                ?.classList.contains('sectionSub')
+        ).toBe(true);
+
+        for (const selector of [
+            '#connection-summary',
+            '#server-setup-status',
+            '#server-setup-list',
+            '#reachability-results'
+        ]) {
+            expect(parsedDoc.querySelector(selector)?.getAttribute('dir')).toBe(
+                'auto'
+            );
+        }
+    });
+
+    test('settings.css defines .sectionSub, keyboard focus outlines, light color scheme, and reduced motion rules', () => {
+        expect(SETTINGS_CSS).toMatch(/\.sectionSub\s*\{/);
+        expect(SETTINGS_CSS).toMatch(/:root\s*\{[\s\S]*?color-scheme:\s*dark;/);
+        expect(SETTINGS_CSS).toMatch(
+            /\.settingsFooter\s+a:focus-visible\s*\{[\s\S]*?outline:\s*2px\s+solid\s+var\(--accent\);[\s\S]*?outline-offset:\s*2px;/
+        );
+        expect(SETTINGS_CSS).not.toMatch(
+            /\.settingsFooter\s+a:focus-visible\s*\{[^}]*outline:\s*none/
+        );
+
+        for (const control of [
+            '.modeButton',
+            '.primaryButton',
+            '.secondaryButton',
+            '.ghostButton',
+            '.toggleInput'
+        ]) {
+            const escaped = control.replace('.', '\\.');
+
+            expect(SETTINGS_CSS).toMatch(
+                new RegExp(`${escaped}:focus-visible`)
+            );
+            expect(SETTINGS_CSS).toMatch(new RegExp(`${escaped}:hover`));
+            expect(SETTINGS_CSS).toMatch(new RegExp(`${escaped}:active`));
+        }
+
+        expect(SETTINGS_CSS).toMatch(
+            /@media\s*\(\s*prefers-color-scheme:\s*light\s*\)\s*\{[\s\S]*?color-scheme:\s*light;/
+        );
+        expect(SETTINGS_CSS).toMatch(
+            /@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)\s*\{[\s\S]*?animation:\s*none\s*!important;[\s\S]*?transition:\s*none\s*!important;/
+        );
+    });
+
+    test('sets assertive alert vs polite status ARIA attributes and manages focus on Quick Connect and Preferences reveal', async () => {
+        const deferredPoll = createDeferredResponse();
+        let pollStarted = false;
+
+        const app = mountSettingsApp({
+            clientVersion: '4.2.0',
+            doc: document,
+            fetchFn: vi.fn<FetchFn>((url, init) => {
+                if (url.endsWith('/QuickConnect/Enabled')) {
+                    return Promise.resolve(jsonResponse(true));
+                }
+
+                if (url.endsWith('/QuickConnect/Initiate')) {
+                    return Promise.resolve(
+                        jsonResponse({ Code: '246810', Secret: 'qc-focus-sec' })
+                    );
+                }
+
+                if (url.includes('/QuickConnect/Connect?secret=qc-focus-sec')) {
+                    pollStarted = true;
+
+                    return deferredPoll.promise;
+                }
+
+                if (url.endsWith('/Users/AuthenticateWithQuickConnect')) {
+                    return Promise.resolve(
+                        jsonResponse({
+                            AccessToken: 'qc-focus-tok',
+                            User: { Id: 'u-focus', Name: 'FocusUser' }
+                        })
+                    );
+                }
+
+                if (
+                    url.includes('/DisplayPreferences/usersettings') &&
+                    init?.method === 'GET'
+                ) {
+                    return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+                }
+
+                return Promise.resolve(new Response(null, { status: 404 }));
+            }),
+            pollIntervalMs: 1,
+            quickConnectTimeoutMs: 60_000
+        });
+        const statusBanner = getEl('#status-banner');
+        const quickConnectCode = getEl('#quickconnect-code');
+        const preferencesHeading = getEl('#preferences-heading');
+
+        getTypedEl('#server-url', HTMLInputElement).value = 'ftp://invalid';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        expect(statusBanner.getAttribute('role')).toBe('alert');
+        expect(statusBanner.getAttribute('aria-live')).toBe('assertive');
+        expect(statusBanner.classList.contains('statusError')).toBe(true);
+
+        getTypedEl('#auth-mode-quickconnect', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+
+        expect(statusBanner.getAttribute('role')).toBe('status');
+        expect(statusBanner.getAttribute('aria-live')).toBe('polite');
+        expect(statusBanner.classList.contains('statusInfo')).toBe(true);
+
+        await vi.waitFor(() => {
+            expect(pollStarted).toBe(true);
+        });
+
+        expect(
+            getEl('#quickconnect-code-box').classList.contains('d-none')
+        ).toBe(false);
+        expect(document.activeElement).toBe(quickConnectCode);
+
+        deferredPoll.resolve(jsonResponse({ Authenticated: true }));
+
+        await vi.waitFor(() => {
+            expect(app.getState().connected).toBe(true);
+        });
+
+        expect(getEl('#preferences-section').classList.contains('d-none')).toBe(
+            false
+        );
+        expect(document.activeElement).toBe(preferencesHeading);
+        expect(statusBanner.getAttribute('role')).toBe('status');
+        expect(statusBanner.getAttribute('aria-live')).toBe('polite');
+        expect(statusBanner.classList.contains('statusSuccess')).toBe(true);
+
+        getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = 'custom';
+        getTypedEl('#pref-max-bitrate-custom', HTMLInputElement).value = '-5';
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        expect(statusBanner.getAttribute('role')).toBe('alert');
+        expect(statusBanner.getAttribute('aria-live')).toBe('assertive');
+
+        getTypedEl('#reset-defaults-button', HTMLButtonElement).click();
+        expect(statusBanner.getAttribute('role')).toBe('status');
+        expect(statusBanner.getAttribute('aria-live')).toBe('polite');
+        expect(statusBanner.classList.contains('statusInfo')).toBe(true);
+
+        app.dispose();
     });
 });

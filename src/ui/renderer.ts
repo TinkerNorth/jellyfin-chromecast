@@ -1,4 +1,5 @@
 import type { CriticVerdict, PlaybackStatsSummary } from '../domain/formatting';
+import { t } from '../domain/i18n';
 import type { ReceiverViewModel } from '../domain/state';
 
 export interface DomRenderer {
@@ -56,6 +57,7 @@ interface RenderCache {
     statsText: string | undefined;
     statsVisible: boolean | undefined;
     trickplayBgCss: string | undefined;
+    trickplayChapterName: string | undefined;
     trickplayHeight: string | undefined;
     trickplayPosition: string | undefined;
     trickplayVisible: boolean | undefined;
@@ -103,6 +105,7 @@ type TextCacheKey =
     | 'segmentToast'
     | 'starRating'
     | 'statsText'
+    | 'trickplayChapterName'
     | 'upNextCountdown'
     | 'upNextSubtitle'
     | 'upNextTitle'
@@ -172,6 +175,7 @@ function createRenderCache(): RenderCache {
         statsText: undefined,
         statsVisible: undefined,
         trickplayBgCss: undefined,
+        trickplayChapterName: undefined,
         trickplayHeight: undefined,
         trickplayPosition: undefined,
         trickplayVisible: undefined,
@@ -518,6 +522,7 @@ export function createDomRenderer(
         incoming.style.backgroundImage = cssUrl;
         incoming.classList.add('backdropActive');
         outgoing.classList.remove('backdropActive');
+        outgoing.style.backgroundImage = '';
         cache.waitingActiveLayer = nextLayer;
         cache.waitingBackdropCss = cssUrl;
     };
@@ -536,6 +541,7 @@ export function createDomRenderer(
             cache.waitingBackdropCss !== cssUrl
         ) {
             elements.waitingBackdrop.style.backgroundImage = cssUrl;
+            elements.waitingBackdropAlt.style.backgroundImage = '';
             elements.waitingBackdrop.classList.add('backdropActive');
             elements.waitingBackdropAlt.classList.remove('backdropActive');
             cache.waitingActiveLayer = 0;
@@ -622,6 +628,7 @@ export function createDomRenderer(
             setVisible(elements.segmentToast, false);
             elements.errorToast.textContent = '';
             setVisible(elements.errorToast, false);
+            elements.trickplayPreview.textContent = '';
             elements.trickplayPreview.style.backgroundImage = '';
             elements.trickplayPreview.style.backgroundPosition = '';
             elements.trickplayPreview.style.width = '';
@@ -692,6 +699,8 @@ export function createDomRenderer(
                     elements.waitingDescription,
                     viewModel.waiting.title
                 );
+            } else if (viewModel.mode !== 'details' || !viewModel.details) {
+                clearWaitingBackdrops();
             }
 
             if (viewModel.loading) {
@@ -947,6 +956,11 @@ export function createDomRenderer(
                     `${trickplay.width}px`,
                     `${trickplay.height}px`
                 );
+                setText(
+                    'trickplayChapterName',
+                    elements.trickplayPreview,
+                    viewModel.trickplayChapterName ?? ''
+                );
                 setVisibility(
                     'trickplayVisible',
                     elements.trickplayPreview,
@@ -954,6 +968,7 @@ export function createDomRenderer(
                 );
             } else {
                 applyTrickplayStyle('', '', '', '');
+                setText('trickplayChapterName', elements.trickplayPreview, '');
                 setVisibility(
                     'trickplayVisible',
                     elements.trickplayPreview,
@@ -972,7 +987,9 @@ export function createDomRenderer(
                 setText(
                     'upNextCountdown',
                     elements.upNextCountdown,
-                    `Up Next in ${upNext.countdownSec}s`
+                    t('upNextIn', viewModel.locale, {
+                        seconds: upNext.countdownSec
+                    })
                 );
                 setText('upNextTitle', elements.upNextTitle, upNext.title);
                 setText(

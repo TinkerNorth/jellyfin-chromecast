@@ -46,6 +46,7 @@ export interface PlaybackResolutionParams {
     readonly item: JellyfinItem;
     readonly maxBitrateOverride: number | null;
     readonly options: PlayOptions;
+    readonly playbackRate?: number;
     readonly signal: AbortSignal;
     readonly skipItemLookup: boolean;
 }
@@ -334,7 +335,8 @@ export async function resolvePlaybackForItem(
         }
 
         const chosenSource = selectOptimalMediaSource(
-            playbackInfo.MediaSources ?? []
+            playbackInfo.MediaSources ?? [],
+            params.options.mediaSourceId
         );
 
         if (!chosenSource || !playbackInfo.PlaySessionId) {
@@ -390,7 +392,8 @@ export async function resolvePlaybackForItem(
                 dvSupported: effectiveCapabilities.dvSupported,
                 hdrSupported: effectiveCapabilities.hdrSupported,
                 surroundSupported: effectiveCapabilities.surroundSupported
-            }
+            },
+            params.playbackRate
         );
 
         return Object.freeze({

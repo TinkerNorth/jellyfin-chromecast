@@ -26,6 +26,7 @@ export type ProfileConditionValue =
     | 'IsAnamorphic'
     | 'IsSecondaryAudio'
     | 'VideoBitDepth'
+    | 'VideoFramerate'
     | 'VideoLevel'
     | 'VideoProfile'
     | 'VideoRangeType'
@@ -82,7 +83,7 @@ export interface DeviceProfile {
 
 export interface ClientCapabilitiesPayload {
     readonly DeviceProfile: DeviceProfile;
-    readonly PlayableMediaTypes: readonly ('Audio' | 'Video')[];
+    readonly PlayableMediaTypes: readonly ('Audio' | 'Photo' | 'Video')[];
     readonly SupportsMediaControl: boolean;
     readonly SupportsPersistentIdentifier: boolean;
 }
@@ -106,6 +107,16 @@ export interface MediaStream {
     readonly Width?: number | null;
 }
 
+export interface MediaAttachment {
+    readonly Codec?: string | null;
+    readonly CodecTag?: string | null;
+    readonly Comment?: string | null;
+    readonly DeliveryUrl?: string | null;
+    readonly FileName?: string | null;
+    readonly Index?: number;
+    readonly MimeType?: string | null;
+}
+
 export interface MediaSourceInfo {
     readonly Bitrate?: number | null;
     readonly Container?: string | null;
@@ -114,6 +125,7 @@ export interface MediaSourceInfo {
     readonly Id?: string | null;
     readonly IsInfiniteStream?: boolean | null;
     readonly LiveStreamId?: string | null;
+    readonly MediaAttachments?: readonly MediaAttachment[] | null;
     readonly MediaStreams?: readonly MediaStream[] | null;
     readonly OpenToken?: string | null;
     readonly Protocol?: string | null;
@@ -275,6 +287,7 @@ export interface PlaybackProgressPayload {
     readonly ItemId: string | null;
     readonly LiveStreamId: string | null;
     readonly MediaSourceId: string | null;
+    readonly PlaybackRate?: number;
     readonly PlayMethod: PlayMethod | null;
     readonly PlaySessionId: string | null;
     readonly PositionTicks: number;
@@ -322,4 +335,64 @@ export interface QuickConnectResult {
 
 export interface QuickConnectAuthRequest {
     readonly Secret: string;
+}
+
+export type PlaystateCommand =
+    | 'FastForward'
+    | 'NextTrack'
+    | 'Pause'
+    | 'PlayPause'
+    | 'PreviousTrack'
+    | 'Rewind'
+    | 'Seek'
+    | 'Stop'
+    | 'Unpause';
+
+export interface PlaystateRequestData {
+    readonly Command?: PlaystateCommand;
+    readonly ControllingUserId?: string | null;
+    readonly SeekPositionTicks?: number | null;
+}
+
+export type PlayCommandType =
+    'PlayInstantMix' | 'PlayLast' | 'PlayNext' | 'PlayNow' | 'PlayShuffle';
+
+export interface PlayRequestData {
+    readonly AudioStreamIndex?: number | null;
+    readonly ItemIds?: readonly string[] | null;
+    readonly MediaSourceId?: string | null;
+    readonly PlayCommand?: PlayCommandType;
+    readonly StartIndex?: number | null;
+    readonly StartPositionTicks?: number | null;
+    readonly SubtitleStreamIndex?: number | null;
+}
+
+export interface GeneralCommandData {
+    readonly Arguments?: Readonly<Record<string, string>>;
+    readonly ControllingUserId?: string | null;
+    readonly Name?: string;
+}
+
+export type SyncPlayCommandType = 'Pause' | 'Seek' | 'Stop' | 'Unpause';
+
+export interface SyncPlayCommandData {
+    readonly Command?: SyncPlayCommandType;
+    readonly EmittedAt?: string;
+    readonly GroupId?: string;
+    readonly PlaylistItemId?: string;
+    readonly PositionTicks?: number | null;
+    readonly When?: string;
+}
+
+export interface SyncPlayGroupUpdateData {
+    readonly Data?: unknown;
+    readonly GroupId?: string;
+    readonly Type?: string;
+}
+
+export interface JellyfinWebSocketMessage {
+    readonly Data?: unknown;
+    readonly MessageId?: string | null;
+    readonly MessageType?: string;
+    readonly ServerId?: string | null;
 }

@@ -70,7 +70,6 @@ body {
     z-index: 10;
     opacity: 0;
     transition: opacity 1.2s ease-in-out;
-    will-change: opacity, transform;
 }
 
 #waiting-container-backdrop.backdropActive,
@@ -89,6 +88,28 @@ body {
     }
 }
 
+@keyframes oled-pixel-orbit {
+    0% {
+        transform: translate3d(0, 0, 0);
+    }
+
+    25% {
+        transform: translate3d(6px, 4px, 0);
+    }
+
+    50% {
+        transform: translate3d(-6px, 4px, 0);
+    }
+
+    75% {
+        transform: translate3d(-6px, -4px, 0);
+    }
+
+    100% {
+        transform: translate3d(0, 0, 0);
+    }
+}
+
 #waiting-container {
     background: linear-gradient(
         to top,
@@ -104,14 +125,15 @@ body {
 
 .waitingClock {
     position: fixed;
-    top: 3.5%;
+    top: 5%;
     right: 5%;
     font-size: 2.8vw;
     font-weight: 300;
     letter-spacing: 0.04em;
     font-variant-numeric: tabular-nums;
-    color: rgb(255 255 255 / 92%);
+    color: rgb(255 255 255 / 88%);
     text-shadow: 0 2px 14px rgb(0 0 0 / 65%);
+    animation: oled-pixel-orbit 180s linear infinite;
 }
 
 .waitingContent {
@@ -120,20 +142,23 @@ body {
     left: 0;
     text-align: center;
     font-size: 3vw;
-    margin-bottom: 3%;
+    margin-bottom: 5%;
     margin-left: 5%;
+    color: rgb(255 255 255 / 88%);
     text-shadow: 0 2px 14px rgb(0 0 0 / 65%);
+    animation: oled-pixel-orbit 180s linear infinite;
 }
 
 .waitingMeta {
     position: fixed;
-    bottom: 3%;
+    bottom: 5%;
     right: 5%;
     display: flex;
     flex-direction: column;
     align-items: flex-end;
     gap: 8px;
     text-align: right;
+    animation: oled-pixel-orbit 180s linear infinite;
 }
 
 .waitingLabel {
@@ -143,7 +168,7 @@ body {
     background: rgb(0 164 220 / 24%);
     border: 1px solid rgb(0 164 220 / 55%);
     color: #d6f1ff;
-    font-size: 0.95vw;
+    font-size: clamp(13px, 1vw, 22px);
     font-weight: 500;
     letter-spacing: 0.06em;
     text-transform: uppercase;
@@ -152,7 +177,7 @@ body {
 .waitingDescription {
     font-size: 1.5vw;
     font-weight: 400;
-    color: rgb(255 255 255 / 92%);
+    color: rgb(255 255 255 / 88%);
     text-shadow: 0 2px 12px rgb(0 0 0 / 70%);
 }
 
@@ -174,7 +199,7 @@ body {
     display: flex;
     align-items: flex-end;
     gap: 24px;
-    padding: 0 5% 4%;
+    padding: 0 5% 5%;
     background: linear-gradient(
         to top,
         rgb(0 0 0 / 88%) 0%,
@@ -222,6 +247,7 @@ body {
     z-index: 25;
     overflow: hidden;
     background-color: #090c12;
+    pointer-events: none;
 }
 
 #music-backdrop {
@@ -231,7 +257,7 @@ body {
     background-position: center;
     background-size: cover;
     background-repeat: no-repeat;
-    filter: blur(44px) brightness(0.42) saturate(1.25);
+    filter: blur(20px) brightness(0.42) saturate(1.25);
     transform: scale(1.08);
 }
 
@@ -245,13 +271,12 @@ body {
     height: 100%;
     padding: 6vh 7vw;
     box-sizing: border-box;
+    animation: oled-pixel-orbit 180s linear infinite;
 }
 
 .musicCover {
-    width: 28vw;
-    height: 28vw;
-    max-width: 440px;
-    max-height: 440px;
+    width: clamp(180px, 26vw, 520px);
+    height: clamp(180px, 26vw, 520px);
     flex-shrink: 0;
     border-radius: 18px;
     background-color: rgb(255 255 255 / 8%);
@@ -306,7 +331,7 @@ body {
     background: rgb(255 255 255 / 12%);
     border: 1px solid rgb(255 255 255 / 22%);
     color: #d6f1ff;
-    font-size: 0.95vw;
+    font-size: clamp(13px, 1vw, 22px);
     font-weight: 500;
     letter-spacing: 0.04em;
 }
@@ -383,8 +408,8 @@ body {
     background-size: contain;
     background-repeat: no-repeat;
     position: absolute;
-    top: 35px;
-    left: 50px;
+    top: 5%;
+    left: 5%;
     z-index: 30;
 }
 
@@ -516,15 +541,15 @@ body {
 }
 
 .overview {
-    max-height: 350px;
+    max-height: min(34vh, 350px);
     overflow: hidden;
     text-overflow: ellipsis;
 }
 
 .mediaBadges {
     position: fixed;
-    top: 28px;
-    right: 36px;
+    top: 12%;
+    right: 5%;
     z-index: 35;
     display: flex;
     flex-wrap: wrap;
@@ -536,11 +561,10 @@ body {
 .mediaBadge {
     padding: 6px 12px;
     border-radius: 999px;
-    background: rgb(15 18 26 / 68%);
+    background: rgb(10 12 18 / 88%);
     border: 1px solid rgb(255 255 255 / 20%);
-    backdrop-filter: blur(12px);
     color: #f5f7fa;
-    font-size: 13px;
+    font-size: clamp(13px, 1.15vw, 24px);
     font-weight: 600;
     letter-spacing: 0.05em;
     text-transform: uppercase;
@@ -548,16 +572,15 @@ body {
 
 .segmentToast {
     position: fixed;
-    bottom: 48px;
-    left: 48px;
+    bottom: 5%;
+    left: 5%;
     z-index: 35;
     padding: 10px 18px;
     border-radius: 999px;
-    background: rgb(12 18 28 / 82%);
+    background: rgb(10 12 18 / 88%);
     border: 1px solid rgb(0 164 220 / 55%);
-    backdrop-filter: blur(12px);
     color: #fff;
-    font-size: 16px;
+    font-size: clamp(16px, 1.3vw, 26px);
     font-weight: 500;
     box-shadow: 0 10px 30px rgb(0 0 0 / 45%);
     pointer-events: none;
@@ -565,18 +588,17 @@ body {
 
 .errorToast {
     position: fixed;
-    top: 28px;
+    top: 5%;
     left: 50%;
     transform: translateX(-50%);
     z-index: 45;
     max-width: 72vw;
     padding: 12px 22px;
     border-radius: 12px;
-    background: rgb(32 12 16 / 88%);
+    background: rgb(32 12 16 / 92%);
     border: 1px solid rgb(239 68 68 / 60%);
-    backdrop-filter: blur(12px);
     color: #fee2e2;
-    font-size: 16px;
+    font-size: clamp(16px, 1.3vw, 26px);
     font-weight: 500;
     text-align: center;
     box-shadow: 0 14px 36px rgb(0 0 0 / 55%);
@@ -600,18 +622,17 @@ body {
 
 .upNextOverlay {
     position: fixed;
-    bottom: 44px;
-    right: 48px;
+    bottom: 5%;
+    right: 5%;
     z-index: 38;
     display: flex;
     align-items: center;
     gap: 16px;
-    max-width: 440px;
+    max-width: clamp(400px, 28vw, 680px);
     padding: 14px;
     border-radius: 14px;
-    background: rgb(14 17 24 / 86%);
+    background: rgb(10 12 18 / 88%);
     border: 1px solid rgb(255 255 255 / 16%);
-    backdrop-filter: blur(16px);
     box-shadow: 0 20px 50px rgb(0 0 0 / 65%);
     pointer-events: none;
 }
@@ -635,7 +656,7 @@ body {
 }
 
 .upNextCountdown {
-    font-size: 12px;
+    font-size: clamp(12px, 1vw, 20px);
     font-weight: 600;
     letter-spacing: 0.06em;
     text-transform: uppercase;
@@ -643,7 +664,7 @@ body {
 }
 
 .upNextTitle {
-    font-size: 18px;
+    font-size: clamp(18px, 1.45vw, 30px);
     font-weight: 600;
     color: #fff;
     overflow: hidden;
@@ -652,7 +673,7 @@ body {
 }
 
 .upNextSubtitle {
-    font-size: 13px;
+    font-size: clamp(13px, 1.1vw, 22px);
     color: rgb(255 255 255 / 72%);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -661,20 +682,20 @@ body {
 
 .statsOverlay {
     position: fixed;
-    top: 24px;
-    left: 32px;
+    top: 5%;
+    left: 5%;
     z-index: 40;
     padding: 10px 14px;
     border-radius: 8px;
-    background: rgb(0 0 0 / 76%);
+    background: rgb(10 12 18 / 88%);
     border: 1px solid rgb(255 255 255 / 14%);
-    backdrop-filter: blur(10px);
     color: #f0f0f0;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 13px;
+    font-size: clamp(13px, 1.1vw, 22px);
     line-height: 1.5;
     white-space: pre-line;
     pointer-events: none;
+    animation: oled-pixel-orbit 180s linear infinite;
 }
 
 .waiting > #waiting-container-backdrop,
@@ -693,6 +714,11 @@ body {
     animation: none;
 }
 
+body.waiting > #waiting-container-backdrop,
+body.waiting > #waiting-backdrop-alt {
+    will-change: opacity, transform;
+}
+
 cast-media-player {
     --spinner-image: url('../img/spinner.svg');
     --watermark-image: url('../img/banner.svg');
@@ -700,4 +726,17 @@ cast-media-player {
     --watermark-position: top right;
     --theme-hue: 195.3;
     --progress-color: #00a4dc;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #waiting-container-backdrop.backdropActive,
+    #waiting-backdrop-alt.backdropActive,
+    .waitingClock,
+    .waitingContent,
+    .waitingMeta,
+    .musicContent,
+    .statsOverlay,
+    .loadingSpinner {
+        animation: none;
+    }
 }

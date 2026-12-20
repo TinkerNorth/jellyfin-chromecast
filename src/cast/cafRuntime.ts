@@ -1,6 +1,13 @@
-import type { MediaLoadSpec, MediaMetadataSpec } from '../domain/metadata';
+import type {
+    MediaLoadSpec,
+    MediaMetadataSpec,
+    SessionTransferState
+} from '../domain/metadata';
+import { classifyServerAddress } from '../domain/networkDiagnostics';
+import { parseReceiverPreferences } from '../domain/preferences';
 import type { BusMessage, PlaybackTelemetry } from '../domain/state';
 import type { SubtitleEdgeType, TextTrackStyleSpec } from '../domain/subtitles';
+import type { JellyfinItem, RepeatMode } from '../jellyfin/types';
 import type { RawDeviceCapabilities } from './capabilityProbe';
 import type {
     CastAuthHeaderProvider,
@@ -14,14 +21,28 @@ import type {
 
 const DEFAULT_AUTO_PAUSE_DURATION_SEC = 1;
 const DEFAULT_AUTO_RESUME_DURATION_SEC = 5;
+const DEFAULT_BUFFER_BEHIND_SEC = 10;
+const DEFAULT_BUFFERING_GOAL_SEC = 20;
 const DEFAULT_SEGMENT_RETRY_LIMIT = 3;
+const HIGH_BITRATE_BUFFER_BEHIND_SEC = 6;
+const HIGH_BITRATE_BUFFERING_GOAL_SEC = 12;
+const HIGH_BITRATE_THRESHOLD_BPS = 30_000_000;
+const MAX_PLAYBACK_RATE = 4;
+const MIN_PLAYBACK_RATE = 0.25;
 
 type CastMetadataInstance =
+    | framework.messages.AudiobookChapterMediaMetadata
     | framework.messages.GenericMediaMetadata
     | framework.messages.MovieMediaMetadata
     | framework.messages.MusicTrackMediaMetadata
     | framework.messages.PhotoMediaMetadata
     | framework.messages.TvShowMediaMetadata;
+
+type PartialSessionStatePayload<
+    T extends { sessionState: framework.messages.SessionState }
+> = Omit<T, 'sessionState'> & {
+    sessionState?: framework.messages.SessionState | null;
+};
 
 /**
  * Convert a pure MediaMetadataSpec into a CAF MediaMetadata class instance.
@@ -33,6 +54,17 @@ function buildCafMetadata(spec: MediaMetadataSpec): CastMetadataInstance {
     const images = spec.posterUrl ? [new messages.Image(spec.posterUrl)] : [];
 
     switch (spec.kind) {
+        case 'audiobook': {
+            const meta = new messages.AudiobookChapterMediaMetadata();
+
+            meta.title = spec.title;
+            meta.bookTitle = spec.bookTitle ?? '';
+            meta.chapterTitle = spec.chapterTitle ?? '';
+            meta.chapterNumber = spec.chapterNumber ?? 0;
+            meta.images = images;
+
+            return meta;
+        }
         case 'movie': {
             const meta = new messages.MovieMediaMetadata();
 
@@ -88,6 +120,29 @@ function buildCafMetadata(spec: MediaMetadataSpec): CastMetadataInstance {
 }
 
 /**
+ * Build a CAF QueueItem from a pure CastQueueSyncItem descriptor.
+ * @param item - Queue item specification.
+ * @returns CAF QueueItem instance.
+ */
+function buildCafQueueItem(
+    item: CastQueueSyncItem
+): framework.messages.QueueItem {
+    const { messages } = cast.framework;
+    const mediaInfo = new messages.MediaInformation();
+
+    mediaInfo.contentId = item.contentId;
+    mediaInfo.contentType = item.contentType;
+    mediaInfo.metadata = buildCafMetadata(item.metadata);
+
+    const queueItem = new messages.QueueItem(item.itemId);
+
+    queueItem.itemId = item.itemId;
+    queueItem.media = mediaInfo;
+
+    return queueItem;
+}
+
+/**
  * Map a SubtitleEdgeType string to CAF TextTrackEdgeType.
  * @param edgeType - Domain subtitle edge type.
  * @returns CAF TextTrackEdgeType enum value.
@@ -112,12 +167,47 @@ function toCafEdgeType(
 }
 
 /**
- * Narrow an unknown value to a plain key-value record.
+ * Narrow an unknown value to a non-array plain key-value record.
  * @param value - Candidate value.
- * @returns True if non-null object.
+ * @returns True if non-null plain object.
  */
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-    return typeof value === 'object' && value !== null;
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Normalize an RFC 5646 language tag to lowercase hyphenated form.
+ * @param language - Candidate language tag.
+ * @returns Normalized language tag or empty string.
+ */
+function normalizeLanguageTag(language: string | null | undefined): string {
+    return language ? language.trim().toLowerCase().replace(/_/g, '-') : '';
+}
+
+/**
+ * Match a track language tag against a normalized RFC 5646 target language prefix.
+ * @param trackLanguage - Candidate track language tag.
+ * @param targetLanguage - Normalized non-empty target language tag.
+ * @returns True when the tags match exactly or by RFC 5646 prefix.
+ */
+function matchesLanguageTag(
+    trackLanguage: string | undefined,
+    targetLanguage: string
+): boolean {
+    const track = normalizeLanguageTag(trackLanguage);
+
+    if (!track) {
+        return false;
+    }
+
+    if (track === targetLanguage) {
+        return true;
+    }
+
+    return (
+        track.startsWith(`${targetLanguage}-`) ||
+        targetLanguage.startsWith(`${track}-`)
+    );
 }
 
 /**
@@ -151,26 +241,191 @@ function readFiniteNumber(value: unknown): number | null {
 }
 
 /**
- * Build resilient Shaka streaming buffer and retry configuration for CAF playback.
+ * Read a non-empty string property from an untrusted record.
+ * @param record - Object record.
+ * @param key - Property name.
+ * @returns Non-empty string or null.
+ */
+function readNonEmptyString(
+    record: Readonly<Record<string, unknown>>,
+    key: string
+): string | null {
+    const value = record[key];
+
+    return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * Validate a RepeatMode string from transferred session state.
+ * @param value - Candidate RepeatMode value.
+ * @returns Valid RepeatMode or null.
+ */
+function parseTransferRepeatMode(value: unknown): RepeatMode | null {
+    if (
+        value === 'RepeatAll' ||
+        value === 'RepeatNone' ||
+        value === 'RepeatOne'
+    ) {
+        return value;
+    }
+
+    return null;
+}
+
+/**
+ * Validate and freeze a Jellyfin SessionTransferState record from CAF Stream Transfer customData.
+ * @param value - Untrusted jellyfinTransfer payload.
+ * @returns Frozen SessionTransferState or null when invalid.
+ */
+function parseSessionTransferState(
+    value: unknown
+): SessionTransferState | null {
+    if (!isRecord(value)) {
+        return null;
+    }
+
+    const rawAuth = value['auth'];
+    const rawQueueItems = value['queueItems'];
+    const rawPreferences = value['preferences'];
+
+    if (
+        !isRecord(rawAuth) ||
+        !Array.isArray(rawQueueItems) ||
+        !isRecord(rawPreferences)
+    ) {
+        return null;
+    }
+
+    const accessToken = readNonEmptyString(rawAuth, 'accessToken');
+    const clientVersion = readNonEmptyString(rawAuth, 'clientVersion');
+    const deviceId = readNonEmptyString(rawAuth, 'deviceId');
+    const deviceName = readNonEmptyString(rawAuth, 'deviceName');
+    const serverAddress = readNonEmptyString(rawAuth, 'serverAddress');
+    const currentIndex = readFiniteNumber(value['currentIndex']);
+    const playbackRate = readFiniteNumber(value['playbackRate']);
+    const repeatMode = parseTransferRepeatMode(value['repeatMode']);
+    const startPositionTicks = readFiniteNumber(value['startPositionTicks']);
+
+    if (
+        !accessToken ||
+        !clientVersion ||
+        !deviceId ||
+        !deviceName ||
+        !serverAddress ||
+        !classifyServerAddress(serverAddress).isValid ||
+        currentIndex === null ||
+        playbackRate === null ||
+        playbackRate <= 0 ||
+        repeatMode === null ||
+        startPositionTicks === null ||
+        startPositionTicks < 0
+    ) {
+        return null;
+    }
+
+    const queueItems: JellyfinItem[] = rawQueueItems.filter(
+        (entry): entry is JellyfinItem => isRecord(entry)
+    );
+
+    return Object.freeze({
+        auth: Object.freeze({
+            accessToken,
+            clientVersion,
+            deviceId,
+            deviceName,
+            serverAddress
+        }),
+        currentIndex: Math.trunc(currentIndex),
+        playbackRate,
+        preferences: parseReceiverPreferences(rawPreferences),
+        queueItems: Object.freeze(queueItems),
+        repeatMode,
+        startPositionTicks: Math.round(startPositionTicks)
+    });
+}
+
+/**
+ * Estimate incoming stream bitrate in bps from LoadRequestData metadata, HLS URL query, or measured bandwidth hint.
+ * @param loadRequestData - Incoming CAF LoadRequestData.
+ * @param bandwidthHintBps - Measured BitrateTest hint in bps, if available.
+ * @returns Estimated stream bitrate in bits per second.
+ */
+function resolveEstimatedBitrateBps(
+    loadRequestData: Readonly<{
+        media?: Readonly<{
+            contentId?: string;
+            customData?: unknown;
+        }> | null;
+    }>,
+    bandwidthHintBps: number | null
+): number {
+    const customData: unknown = loadRequestData.media?.customData;
+
+    if (isRecord(customData)) {
+        const explicitBitrate = readFiniteNumber(customData['bitrate']);
+
+        if (explicitBitrate !== null && explicitBitrate > 0) {
+            return explicitBitrate;
+        }
+    }
+
+    const match = /[?&]VideoBitrate=(\d+)/i.exec(
+        loadRequestData.media?.contentId ?? ''
+    );
+
+    if (match?.[1]) {
+        const parsed = Number(match[1]);
+
+        if (parsed > 0) {
+            return parsed;
+        }
+    }
+
+    return bandwidthHintBps ?? 0;
+}
+
+/**
+ * Build resilient adaptive Shaka streaming buffer, retry, and ABR configuration for CAF playback.
+ * @param highBitrate - True for high-bitrate 4K streams (>= 30 Mbps) requiring tighter MSE memory bounds.
+ * @param autoResumeDurationSec - Active auto-resume threshold in seconds.
+ * @param bandwidthHintBps - Positive measured bandwidth estimate in bps, or null.
  * @returns Read-only Shaka configuration record.
  */
-function buildShakaConfig(): Readonly<Record<string, unknown>> {
-    return {
-        streaming: {
-            bufferBehind: 10,
-            bufferingGoal: 20,
-            rebufferingGoal: 2,
-            retryParameters: {
-                backoffFactor: 2,
-                baseDelay: 500,
-                fuzzFactor: 0.3,
-                maxAttempts: 4,
-                timeout: 15_000
-            },
-            stallEnabled: true,
-            stallThreshold: 1
-        }
+function buildShakaConfig(
+    highBitrate: boolean,
+    autoResumeDurationSec: number,
+    bandwidthHintBps: number | null
+): Readonly<Record<string, unknown>> {
+    const baseBufferingGoal = highBitrate
+        ? HIGH_BITRATE_BUFFERING_GOAL_SEC
+        : DEFAULT_BUFFERING_GOAL_SEC;
+    const streaming = {
+        bufferBehind: highBitrate
+            ? HIGH_BITRATE_BUFFER_BEHIND_SEC
+            : DEFAULT_BUFFER_BEHIND_SEC,
+        bufferingGoal: Math.max(baseBufferingGoal, autoResumeDurationSec),
+        rebufferingGoal: 2,
+        retryParameters: {
+            backoffFactor: 2,
+            baseDelay: 500,
+            fuzzFactor: 0.3,
+            maxAttempts: 4,
+            timeout: 15_000
+        },
+        stallEnabled: true,
+        stallThreshold: 1
     };
+
+    if (bandwidthHintBps !== null) {
+        return {
+            abr: {
+                defaultBandwidthEstimate: bandwidthHintBps
+            },
+            streaming
+        };
+    }
+
+    return { streaming };
 }
 
 /**
@@ -182,7 +437,54 @@ export function createCafRuntime(): CastRuntimePort {
     const playerManager = context.getPlayerManager();
     let activePlaybackConfig: framework.PlaybackConfig | null = null;
     let authProvider: CastAuthHeaderProvider | null = null;
+    let handlingLocalRateRequest = false;
     let pendingAutoResumeDurationSec = DEFAULT_AUTO_RESUME_DURATION_SEC;
+    let streamingBandwidthHintBps: number | null = null;
+
+    /**
+     * Read all CAF DeviceCapabilities flags into a frozen RawDeviceCapabilities snapshot.
+     * @returns Frozen RawDeviceCapabilities.
+     */
+    function readRawDeviceCapabilities(): RawDeviceCapabilities {
+        const caps = context.getDeviceCapabilities();
+        const {
+            CAST_LITE_ONLY,
+            DISPLAY_SUPPORTED,
+            DPAD_INPUT_SUPPORTED,
+            HI_RES_AUDIO_SUPPORTED,
+            IS_DOLBY_ATMOS_SUPPORTED,
+            IS_DV_SUPPORTED,
+            IS_GROUP,
+            IS_HDR_SUPPORTED,
+            SLEEP_TIMER_OVERLAY_SUPPORTED,
+            TOUCH_INPUT_SUPPORTED
+        } = cast.framework.system.DeviceCapabilities;
+
+        return Object.freeze({
+            castLiteOnly: Boolean(caps?.[CAST_LITE_ONLY]),
+            displaySupported: Boolean(caps?.[DISPLAY_SUPPORTED]),
+            dolbyAtmosSupported: Boolean(caps?.[IS_DOLBY_ATMOS_SUPPORTED]),
+            dpadInputSupported: Boolean(caps?.[DPAD_INPUT_SUPPORTED]),
+            dvSupported: Boolean(caps?.[IS_DV_SUPPORTED]),
+            hdrSupported: Boolean(caps?.[IS_HDR_SUPPORTED]),
+            hiResAudioSupported: Boolean(caps?.[HI_RES_AUDIO_SUPPORTED]),
+            isGroup: Boolean(caps?.[IS_GROUP]),
+            sleepTimerOverlaySupported: Boolean(
+                caps?.[SLEEP_TIMER_OVERLAY_SUPPORTED]
+            ),
+            touchInputSupported: Boolean(caps?.[TOUCH_INPUT_SUPPORTED])
+        });
+    }
+
+    /**
+     * Read the active CAF player playback rate with a safe fallback to 1x.
+     * @returns Positive finite playback rate.
+     */
+    function readNormalizedPlaybackRate(): number {
+        const rate = playerManager.getPlaybackRate();
+
+        return Number.isFinite(rate) && rate > 0 ? rate : 1;
+    }
 
     /**
      * Attach Jellyfin Authorization headers to outgoing CAF media requests when configured.
@@ -221,47 +523,147 @@ export function createCafRuntime(): CastRuntimePort {
                 context.removeCustomMessageListener(namespace, handler);
             };
         },
+        applyAudioTrack: (trackId: number, language?: string): boolean => {
+            try {
+                const manager = playerManager.getAudioTracksManager();
+
+                if (manager.getTrackById(trackId)) {
+                    manager.setActiveById(trackId);
+
+                    return true;
+                }
+
+                const trimmedLanguage = language?.trim();
+
+                if (
+                    trimmedLanguage &&
+                    manager.getTracksByLanguage(trimmedLanguage).length > 0
+                ) {
+                    manager.setActiveByLanguage(trimmedLanguage);
+
+                    return true;
+                }
+
+                return false;
+            } catch {
+                return false;
+            }
+        },
         applyTextTrack: (
             trackIndex: number | null,
-            styleSpec: TextTrackStyleSpec
+            styleSpec: TextTrackStyleSpec,
+            language?: string | null
         ): void => {
-            const manager = playerManager.getTextTracksManager();
+            try {
+                const manager = playerManager.getTextTracksManager();
 
-            if (trackIndex == null) {
-                manager.setActiveByIds(null);
+                if (trackIndex == null) {
+                    manager.setActiveByIds(null);
 
+                    return;
+                }
+
+                const availableTracks = manager.getTracks();
+                let resolvedTrackId: number | undefined = availableTracks.find(
+                    (track) => track.trackId === trackIndex
+                )?.trackId;
+
+                if (resolvedTrackId === undefined) {
+                    const normalizedLanguage = normalizeLanguageTag(language);
+
+                    if (normalizedLanguage) {
+                        const inbandMatch = availableTracks.find(
+                            (track) =>
+                                Boolean(track.isInband) &&
+                                matchesLanguageTag(
+                                    track.language,
+                                    normalizedLanguage
+                                )
+                        );
+                        const fallbackMatch =
+                            inbandMatch ??
+                            availableTracks.find((track) =>
+                                matchesLanguageTag(
+                                    track.language,
+                                    normalizedLanguage
+                                )
+                            );
+
+                        resolvedTrackId = fallbackMatch?.trackId;
+                    }
+                }
+
+                if (resolvedTrackId === undefined) {
+                    return;
+                }
+
+                const style = new cast.framework.messages.TextTrackStyle();
+
+                style.backgroundColor = styleSpec.backgroundColor;
+                style.edgeColor = styleSpec.edgeColor;
+                style.edgeType = toCafEdgeType(styleSpec.edgeType);
+                style.fontFamily = styleSpec.fontFamily;
+                style.fontScale = styleSpec.fontScale;
+                style.foregroundColor = styleSpec.foregroundColor;
+                style.windowColor = styleSpec.windowColor;
+                style.windowType =
+                    cast.framework.messages.TextTrackWindowType.NONE;
+
+                manager.setTextTrackStyle(style);
+                manager.setActiveByIds([resolvedTrackId]);
+            } catch {
                 return;
             }
-
-            const exists = manager
-                .getTracks()
-                .some((track) => track.trackId === trackIndex);
-
-            if (!exists) {
-                return;
-            }
-
-            const style = new cast.framework.messages.TextTrackStyle();
-
-            style.backgroundColor = styleSpec.backgroundColor;
-            style.edgeColor = styleSpec.edgeColor;
-            style.edgeType = toCafEdgeType(styleSpec.edgeType);
-            style.fontFamily = styleSpec.fontFamily;
-            style.fontScale = styleSpec.fontScale;
-            style.foregroundColor = styleSpec.foregroundColor;
-            style.windowColor = styleSpec.windowColor;
-            style.windowType = cast.framework.messages.TextTrackWindowType.NONE;
-
-            manager.setTextTrackStyle(style);
-            manager.setActiveByIds([trackIndex]);
         },
         canDisplayType: (
             mimeType: string,
             codecs?: string,
             width?: number,
-            height?: number
-        ): boolean => context.canDisplayType(mimeType, codecs, width, height),
+            height?: number,
+            framerate?: number
+        ): boolean =>
+            context.canDisplayType(mimeType, codecs, width, height, framerate),
+        findInPlaceAudioTrackId: (
+            audioStreamIndex: number,
+            language?: string | null
+        ): number | undefined => {
+            try {
+                const tracks = playerManager
+                    .getAudioTracksManager()
+                    .getTracks();
+
+                if (tracks.length <= 1) {
+                    return undefined;
+                }
+
+                const exactMatch = tracks.find(
+                    (track) => track.trackId === audioStreamIndex
+                );
+
+                if (exactMatch) {
+                    return exactMatch.trackId;
+                }
+
+                const normalizedLanguage = normalizeLanguageTag(language);
+
+                if (!normalizedLanguage) {
+                    return undefined;
+                }
+
+                const languageMatches = tracks.filter((track) =>
+                    matchesLanguageTag(track.language, normalizedLanguage)
+                );
+                const [firstMatch, secondMatch] = languageMatches;
+
+                return firstMatch && !secondMatch
+                    ? firstMatch.trackId
+                    : undefined;
+            } catch {
+                return undefined;
+            }
+        },
         getCurrentTimeSec: (): number => playerManager.getCurrentTimeSec(),
+        getPlaybackRate: (): number => readNormalizedPlaybackRate(),
         getPlaybackTelemetry: (): PlaybackTelemetry | null => {
             try {
                 const rawStats: unknown = playerManager.getStats();
@@ -294,24 +696,8 @@ export function createCafRuntime(): CastRuntimePort {
 
             return senders[0]?.id ?? null;
         },
-        getRawDeviceCapabilities: (): RawDeviceCapabilities => {
-            const caps = context.getDeviceCapabilities();
-            const {
-                DISPLAY_SUPPORTED,
-                HI_RES_AUDIO_SUPPORTED,
-                IS_DOLBY_ATMOS_SUPPORTED,
-                IS_DV_SUPPORTED,
-                IS_HDR_SUPPORTED
-            } = cast.framework.system.DeviceCapabilities;
-
-            return Object.freeze({
-                displaySupported: Boolean(caps?.[DISPLAY_SUPPORTED]),
-                dolbyAtmosSupported: Boolean(caps?.[IS_DOLBY_ATMOS_SUPPORTED]),
-                dvSupported: Boolean(caps?.[IS_DV_SUPPORTED]),
-                hdrSupported: Boolean(caps?.[IS_HDR_SUPPORTED]),
-                hiResAudioSupported: Boolean(caps?.[HI_RES_AUDIO_SUPPORTED])
-            });
-        },
+        getRawDeviceCapabilities: (): RawDeviceCapabilities =>
+            readRawDeviceCapabilities(),
         installInterceptors: (
             handlers: CastInterceptorHandlers
         ): (() => void) => {
@@ -354,6 +740,94 @@ export function createCafRuntime(): CastRuntimePort {
                 }
             );
 
+            register<framework.messages.EditAudioTracksRequestData>(
+                MessageType.EDIT_AUDIO_TRACKS,
+                (request) => {
+                    if (handlers.onEditAudioTracks?.(request.language)) {
+                        return null;
+                    }
+
+                    return request;
+                }
+            );
+
+            register<framework.messages.SetPlaybackRateRequestData>(
+                MessageType.SET_PLAYBACK_RATE,
+                (request) => {
+                    if (handlingLocalRateRequest) {
+                        return request;
+                    }
+
+                    let targetRate: number | undefined;
+
+                    if (
+                        typeof request.playbackRate === 'number' &&
+                        Number.isFinite(request.playbackRate) &&
+                        request.playbackRate > 0
+                    ) {
+                        targetRate = request.playbackRate;
+                    } else if (
+                        typeof request.relativePlaybackRate === 'number' &&
+                        Number.isFinite(request.relativePlaybackRate) &&
+                        request.relativePlaybackRate > 0
+                    ) {
+                        targetRate =
+                            readNormalizedPlaybackRate() *
+                            request.relativePlaybackRate;
+                    }
+
+                    if (
+                        targetRate !== undefined &&
+                        handlers.onSetPlaybackRate?.(targetRate)
+                    ) {
+                        return null;
+                    }
+
+                    return request;
+                }
+            );
+
+            register<
+                PartialSessionStatePayload<framework.messages.StoreSessionResponseData>
+            >(MessageType.SESSION_STATE, (response) => {
+                const transferState = handlers.onStoreSession?.();
+
+                if (transferState && response.sessionState) {
+                    const existingCustomData: unknown =
+                        response.sessionState.customData;
+
+                    response.sessionState.customData = {
+                        ...(isRecord(existingCustomData)
+                            ? existingCustomData
+                            : {}),
+                        jellyfinTransfer: transferState
+                    };
+                }
+
+                return response;
+            });
+
+            register<
+                PartialSessionStatePayload<framework.messages.ResumeSessionRequestData>
+            >(MessageType.RESUME_SESSION, (request) => {
+                const customData: unknown = request.sessionState?.customData;
+
+                if (isRecord(customData)) {
+                    const transferState = parseSessionTransferState(
+                        customData['jellyfinTransfer']
+                    );
+
+                    if (
+                        transferState &&
+                        handlers.onResumeSession?.(transferState)
+                    ) {
+                        return null;
+                    }
+                }
+
+                return request;
+            });
+
             register<framework.messages.RequestData>(
                 MessageType.STOP,
                 (request) => {
@@ -379,6 +853,10 @@ export function createCafRuntime(): CastRuntimePort {
             return (): void => {
                 register(MessageType.SEEK, null);
                 register(MessageType.EDIT_TRACKS_INFO, null);
+                register(MessageType.EDIT_AUDIO_TRACKS, null);
+                register(MessageType.SET_PLAYBACK_RATE, null);
+                register(MessageType.SESSION_STATE, null);
+                register(MessageType.RESUME_SESSION, null);
                 register(MessageType.STOP, null);
                 register(MessageType.QUEUE_UPDATE, null);
             };
@@ -410,7 +888,13 @@ export function createCafRuntime(): CastRuntimePort {
                     messages.HlsVideoSegmentFormat.MPEG2_TS;
             }
 
-            mediaInfo.tracks = spec.tracks.map((trackSpec) => {
+            const subtitleTracks: framework.messages.Track[] = [];
+
+            for (const trackSpec of spec.tracks) {
+                if (trackSpec.isHlsInband) {
+                    continue;
+                }
+
                 const track = new messages.Track(
                     trackSpec.trackId,
                     messages.TrackType.TEXT
@@ -418,12 +902,32 @@ export function createCafRuntime(): CastRuntimePort {
 
                 track.subtype = messages.TextTrackType.SUBTITLES;
                 track.name = trackSpec.name;
-                track.trackContentId = trackSpec.contentId;
-                track.trackContentType = trackSpec.contentType;
                 track.language = trackSpec.language;
 
-                return track;
-            });
+                if (!trackSpec.isClientRendered) {
+                    track.trackContentId = trackSpec.contentId;
+                    track.trackContentType = trackSpec.contentType;
+                }
+
+                subtitleTracks.push(track);
+            }
+
+            const audioTracks =
+                spec.customData.playMethod !== 'Transcode'
+                    ? (spec.audioTracks ?? []).map((audioSpec) => {
+                          const track = new messages.Track(
+                              audioSpec.trackId,
+                              messages.TrackType.AUDIO
+                          );
+
+                          track.name = audioSpec.name;
+                          track.language = audioSpec.language;
+
+                          return track;
+                      })
+                    : [];
+
+            mediaInfo.tracks = [...subtitleTracks, ...audioTracks];
 
             const loadRequest = new messages.LoadRequestData();
 
@@ -433,6 +937,10 @@ export function createCafRuntime(): CastRuntimePort {
 
             if (spec.currentTime !== undefined) {
                 loadRequest.currentTime = spec.currentTime;
+            }
+
+            if (spec.playbackRate !== undefined && spec.playbackRate !== 1) {
+                loadRequest.playbackRate = spec.playbackRate;
             }
 
             await playerManager.load(loadRequest);
@@ -465,6 +973,38 @@ export function createCafRuntime(): CastRuntimePort {
                 activePlaybackConfig.autoResumeDuration = seconds;
             }
         },
+        setPlaybackRate: (rate: number): void => {
+            if (!Number.isFinite(rate) || rate <= 0) {
+                return;
+            }
+
+            const clamped = Math.min(
+                MAX_PLAYBACK_RATE,
+                Math.max(MIN_PLAYBACK_RATE, rate)
+            );
+            const request =
+                new cast.framework.messages.SetPlaybackRateRequestData();
+
+            request.playbackRate = clamped;
+            handlingLocalRateRequest = true;
+
+            try {
+                playerManager.sendLocalMediaRequest(request);
+            } finally {
+                handlingLocalRateRequest = false;
+            }
+        },
+        setStreamingBandwidthHint: (bitrateBps: number): void => {
+            if (!Number.isFinite(bitrateBps) || bitrateBps <= 0) {
+                return;
+            }
+
+            streamingBandwidthHintBps = bitrateBps;
+
+            if (activePlaybackConfig) {
+                activePlaybackConfig.initialBandwidth = bitrateBps;
+            }
+        },
         start: (): void => {
             const { Command } = cast.framework.messages;
             const { Controls, ControlsButton, ControlsSlot } =
@@ -473,13 +1013,56 @@ export function createCafRuntime(): CastRuntimePort {
 
             playbackConfig.autoPauseDuration = DEFAULT_AUTO_PAUSE_DURATION_SEC;
             playbackConfig.autoResumeDuration = pendingAutoResumeDurationSec;
+            playbackConfig.enableSmoothLiveRefresh = true;
             playbackConfig.segmentRequestRetryLimit =
                 DEFAULT_SEGMENT_RETRY_LIMIT;
-            playbackConfig.shakaConfig = buildShakaConfig();
+
+            if (streamingBandwidthHintBps !== null) {
+                playbackConfig.initialBandwidth = streamingBandwidthHintBps;
+            }
+
+            playbackConfig.shakaConfig = buildShakaConfig(
+                false,
+                pendingAutoResumeDurationSec,
+                streamingBandwidthHintBps
+            );
             playbackConfig.manifestRequestHandler = applyAuthHeader;
             playbackConfig.segmentRequestHandler = applyAuthHeader;
             playbackConfig.captionsRequestHandler = applyAuthHeader;
             activePlaybackConfig = playbackConfig;
+
+            playerManager.setMediaPlaybackInfoHandler(
+                (
+                    loadRequestData: framework.messages.LoadRequestData,
+                    config: framework.PlaybackConfig
+                ): framework.PlaybackConfig => {
+                    const estimatedBitrateBps = resolveEstimatedBitrateBps(
+                        loadRequestData,
+                        streamingBandwidthHintBps
+                    );
+                    const isHighBitrate =
+                        estimatedBitrateBps >= HIGH_BITRATE_THRESHOLD_BPS;
+                    const nextConfig = Object.assign(
+                        new cast.framework.PlaybackConfig(),
+                        config,
+                        {
+                            autoResumeDuration: pendingAutoResumeDurationSec,
+                            enableSmoothLiveRefresh: true,
+                            shakaConfig: buildShakaConfig(
+                                isHighBitrate,
+                                pendingAutoResumeDurationSec,
+                                streamingBandwidthHintBps
+                            )
+                        }
+                    );
+
+                    if (streamingBandwidthHintBps !== null) {
+                        nextConfig.initialBandwidth = streamingBandwidthHintBps;
+                    }
+
+                    return nextConfig;
+                }
+            );
 
             const options = new cast.framework.CastReceiverOptions();
 
@@ -490,14 +1073,20 @@ export function createCafRuntime(): CastRuntimePort {
                 Command.QUEUE_NEXT |
                 Command.QUEUE_PREV |
                 Command.STREAM_TRANSFER |
-                Command.EDIT_TRACKS;
+                Command.EDIT_TRACKS |
+                Command.PLAYBACK_RATE;
 
+            context.start(options);
+
+            const caps = readRawDeviceCapabilities();
             const controls = Controls.getInstance();
 
             controls.clearDefaultSlotAssignments();
             controls.assignButton(
                 ControlsSlot.SLOT_SECONDARY_1,
-                ControlsButton.QUEUE_PREV
+                caps.touchInputSupported
+                    ? ControlsButton.CAPTIONS
+                    : ControlsButton.QUEUE_PREV
             );
             controls.assignButton(
                 ControlsSlot.SLOT_PRIMARY_1,
@@ -511,8 +1100,6 @@ export function createCafRuntime(): CastRuntimePort {
                 ControlsSlot.SLOT_SECONDARY_2,
                 ControlsButton.QUEUE_NEXT
             );
-
-            context.start(options);
         },
         stop: (): void => {
             playerManager.stop();
@@ -529,6 +1116,12 @@ export function createCafRuntime(): CastRuntimePort {
             };
             const onPaused = (): void => {
                 callbacks.onPaused(playerManager.getCurrentTimeSec());
+            };
+            const onRateChange = (): void => {
+                callbacks.onRateChange?.(
+                    readNormalizedPlaybackRate(),
+                    playerManager.getCurrentTimeSec()
+                );
             };
             const onTimeUpdate = (): void => {
                 callbacks.onTimeUpdate(playerManager.getCurrentTimeSec());
@@ -585,6 +1178,7 @@ export function createCafRuntime(): CastRuntimePort {
             );
             playerManager.addEventListener(EventType.PLAYING, onPlaying);
             playerManager.addEventListener(EventType.PAUSE, onPaused);
+            playerManager.addEventListener(EventType.RATE_CHANGE, onRateChange);
             playerManager.addEventListener(EventType.TIME_UPDATE, onTimeUpdate);
             playerManager.addEventListener(
                 EventType.PLAYER_LOAD_COMPLETE,
@@ -607,6 +1201,10 @@ export function createCafRuntime(): CastRuntimePort {
                 );
                 playerManager.removeEventListener(EventType.PLAYING, onPlaying);
                 playerManager.removeEventListener(EventType.PAUSE, onPaused);
+                playerManager.removeEventListener(
+                    EventType.RATE_CHANGE,
+                    onRateChange
+                );
                 playerManager.removeEventListener(
                     EventType.TIME_UPDATE,
                     onTimeUpdate
@@ -679,11 +1277,11 @@ export function createCafRuntime(): CastRuntimePort {
                 .map((entry) => entry.itemId)
                 .filter((id): id is number => typeof id === 'number');
 
-            if (existingIds.length > 0) {
-                queueManager.removeItems(existingIds);
-            }
-
             if (items.length === 0) {
+                if (existingIds.length > 0) {
+                    queueManager.removeItems(existingIds);
+                }
+
                 return;
             }
 
@@ -693,23 +1291,65 @@ export function createCafRuntime(): CastRuntimePort {
                       Math.min(Math.trunc(currentIndex), items.length - 1)
                   )
                 : 0;
-            const { messages } = cast.framework;
-            const queueItems = items.slice(safeStartIndex).map((item) => {
-                const mediaInfo = new messages.MediaInformation();
+            const currentItemId = queueManager.getCurrentItem()?.itemId;
 
-                mediaInfo.contentId = item.contentId;
-                mediaInfo.contentType = item.contentType;
-                mediaInfo.metadata = buildCafMetadata(item.metadata);
+            if (typeof currentItemId === 'number') {
+                const removableIds = existingIds.filter(
+                    (id) => id !== currentItemId
+                );
 
-                const queueItem = new messages.QueueItem(item.itemId);
+                if (removableIds.length > 0) {
+                    queueManager.removeItems(removableIds);
+                }
 
-                queueItem.itemId = item.itemId;
-                queueItem.media = mediaInfo;
+                const usedIds = new Set<number>([currentItemId]);
+                let nextFallbackId = 1;
+                const allocateQueueItem = (
+                    item: CastQueueSyncItem
+                ): framework.messages.QueueItem => {
+                    let resolvedId = item.itemId;
 
-                return queueItem;
-            });
+                    if (usedIds.has(resolvedId)) {
+                        while (usedIds.has(nextFallbackId)) {
+                            nextFallbackId += 1;
+                        }
 
-            queueManager.insertItems(queueItems);
+                        resolvedId = nextFallbackId;
+                        nextFallbackId += 1;
+                    }
+
+                    usedIds.add(resolvedId);
+
+                    return buildCafQueueItem(
+                        resolvedId === item.itemId
+                            ? item
+                            : { ...item, itemId: resolvedId }
+                    );
+                };
+
+                const prevItems = items
+                    .slice(0, safeStartIndex)
+                    .map(allocateQueueItem);
+                const nextItems = items
+                    .slice(safeStartIndex + 1)
+                    .map(allocateQueueItem);
+
+                if (prevItems.length > 0) {
+                    queueManager.insertItems(prevItems, currentItemId);
+                }
+
+                if (nextItems.length > 0) {
+                    queueManager.insertItems(nextItems);
+                }
+
+                return;
+            }
+
+            if (existingIds.length > 0) {
+                queueManager.removeItems(existingIds);
+            }
+
+            queueManager.insertItems(items.map(buildCafQueueItem));
         }
     });
 }

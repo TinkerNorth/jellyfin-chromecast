@@ -18,6 +18,7 @@ import type {
     DisplayPreferencesDto,
     JellyfinItem,
     LyricResponseDto,
+    MediaAttachment,
     MediaSegmentsResult,
     PlaybackInfoRequest,
     PlaybackInfoResponse
@@ -25,7 +26,10 @@ import type {
 import type { CanvasSubtitleRenderer } from '../../subtitles/canvasSubtitleRenderer';
 import {
     createMediaEnricher,
-    PREFERENCES_WAIT_TIMEOUT_MS
+    MAX_FONT_ATTACHMENTS,
+    MAX_TRICKPLAY_CACHE_ENTRIES,
+    PREFERENCES_WAIT_TIMEOUT_MS,
+    quoteCssFontFamily
 } from '../mediaEnricher';
 import { createBitrateResolver } from '../playbackResolver';
 
@@ -236,6 +240,9 @@ describe('mediaEnricher', () => {
         );
         await unauthenticated.prefetchNextItem(NEXT_EPISODE);
         await unauthenticated.loadClientSubtitle('pgs', '/subs/1.sup');
+        await unauthenticated.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'Font.ttf', Index: 1 }
+        ]);
         expect(events).toHaveLength(0);
 
         const disposedEnricher = createMediaEnricher({
@@ -260,6 +267,9 @@ describe('mediaEnricher', () => {
         );
         await disposedEnricher.prefetchNextItem(NEXT_EPISODE);
         await disposedEnricher.loadClientSubtitle('ass', '/subs/1.ass');
+        await disposedEnricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'Font.ttf', Index: 1 }
+        ]);
         expect(client.getDisplayPreferences).not.toHaveBeenCalled();
 
         const activeEnricher = createMediaEnricher({
@@ -281,6 +291,12 @@ describe('mediaEnricher', () => {
         await activeEnricher.fetchTrickplayTile('');
         await activeEnricher.prefetchNextItem({ Name: 'No ID' });
         await activeEnricher.loadClientSubtitle('pgs', '');
+        await activeEnricher.loadFontAttachments('', 'ms-1', [
+            { FileName: 'Font.ttf', Index: 1 }
+        ]);
+        await activeEnricher.loadFontAttachments('item-1', '', [
+            { FileName: 'Font.ttf', Index: 1 }
+        ]);
         expect(events).toHaveLength(0);
     });
 
@@ -363,10 +379,8 @@ describe('mediaEnricher', () => {
         await enricher.fetchPreferences();
         expect(events).toHaveLength(2);
 
-        // waitForPreferences resolves immediately when idle
         await enricher.waitForPreferences();
 
-        // waitForPreferences awaits in-flight fetch, handles superseded fetches, and respects caller AbortSignal
         mode = 'slow';
 
         const firstSlow = enricher.fetchPreferences();
@@ -384,8 +398,20 @@ describe('mediaEnricher', () => {
         const secondWait = enricher.waitForPreferences();
 
         resolveFirst?.(null);
+        await Promise.all([firstSlow, waitingNormal]);
+
+        let thirdWaitSettled = false;
+        const thirdWait = (async (): Promise<void> => {
+            await enricher.waitForPreferences();
+            thirdWaitSettled = true;
+        })();
+
+        await flushMicrotasks();
+        expect(thirdWaitSettled).toBe(false);
+
         resolveSlow?.({ CustomPrefs: { ambientClock24h: 'true' } });
-        await Promise.all([firstSlow, waitingNormal, secondSlow, secondWait]);
+        await Promise.all([secondSlow, secondWait, thirdWait]);
+        expect(thirdWaitSettled).toBe(true);
 
         const pendingAbort = enricher.fetchPreferences();
 
@@ -604,7 +630,7 @@ describe('mediaEnricher', () => {
             recordedRequests[0]?.DeviceProfile.SubtitleProfiles.map(
                 (s) => s.Format
             )
-        ).toStrictEqual(['vtt', 'vtt']);
+        ).toStrictEqual(['vtt', 'vtt', 'ttml']);
 
         // Superseding in-flight ep-2 prefetch with ep-3 cleans up properly without clobbering ep-3
         let resolveFirstSlow: ((item: JellyfinItem) => void) | undefined;
@@ -663,7 +689,7 @@ describe('mediaEnricher', () => {
         expect(events).toHaveLength(2);
     });
 
-    test('downloads, parses, and renders PGS and ASS client subtitles, handles aborts/disposal/errors, and clears cleanly', async () => {
+    test('downloads, parses, and renders PGS and ASS client subtitles, dispatches ClientSubtitleLoadFailed on real errors, and ignores aborts/disposal', async () => {
         const events: ReceiverEvent[] = [];
         const subtitleRenderer = createMockSubtitleRenderer();
         const bitrateResolver = createBitrateResolver(
@@ -673,8 +699,10 @@ describe('mediaEnricher', () => {
         let disposed = false;
         let currentTimeSec = 2.5;
         let resolvePgs: ((bytes: Uint8Array) => void) | undefined;
+        let rejectPgs: ((err: Error) => void) | undefined;
         let resolveAss: ((text: string) => void) | undefined;
-        let fetchMode: 'error' | 'ok' | 'slow' = 'ok';
+        let rejectAss: ((err: Error) => void) | undefined;
+        let fetchMode: 'abortError' | 'error' | 'ok' | 'slow' = 'ok';
 
         const client = createMockClient({
             fetchBinary: vi.fn(() => {
@@ -683,9 +711,18 @@ describe('mediaEnricher', () => {
                 }
 
                 if (fetchMode === 'slow') {
-                    return new Promise<Uint8Array>((resolve) => {
+                    return new Promise<Uint8Array>((resolve, reject) => {
                         resolvePgs = resolve;
+                        rejectPgs = reject;
                     });
+                }
+
+                if (fetchMode === 'abortError') {
+                    const abortErr = new Error('Aborted');
+
+                    abortErr.name = 'AbortError';
+
+                    return Promise.reject(abortErr);
                 }
 
                 return Promise.reject(new Error('pgs 404'));
@@ -696,8 +733,9 @@ describe('mediaEnricher', () => {
                 }
 
                 if (fetchMode === 'slow') {
-                    return new Promise<string>((resolve) => {
+                    return new Promise<string>((resolve, reject) => {
                         resolveAss = resolve;
+                        rejectAss = reject;
                     });
                 }
 
@@ -732,14 +770,29 @@ describe('mediaEnricher', () => {
         ).toHaveLength(1);
         expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(3.25);
 
-        // Network errors swallowed cleanly
         fetchMode = 'error';
         await enricher.loadClientSubtitle('pgs', 'https://jf.example/bad.sup');
         await enricher.loadClientSubtitle('ass', 'https://jf.example/bad.ass');
         expect(subtitleRenderer.setPgsTrack).toHaveBeenCalledTimes(1);
         expect(subtitleRenderer.setAssTrack).toHaveBeenCalledTimes(1);
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 3.25,
+                type: 'ClientSubtitleLoadFailed'
+            },
+            {
+                currentMediaTimeSec: 3.25,
+                type: 'ClientSubtitleLoadFailed'
+            }
+        ]);
 
-        // Clear aborts pending download and clears canvas
+        fetchMode = 'abortError';
+        await enricher.loadClientSubtitle(
+            'pgs',
+            'https://jf.example/aborted.sup'
+        );
+        expect(events).toHaveLength(2);
+
         fetchMode = 'slow';
 
         const abortedPgs = enricher.loadClientSubtitle(
@@ -753,6 +806,16 @@ describe('mediaEnricher', () => {
         expect(subtitleRenderer.clear).toHaveBeenCalledTimes(1);
         expect(subtitleRenderer.setPgsTrack).toHaveBeenCalledTimes(1);
 
+        const abortedErrorPgs = enricher.loadClientSubtitle(
+            'pgs',
+            'https://jf.example/slow-err.sup'
+        );
+
+        enricher.clearClientSubtitle();
+        rejectPgs?.(new Error('network error after abort'));
+        await abortedErrorPgs;
+        expect(events).toHaveLength(2);
+
         const abortedAss = enricher.loadClientSubtitle(
             'ass',
             'https://jf.example/slow.ass'
@@ -761,10 +824,9 @@ describe('mediaEnricher', () => {
         enricher.clearClientSubtitle();
         resolveAss?.(SAMPLE_ASS);
         await abortedAss;
-        expect(subtitleRenderer.clear).toHaveBeenCalledTimes(2);
+        expect(subtitleRenderer.clear).toHaveBeenCalledTimes(3);
         expect(subtitleRenderer.setAssTrack).toHaveBeenCalledTimes(1);
 
-        // Disposed mid-download skips setPgsTrack / setAssTrack
         const disposedPgs = enricher.loadClientSubtitle(
             'pgs',
             'https://jf.example/dispose.sup'
@@ -788,6 +850,62 @@ describe('mediaEnricher', () => {
         resolveAss?.(SAMPLE_ASS);
         await disposedAss;
         expect(subtitleRenderer.setAssTrack).toHaveBeenCalledTimes(1);
+
+        disposed = false;
+
+        const disposedErrorAss = enricher.loadClientSubtitle(
+            'ass',
+            'https://jf.example/dispose-err.ass'
+        );
+
+        await flushMicrotasks();
+        disposed = true;
+        rejectAss?.(new Error('failed after dispose'));
+        await disposedErrorAss;
+        expect(events).toHaveLength(2);
+    });
+
+    test('uses optional getEffectiveTimeSec for client subtitle rendering while dispatching raw getCurrentTimeSec on failure', async () => {
+        const events: ReceiverEvent[] = [];
+        const subtitleRenderer = createMockSubtitleRenderer();
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        let shouldFail = false;
+        const client = createMockClient({
+            fetchText: vi.fn(() =>
+                shouldFail
+                    ? Promise.reject(new Error('subtitle timeout'))
+                    : Promise.resolve(SAMPLE_ASS)
+            )
+        });
+        const enricher = createMediaEnricher({
+            bitrateResolver,
+            dispatch: (e) => {
+                events.push(e);
+            },
+            getCapabilities: () => CAPS,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getClient: () => client,
+            getCurrentTimeSec: () => 12.5,
+            getEffectiveTimeSec: () => 312.5,
+            getMaxBitrateOverride: () => null,
+            isDisposed: () => false,
+            subtitleRenderer
+        });
+
+        await enricher.loadClientSubtitle('ass', 'https://jf.example/sub.ass');
+        expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(312.5);
+
+        shouldFail = true;
+        await enricher.loadClientSubtitle('ass', 'https://jf.example/bad.ass');
+        expect(events).toStrictEqual([
+            {
+                currentMediaTimeSec: 12.5,
+                type: 'ClientSubtitleLoadFailed'
+            }
+        ]);
     });
 
     test('bounds waitForPreferences with timeout, respects pre-aborted and live signals, and clears timers cleanly', async () => {
@@ -1038,5 +1156,486 @@ describe('mediaEnricher', () => {
         }
 
         defaultEnricher.dispose();
+    });
+
+    test('evicts least-recently-used Trickplay tiles and revokes their object URLs when exceeding cache bound', async () => {
+        expect(MAX_TRICKPLAY_CACHE_ENTRIES).toBe(12);
+
+        const events: ReceiverEvent[] = [];
+        const subtitleRenderer = createMockSubtitleRenderer();
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        let nextBlobIndex = 0;
+        const revokedUrls: string[] = [];
+        const createObjectUrl = vi.fn((): string => {
+            nextBlobIndex += 1;
+
+            return `blob:https://jf.example/lru-${nextBlobIndex}`;
+        });
+        const revokeObjectUrl = vi.fn((url: string): void => {
+            revokedUrls.push(url);
+        });
+        const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+        const client = createMockClient({
+            fetchBinary: vi.fn(() => Promise.resolve(jpegBytes))
+        });
+        const enricher = createMediaEnricher({
+            bitrateResolver,
+            createObjectUrl,
+            dispatch: (e) => {
+                events.push(e);
+            },
+            getCapabilities: () => CAPS,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getClient: () => client,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => null,
+            isDisposed: () => false,
+            maxTrickplayCacheEntries: 2,
+            revokeObjectUrl,
+            subtitleRenderer
+        });
+
+        const tile0 = 'https://jf.example/Videos/m-1/Trickplay/320/0.jpg';
+        const tile1 = 'https://jf.example/Videos/m-1/Trickplay/320/1.jpg';
+        const tile2 = 'https://jf.example/Videos/m-1/Trickplay/320/2.jpg';
+
+        await enricher.fetchTrickplayTile(tile0);
+        await enricher.fetchTrickplayTile(tile1);
+        expect(revokedUrls).toStrictEqual([]);
+
+        await enricher.fetchTrickplayTile(tile0);
+        expect(client.fetchBinary).toHaveBeenCalledTimes(2);
+
+        await enricher.fetchTrickplayTile(tile2);
+        expect(client.fetchBinary).toHaveBeenCalledTimes(3);
+        expect(revokedUrls).toStrictEqual(['blob:https://jf.example/lru-2']);
+
+        await enricher.fetchTrickplayTile(tile0);
+        expect(client.fetchBinary).toHaveBeenCalledTimes(3);
+
+        await enricher.fetchTrickplayTile(tile1);
+        expect(client.fetchBinary).toHaveBeenCalledTimes(4);
+        expect(revokedUrls).toStrictEqual([
+            'blob:https://jf.example/lru-2',
+            'blob:https://jf.example/lru-3'
+        ]);
+
+        enricher.dispose();
+        expect(revokedUrls).toStrictEqual([
+            'blob:https://jf.example/lru-2',
+            'blob:https://jf.example/lru-3',
+            'blob:https://jf.example/lru-1',
+            'blob:https://jf.example/lru-4'
+        ]);
+    });
+
+    test('loads up to 8 origin-scoped MKV font attachments, skips non-fonts/invalid/cross-origin entries, and cleans up on clear/abort/dispose', async () => {
+        expect(MAX_FONT_ATTACHMENTS).toBe(8);
+
+        const subtitleRenderer = createMockSubtitleRenderer();
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        const fontBytes = new Uint8Array([0x00, 0x01, 0x00, 0x00]);
+        const registeredFamilies: string[] = [];
+        const cleanedFamilies: string[] = [];
+        let disposed = false;
+        let fetchMode: 'failOne' | 'ok' | 'slow' = 'ok';
+        let resolveSlowFetch: ((bytes: Uint8Array) => void) | undefined;
+        let resolveSlowRegister: ((cleanup: () => void) => void) | undefined;
+        let slowRegister = false;
+
+        const client = createMockClient({
+            fetchBinary: vi.fn((url: string) => {
+                if (fetchMode === 'failOne' && url.endsWith('/Attachments/2')) {
+                    return Promise.reject(new Error('font 404'));
+                }
+
+                if (fetchMode === 'slow') {
+                    return new Promise<Uint8Array>((resolve) => {
+                        resolveSlowFetch = resolve;
+                    });
+                }
+
+                return Promise.resolve(fontBytes);
+            })
+        });
+
+        const registerFontFace = vi.fn(
+            (family: string): Promise<(() => void) | undefined> => {
+                registeredFamilies.push(family);
+
+                if (slowRegister) {
+                    return new Promise<() => void>((resolve) => {
+                        resolveSlowRegister = resolve;
+                    });
+                }
+
+                if (family === 'NoCleanup') {
+                    return Promise.resolve(undefined);
+                }
+
+                return Promise.resolve(() => {
+                    cleanedFamilies.push(family);
+                });
+            }
+        );
+
+        const enricher = createMediaEnricher({
+            bitrateResolver,
+            dispatch: vi.fn(),
+            getCapabilities: () => CAPS,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getClient: () => client,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => null,
+            isDisposed: () => disposed,
+            registerFontFace,
+            subtitleRenderer
+        });
+
+        await enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'cover.jpg', Index: 0, MimeType: 'image/jpeg' }
+        ]);
+        expect(client.fetchBinary).not.toHaveBeenCalled();
+
+        const mixedAttachments: MediaAttachment[] = [
+            { FileName: 'cover.png', Index: 0, MimeType: 'image/png' },
+            {
+                FileName: 'fonts/OpenSans-Regular.ttf',
+                Index: 1,
+                MimeType: 'application/x-truetype-font'
+            },
+            {
+                FileName: 'sub\\NotoSans.otf',
+                Index: 2,
+                MimeType: 'font/otf'
+            },
+            {
+                DeliveryUrl: 'https://evil.example/evil.ttf',
+                FileName: 'Evil.ttf',
+                Index: 3,
+                MimeType: 'font/ttf'
+            },
+            {
+                FileName: '.ttf',
+                Index: 4,
+                MimeType: 'font/ttf'
+            },
+            {
+                FileName: 'MissingIndex.ttf',
+                MimeType: 'font/ttf'
+            },
+            {
+                Codec: 'woff2',
+                FileName: undefined,
+                Index: 5
+            },
+            {
+                FileName: 'NoCleanup.woff2',
+                Index: 6,
+                MimeType: 'font/woff2'
+            },
+            {
+                DeliveryUrl: '/Videos/item-1/ms-1/Attachments/7',
+                FileName: 'RelativePath.ttf',
+                Index: 7,
+                MimeType: 'font/ttf'
+            },
+            {
+                FileName: 'CappedOut.ttf',
+                Index: 8,
+                MimeType: 'font/ttf'
+            }
+        ];
+
+        fetchMode = 'failOne';
+        await enricher.loadFontAttachments('item-1', 'ms-1', mixedAttachments);
+        expect(registeredFamilies).toStrictEqual([
+            'OpenSans-Regular',
+            'NoCleanup',
+            'RelativePath'
+        ]);
+        expect(cleanedFamilies).toStrictEqual([]);
+
+        enricher.clearFontAttachments();
+        expect(cleanedFamilies).toStrictEqual([
+            'OpenSans-Regular',
+            'RelativePath'
+        ]);
+
+        fetchMode = 'ok';
+        await enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'TrackOne.ttf', Index: 1, MimeType: 'font/ttf' }
+        ]);
+        await enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'TrackTwo.ttf', Index: 2, MimeType: 'font/ttf' }
+        ]);
+        expect(cleanedFamilies).toContain('TrackOne');
+        expect(cleanedFamilies).not.toContain('TrackTwo');
+
+        enricher.dispose();
+        expect(cleanedFamilies).toContain('TrackTwo');
+
+        fetchMode = 'slow';
+
+        const abortedFetch = enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'AbortedFetch.ttf', Index: 1, MimeType: 'font/ttf' }
+        ]);
+
+        enricher.clearFontAttachments();
+        resolveSlowFetch?.(fontBytes);
+        await abortedFetch;
+        expect(registeredFamilies).not.toContain('AbortedFetch');
+
+        const disposedFetch = enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'DisposedFetch.ttf', Index: 1, MimeType: 'font/ttf' }
+        ]);
+
+        await flushMicrotasks();
+        disposed = true;
+        resolveSlowFetch?.(fontBytes);
+        await disposedFetch;
+        expect(registeredFamilies).not.toContain('DisposedFetch');
+
+        disposed = false;
+        fetchMode = 'ok';
+        slowRegister = true;
+
+        let lateCleanupCalled = false;
+        const abortedRegister = enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'AbortedReg.ttf', Index: 1, MimeType: 'font/ttf' }
+        ]);
+
+        await flushMicrotasks();
+        enricher.clearFontAttachments();
+        resolveSlowRegister?.(() => {
+            lateCleanupCalled = true;
+        });
+        await abortedRegister;
+        expect(lateCleanupCalled).toBe(true);
+
+        let lateDisposedCleanupCalled = false;
+        const disposedRegister = enricher.loadFontAttachments(
+            'item-1',
+            'ms-1',
+            [{ FileName: 'DisposedReg.ttf', Index: 1, MimeType: 'font/ttf' }]
+        );
+
+        await flushMicrotasks();
+        disposed = true;
+        resolveSlowRegister?.(() => {
+            lateDisposedCleanupCalled = true;
+        });
+        await disposedRegister;
+        expect(lateDisposedCleanupCalled).toBe(true);
+    });
+
+    test('uses browser FontFace API by default when available and no-ops safely when FontFace or document is missing', async () => {
+        const subtitleRenderer = createMockSubtitleRenderer();
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        const fontBytes = new Uint8Array([0x00, 0x01, 0x00, 0x00]);
+        const client = createMockClient({
+            fetchBinary: vi.fn(() => Promise.resolve(fontBytes))
+        });
+        const enricher = createMediaEnricher({
+            bitrateResolver,
+            dispatch: vi.fn(),
+            getCapabilities: () => CAPS,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getClient: () => client,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => null,
+            isDisposed: () => false,
+            subtitleRenderer
+        });
+
+        await enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'Fallback.ttf', Index: 1, MimeType: 'font/ttf' }
+        ]);
+        expect(client.fetchBinary).toHaveBeenCalledTimes(1);
+
+        /**
+         * Minimal FontFace test double for verifying browser font registration and cleanup.
+         */
+        class FakeFontFace {
+            public readonly family: string;
+            public readonly source: BufferSource;
+
+            /**
+             * Construct a FakeFontFace.
+             * @param family - CSS font family name.
+             * @param source - Raw font bytes.
+             */
+            constructor(family: string, source: BufferSource) {
+                this.family = family;
+                this.source = source;
+            }
+
+            /**
+             * Resolve the loaded FontFace instance.
+             * @returns Promise resolving to this FakeFontFace.
+             */
+            public load(): Promise<FakeFontFace> {
+                return Promise.resolve(this);
+            }
+        }
+
+        const addedFaces: FakeFontFace[] = [];
+        const deletedFaces: FakeFontFace[] = [];
+
+        try {
+            vi.stubGlobal('FontFace', FakeFontFace);
+            await enricher.loadFontAttachments('item-1', 'ms-1', [
+                { FileName: 'NoDoc.ttf', Index: 1, MimeType: 'font/ttf' }
+            ]);
+            expect(addedFaces).toHaveLength(0);
+
+            vi.stubGlobal('document', {
+                fonts: {
+                    add: (face: FakeFontFace): void => {
+                        addedFaces.push(face);
+                    },
+                    delete: (face: FakeFontFace): boolean => {
+                        deletedFaces.push(face);
+
+                        return true;
+                    }
+                }
+            });
+
+            await enricher.loadFontAttachments('item-1', 'ms-1', [
+                { FileName: 'AnimeFont.ttf', Index: 1, MimeType: 'font/ttf' },
+                { FileName: '04b_03.ttf', Index: 2, MimeType: 'font/ttf' },
+                {
+                    FileName: 'Noto Sans (Bold).otf',
+                    Index: 3,
+                    MimeType: 'font/otf'
+                },
+                {
+                    FileName: 'Bad"Quote\r\nFont.ttf',
+                    Index: 4,
+                    MimeType: 'font/ttf'
+                }
+            ]);
+            expect(addedFaces).toHaveLength(4);
+            expect(addedFaces.map((face) => face.family)).toStrictEqual([
+                '"AnimeFont"',
+                '"04b_03"',
+                '"Noto Sans (Bold)"',
+                '"Bad\\"QuoteFont"'
+            ]);
+            expect(quoteCssFontFamily('Back\\Slash"Name\r\n')).toBe(
+                '"Back\\\\Slash\\"Name"'
+            );
+            expect(deletedFaces).toHaveLength(0);
+
+            enricher.clearFontAttachments();
+            expect(deletedFaces).toStrictEqual(addedFaces);
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    test('invalidates subtitle cache and redraws at effective time after registering MKV fonts, skipping redraw when zero fonts load or aborted/disposed', async () => {
+        const callOrder: string[] = [];
+        const invalidateCache = vi.fn(() => {
+            callOrder.push('invalidateCache');
+        });
+        const renderAtTime = vi.fn((timeSec: number) => {
+            callOrder.push(`renderAtTime:${timeSec}`);
+        });
+        const subtitleRenderer = {
+            ...createMockSubtitleRenderer(),
+            invalidateCache,
+            renderAtTime
+        };
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        const fontBytes = new Uint8Array([0x00, 0x01, 0x00, 0x00]);
+        let disposed = false;
+        let resolveSecond: ((bytes: Uint8Array) => void) | undefined;
+        let holdSecond = false;
+
+        const client = createMockClient({
+            fetchBinary: vi.fn((url: string) => {
+                if (holdSecond && url.endsWith('/Attachments/2')) {
+                    return new Promise<Uint8Array>((resolve) => {
+                        resolveSecond = resolve;
+                    });
+                }
+
+                return Promise.resolve(fontBytes);
+            })
+        });
+
+        let returnCleanup = true;
+        const enricher = createMediaEnricher({
+            bitrateResolver,
+            dispatch: vi.fn(),
+            getCapabilities: () => CAPS,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getClient: () => client,
+            getCurrentTimeSec: () => 5,
+            getEffectiveTimeSec: () => 125.5,
+            getMaxBitrateOverride: () => null,
+            isDisposed: () => disposed,
+            registerFontFace: vi.fn(() =>
+                Promise.resolve(returnCleanup ? vi.fn() : undefined)
+            ),
+            subtitleRenderer
+        });
+
+        await enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'Custom.ttf', Index: 1, MimeType: 'font/ttf' }
+        ]);
+        expect(callOrder).toStrictEqual([
+            'invalidateCache',
+            'renderAtTime:125.5'
+        ]);
+
+        // Zero fonts registered does not invalidate or redraw
+        callOrder.length = 0;
+        returnCleanup = false;
+        await enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'NoOp.ttf', Index: 1, MimeType: 'font/ttf' }
+        ]);
+        expect(callOrder).toStrictEqual([]);
+
+        // Aborted after first font registers must not redraw
+        returnCleanup = true;
+        holdSecond = true;
+
+        const abortedDual = enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'Fast.ttf', Index: 1, MimeType: 'font/ttf' },
+            { FileName: 'Slow.ttf', Index: 2, MimeType: 'font/ttf' }
+        ]);
+
+        await flushMicrotasks();
+        enricher.clearFontAttachments();
+        resolveSecond?.(fontBytes);
+        await abortedDual;
+        expect(callOrder).toStrictEqual([]);
+
+        // Disposed after first font registers must not redraw
+        const disposedDual = enricher.loadFontAttachments('item-1', 'ms-1', [
+            { FileName: 'Fast.ttf', Index: 1, MimeType: 'font/ttf' },
+            { FileName: 'Slow.ttf', Index: 2, MimeType: 'font/ttf' }
+        ]);
+
+        await flushMicrotasks();
+        disposed = true;
+        resolveSecond?.(fontBytes);
+        await disposedDual;
+        expect(callOrder).toStrictEqual([]);
     });
 });

@@ -122,13 +122,19 @@
                         <div
                             id="quickconnect-code-box"
                             class="quickConnectBox d-none"
+                            aria-live="polite"
                         >
                             <span class="fieldLabel">Quick Connect Code</span>
                             <div
                                 id="quickconnect-code"
                                 class="quickConnectCode"
+                                tabindex="-1"
                             ></div>
-                            <p id="quickconnect-status" class="privacyNote"></p>
+                            <p
+                                id="quickconnect-status"
+                                class="privacyNote"
+                                aria-live="polite"
+                            ></p>
                             <div class="buttonRow">
                                 <button
                                     id="quickconnect-cancel-button"
@@ -183,6 +189,7 @@
                     id="reachability-results"
                     class="reachabilityList d-none"
                     aria-live="polite"
+                    dir="auto"
                 ></ul>
 
                 <div id="mixed-content-helper" class="helperBox d-none">
@@ -218,8 +225,16 @@
                         <h2 id="server-setup-heading" class="cardTitle">
                             Server Cast Receiver Setup
                         </h2>
-                        <p id="server-setup-status" class="sectionSub"></p>
-                        <p id="server-setup-list" class="privacyNote"></p>
+                        <p
+                            id="server-setup-status"
+                            class="sectionSub"
+                            dir="auto"
+                        ></p>
+                        <p
+                            id="server-setup-list"
+                            class="privacyNote"
+                            dir="auto"
+                        ></p>
                     </div>
                 </div>
                 <div class="buttonRow">
@@ -247,12 +262,17 @@
             >
                 <div class="sectionHeader">
                     <div>
-                        <h2 id="preferences-heading" class="cardTitle">
+                        <h2
+                            id="preferences-heading"
+                            class="cardTitle"
+                            tabindex="-1"
+                        >
                             Receiver Preferences
                         </h2>
                         <p
                             id="connection-summary"
                             class="connectionSummary"
+                            dir="auto"
                         ></p>
                     </div>
                     <button

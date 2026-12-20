@@ -1,4 +1,4 @@
-import { buildServerUrl } from '../jellyfin/client';
+import { buildImageUrl, buildServerUrl } from '../jellyfin/client';
 import type {
     JellyfinItem,
     MediaSourceInfo,
@@ -11,9 +11,17 @@ export const TICKS_PER_SECOND = 10_000_000;
 
 export type HlsSegmentFormat = 'FMP4' | 'TS';
 
+export interface AudioTrackSpec {
+    readonly language: string;
+    readonly name: string;
+    readonly trackId: number;
+}
+
 export interface ExternalSubtitleTrackSpec {
     readonly contentId: string;
-    readonly contentType: 'text/vtt';
+    readonly contentType: 'application/ttml+xml' | 'text/vtt';
+    readonly isClientRendered?: boolean;
+    readonly isHlsInband?: boolean;
     readonly language: string;
     readonly name: string;
     readonly trackId: number;
@@ -21,6 +29,7 @@ export interface ExternalSubtitleTrackSpec {
 
 export interface StreamInfo {
     readonly audioStreamIndex: number | null;
+    readonly audioTracks: readonly AudioTrackSpec[];
     readonly canClientSeek: boolean;
     readonly contentType: string;
     readonly hlsSegmentFormat: HlsSegmentFormat | null;
@@ -104,14 +113,30 @@ export function normalizeMediaSource(source: MediaSourceInfo): MediaSourceInfo {
 }
 
 /**
- * Choose the optimal playable MediaSourceInfo (DirectPlay > DirectStream > Transcode).
+ * Choose the optimal playable MediaSourceInfo (preferredMediaSourceId if playable, else DirectPlay > DirectStream > Transcode).
  * @param versions - Candidate MediaSourceInfo list from Jellyfin PlaybackInfo.
+ * @param preferredMediaSourceId - Optional preferred MediaSourceId to honor first when playable.
  * @returns Normalized chosen MediaSourceInfo, or null if none can play.
  */
 export function selectOptimalMediaSource(
-    versions: readonly MediaSourceInfo[]
+    versions: readonly MediaSourceInfo[],
+    preferredMediaSourceId?: string | null
 ): MediaSourceInfo | null {
     const normalized = versions.map(normalizeMediaSource);
+
+    if (preferredMediaSourceId) {
+        const preferred = normalized.find(
+            (s) =>
+                s.Id === preferredMediaSourceId &&
+                (Boolean(s.SupportsDirectPlay) ||
+                    Boolean(s.SupportsDirectStream) ||
+                    Boolean(s.SupportsTranscoding))
+        );
+
+        if (preferred) {
+            return preferred;
+        }
+    }
 
     return (
         normalized.find((s) => s.SupportsDirectPlay) ??
@@ -148,9 +173,9 @@ export function resolveHlsSegmentFormat(
 }
 
 /**
- * Resolve initial CAF LoadRequestData.activeTrackIds so disabled or non-VTT subtitles stay inactive on CAF.
+ * Resolve initial CAF LoadRequestData.activeTrackIds so disabled or client-rendered subtitles stay inactive on CAF.
  * @param subtitleStreamIndex - Selected subtitle stream index, or null/-1 when disabled.
- * @param tracks - Optional registered CAF VTT subtitle tracks to validate track presence.
+ * @param tracks - Optional registered CAF subtitle tracks to validate track presence and exclude client-rendered tracks.
  * @returns Active track ID list (empty when subtitles are off or client-rendered).
  */
 export function resolveInitialActiveTrackIds(
@@ -161,19 +186,49 @@ export function resolveInitialActiveTrackIds(
         return Object.freeze([]);
     }
 
-    if (
-        tracks &&
-        !tracks.some((track) => track.trackId === subtitleStreamIndex)
-    ) {
-        return Object.freeze([]);
+    if (tracks) {
+        const matched = tracks.find(
+            (track) => track.trackId === subtitleStreamIndex
+        );
+
+        if (!matched || matched.isClientRendered) {
+            return Object.freeze([]);
+        }
     }
 
     return Object.freeze([subtitleStreamIndex]);
 }
 
 /**
- * Build pure external VTT subtitle track specifications for a media source.
- * Excludes client-rendered PGS/ASS/SSA tracks so CAF/Shaka never parses them as WebVTT.
+ * Build audio track metadata specifications for CAF media track exposure.
+ * @param mediaSource - Selected MediaSourceInfo.
+ * @returns Frozen array of AudioTrackSpec entries.
+ */
+export function buildAudioTrackSpecs(
+    mediaSource: MediaSourceInfo
+): readonly AudioTrackSpec[] {
+    const streams = mediaSource.MediaStreams ?? [];
+    const tracks: AudioTrackSpec[] = [];
+
+    for (const stream of streams) {
+        if (stream.Type !== 'Audio' || stream.Index == null) {
+            continue;
+        }
+
+        tracks.push(
+            Object.freeze({
+                language: stream.Language ?? 'und',
+                name: stream.DisplayTitle ?? `Audio ${stream.Index}`,
+                trackId: stream.Index
+            })
+        );
+    }
+
+    return Object.freeze(tracks);
+}
+
+/**
+ * Build subtitle track specifications for CAF (external VTT/TTML, HLS in-band VTT, and client-rendered PGS/ASS/SSA metadata entries).
  * @param mediaSource - Selected MediaSourceInfo.
  * @param serverAddress - Jellyfin server base URL.
  * @returns Frozen array of ExternalSubtitleTrackSpec entries.
@@ -186,16 +241,51 @@ export function buildExternalSubtitleTracks(
     const tracks: ExternalSubtitleTrackSpec[] = [];
 
     for (const stream of streams) {
-        if (
-            stream.Type !== 'Subtitle' ||
-            stream.DeliveryMethod !== 'External' ||
-            stream.Index == null ||
-            !stream.DeliveryUrl ||
-            classifyClientSubtitleFormat(stream.Codec) !== null
-        ) {
+        if (stream.Type !== 'Subtitle' || stream.Index == null) {
             continue;
         }
 
+        if (stream.DeliveryMethod === 'Hls') {
+            const codec = stream.Codec?.trim().toLowerCase();
+
+            if (codec && codec !== 'vtt' && codec !== 'webvtt') {
+                continue;
+            }
+
+            tracks.push(
+                Object.freeze({
+                    contentId: '',
+                    contentType: 'text/vtt',
+                    isHlsInband: true,
+                    language: stream.Language ?? 'und',
+                    name: stream.DisplayTitle ?? `Subtitle ${stream.Index}`,
+                    trackId: stream.Index
+                })
+            );
+            continue;
+        }
+
+        if (stream.DeliveryMethod !== 'External' || !stream.DeliveryUrl) {
+            continue;
+        }
+
+        if (classifyClientSubtitleFormat(stream.Codec) !== null) {
+            tracks.push(
+                Object.freeze({
+                    contentId: '',
+                    contentType: 'text/vtt',
+                    isClientRendered: true,
+                    language: stream.Language ?? 'und',
+                    name: stream.DisplayTitle ?? `Subtitle ${stream.Index}`,
+                    trackId: stream.Index
+                })
+            );
+            continue;
+        }
+
+        const isTtml =
+            stream.Codec?.trim().toLowerCase() === 'ttml' ||
+            /\.ttml(?:$|\?)/i.test(stream.DeliveryUrl);
         const contentId = stream.IsExternalUrl
             ? stream.DeliveryUrl
             : buildServerUrl(serverAddress, stream.DeliveryUrl);
@@ -203,7 +293,7 @@ export function buildExternalSubtitleTracks(
         tracks.push(
             Object.freeze({
                 contentId,
-                contentType: 'text/vtt',
+                contentType: isTtml ? 'application/ttml+xml' : 'text/vtt',
                 language: stream.Language ?? 'und',
                 name: stream.DisplayTitle ?? `Subtitle ${stream.Index}`,
                 trackId: stream.Index
@@ -265,11 +355,58 @@ export function buildStreamInfo(
     serverAddress: string,
     accessToken: string
 ): StreamInfo {
+    const isPhoto =
+        item.Type === 'Photo' || item.MediaType?.toLowerCase() === 'photo';
+
+    if (isPhoto) {
+        const itemId = item.Id ?? '';
+        const primaryTag = item.ImageTags?.['Primary'];
+        let photoUrl = '';
+
+        if (itemId) {
+            if (primaryTag) {
+                photoUrl = buildImageUrl(
+                    serverAddress,
+                    itemId,
+                    'Primary',
+                    primaryTag
+                );
+            } else {
+                const downloadParams = new URLSearchParams({
+                    api_key: accessToken
+                });
+
+                photoUrl = buildServerUrl(
+                    serverAddress,
+                    `Items/${encodeURIComponent(itemId)}/Download?${downloadParams.toString()}`
+                );
+            }
+        }
+
+        return Object.freeze({
+            audioStreamIndex: null,
+            audioTracks: Object.freeze([]),
+            canClientSeek: false,
+            contentType: 'image/jpeg',
+            hlsSegmentFormat: null,
+            isLive: false,
+            mediaSource,
+            playerStartPositionTicks: 0,
+            playMethod: 'DirectPlay',
+            startPositionTicks: 0,
+            subtitleStreamIndex: null,
+            tracks: Object.freeze([]),
+            url: photoUrl
+        });
+    }
+
     const requestedStart =
         startPositionTicks != null && Number.isFinite(startPositionTicks)
             ? Math.max(0, startPositionTicks)
             : 0;
     const isAudio = item.MediaType?.toLowerCase() === 'audio';
+    const isLive = Boolean(mediaSource.IsInfiniteStream);
+    const audioTracks = buildAudioTrackSpecs(mediaSource);
     const tracks = buildExternalSubtitleTracks(mediaSource, serverAddress);
     const subtitleStreamIndex = mediaSource.DefaultSubtitleStreamIndex ?? null;
     const audioStreamIndex = mediaSource.DefaultAudioStreamIndex ?? null;
@@ -288,12 +425,13 @@ export function buildStreamInfo(
 
         return Object.freeze({
             audioStreamIndex,
-            canClientSeek: true,
+            audioTracks,
+            canClientSeek: !isLive,
             contentType: resolveContentType(item, container, false),
             hlsSegmentFormat: null,
-            isLive: Boolean(mediaSource.IsInfiniteStream),
+            isLive,
             mediaSource,
-            playerStartPositionTicks: requestedStart,
+            playerStartPositionTicks: isLive ? 0 : requestedStart,
             playMethod,
             startPositionTicks: requestedStart,
             subtitleStreamIndex,
@@ -311,10 +449,11 @@ export function buildStreamInfo(
 
     return Object.freeze({
         audioStreamIndex,
+        audioTracks,
         canClientSeek: hls,
         contentType: resolveContentType(item, container, hls),
         hlsSegmentFormat: resolveHlsSegmentFormat(mediaSource),
-        isLive: Boolean(mediaSource.IsInfiniteStream),
+        isLive,
         mediaSource,
         playerStartPositionTicks: hls ? requestedStart : 0,
         playMethod: 'Transcode',

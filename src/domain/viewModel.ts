@@ -6,10 +6,12 @@ import {
     formatMiscInfo,
     resolveBackdropImageUrl,
     resolveCriticVerdict,
+    resolveCurrentChapterName,
     resolvePlayedIndicator,
-    resolvePrimaryImageUrl,
-    resolveProgressBarState
+    resolveProgressBarState,
+    resolveThumbnailImageUrl
 } from './formatting';
+import { secondsToTicks } from './mediaSource';
 import { getNextQueueItem } from './queue';
 import type {
     DetailsViewModel,
@@ -103,9 +105,7 @@ function buildUpNextViewModel(
     const nextItem = nextEntry.item;
 
     return Object.freeze({
-        artworkUrl:
-            resolveBackdropImageUrl(nextItem, serverAddress) ??
-            resolvePrimaryImageUrl(nextItem, serverAddress),
+        artworkUrl: resolveThumbnailImageUrl(nextItem, serverAddress),
         countdownSec: state.upNextCountdownSec,
         subtitle: nextItem.SeriesName ?? formatMiscInfo(nextItem),
         title: formatDisplayName(nextItem)
@@ -165,12 +165,19 @@ export function deriveViewModel(
                   url: state.trickplayBlobUrl
               })
             : null;
+    const trickplayChapterName = trickplay
+        ? resolveCurrentChapterName(
+              state.session.item,
+              secondsToTicks(trickplay.timestampSec)
+          )
+        : null;
 
     return Object.freeze({
         ambientClock: state.ambientClock,
         details: buildDetailsViewModel(state),
         errorBanner: state.errorBanner,
         loading: buildLoadingViewModel(state, serverAddress),
+        locale: state.locale,
         mediaBadges: showMediaBadges
             ? buildMediaBadges(state.session, state.telemetry)
             : Object.freeze([]),
@@ -190,6 +197,7 @@ export function deriveViewModel(
             ? buildPlaybackStats(state.session, state.telemetry)
             : null,
         trickplay,
+        trickplayChapterName,
         upNext: buildUpNextViewModel(state, isPlayerActive, serverAddress),
         waiting: state.waitingBackdrop
     });

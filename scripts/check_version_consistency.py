@@ -3,8 +3,8 @@
 
 Usage:
     python3 scripts/check_version_consistency.py
-    python3 scripts/check_version_consistency.py --tag v3.1.0
-    python3 scripts/check_version_consistency.py --tag v3.1.0 --print-notes
+    python3 scripts/check_version_consistency.py --tag v4.1.0
+    python3 scripts/check_version_consistency.py --tag v4.1.0 --print-notes
 """
 
 from __future__ import annotations
@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--tag",
         default=None,
-        help="Release tag to validate (e.g. v3.1.0). Defaults to GitHub Actions tag env if set.",
+        help="Release tag to validate (e.g. v4.1.0). Defaults to GitHub Actions tag env if set.",
     )
     parser.add_argument(
         "--print-notes",
