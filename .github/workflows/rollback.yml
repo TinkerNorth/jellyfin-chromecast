@@ -1,10 +1,10 @@
-name: Rollback Pages
+name: Rollback Production
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Stable release tag to roll back to (e.g. v4.1.0; prereleases rejected)'
+        description: 'Stable release tag to roll back to (e.g. v4.4.0; prereleases rejected)'
         required: true
         type: string
       reason:
@@ -13,23 +13,22 @@ on:
         type: string
 
 concurrency:
-  group: rollback-pages
+  group: rollback-production
   cancel-in-progress: false
 
 permissions: {}
 
 jobs:
-  rollback-pages:
-    name: Roll back Cast Receiver on GitHub Pages
+  rollback-production:
+    name: Roll back Cast Receiver on AWS S3 & CloudFront
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
-      pages: write
     environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      name: production
+      url: https://jellyfin-cast.tinkernorth.com/
     steps:
       - name: Download and verify immutable release archive
         shell: bash
@@ -44,7 +43,7 @@ jobs:
           reason="${INPUT_REASON}"
 
           if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Rollback tag must be a stable SemVer tag (e.g. v4.1.0); prereleases are rejected: ${tag}" >&2
+            echo "::error::Rollback tag must be a stable SemVer tag (e.g. v4.4.0); prereleases are rejected: ${tag}" >&2
             exit 1
           fi
           if [[ -z "${reason//[[:space:]]/}" ]]; then
@@ -77,23 +76,48 @@ jobs:
             exit 1
           fi
 
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Sync verified archive to S3 and invalidate CloudFront
+        shell: bash
+        env:
+          AWS_CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.AWS_CLOUDFRONT_DISTRIBUTION_ID }}
+          AWS_S3_BUCKET: ${{ vars.AWS_S3_BUCKET }}
+          INPUT_REASON: ${{ inputs.reason }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_TAG#v}"
+          archive="jellyfin-chromecast-${version}.zip"
+
+          if [[ -d dist/assets ]]; then
+            aws s3 sync dist/assets "s3://${AWS_S3_BUCKET}/assets" \
+              --delete \
+              --cache-control "public, max-age=31536000, immutable"
+          fi
+          aws s3 sync dist "s3://${AWS_S3_BUCKET}" \
+            --delete \
+            --exclude "assets/*" \
+            --exclude "_headers" \
+            --exclude "CNAME" \
+            --cache-control "no-cache"
+
+          invalidation_id="$(aws cloudfront create-invalidation \
+            --distribution-id "${AWS_CLOUDFRONT_DISTRIBUTION_ID}" \
+            --paths "/" "/index.html" "/settings" "/settings/" "/settings.html" \
+            --query "Invalidation.Id" \
+            --output text)"
+
           {
             echo "### Cast Receiver Emergency Rollback"
             echo ""
-            echo "- **Target release tag**: \`${tag}\`"
+            echo "- **Target release tag**: \`${INPUT_TAG}\`"
             echo "- **Verified archive**: \`${archive}\` (SHA-256 verified against \`SHA256SUMS.txt\`)"
+            echo "- **CloudFront invalidation**: \`${invalidation_id}\`"
             echo "- **Triggered by**: \`${GITHUB_ACTOR}\`"
-            echo "- **Reason**: ${reason}"
+            echo "- **Reason**: ${INPUT_REASON}"
           } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-
-      - name: Upload GitHub Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: dist
-
-      - name: Deploy rollback to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

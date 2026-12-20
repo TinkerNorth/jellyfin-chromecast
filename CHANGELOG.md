@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Migrated production hosting of `https://jellyfin-cast.tinkernorth.com/` from GitHub Pages to **AWS S3 (private bucket + OAC) + CloudFront + ACM (`*.tinkernorth.com`) + Route53**, activating live HTTP security headers (`HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, and per-route `Content-Security-Policy` with `frame-ancestors 'none'`) and split `Cache-Control` (`no-cache` on HTML, `public, max-age=31536000, immutable` on `/assets/*`).
+- Updated `.github/workflows/release.yml` and `.github/workflows/rollback.yml` to deploy and roll back via keyless GitHub Actions OIDC (`aws-actions/configure-aws-credentials`) into the locked `production` environment, removed obsolete `src/public/CNAME`, and documented the AWS hosting stack in `docs/DEPLOYMENT.md`.
+
 ## [4.4.0] - 2026-12-20
 
 ### Added

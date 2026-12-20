@@ -70,7 +70,7 @@ All existing official Jellyfin apps (Web, Android, iOS, Swiftfin, Findroid) work
 5. Optionally adjust your personal receiver defaults (Default TV Loading Indicator, Intro/Recap auto-skip, Cinema Intros, HDR/Surround toggles, bitrate cap, codec badges, OSD toasts, ambient fanart, OLED pause dimmer delay, and photo slideshow controls) and click **Save to Jellyfin** — temporary password and Quick Connect sessions are signed out automatically via `Sessions/Logout`.
 6. On your phone or web browser, go to **User Settings -> Playback -> Google Cast version** and select **TinkerNorth** (or refresh if it is now the first default).
 
-> **Privacy note:** `/settings.html` is a static client-side page with zero analytics or tracking, strict Content-Security-Policy (`style-src 'self'`) and `no-referrer` meta hardening, and direct browser-to-Jellyfin requests only.
+> **Privacy & security note:** `/settings.html` is hosted on private AWS S3 + CloudFront with zero analytics or tracking, live HTTP security headers (`HSTS`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin`, `Permissions-Policy`, `Referrer-Policy: no-referrer`, and strict `Content-Security-Policy: style-src 'self'; frame-ancestors 'none'`), and direct browser-to-Jellyfin requests only. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the hosting and OIDC release architecture.
 
 ### Method 2: Zero-Restart Console One-Liner (Works on HTTP and HTTPS)
 
