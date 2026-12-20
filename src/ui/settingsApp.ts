@@ -1,11 +1,4 @@
 import {
-    buildConsoleInstallSnippet,
-    evaluateCastReachability,
-    isMixedContentBlocked,
-    type ReachabilityCheckItem,
-    type ReachabilityLevel
-} from '../domain/networkDiagnostics';
-import {
     DEFAULT_RECEIVER_PREFERENCES,
     LOADER_STYLE_IDS,
     parseReceiverPreferences,
@@ -15,6 +8,13 @@ import {
     type LoaderStyleId,
     type ReceiverPreferences
 } from '../domain/preferences';
+import {
+    buildConsoleInstallSnippet,
+    evaluateCastReachability,
+    isMixedContentBlocked,
+    type ReachabilityCheckItem,
+    type ReachabilityLevel
+} from '../domain/settingsDiagnostics';
 import {
     buildServerUrl,
     createTimeoutSignal,

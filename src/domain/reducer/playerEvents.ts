@@ -8,11 +8,6 @@ import {
     ticksToSeconds
 } from '../mediaSource';
 import {
-    buildStructuredRecoveryError,
-    formatResolutionFailureBanner,
-    type RecoveryErrorState
-} from '../networkDiagnostics';
-import {
     advanceQueue,
     createEmptyQueue,
     createQueue,
@@ -23,6 +18,11 @@ import {
     computeNextRecoveryStep,
     createInitialRecoveryState
 } from '../recovery';
+import {
+    buildStructuredRecoveryError,
+    formatResolutionFailureBanner,
+    type RecoveryErrorState
+} from '../recoveryErrors';
 import {
     computePositionTicks,
     createEmptySession,

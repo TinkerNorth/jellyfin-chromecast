@@ -3,13 +3,13 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { buildConsoleInstallSnippet } from '../../domain/networkDiagnostics';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
     LOADER_STYLE_IDS,
     RECEIVER_PREFERENCES_CLIENT,
     RECEIVER_PREFERENCES_ID
 } from '../../domain/preferences';
+import { buildConsoleInstallSnippet } from '../../domain/settingsDiagnostics';
 import type { FetchFn } from '../../jellyfin/client';
 import {
     buildSettingsAuthHeader,
