@@ -1,3 +1,79 @@
+:root {
+    color-scheme: dark;
+
+    --accent: #00a4dc;
+    --accent-hover: #1ab5eb;
+    --accent-active: #008ec0;
+    --accent-contrast: #04131c;
+    --accent-ring: rgb(0 164 220 / 24%);
+    --accent-glow: rgb(0 164 220 / 16%);
+    --accent-soft: #7dd3fc;
+    --bg-top: #0a0e16;
+    --bg-bottom: #0e1420;
+    --surface-card: rgb(18 24 36 / 84%);
+    --surface-panel: rgb(11 16 25 / 60%);
+    --surface-input: #0c111b;
+    --surface-toggle-group: #0b1019;
+    --surface-code: #090d16;
+    --surface-qc-code: rgb(9 13 22 / 80%);
+    --surface-status: rgb(18 26 40 / 88%);
+    --text-primary: #e5edf5;
+    --text-heading: #fff;
+    --text-title: #f3f7fc;
+    --text-label: #d6e2f0;
+    --text-muted: #9cb0c9;
+    --text-subtle: #8fa5bf;
+    --text-note: #849bb5;
+    --text-code: #dbeafe;
+    --border-subtle: rgb(255 255 255 / 10%);
+    --border-soft: rgb(255 255 255 / 12%);
+    --border-default: rgb(255 255 255 / 14%);
+    --border-input: rgb(255 255 255 / 16%);
+    --border-strong: rgb(255 255 255 / 18%);
+    --shadow-card: 0 20px 44px rgb(0 0 0 / 35%);
+    --btn-secondary-bg: rgb(255 255 255 / 6%);
+    --btn-secondary-bg-hover: rgb(255 255 255 / 12%);
+    --btn-secondary-bg-active: rgb(255 255 255 / 18%);
+    --btn-secondary-border-hover: rgb(255 255 255 / 28%);
+    --btn-ghost-text: #b8c9dd;
+    --btn-ghost-bg-hover: rgb(255 255 255 / 8%);
+    --btn-ghost-bg-active: rgb(255 255 255 / 14%);
+    --btn-ghost-border-hover: rgb(255 255 255 / 28%);
+    --mode-btn-bg-hover: rgb(255 255 255 / 8%);
+    --mode-btn-bg-active: rgb(255 255 255 / 14%);
+    --mode-btn-text-hover: #e5edf5;
+    --toggle-track: #273449;
+    --toggle-track-hover: #33445e;
+    --toggle-track-active: #3f5270;
+    --toggle-thumb: #fff;
+    --toggle-checked-border: #38bdf8;
+    --status-success-bg: rgb(16 42 28 / 85%);
+    --status-success-border: rgb(34 197 94 / 50%);
+    --status-success-text: #bbf7d0;
+    --status-error-bg: rgb(48 16 20 / 88%);
+    --status-error-border: rgb(239 68 68 / 55%);
+    --status-error-text: #fecaca;
+    --status-info-bg: rgb(10 34 48 / 85%);
+    --status-info-border: rgb(0 164 220 / 50%);
+    --status-info-text: #bae6fd;
+    --helper-bg: rgb(42 28 10 / 70%);
+    --helper-border: rgb(245 158 11 / 45%);
+    --helper-title: #fde68a;
+    --qc-box-bg: rgb(10 30 44 / 72%);
+    --qc-box-border: rgb(0 164 220 / 40%);
+    --reach-ok-bg: rgb(16 42 28 / 75%);
+    --reach-ok-border: rgb(34 197 94 / 45%);
+    --reach-warn-bg: rgb(46 32 12 / 78%);
+    --reach-warn-border: rgb(245 158 11 / 50%);
+    --reach-warn-text: #fde68a;
+    --reach-error-bg: rgb(48 16 20 / 82%);
+    --reach-error-border: rgb(239 68 68 / 50%);
+    --reach-info-bg: rgb(10 34 48 / 78%);
+    --reach-info-border: rgb(0 164 220 / 45%);
+    --link-color: #88c0d0;
+    --link-hover: #b4e2ef;
+}
+
 *,
 *::before,
 *::after {
@@ -15,14 +91,14 @@ body {
         Helvetica,
         Arial,
         sans-serif;
-    color: #e5edf5;
+    color: var(--text-primary);
     background:
         radial-gradient(
             circle at top right,
-            rgb(0 164 220 / 16%),
+            var(--accent-glow),
             transparent 42%
         ),
-        linear-gradient(180deg, #0a0e16 0%, #0e1420 100%);
+        linear-gradient(180deg, var(--bg-top) 0%, var(--bg-bottom) 100%);
     line-height: 1.5;
 }
 
@@ -53,49 +129,49 @@ body {
     margin: 0;
     font-size: 1.65rem;
     font-weight: 650;
-    color: #fff;
+    color: var(--text-heading);
     letter-spacing: -0.01em;
 }
 
 .headerText p {
     margin: 4px 0 0;
-    color: #9cb0c9;
+    color: var(--text-muted);
     font-size: 0.95rem;
 }
 
 .statusBanner {
     padding: 12px 16px;
     border-radius: 12px;
-    border: 1px solid rgb(255 255 255 / 14%);
-    background: rgb(18 26 40 / 88%);
+    border: 1px solid var(--border-default);
+    background: var(--surface-status);
     font-size: 0.94rem;
     font-weight: 500;
 }
 
 .statusSuccess {
-    border-color: rgb(34 197 94 / 50%);
-    background: rgb(16 42 28 / 85%);
-    color: #bbf7d0;
+    border-color: var(--status-success-border);
+    background: var(--status-success-bg);
+    color: var(--status-success-text);
 }
 
 .statusError {
-    border-color: rgb(239 68 68 / 55%);
-    background: rgb(48 16 20 / 88%);
-    color: #fecaca;
+    border-color: var(--status-error-border);
+    background: var(--status-error-bg);
+    color: var(--status-error-text);
 }
 
 .statusInfo {
-    border-color: rgb(0 164 220 / 50%);
-    background: rgb(10 34 48 / 85%);
-    color: #bae6fd;
+    border-color: var(--status-info-border);
+    background: var(--status-info-bg);
+    color: var(--status-info-text);
 }
 
 .card {
     padding: 24px;
     border-radius: 16px;
-    background: rgb(18 24 36 / 84%);
-    border: 1px solid rgb(255 255 255 / 10%);
-    box-shadow: 0 20px 44px rgb(0 0 0 / 35%);
+    background: var(--surface-card);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-card);
 }
 
 .sectionHeader {
@@ -110,13 +186,25 @@ body {
     margin: 0;
     font-size: 1.15rem;
     font-weight: 600;
-    color: #fff;
+    color: var(--text-heading);
+}
+
+.cardTitle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    border-radius: 6px;
 }
 
 .connectionSummary {
     margin: 4px 0 0;
     font-size: 0.88rem;
-    color: #7dd3fc;
+    color: var(--accent-soft);
+}
+
+.sectionSub {
+    margin: 4px 0 0;
+    font-size: 0.88rem;
+    color: var(--text-muted);
 }
 
 .formStack {
@@ -134,7 +222,7 @@ body {
 .fieldLabel {
     font-size: 0.9rem;
     font-weight: 550;
-    color: #d6e2f0;
+    color: var(--text-label);
 }
 
 .textInput,
@@ -142,19 +230,24 @@ body {
     width: 100%;
     padding: 11px 14px;
     border-radius: 10px;
-    border: 1px solid rgb(255 255 255 / 16%);
-    background: #0c111b;
-    color: #fff;
+    border: 1px solid var(--border-input);
+    background: var(--surface-input);
+    color: var(--text-heading);
     font: inherit;
     font-size: 0.96rem;
     transition: border-color 0.15s ease;
 }
 
+.textInput::placeholder {
+    color: var(--text-note);
+    opacity: 1;
+}
+
 .textInput:focus,
 .selectInput:focus {
-    outline: none;
-    border-color: #00a4dc;
-    box-shadow: 0 0 0 3px rgb(0 164 220 / 24%);
+    outline: 2px solid transparent;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
 .modeToggle {
@@ -163,8 +256,8 @@ body {
     gap: 8px;
     padding: 4px;
     border-radius: 12px;
-    background: #0b1019;
-    border: 1px solid rgb(255 255 255 / 10%);
+    background: var(--surface-toggle-group);
+    border: 1px solid var(--border-subtle);
 }
 
 .modeButton {
@@ -172,7 +265,7 @@ body {
     border: 0;
     border-radius: 8px;
     background: transparent;
-    color: #9cb0c9;
+    color: var(--text-muted);
     font: inherit;
     font-size: 0.9rem;
     font-weight: 550;
@@ -182,17 +275,47 @@ body {
         color 0.15s ease;
 }
 
+.modeButton:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.modeButton:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
 .modeButton.isActive {
-    background: #00a4dc;
-    color: #04131c;
+    background: var(--accent);
+    color: var(--accent-contrast);
+}
+
+.modeButton:hover:not(:disabled) {
+    background: var(--mode-btn-bg-hover);
+    color: var(--mode-btn-text-hover);
+}
+
+.modeButton:active:not(:disabled) {
+    background: var(--mode-btn-bg-active);
+    color: var(--mode-btn-text-hover);
+}
+
+.modeButton.isActive:hover:not(:disabled) {
+    background: var(--accent-hover);
+    color: var(--accent-contrast);
+}
+
+.modeButton.isActive:active:not(:disabled) {
+    background: var(--accent-active);
+    color: var(--accent-contrast);
 }
 
 .prefGroup {
     margin: 0;
     padding: 16px;
     border-radius: 12px;
-    border: 1px solid rgb(255 255 255 / 10%);
-    background: rgb(11 16 25 / 60%);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-panel);
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -204,7 +327,7 @@ body {
     font-weight: 600;
     letter-spacing: 0.05em;
     text-transform: uppercase;
-    color: #7dd3fc;
+    color: var(--accent-soft);
 }
 
 .toggleRow {
@@ -224,12 +347,12 @@ body {
 .toggleTitle {
     font-size: 0.96rem;
     font-weight: 550;
-    color: #f3f7fc;
+    color: var(--text-title);
 }
 
 .toggleDesc {
     font-size: 0.84rem;
-    color: #8fa5bf;
+    color: var(--text-subtle);
 }
 
 .toggleInput {
@@ -239,10 +362,12 @@ body {
     height: 26px;
     flex-shrink: 0;
     border-radius: 999px;
-    background: #273449;
-    border: 1px solid rgb(255 255 255 / 14%);
+    background: var(--toggle-track);
+    border: 1px solid var(--border-default);
     cursor: pointer;
-    transition: background-color 0.15s ease;
+    transition:
+        background-color 0.15s ease,
+        border-color 0.15s ease;
 }
 
 .toggleInput::after {
@@ -253,22 +378,41 @@ body {
     width: 20px;
     height: 20px;
     border-radius: 50%;
-    background: #fff;
+    background: var(--toggle-thumb);
     transition: transform 0.15s ease;
 }
 
+.toggleInput:hover {
+    background: var(--toggle-track-hover);
+    border-color: var(--border-strong);
+}
+
+.toggleInput:active {
+    background: var(--toggle-track-active);
+}
+
+.toggleInput:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
 .toggleInput:checked {
-    background: #00a4dc;
-    border-color: #38bdf8;
+    background: var(--accent);
+    border-color: var(--toggle-checked-border);
 }
 
 .toggleInput:checked::after {
     transform: translateX(20px);
 }
 
-.toggleInput:focus-visible {
-    outline: 2px solid #38bdf8;
-    outline-offset: 2px;
+.toggleInput:checked:hover {
+    background: var(--accent-hover);
+    border-color: var(--toggle-checked-border);
+}
+
+.toggleInput:checked:active {
+    background: var(--accent-active);
+    border-color: var(--toggle-checked-border);
 }
 
 .buttonRow {
@@ -291,27 +435,35 @@ body {
     transition:
         opacity 0.15s ease,
         background-color 0.15s ease,
-        border-color 0.15s ease;
+        border-color 0.15s ease,
+        transform 0.1s ease;
 }
 
 .primaryButton {
     border: 0;
-    background: #00a4dc;
-    color: #04131c;
+    background: var(--accent);
+    color: var(--accent-contrast);
 }
 
 .secondaryButton {
-    border: 1px solid rgb(255 255 255 / 18%);
-    background: rgb(255 255 255 / 6%);
-    color: #e5edf5;
+    border: 1px solid var(--border-strong);
+    background: var(--btn-secondary-bg);
+    color: var(--text-primary);
 }
 
 .ghostButton {
-    border: 1px solid rgb(255 255 255 / 16%);
+    border: 1px solid var(--border-input);
     background: transparent;
-    color: #b8c9dd;
+    color: var(--btn-ghost-text);
     padding: 8px 14px;
     font-size: 0.86rem;
+}
+
+.primaryButton:focus-visible,
+.secondaryButton:focus-visible,
+.ghostButton:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
 }
 
 .primaryButton:disabled,
@@ -321,18 +473,49 @@ body {
     cursor: not-allowed;
 }
 
+.primaryButton:hover:not(:disabled) {
+    background: var(--accent-hover);
+}
+
+.primaryButton:active:not(:disabled) {
+    background: var(--accent-active);
+    transform: translateY(1px);
+}
+
+.secondaryButton:hover:not(:disabled) {
+    background: var(--btn-secondary-bg-hover);
+    border-color: var(--btn-secondary-border-hover);
+}
+
+.secondaryButton:active:not(:disabled) {
+    background: var(--btn-secondary-bg-active);
+    transform: translateY(1px);
+}
+
+.ghostButton:hover:not(:disabled) {
+    background: var(--btn-ghost-bg-hover);
+    border-color: var(--btn-ghost-border-hover);
+    color: var(--text-heading);
+}
+
+.ghostButton:active:not(:disabled) {
+    background: var(--btn-ghost-bg-active);
+    color: var(--text-heading);
+    transform: translateY(1px);
+}
+
 .privacyNote {
     margin: 0;
     font-size: 0.82rem;
-    color: #849bb5;
+    color: var(--text-note);
 }
 
 .helperBox {
     margin-top: 18px;
     padding: 16px;
     border-radius: 12px;
-    border: 1px solid rgb(245 158 11 / 45%);
-    background: rgb(42 28 10 / 70%);
+    border: 1px solid var(--helper-border);
+    background: var(--helper-bg);
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -342,16 +525,16 @@ body {
     margin: 0;
     font-size: 0.96rem;
     font-weight: 600;
-    color: #fde68a;
+    color: var(--helper-title);
 }
 
 .codeBlock {
     margin: 0;
     padding: 12px 14px;
     border-radius: 10px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    background: #090d16;
-    color: #dbeafe;
+    border: 1px solid var(--border-soft);
+    background: var(--surface-code);
+    color: var(--text-code);
     font-family:
         ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 0.8rem;
@@ -363,8 +546,8 @@ body {
 .quickConnectBox {
     padding: 16px;
     border-radius: 12px;
-    border: 1px solid rgb(0 164 220 / 40%);
-    background: rgb(10 30 44 / 72%);
+    border: 1px solid var(--qc-box-border);
+    background: var(--qc-box-bg);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -375,14 +558,19 @@ body {
 .quickConnectCode {
     padding: 6px 14px;
     border-radius: 10px;
-    border: 1px solid rgb(255 255 255 / 12%);
-    background: rgb(9 13 22 / 80%);
-    color: #fff;
+    border: 1px solid var(--border-soft);
+    background: var(--surface-qc-code);
+    color: var(--text-heading);
     font-family:
         ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 2rem;
     font-weight: 700;
     letter-spacing: 0.22em;
+}
+
+.quickConnectCode:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
 }
 
 .reachabilityList {
@@ -397,34 +585,34 @@ body {
 .reachabilityItem {
     padding: 10px 14px;
     border-radius: 10px;
-    border: 1px solid rgb(255 255 255 / 14%);
-    background: rgb(18 26 40 / 88%);
+    border: 1px solid var(--border-default);
+    background: var(--surface-status);
     font-size: 0.88rem;
     line-height: 1.45;
 }
 
 .reachabilityOk {
-    border-color: rgb(34 197 94 / 45%);
-    background: rgb(16 42 28 / 75%);
-    color: #bbf7d0;
+    border-color: var(--reach-ok-border);
+    background: var(--reach-ok-bg);
+    color: var(--status-success-text);
 }
 
 .reachabilityWarn {
-    border-color: rgb(245 158 11 / 50%);
-    background: rgb(46 32 12 / 78%);
-    color: #fde68a;
+    border-color: var(--reach-warn-border);
+    background: var(--reach-warn-bg);
+    color: var(--reach-warn-text);
 }
 
 .reachabilityError {
-    border-color: rgb(239 68 68 / 50%);
-    background: rgb(48 16 20 / 82%);
-    color: #fecaca;
+    border-color: var(--reach-error-border);
+    background: var(--reach-error-bg);
+    color: var(--status-error-text);
 }
 
 .reachabilityInfo {
-    border-color: rgb(0 164 220 / 45%);
-    background: rgb(10 34 48 / 78%);
-    color: #bae6fd;
+    border-color: var(--reach-info-border);
+    background: var(--reach-info-bg);
+    color: var(--status-info-text);
 }
 
 #server-setup-section .sectionHeader {
@@ -440,9 +628,9 @@ body {
     flex-direction: column;
     gap: 10px;
     padding: 16px 4px 0;
-    border-top: 1px solid rgb(255 255 255 / 10%);
+    border-top: 1px solid var(--border-subtle);
     font-size: 0.84rem;
-    color: #849bb5;
+    color: var(--text-note);
 }
 
 .footerNote {
@@ -457,16 +645,116 @@ body {
 }
 
 .settingsFooter a {
-    color: #88c0d0;
+    color: var(--link-color);
     text-decoration: none;
     font-weight: 500;
+    border-radius: 4px;
 }
 
-.settingsFooter a:hover,
-.settingsFooter a:focus-visible {
-    color: #b4e2ef;
+.settingsFooter a:hover {
+    color: var(--link-hover);
     text-decoration: underline;
-    outline: none;
+}
+
+.settingsFooter a:focus-visible {
+    color: var(--link-hover);
+    text-decoration: underline;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+@media (prefers-color-scheme: light) {
+    :root {
+        color-scheme: light;
+
+        --accent: #006e9c;
+        --accent-hover: #005a80;
+        --accent-active: #004968;
+        --accent-contrast: #fff;
+        --accent-ring: rgb(0 110 156 / 24%);
+        --accent-glow: rgb(0 110 156 / 10%);
+        --accent-soft: #005d85;
+        --bg-top: #f4f7fb;
+        --bg-bottom: #e8eff7;
+        --surface-card: rgb(255 255 255 / 94%);
+        --surface-panel: #f7fafe;
+        --surface-input: #fff;
+        --surface-toggle-group: #eaf0f7;
+        --surface-code: #f1f5f9;
+        --surface-qc-code: #fff;
+        --surface-status: #fff;
+        --text-primary: #162231;
+        --text-heading: #0b1320;
+        --text-title: #111c2b;
+        --text-label: #1e2d40;
+        --text-muted: #42556d;
+        --text-subtle: #475b74;
+        --text-note: #4b5f78;
+        --text-code: #0f2942;
+        --border-subtle: rgb(15 23 42 / 12%);
+        --border-soft: rgb(15 23 42 / 14%);
+        --border-default: rgb(15 23 42 / 18%);
+        --border-input: rgb(15 23 42 / 24%);
+        --border-strong: rgb(15 23 42 / 26%);
+        --shadow-card: 0 12px 32px rgb(15 23 42 / 8%);
+        --btn-secondary-bg: rgb(15 23 42 / 4%);
+        --btn-secondary-bg-hover: rgb(15 23 42 / 9%);
+        --btn-secondary-bg-active: rgb(15 23 42 / 14%);
+        --btn-secondary-border-hover: rgb(15 23 42 / 36%);
+        --btn-ghost-text: #2a3c52;
+        --btn-ghost-bg-hover: rgb(15 23 42 / 6%);
+        --btn-ghost-bg-active: rgb(15 23 42 / 12%);
+        --btn-ghost-border-hover: rgb(15 23 42 / 34%);
+        --mode-btn-bg-hover: rgb(15 23 42 / 7%);
+        --mode-btn-bg-active: rgb(15 23 42 / 12%);
+        --mode-btn-text-hover: #0b1320;
+        --toggle-track: #64748b;
+        --toggle-track-hover: #526277;
+        --toggle-track-active: #415063;
+        --toggle-thumb: #fff;
+        --toggle-checked-border: #005a80;
+        --status-success-bg: #ecfdf3;
+        --status-success-border: rgb(22 163 74 / 45%);
+        --status-success-text: #14532d;
+        --status-error-bg: #fef2f2;
+        --status-error-border: rgb(220 38 38 / 45%);
+        --status-error-text: #7f1d1d;
+        --status-info-bg: #eef8fc;
+        --status-info-border: rgb(0 110 156 / 45%);
+        --status-info-text: #0c4a6e;
+        --helper-bg: #fffbeb;
+        --helper-border: rgb(217 119 6 / 45%);
+        --helper-title: #78350f;
+        --qc-box-bg: #eef8fc;
+        --qc-box-border: rgb(0 110 156 / 38%);
+        --reach-ok-bg: #ecfdf3;
+        --reach-ok-border: rgb(22 163 74 / 45%);
+        --reach-warn-bg: #fffbeb;
+        --reach-warn-border: rgb(217 119 6 / 45%);
+        --reach-warn-text: #78350f;
+        --reach-error-bg: #fef2f2;
+        --reach-error-border: rgb(220 38 38 / 45%);
+        --reach-info-bg: #eef8fc;
+        --reach-info-border: rgb(0 110 156 / 45%);
+        --link-color: #005d85;
+        --link-hover: #004260;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation: none !important;
+        transition: none !important;
+        scroll-behavior: auto !important;
+    }
+
+    .primaryButton:active:not(:disabled),
+    .secondaryButton:active:not(:disabled),
+    .ghostButton:active:not(:disabled) {
+        transform: none;
+    }
 }
 
 @media (width <= 540px) {

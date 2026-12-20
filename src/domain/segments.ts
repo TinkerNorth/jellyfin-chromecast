@@ -1,4 +1,5 @@
 import type { MediaSegmentDto, MediaSegmentType } from '../jellyfin/types';
+import { type SupportedLocale, t } from './i18n';
 import { ticksToSeconds } from './mediaSource';
 import type { ReceiverPreferences } from './preferences';
 
@@ -19,6 +20,7 @@ export interface SegmentEvaluation {
 const SKIPPABLE_TYPES = new Set<MediaSegmentType>([
     'Commercial',
     'Intro',
+    'Outro',
     'Preview',
     'Recap'
 ]);
@@ -82,22 +84,26 @@ function shouldAutoSkip(
 }
 
 /**
- * Format a human-readable TV toast label for a skipped media segment.
+ * Format a localized TV toast label for a skipped media segment.
  * @param type - Skipped MediaSegmentType.
- * @returns Concise toast string.
+ * @param locale - Active receiver locale (defaults to 'en').
+ * @returns Concise localized toast string.
  */
-export function formatSegmentSkipLabel(type: MediaSegmentType): string {
+export function formatSegmentSkipLabel(
+    type: MediaSegmentType,
+    locale: SupportedLocale = 'en'
+): string {
     switch (type) {
         case 'Intro':
-            return 'Skipped Intro';
+            return t('skippedIntro', locale);
         case 'Recap':
-            return 'Skipped Recap';
+            return t('skippedRecap', locale);
         case 'Commercial':
-            return 'Skipped Ad';
+            return t('skippedCommercial', locale);
         case 'Preview':
-            return 'Skipped Preview';
+            return t('skippedPreview', locale);
         case 'Outro':
-            return 'Skipped Credits';
+            return t('skippedCredits', locale);
         default:
             return 'Skipped Segment';
     }
@@ -137,7 +143,6 @@ export function evaluateMediaSegments(
                     (durationSec > 0 ? durationSec : segment.endSec) - timeSec
                 )
             );
-            continue;
         }
 
         if (SKIPPABLE_TYPES.has(segment.type)) {

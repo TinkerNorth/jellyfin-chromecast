@@ -9,6 +9,15 @@ When you cast media from a Jellyfin client to a Google Cast device running this 
 - **Jellyfin server URL and access token**: Sent directly from your Jellyfin sender app to your Cast device over your local Cast session so the receiver can authenticate with **your** Jellyfin server, fetch media streams, and report playback progress back to your server.
 - **Playback state and metadata**: Held only in memory on the Cast device for the duration of the active Cast session.
 
+## Companion Settings Page (`/settings.html`)
+
+The optional `/settings.html` companion app is 100% client-side and runs entirely in your browser:
+
+- **Direct browser-to-server requests**: Your Jellyfin server URL, username and password, Quick Connect secret, and access tokens are sent directly from your browser to **your** Jellyfin server — never to TinkerNorth or any intermediary.
+- **Automatic session sign-out**: Temporary sessions created via username/password or Quick Connect are automatically signed out on your Jellyfin server via `POST /Sessions/Logout` after saving your preferences or disconnecting. User-supplied access tokens are kept only in browser memory for the active page session and cleared when you disconnect or close the tab.
+- **Optional reachability and admin setup checks**: Clicking **Check Cast Reachability** issues a direct `GET /System/Info/Public` request from your browser to your Jellyfin server. Administrator **Server Cast Receiver Setup** updates `CastReceiverApplications` directly on your Jellyfin server via `/System/Configuration`.
+- **Zero persistence**: Credentials, tokens, and server addresses are never saved to cookies, `localStorage`, `sessionStorage`, or external storage, and nothing is ever transmitted to TinkerNorth.
+
 ## What Data Is NOT Collected
 
 - TinkerNorth does **not** operate any backend service for this receiver.

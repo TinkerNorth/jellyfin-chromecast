@@ -6,15 +6,21 @@ export type CanDisplayTypeFn = (
     mimeType: string,
     codecs?: string,
     width?: number,
-    height?: number
+    height?: number,
+    framerate?: number
 ) => boolean;
 
 export interface RawDeviceCapabilities {
+    readonly castLiteOnly?: boolean;
     readonly displaySupported: boolean;
     readonly dolbyAtmosSupported?: boolean;
+    readonly dpadInputSupported?: boolean;
     readonly dvSupported?: boolean;
     readonly hdrSupported: boolean;
     readonly hiResAudioSupported?: boolean;
+    readonly isGroup?: boolean;
+    readonly sleepTimerOverlaySupported?: boolean;
+    readonly touchInputSupported?: boolean;
 }
 
 export interface Resolution {
@@ -39,7 +45,9 @@ export interface ProbedVideoCodec {
 export interface DeviceCapabilitiesSnapshot {
     readonly ac3Supported: boolean;
     readonly audioCodecs: readonly string[];
+    readonly castLiteOnly: boolean;
     readonly displaySupported: boolean;
+    readonly dpadInputSupported: boolean;
     readonly dtsSupported: boolean;
     readonly dvSupported: boolean;
     readonly eac3Supported: boolean;
@@ -49,10 +57,14 @@ export interface DeviceCapabilitiesSnapshot {
     readonly hlsFmp4VideoCodecs: readonly VideoCodec[];
     readonly hlsTsAudioCodecs: readonly string[];
     readonly hlsTsVideoCodecs: readonly VideoCodec[];
+    readonly isGroup: boolean;
     readonly maxDefaultBitrate: number;
+    readonly maxFramerate: number;
     readonly mp4AudioCodecs: readonly string[];
     readonly mp4VideoCodecs: readonly VideoCodec[];
+    readonly sleepTimerOverlaySupported: boolean;
     readonly surroundSupported: boolean;
+    readonly touchInputSupported: boolean;
     readonly videoCodecs: readonly ProbedVideoCodec[];
     readonly webmAudioCodecs: readonly string[];
     readonly webmVideoCodecs: readonly VideoCodec[];
@@ -66,7 +78,12 @@ const ALL_VIDEO_CODECS: readonly VideoCodec[] = [
     'av1'
 ];
 
-const MP4_VIDEO_CODEC_ORDER: readonly VideoCodec[] = ['av1', 'hevc', 'h264'];
+const MP4_VIDEO_CODEC_ORDER: readonly VideoCodec[] = [
+    'av1',
+    'hevc',
+    'vp9',
+    'h264'
+];
 const WEBM_VIDEO_CODEC_ORDER: readonly VideoCodec[] = ['av1', 'vp9', 'vp8'];
 const SUPPORTED_AUDIO_CODECS: readonly string[] = Object.freeze([
     'opus',
@@ -89,7 +106,7 @@ const CODEC_MIME_TYPE: Readonly<Record<VideoCodec, string>> = {
 const CODEC_PROFILE_ORDER: Readonly<Record<VideoCodec, readonly string[]>> = {
     av1: ['professional', 'high', 'main'],
     h264: ['high', 'main', 'baseline', 'constrained baseline'],
-    hevc: ['main 10', 'main', 'high 10', 'high'],
+    hevc: ['main 10', 'main'],
     vp8: [''],
     vp9: ['Profile 3', 'Profile 2', 'Profile 1', 'Profile 0']
 };
@@ -104,7 +121,7 @@ const CODEC_LEVELS: Readonly<Record<VideoCodec, readonly number[]>> = {
         (level) => level * 3
     ),
     vp8: [],
-    vp9: [1.0, 1.1, 2.0, 2.1, 3.0, 3.1, 4.0, 4.1, 5.0, 5.1, 5.2, 6.0, 6.1, 6.2]
+    vp9: [10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62]
 };
 
 const HEVC_DOVI_TIERS: readonly (readonly [number, string])[] = [
@@ -196,6 +213,8 @@ export function formatCodecString(
     bitDepth?: number
 ): string {
     const normalizedProfile = profile?.toLowerCase() ?? '';
+    const resolvedBitDepth =
+        bitDepth ?? getMinimumBitDepth(codec, normalizedProfile);
 
     switch (codec) {
         case 'h264': {
@@ -205,30 +224,25 @@ export function formatCodecString(
             return `avc1.${profileFlag}${levelFlag}`;
         }
         case 'hevc': {
-            const isHighTier =
-                normalizedProfile === 'high' || normalizedProfile === 'high 10';
-            const isTenBit =
-                normalizedProfile === 'main 10' ||
-                normalizedProfile === 'high 10';
+            const isTenBit = normalizedProfile === 'main 10';
             const profileIdc = isTenBit ? 2 : 1;
-            const tierFlag = isHighTier ? 'H' : 'L';
-            const constraintFlag = isHighTier || isTenBit ? 4 : 0;
+            const constraintFlag = isTenBit ? 4 : 6;
 
-            return `hev1.${profileIdc}.${constraintFlag}.${tierFlag}${level ?? 30}.B0`;
+            return `hev1.${profileIdc}.${constraintFlag}.L${level ?? 30}.B0`;
         }
         case 'vp8':
             return 'vp8';
         case 'vp9': {
             const profileFlag = VP9_PROFILE_FLAGS[normalizedProfile] ?? '00';
-            const levelFlag = (level ?? 1.0) * 10;
-            const depthFlag = (bitDepth ?? 8).toString().padStart(2, '0');
+            const levelFlag = (level ?? 10).toString().padStart(2, '0');
+            const depthFlag = resolvedBitDepth.toString().padStart(2, '0');
 
             return `vp09.${profileFlag}.${levelFlag}.${depthFlag}`;
         }
         case 'av1': {
             const profileFlag = AV1_PROFILE_FLAGS[normalizedProfile] ?? '0';
             const levelFlag = (level ?? 0).toString().padStart(2, '0');
-            const depthFlag = (bitDepth ?? 8).toString().padStart(2, '0');
+            const depthFlag = resolvedBitDepth.toString().padStart(2, '0');
 
             return `av01.${profileFlag}.${levelFlag}M.${depthFlag}`;
         }
@@ -270,11 +284,9 @@ function getCandidateBitDepths(
         case 'h264':
             return [8];
         case 'hevc':
-            return normalized === 'main 10' || normalized === 'high 10'
-                ? [10, 8]
-                : [8];
+            return normalized === 'main 10' ? [10, 8] : [8];
         case 'av1':
-            return normalized === 'professional' ? [10, 8] : [8];
+            return [10, 8];
         case 'vp8':
             return [8];
         case 'vp9':
@@ -391,7 +403,13 @@ function probeMaxResolution(
             )
         ) {
             maxRes = candidate;
+        } else {
+            break;
         }
+    }
+
+    if (maxRes.width === 0) {
+        return Object.freeze(maxRes);
     }
 
     const aspectCandidates: readonly Resolution[] = [
@@ -400,7 +418,7 @@ function probeMaxResolution(
         { height: maxRes.height, width: Math.floor(maxRes.height * 2.37037) },
         { height: maxRes.height, width: Math.floor(maxRes.height * 1.9) },
         { height: maxRes.height, width: Math.floor(maxRes.height * 1.85) },
-        { height: Math.floor(maxRes.width / 9) * 19.5, width: maxRes.width },
+        { height: Math.floor((maxRes.width * 19.5) / 9), width: maxRes.width },
         { height: Math.floor(maxRes.width / 9) * 16, width: maxRes.width },
         { height: maxRes.width, width: maxRes.width },
         { height: Math.floor((maxRes.width / 4) * 3), width: maxRes.width },
@@ -443,7 +461,7 @@ function probeVideoRanges(
 
     switch (codec) {
         case 'hevc': {
-            if (normalized !== 'main 10' && normalized !== 'high 10') {
+            if (normalized !== 'main 10') {
                 break;
             }
 
@@ -550,6 +568,84 @@ function resolveDefaultMaxBitrate(
 }
 
 /**
+ * Probe the maximum supported framerate (60 vs 30 fps) at the device's peak probed resolution.
+ * @param canDisplayType - Cast media support predicate.
+ * @param displaySupported - Whether video output is supported.
+ * @param videoCodecs - Probed supported video codecs and profiles.
+ * @returns 0 for audio-only devices, or 60 / 30 for video-capable devices.
+ */
+function probeMaxFramerate(
+    canDisplayType: CanDisplayTypeFn,
+    displaySupported: boolean,
+    videoCodecs: readonly ProbedVideoCodec[]
+): number {
+    if (!displaySupported) {
+        return 0;
+    }
+
+    let maxPixels = 0;
+
+    for (const entry of videoCodecs) {
+        for (const profile of entry.profiles) {
+            const pixels =
+                profile.maxResolution.width * profile.maxResolution.height;
+
+            if (pixels > maxPixels) {
+                maxPixels = pixels;
+            }
+        }
+    }
+
+    if (maxPixels === 0) {
+        return 30;
+    }
+
+    const peakTargets: readonly Readonly<{
+        codecString: string;
+        height: number;
+        mimeType: string;
+        width: number;
+    }>[] = videoCodecs.flatMap((entry) =>
+        entry.profiles
+            .filter(
+                (profile) =>
+                    profile.maxResolution.width *
+                        profile.maxResolution.height ===
+                    maxPixels
+            )
+            .map((profile) => ({
+                codecString: formatCodecString(
+                    entry.codec,
+                    profile.profile,
+                    profile.maxLevel,
+                    profile.maxBitDepth
+                ),
+                height: profile.maxResolution.height,
+                mimeType: CODEC_MIME_TYPE[entry.codec],
+                width: profile.maxResolution.width
+            }))
+    );
+
+    for (const fps of [60, 30]) {
+        if (
+            peakTargets.some((target) =>
+                canDisplayType(
+                    target.mimeType,
+                    target.codecString,
+                    target.width,
+                    target.height,
+                    fps
+                )
+            )
+        ) {
+            return fps;
+        }
+    }
+
+    return 30;
+}
+
+/**
  * Probe all Cast device audio, video, container, HDR, and resolution capabilities once.
  * @param canDisplayType - CastReceiverContext.canDisplayType predicate.
  * @param rawCaps - Device display and HDR capability flags.
@@ -560,7 +656,9 @@ export function probeDeviceCapabilities(
     rawCaps: RawDeviceCapabilities
 ): DeviceCapabilitiesSnapshot {
     const ac3Supported = canDisplayType('audio/mp4', 'ac-3');
-    const eac3Supported = canDisplayType('audio/mp4', 'ec-3');
+    const eac3Supported =
+        canDisplayType('audio/mp4', 'ec-3') ||
+        canDisplayType('audio/mp4', 'ec+3');
     const dtsSupported =
         canDisplayType('audio/mp4', 'dtsc') ||
         canDisplayType('audio/mp4', 'dts+');
@@ -572,7 +670,14 @@ export function probeDeviceCapabilities(
         eac3Supported ||
         ac3Supported ||
         dtsSupported;
+    const castLiteOnly = Boolean(rawCaps.castLiteOnly);
+    const dpadInputSupported = Boolean(rawCaps.dpadInputSupported);
     const hiResAudioSupported = Boolean(rawCaps.hiResAudioSupported);
+    const isGroup = Boolean(rawCaps.isGroup);
+    const sleepTimerOverlaySupported = Boolean(
+        rawCaps.sleepTimerOverlaySupported
+    );
+    const touchInputSupported = Boolean(rawCaps.touchInputSupported);
     const dvSupported = Boolean(rawCaps.dvSupported);
     const allowDolbyVision = rawCaps.dvSupported ?? rawCaps.hdrSupported;
 
@@ -689,7 +794,9 @@ export function probeDeviceCapabilities(
     return Object.freeze({
         ac3Supported,
         audioCodecs,
+        castLiteOnly,
         displaySupported: rawCaps.displaySupported,
+        dpadInputSupported,
         dtsSupported,
         dvSupported,
         eac3Supported,
@@ -699,13 +806,21 @@ export function probeDeviceCapabilities(
         hlsFmp4VideoCodecs: mp4VideoCodecs,
         hlsTsAudioCodecs,
         hlsTsVideoCodecs,
+        isGroup,
         maxDefaultBitrate: resolveDefaultMaxBitrate(
+            rawCaps.displaySupported,
+            frozenVideoCodecs
+        ),
+        maxFramerate: probeMaxFramerate(
+            canDisplayType,
             rawCaps.displaySupported,
             frozenVideoCodecs
         ),
         mp4AudioCodecs,
         mp4VideoCodecs,
+        sleepTimerOverlaySupported,
         surroundSupported,
+        touchInputSupported,
         videoCodecs: frozenVideoCodecs,
         webmAudioCodecs: WEBM_AUDIO_CODECS,
         webmVideoCodecs

@@ -1,6 +1,10 @@
 import { describe, expect, test, vi } from 'vitest';
 import { createJellyfinClient } from '../../jellyfin/client';
-import { resolveRequestedItems, resolveShuffleItems } from '../itemResolution';
+import {
+    resolveRequestedItems,
+    resolveShuffleItems,
+    resolveWithCinemaIntros
+} from '../itemResolution';
 
 const AUTH = Object.freeze({
     accessToken: 'tok-1',
@@ -23,11 +27,12 @@ function jsonOk(body: unknown): Response {
 }
 
 describe('itemResolution', () => {
-    test('returns empty array for empty input and passes through direct Movie and Audio items', async () => {
+    test('returns empty array for empty input and passes through direct Movie, Audio, and Photo items', async () => {
         const fetchFn = vi.fn(() => Promise.resolve(jsonOk({ Items: [] })));
         const client = createJellyfinClient(AUTH, fetchFn);
         const movie = { Id: 'm-1', Type: 'Movie' };
         const audio = { Id: 'a-1', Type: 'Audio' };
+        const photo = { Id: 'p-1', MediaType: 'Photo', Type: 'Photo' };
 
         expect(await resolveRequestedItems(client, [], true)).toStrictEqual([]);
         expect(
@@ -36,6 +41,9 @@ describe('itemResolution', () => {
         expect(
             await resolveRequestedItems(client, [audio], true)
         ).toStrictEqual([audio]);
+        expect(
+            await resolveRequestedItems(client, [photo], true)
+        ).toStrictEqual([photo]);
         expect(fetchFn).not.toHaveBeenCalled();
     });
 
@@ -84,6 +92,7 @@ describe('itemResolution', () => {
         for (const folderType of [
             'Folder',
             'MusicAlbum',
+            'PhotoAlbum',
             'Series',
             'Season',
             'BoxSet'
@@ -109,10 +118,13 @@ describe('itemResolution', () => {
         expect(urls[3]).toContain('Genres=Jazz');
         expect(urls[4]).not.toContain('Genres=');
         expect(urls[5]).toContain('ParentId=id-Folder');
+        expect(urls[5]).toContain('MediaTypes=Audio%2CPhoto%2CVideo');
         expect(urls[6]).toContain('ParentId=id-MusicAlbum');
-        expect(urls[7]).toContain('ParentId=id-Series');
-        expect(urls[8]).toContain('ParentId=id-Season');
-        expect(urls[9]).toContain('ParentId=id-BoxSet');
+        expect(urls[7]).toContain('ParentId=id-PhotoAlbum');
+        expect(urls[7]).toContain('MediaTypes=Audio%2CPhoto%2CVideo');
+        expect(urls[8]).toContain('ParentId=id-Series');
+        expect(urls[9]).toContain('ParentId=id-Season');
+        expect(urls[10]).toContain('ParentId=id-BoxSet');
 
         returnMissingItems = true;
         expect(
@@ -314,5 +326,74 @@ describe('itemResolution', () => {
         expect(
             await resolveShuffleItems(client, { Id: 'box-2', Type: 'BoxSet' })
         ).toStrictEqual([]);
+    });
+
+    test('prepends Cinema Intros before a single Movie when enabled and falls back gracefully on empty or failing intro requests', async () => {
+        const urls: string[] = [];
+        let introMode: 'empty' | 'error' | 'missingItems' | 'ok' = 'ok';
+        const intro1 = { Id: 'intro-1', Name: 'Trailer 1', Type: 'Trailer' };
+        const intro2 = { Id: 'intro-2', Name: 'Codec Intro', Type: 'Video' };
+        const movie = { Id: 'movie-1', Name: 'Dune', Type: 'Movie' };
+        const movie2 = { Id: 'movie-2', Name: 'Arrival', Type: 'Movie' };
+        const audio = { Id: 'song-1', Name: 'Track 1', Type: 'Audio' };
+
+        const client = createJellyfinClient(AUTH, (url) => {
+            urls.push(url);
+
+            if (introMode === 'error') {
+                return Promise.reject(new Error('intros 500'));
+            }
+
+            if (introMode === 'empty') {
+                return Promise.resolve(jsonOk({ Items: [] }));
+            }
+
+            if (introMode === 'missingItems') {
+                return Promise.resolve(jsonOk({}));
+            }
+
+            return Promise.resolve(jsonOk({ Items: [intro1, intro2] }));
+        });
+
+        expect(
+            await resolveRequestedItems(client, [movie], false, undefined, true)
+        ).toStrictEqual([movie]);
+        expect(
+            await resolveRequestedItems(client, [audio], true, undefined, true)
+        ).toStrictEqual([audio]);
+        expect(
+            await resolveRequestedItems(
+                client,
+                [movie, movie2],
+                true,
+                undefined,
+                true
+            )
+        ).toStrictEqual([movie, movie2]);
+        expect(await resolveWithCinemaIntros(client, [])).toStrictEqual([]);
+        expect(
+            await resolveWithCinemaIntros(client, [{ Type: 'Movie' }])
+        ).toStrictEqual([{ Type: 'Movie' }]);
+        expect(urls).toHaveLength(0);
+
+        expect(
+            await resolveRequestedItems(client, [movie], true, undefined, true)
+        ).toStrictEqual([intro1, intro2, movie]);
+        expect(urls[0]).toContain('/Items/movie-1/Intros');
+
+        introMode = 'empty';
+        expect(
+            await resolveRequestedItems(client, [movie], true, undefined, true)
+        ).toStrictEqual([movie]);
+
+        introMode = 'missingItems';
+        expect(await resolveWithCinemaIntros(client, [movie])).toStrictEqual([
+            movie
+        ]);
+
+        introMode = 'error';
+        expect(
+            await resolveRequestedItems(client, [movie], true, undefined, true)
+        ).toStrictEqual([movie]);
     });
 });

@@ -9,18 +9,26 @@ import type { CapabilityOverrides } from '../domain/recovery';
 import { normalizeMediaSegments } from '../domain/segments';
 import type { PlayOptions, ReceiverEvent } from '../domain/state';
 import type { ClientSubtitleFormat } from '../domain/subtitles';
-import type { JellyfinClient } from '../jellyfin/client';
-import type { JellyfinItem } from '../jellyfin/types';
+import {
+    isFontAttachment,
+    isSameServerOrigin,
+    resolveAttachmentUrl,
+    type JellyfinClient
+} from '../jellyfin/client';
+import type { JellyfinItem, MediaAttachment } from '../jellyfin/types';
 import { parseAssSubtitles } from '../subtitles/assParser';
 import type { CanvasSubtitleRenderer } from '../subtitles/canvasSubtitleRenderer';
 import { parsePgsSup } from '../subtitles/pgsParser';
 import {
     type BitrateResolver,
     createAbortError,
+    isAbortError,
     raceWithAbort,
     resolvePlaybackForItem
 } from './playbackResolver';
 
+export const MAX_FONT_ATTACHMENTS = 8;
+export const MAX_TRICKPLAY_CACHE_ENTRIES = 12;
 export const PREFERENCES_WAIT_TIMEOUT_MS = 3_000;
 
 export interface MediaEnricherDependencies {
@@ -31,9 +39,15 @@ export interface MediaEnricherDependencies {
     readonly getCapabilityOverrides: () => CapabilityOverrides;
     readonly getClient: () => JellyfinClient | null;
     readonly getCurrentTimeSec: () => number;
+    readonly getEffectiveTimeSec?: () => number;
     readonly getMaxBitrateOverride: () => number | null;
     readonly isDisposed: () => boolean;
+    readonly maxTrickplayCacheEntries?: number;
     readonly preferencesWaitTimeoutMs?: number;
+    readonly registerFontFace?: (
+        family: string,
+        bytes: Uint8Array
+    ) => Promise<(() => void) | undefined>;
     readonly revokeObjectUrl?: (url: string) => void;
     readonly subtitleRenderer: CanvasSubtitleRenderer;
 }
@@ -41,6 +55,7 @@ export interface MediaEnricherDependencies {
 export interface MediaEnricher {
     readonly cancelPlaybackEnrichments: () => void;
     readonly clearClientSubtitle: () => void;
+    readonly clearFontAttachments: () => void;
     readonly clearTrickplayCache: () => void;
     readonly dispose: () => void;
     readonly fetchLyrics: (itemId: string) => Promise<void>;
@@ -50,6 +65,11 @@ export interface MediaEnricher {
     readonly loadClientSubtitle: (
         format: ClientSubtitleFormat,
         url: string
+    ) => Promise<void>;
+    readonly loadFontAttachments: (
+        itemId: string,
+        mediaSourceId: string,
+        attachments: readonly MediaAttachment[]
     ) => Promise<void>;
     readonly prefetchNextItem: (
         item: JellyfinItem,
@@ -79,7 +99,70 @@ function replaceAbort(current: AbortController | null): AbortController {
 }
 
 /**
- * Create a dependency-injected async media enricher managing preferences, segments, lyrics, prefetching, and client subtitles.
+ * Derive a CSS font family name from an MKV attachment filename by stripping directories and file extension.
+ * @param fileName - Raw attachment filename.
+ * @returns Trimmed font family name, or empty string when missing.
+ */
+function deriveFontFamilyName(fileName: string | null | undefined): string {
+    const trimmed = fileName?.trim();
+
+    if (!trimmed) {
+        return '';
+    }
+
+    const lastSlash = Math.max(
+        trimmed.lastIndexOf('/'),
+        trimmed.lastIndexOf('\\')
+    );
+    const baseName = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+
+    return baseName.replace(/\.[^.]+$/, '').trim();
+}
+
+/**
+ * Sanitize and quote a CSS font family identifier so numeric, punctuated, or untrusted MKV filenames load safely.
+ * @param family - Raw derived font family name.
+ * @returns Escaped double-quoted CSS font family string.
+ */
+export function quoteCssFontFamily(family: string): string {
+    const escaped = family
+        .replaceAll('\\', '\\\\')
+        .replaceAll('"', '\\"')
+        .replaceAll('\r', '')
+        .replaceAll('\n', '');
+
+    return `"${escaped}"`;
+}
+
+/**
+ * Register a binary font attachment with the browser FontFaceSet when supported by the runtime.
+ * @param family - Derived CSS font family name.
+ * @param bytes - Raw font binary payload.
+ * @returns Cleanup callback removing the loaded FontFace, or undefined when FontFace is unavailable.
+ */
+async function defaultRegisterFontFace(
+    family: string,
+    bytes: Uint8Array
+): Promise<(() => void) | undefined> {
+    if (typeof FontFace === 'undefined' || typeof document === 'undefined') {
+        return undefined;
+    }
+
+    const face = new FontFace(
+        quoteCssFontFamily(family),
+        new Uint8Array(bytes)
+    );
+    const loaded = await face.load();
+
+    document.fonts.add(loaded);
+
+    return (): void => {
+        document.fonts.delete(loaded);
+    };
+}
+
+/**
+ * Create a dependency-injected async media enricher managing preferences, segments, lyrics, prefetching, font attachments, and client subtitles.
  * @param deps - Injected client accessor, bitrate/capability resolvers, event dispatcher, and CanvasSubtitleRenderer.
  * @returns Frozen MediaEnricher handle with deterministic cancellation and disposal.
  */
@@ -89,18 +172,28 @@ export function createMediaEnricher(
     const createObjectUrl =
         deps.createObjectUrl ??
         ((blob: Blob): string => URL.createObjectURL(blob));
+    const getEffectiveTimeSec =
+        deps.getEffectiveTimeSec ?? deps.getCurrentTimeSec;
+    const maxTrickplayCacheEntries = Math.max(
+        1,
+        Math.floor(deps.maxTrickplayCacheEntries ?? MAX_TRICKPLAY_CACHE_ENTRIES)
+    );
     const preferencesWaitTimeoutMs =
         deps.preferencesWaitTimeoutMs ?? PREFERENCES_WAIT_TIMEOUT_MS;
+    const registerFontFace = deps.registerFontFace ?? defaultRegisterFontFace;
     const revokeObjectUrl =
         deps.revokeObjectUrl ??
         ((url: string): void => {
             URL.revokeObjectURL(url);
         });
+    const fontCleanups: (() => void)[] = [];
     const trickplayCache = new Map<string, string>();
+    let fontsAbort: AbortController | null = null;
     let inFlightPreferences: Promise<void> | null = null;
     let inFlightPrefetchItemId: string | null = null;
     let lyricsAbort: AbortController | null = null;
     let preferencesAbort: AbortController | null = null;
+    let preferencesGeneration = 0;
     let prefetchAbort: AbortController | null = null;
     let segmentsAbort: AbortController | null = null;
     let subtitleAbort: AbortController | null = null;
@@ -121,7 +214,9 @@ export function createMediaEnricher(
         }
 
         preferencesAbort = replaceAbort(preferencesAbort);
+        preferencesGeneration += 1;
 
+        const currentGeneration = preferencesGeneration;
         const { signal } = preferencesAbort;
         const task = (async (): Promise<void> => {
             try {
@@ -149,7 +244,7 @@ export function createMediaEnricher(
         try {
             await task;
         } finally {
-            if (inFlightPreferences === task) {
+            if (preferencesGeneration === currentGeneration) {
                 inFlightPreferences = null;
             }
         }
@@ -164,7 +259,9 @@ export function createMediaEnricher(
             throw createAbortError();
         }
 
-        if (!inFlightPreferences) {
+        const pending = inFlightPreferences;
+
+        if (pending === null) {
             return;
         }
 
@@ -175,7 +272,7 @@ export function createMediaEnricher(
 
         try {
             await raceWithAbort(
-                Promise.race([inFlightPreferences, timeoutPromise]),
+                Promise.race([pending, timeoutPromise]),
                 signal
             );
         } finally {
@@ -377,14 +474,120 @@ export function createMediaEnricher(
                 deps.subtitleRenderer.setAssTrack(parseAssSubtitles(text));
             }
 
-            deps.subtitleRenderer.renderAtTime(deps.getCurrentTimeSec());
-        } catch {
-            return;
+            deps.subtitleRenderer.renderAtTime(getEffectiveTimeSec());
+        } catch (error) {
+            if (isAborted(signal) || deps.isDisposed() || isAbortError(error)) {
+                return;
+            }
+
+            deps.dispatch({
+                currentMediaTimeSec: deps.getCurrentTimeSec(),
+                type: 'ClientSubtitleLoadFailed'
+            });
         }
     }
 
     /**
-     * Fetch a Trickplay tile image via authenticated binary request, caching its blob URL per playback session.
+     * Abort any in-flight font attachment downloads and unregister all active custom FontFaces.
+     */
+    function clearFontAttachments(): void {
+        fontsAbort?.abort();
+        fontsAbort = null;
+
+        for (const cleanup of fontCleanups) {
+            cleanup();
+        }
+
+        fontCleanups.length = 0;
+    }
+
+    /**
+     * Download and register up to 8 origin-scoped MKV subtitle font attachments for ASS/SSA rendering.
+     * @param itemId - Active Jellyfin item identifier.
+     * @param mediaSourceId - Active Jellyfin media source identifier.
+     * @param attachments - MediaSource MediaAttachments metadata list.
+     */
+    async function loadFontAttachments(
+        itemId: string,
+        mediaSourceId: string,
+        attachments: readonly MediaAttachment[]
+    ): Promise<void> {
+        if (deps.isDisposed() || !itemId || !mediaSourceId) {
+            return;
+        }
+
+        const client = deps.getClient();
+
+        if (!client) {
+            return;
+        }
+
+        clearFontAttachments();
+
+        const fontAttachments = attachments
+            .filter(isFontAttachment)
+            .slice(0, MAX_FONT_ATTACHMENTS);
+
+        if (fontAttachments.length === 0) {
+            return;
+        }
+
+        fontsAbort = replaceAbort(fontsAbort);
+
+        const { signal } = fontsAbort;
+        let registeredCount = 0;
+
+        await Promise.all(
+            fontAttachments.map(async (attachment): Promise<void> => {
+                const family = deriveFontFamilyName(attachment.FileName);
+                const url = resolveAttachmentUrl(
+                    client.auth.serverAddress,
+                    itemId,
+                    mediaSourceId,
+                    attachment
+                );
+
+                if (
+                    !family ||
+                    !url ||
+                    !isSameServerOrigin(client.auth.serverAddress, url)
+                ) {
+                    return;
+                }
+
+                try {
+                    const bytes = await client.fetchBinary(url, signal);
+
+                    if (isAborted(signal) || deps.isDisposed()) {
+                        return;
+                    }
+
+                    const cleanup = await registerFontFace(family, bytes);
+
+                    if (isAborted(signal) || deps.isDisposed()) {
+                        cleanup?.();
+
+                        return;
+                    }
+
+                    if (cleanup) {
+                        fontCleanups.push(cleanup);
+                        registeredCount += 1;
+                    }
+                } catch {
+                    return;
+                }
+            })
+        );
+
+        if (registeredCount > 0 && !isAborted(signal) && !deps.isDisposed()) {
+            deps.subtitleRenderer.invalidateCache?.();
+            deps.subtitleRenderer.renderAtTime(getEffectiveTimeSec());
+        }
+    }
+
+    /**
+     * Fetch a Trickplay tile image via authenticated binary request, caching its blob URL in a bounded LRU cache.
      * @param url - Authenticated Jellyfin Trickplay tile URL without query-string API keys.
      */
     async function fetchTrickplayTile(url: string): Promise<void> {
@@ -395,6 +598,8 @@ export function createMediaEnricher(
         const cached = trickplayCache.get(url);
 
         if (cached !== undefined) {
+            trickplayCache.delete(url);
+            trickplayCache.set(url, cached);
             trickplayAbort?.abort();
             trickplayAbort = null;
             deps.dispatch({
@@ -427,6 +632,15 @@ export function createMediaEnricher(
                 type: 'image/jpeg'
             });
             const blobUrl = createObjectUrl(blob);
+            const oldestEntry =
+                trickplayCache.size >= maxTrickplayCacheEntries
+                    ? trickplayCache.entries().next().value
+                    : undefined;
+
+            if (oldestEntry !== undefined) {
+                trickplayCache.delete(oldestEntry[0]);
+                revokeObjectUrl(oldestEntry[1]);
+            }
 
             trickplayCache.set(url, blobUrl);
             deps.dispatch({
@@ -463,7 +677,7 @@ export function createMediaEnricher(
     }
 
     /**
-     * Abort all in-flight playback-scoped enrichments (segments, lyrics, prefetch, and client subtitle downloads).
+     * Abort all in-flight playback-scoped enrichments (segments, lyrics, prefetch, fonts, and client subtitle downloads).
      */
     function cancelPlaybackEnrichments(): void {
         segmentsAbort?.abort();
@@ -475,15 +689,18 @@ export function createMediaEnricher(
         inFlightPrefetchItemId = null;
         subtitleAbort?.abort();
         subtitleAbort = null;
+        fontsAbort?.abort();
+        fontsAbort = null;
     }
 
     /**
-     * Abort every in-flight enricher request and dispose the underlying CanvasSubtitleRenderer.
+     * Abort every in-flight enricher request and dispose fonts, Trickplay cache, and CanvasSubtitleRenderer.
      */
     function dispose(): void {
         preferencesAbort?.abort();
         preferencesAbort = null;
         cancelPlaybackEnrichments();
+        clearFontAttachments();
         clearTrickplayCache();
         deps.subtitleRenderer.dispose();
     }
@@ -491,6 +708,7 @@ export function createMediaEnricher(
     return Object.freeze({
         cancelPlaybackEnrichments,
         clearClientSubtitle,
+        clearFontAttachments,
         clearTrickplayCache,
         dispose,
         fetchLyrics,
@@ -498,6 +716,7 @@ export function createMediaEnricher(
         fetchPreferences,
         fetchTrickplayTile,
         loadClientSubtitle,
+        loadFontAttachments,
         prefetchNextItem,
         waitForPreferences
     });

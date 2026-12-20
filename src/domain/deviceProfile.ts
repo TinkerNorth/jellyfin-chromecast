@@ -33,6 +33,12 @@ const SURROUND_MAX_AUDIO_CHANNELS: Readonly<Record<string, number>> =
     });
 
 const SDR_ONLY_RANGES: readonly VideoRangeType[] = Object.freeze(['SDR']);
+const DOVI_VIDEO_RANGES: ReadonlySet<VideoRangeType> = new Set<VideoRangeType>([
+    'DOVI',
+    'DOVIWithHDR10',
+    'DOVIWithHLG',
+    'DOVIWithSDR'
+]);
 const TEN_BIT_VIDEO_PROFILES = new Set([
     'high 10',
     'main 10',
@@ -43,10 +49,24 @@ const MUSIC_TRANSCODE_MAX_BITRATE = 320_000;
 
 const AUDIO_CONTAINERS: Readonly<Record<string, string>> = Object.freeze({
     aac: 'm4a',
+    alac: 'm4a,mp4',
     mp3: 'mp3,mp4',
     opus: 'ogg,webm',
     vorbis: 'ogg,webm'
 });
+
+const NATIVE_SUBTITLE_PROFILES: readonly SubtitleProfile[] = Object.freeze([
+    Object.freeze({ Format: 'vtt', Method: 'External' }),
+    Object.freeze({ Format: 'vtt', Method: 'Hls' }),
+    Object.freeze({ Format: 'ttml', Method: 'External' })
+]);
+
+const ALL_SUBTITLE_PROFILES: readonly SubtitleProfile[] = Object.freeze([
+    ...NATIVE_SUBTITLE_PROFILES,
+    Object.freeze({ Format: 'pgssub', Method: 'External' }),
+    Object.freeze({ Format: 'ass', Method: 'External' }),
+    Object.freeze({ Format: 'ssa', Method: 'External' })
+]);
 
 /**
  * Filter surround codecs out of an audio codec list when surround output is disabled.
@@ -106,26 +126,54 @@ function filterVideoCodecs(
 }
 
 /**
- * Apply HEVC, AV1, and HDR/SDR 8-bit capability constraints to probed video codec entries.
+ * Apply HEVC, AV1, Dolby Vision, and HDR/SDR 8-bit capability constraints to probed video codec entries.
  * On SDR-only outputs (no HDR or Dolby Vision), excludes 10-bit profiles (such as HEVC Main 10
  * and VP9 Profile 2/3) and caps advertised video bit depth to 8-bit so Jellyfin transcodes
  * 10-bit SDR encodes instead of stream-copying them into an 8-bit Cast display pipeline.
+ * When Dolby Vision is disabled while HDR remains enabled, strips DOVI ranges while preserving HDR10/HLG.
  * @param videoCodecs - Probed video codecs and profiles.
  * @param overrides - Active capability overrides.
  * @param allowTenBit - True when HDR or Dolby Vision output is enabled on the display.
+ * @param disableDolbyVision - True when Dolby Vision ranges must be excluded.
  * @returns Frozen effective ProbedVideoCodec list.
  */
 function filterProbedVideoCodecs(
     videoCodecs: readonly ProbedVideoCodec[],
     overrides: CapabilityOverrides,
-    allowTenBit: boolean
+    allowTenBit: boolean,
+    disableDolbyVision: boolean
 ): readonly ProbedVideoCodec[] {
     const allowedCodecs = videoCodecs.filter((entry) =>
         isVideoCodecAllowed(entry.codec, overrides)
     );
 
-    if (allowTenBit) {
+    if (allowTenBit && !disableDolbyVision) {
         return Object.freeze(allowedCodecs);
+    }
+
+    if (allowTenBit) {
+        return Object.freeze(
+            allowedCodecs.map((entry) =>
+                Object.freeze({
+                    codec: entry.codec,
+                    profiles: Object.freeze(
+                        entry.profiles.map((profile) => {
+                            const filteredRanges = profile.ranges.filter(
+                                (range) => !DOVI_VIDEO_RANGES.has(range)
+                            );
+
+                            return Object.freeze({
+                                ...profile,
+                                ranges:
+                                    filteredRanges.length > 0
+                                        ? Object.freeze(filteredRanges)
+                                        : SDR_ONLY_RANGES
+                            });
+                        })
+                    )
+                })
+            )
+        );
     }
 
     const sdrCodecs: ProbedVideoCodec[] = [];
@@ -168,8 +216,10 @@ export function applyCapabilityOverrides(
     capabilities: DeviceCapabilitiesSnapshot,
     overrides: CapabilityOverrides
 ): DeviceCapabilitiesSnapshot {
+    const disableDolbyVision = Boolean(overrides.disableDolbyVision);
     const { disableHdr, disableSurround } = overrides;
-    const effectiveDvSupported = !disableHdr && capabilities.dvSupported;
+    const effectiveDvSupported =
+        !disableHdr && !disableDolbyVision && capabilities.dvSupported;
     const effectiveHdrSupported = !disableHdr && capabilities.hdrSupported;
     const allowTenBit = effectiveHdrSupported || effectiveDvSupported;
 
@@ -179,7 +229,9 @@ export function applyCapabilityOverrides(
             capabilities.audioCodecs,
             disableSurround
         ),
+        castLiteOnly: capabilities.castLiteOnly,
         displaySupported: capabilities.displaySupported,
+        dpadInputSupported: capabilities.dpadInputSupported,
         dtsSupported: !disableSurround && capabilities.dtsSupported,
         dvSupported: effectiveDvSupported,
         eac3Supported: !disableSurround && capabilities.eac3Supported,
@@ -201,7 +253,9 @@ export function applyCapabilityOverrides(
             capabilities.hlsTsVideoCodecs,
             overrides
         ),
+        isGroup: capabilities.isGroup,
         maxDefaultBitrate: capabilities.maxDefaultBitrate,
+        maxFramerate: capabilities.maxFramerate,
         mp4AudioCodecs: filterAudioCodecs(
             capabilities.mp4AudioCodecs,
             disableSurround
@@ -210,11 +264,14 @@ export function applyCapabilityOverrides(
             capabilities.mp4VideoCodecs,
             overrides
         ),
+        sleepTimerOverlaySupported: capabilities.sleepTimerOverlaySupported,
         surroundSupported: !disableSurround && capabilities.surroundSupported,
+        touchInputSupported: capabilities.touchInputSupported,
         videoCodecs: filterProbedVideoCodecs(
             capabilities.videoCodecs,
             overrides,
-            allowTenBit
+            allowTenBit,
+            disableDolbyVision
         ),
         webmAudioCodecs: capabilities.webmAudioCodecs,
         webmVideoCodecs: filterVideoCodecs(
@@ -285,17 +342,26 @@ function hasSameConstraints(
 /**
  * Build the constraint conditions shared by merged and per-profile video entries.
  * @param profile - Probed video profile constraints.
+ * @param maxFramerate - Device max framerate ceiling from capability probing.
  * @returns Array of ProfileCondition entries.
  */
 function buildConstraintConditions(
-    profile: ProbedVideoProfile
+    profile: ProbedVideoProfile,
+    maxFramerate: number
 ): ProfileCondition[] {
-    return [
-        createCondition(
-            'VideoLevel',
-            'LessThanEqual',
-            profile.maxLevel.toString()
-        ),
+    const conditions: ProfileCondition[] = [];
+
+    if (profile.maxLevel > 0) {
+        conditions.push(
+            createCondition(
+                'VideoLevel',
+                'LessThanEqual',
+                profile.maxLevel.toString()
+            )
+        );
+    }
+
+    conditions.push(
         createCondition(
             'VideoBitDepth',
             'GreaterThanEqual',
@@ -317,7 +383,19 @@ function buildConstraintConditions(
             profile.maxResolution.height.toString()
         ),
         createCondition('VideoRangeType', 'EqualsAny', profile.ranges.join('|'))
-    ];
+    );
+
+    if (maxFramerate > 0 && maxFramerate < 60) {
+        conditions.push(
+            createCondition(
+                'VideoFramerate',
+                'LessThanEqual',
+                maxFramerate.toString()
+            )
+        );
+    }
+
+    return conditions;
 }
 
 /**
@@ -380,12 +458,24 @@ function buildDirectPlayProfiles(
 function buildCodecProfiles(
     capabilities: DeviceCapabilitiesSnapshot
 ): readonly CodecProfile[] {
+    const flacMaxSampleRate = capabilities.hiResAudioSupported
+        ? '96000'
+        : '48000';
+    const flacMaxBitDepth = capabilities.hiResAudioSupported ? '24' : '16';
     const profiles: CodecProfile[] = [
         Object.freeze({
             Codec: 'flac',
             Conditions: Object.freeze([
-                createCondition('AudioSampleRate', 'LessThanEqual', '96000'),
-                createCondition('AudioBitDepth', 'LessThanEqual', '24')
+                createCondition(
+                    'AudioSampleRate',
+                    'LessThanEqual',
+                    flacMaxSampleRate
+                ),
+                createCondition(
+                    'AudioBitDepth',
+                    'LessThanEqual',
+                    flacMaxBitDepth
+                )
             ]),
             Type: 'Audio'
         })
@@ -450,7 +540,10 @@ function buildCodecProfiles(
                             'EqualsAny',
                             profileNames
                         ),
-                        ...buildConstraintConditions(first)
+                        ...buildConstraintConditions(
+                            first,
+                            capabilities.maxFramerate
+                        )
                     ]),
                     Type: 'Video'
                 })
@@ -483,7 +576,10 @@ function buildCodecProfiles(
                         ]),
                         Codec: entry.codec,
                         Conditions: Object.freeze(
-                            buildConstraintConditions(videoProfile)
+                            buildConstraintConditions(
+                                videoProfile,
+                                capabilities.maxFramerate
+                            )
                         ),
                         Type: 'Video'
                     })
@@ -632,20 +728,9 @@ function buildSubtitleProfiles(
         return Object.freeze([]);
     }
 
-    if (overrides.disableClientSubtitles) {
-        return Object.freeze([
-            Object.freeze({ Format: 'vtt', Method: 'External' }),
-            Object.freeze({ Format: 'vtt', Method: 'Hls' })
-        ]);
-    }
-
-    return Object.freeze([
-        Object.freeze({ Format: 'vtt', Method: 'External' }),
-        Object.freeze({ Format: 'vtt', Method: 'Hls' }),
-        Object.freeze({ Format: 'pgssub', Method: 'External' }),
-        Object.freeze({ Format: 'ass', Method: 'External' }),
-        Object.freeze({ Format: 'ssa', Method: 'External' })
-    ]);
+    return overrides.disableClientSubtitles
+        ? NATIVE_SUBTITLE_PROFILES
+        : ALL_SUBTITLE_PROFILES;
 }
 
 /**

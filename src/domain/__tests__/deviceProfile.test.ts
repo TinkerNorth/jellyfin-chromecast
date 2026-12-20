@@ -12,7 +12,7 @@ import type {
     ProfileCondition,
     TranscodingProfile
 } from '../../jellyfin/types';
-import { buildDeviceProfile } from '../deviceProfile';
+import { applyCapabilityOverrides, buildDeviceProfile } from '../deviceProfile';
 import {
     EMPTY_CAPABILITY_OVERRIDES,
     type CapabilityOverrides
@@ -23,8 +23,10 @@ interface MockDeviceOptions {
     readonly alac?: boolean;
     readonly atmos?: boolean;
     readonly av1?: boolean;
+    readonly castLiteOnly?: boolean;
     readonly display?: boolean;
     readonly dovi?: boolean;
+    readonly dpadInputSupported?: boolean;
     readonly dts?: boolean;
     readonly dvSupported?: boolean;
     readonly eac3?: boolean;
@@ -32,10 +34,15 @@ interface MockDeviceOptions {
     readonly hdr?: boolean;
     readonly hevc?: boolean;
     readonly hiResAudio?: boolean;
+    readonly isGroup?: boolean;
+    readonly maxFramerate?: number;
     readonly maxHeight?: number;
     readonly maxWidth?: number;
     readonly opusInMp4?: boolean;
+    readonly sleepTimerOverlaySupported?: boolean;
+    readonly touchInputSupported?: boolean;
     readonly vp9?: boolean;
+    readonly vp9InMp4?: boolean;
 }
 
 /**
@@ -47,8 +54,22 @@ function createCanDisplayType(options: MockDeviceOptions): CanDisplayTypeFn {
     const maxWidth = options.maxWidth ?? 1920;
     const maxHeight = options.maxHeight ?? 1080;
 
-    return (mimeType, codec = '', width = 0, height = 0): boolean => {
+    return (
+        mimeType,
+        codec = '',
+        width = 0,
+        height = 0,
+        framerate
+    ): boolean => {
         if (width > maxWidth || height > maxHeight) {
+            return false;
+        }
+
+        if (
+            options.maxFramerate !== undefined &&
+            framerate !== undefined &&
+            framerate > options.maxFramerate
+        ) {
             return false;
         }
 
@@ -78,6 +99,10 @@ function createCanDisplayType(options: MockDeviceOptions): CanDisplayTypeFn {
 
             if (codec.startsWith('hev1')) {
                 return options.hevc ?? false;
+            }
+
+            if (codec.startsWith('vp09')) {
+                return options.vp9InMp4 ?? false;
             }
 
             if (codec.startsWith('av01')) {
@@ -128,9 +153,15 @@ function probeMockCapabilities(
     options: MockDeviceOptions
 ): DeviceCapabilitiesSnapshot {
     return probeDeviceCapabilities(createCanDisplayType(options), {
+        ...(options.castLiteOnly !== undefined
+            ? { castLiteOnly: options.castLiteOnly }
+            : {}),
         displaySupported: options.display ?? true,
         ...(options.atmos !== undefined
             ? { dolbyAtmosSupported: options.atmos }
+            : {}),
+        ...(options.dpadInputSupported !== undefined
+            ? { dpadInputSupported: options.dpadInputSupported }
             : {}),
         ...(options.dvSupported !== undefined
             ? { dvSupported: options.dvSupported }
@@ -138,6 +169,15 @@ function probeMockCapabilities(
         hdrSupported: options.hdr ?? false,
         ...(options.hiResAudio !== undefined
             ? { hiResAudioSupported: options.hiResAudio }
+            : {}),
+        ...(options.isGroup !== undefined ? { isGroup: options.isGroup } : {}),
+        ...(options.sleepTimerOverlaySupported !== undefined
+            ? {
+                  sleepTimerOverlaySupported: options.sleepTimerOverlaySupported
+              }
+            : {}),
+        ...(options.touchInputSupported !== undefined
+            ? { touchInputSupported: options.touchInputSupported }
             : {})
     });
 }
@@ -202,12 +242,12 @@ describe('capabilityProbe and deviceProfile', () => {
         expect(formatCodecString('h264', 'constrained baseline', 30)).toBe(
             'avc1.42401e'
         );
+        expect(formatCodecString('hevc', 'main', 90)).toBe('hev1.1.6.L90.B0');
         expect(formatCodecString('hevc', 'main 10', 120)).toBe(
             'hev1.2.4.L120.B0'
         );
-        expect(formatCodecString('hevc', 'high', 150)).toBe('hev1.1.4.H150.B0');
         expect(formatCodecString('vp8')).toBe('vp8');
-        expect(formatCodecString('vp9', 'Profile 2', 5.0, 10)).toBe(
+        expect(formatCodecString('vp9', 'Profile 2', 50, 10)).toBe(
             'vp09.02.50.10'
         );
         expect(formatCodecString('av1', 'professional', 12, 10)).toBe(
@@ -388,25 +428,27 @@ describe('capabilityProbe and deviceProfile', () => {
         ).toBe(false);
     });
 
-    test('advertises client-rendered subtitle formats by default and restricts to WebVTT when disableClientSubtitles is set', () => {
+    test('advertises native VTT/TTML plus client-rendered subtitle formats by default and restricts to native VTT/TTML when disableClientSubtitles is set', () => {
         const defaultProfile = buildMockProfile({});
 
         expect(defaultProfile.SubtitleProfiles).toStrictEqual([
             { Format: 'vtt', Method: 'External' },
             { Format: 'vtt', Method: 'Hls' },
+            { Format: 'ttml', Method: 'External' },
             { Format: 'pgssub', Method: 'External' },
             { Format: 'ass', Method: 'External' },
             { Format: 'ssa', Method: 'External' }
         ]);
 
-        const vttOnlyProfile = buildMockProfile({}, undefined, {
+        const nativeOnlyProfile = buildMockProfile({}, undefined, {
             ...EMPTY_CAPABILITY_OVERRIDES,
             disableClientSubtitles: true
         });
 
-        expect(vttOnlyProfile.SubtitleProfiles).toStrictEqual([
+        expect(nativeOnlyProfile.SubtitleProfiles).toStrictEqual([
             { Format: 'vtt', Method: 'External' },
-            { Format: 'vtt', Method: 'Hls' }
+            { Format: 'vtt', Method: 'Hls' },
+            { Format: 'ttml', Method: 'External' }
         ]);
 
         const audioOnly = buildMockProfile({ display: false }, undefined, {
@@ -511,7 +553,7 @@ describe('capabilityProbe and deviceProfile', () => {
                         (c) => c.Property === 'VideoProfile'
                     )?.Value.split('|') ?? []
             )
-        ).toStrictEqual(['main', 'high']);
+        ).toStrictEqual(['main']);
 
         expect(videoHlsProfiles(noHdr)[0]?.VideoCodec).toBe('av1,hevc,h264');
 
@@ -569,6 +611,7 @@ describe('capabilityProbe and deviceProfile', () => {
         const allDisabled = buildDeviceProfile(flagshipCaps, 40_000_000, {
             disableAv1: true,
             disableClientSubtitles: true,
+            disableDolbyVision: true,
             disableHdr: true,
             disableHevc: true,
             disableSurround: true
@@ -586,7 +629,8 @@ describe('capabilityProbe and deviceProfile', () => {
         ).toStrictEqual(['vp9', 'vp8']);
         expect(allDisabled.SubtitleProfiles).toStrictEqual([
             { Format: 'vtt', Method: 'External' },
-            { Format: 'vtt', Method: 'Hls' }
+            { Format: 'vtt', Method: 'Hls' },
+            { Format: 'ttml', Method: 'External' }
         ]);
         expect(findChannelLimit(allDisabled, 'VideoAudio', 'aac')).toBe('2');
         expect(
@@ -678,7 +722,7 @@ describe('capabilityProbe and deviceProfile', () => {
             .filter((c): c is ProfileCondition => c !== undefined)
             .map((c) => Number(c.Value));
 
-        expect(sdrHevcProfiles).toStrictEqual(['main', 'high']);
+        expect(sdrHevcProfiles).toStrictEqual(['main']);
         expect(sdrVp9Profiles).toStrictEqual(['Profile 1', 'Profile 0']);
         expect(sdrVideoBitDepths.every((depth) => depth <= 8)).toBe(true);
 
@@ -718,7 +762,7 @@ describe('capabilityProbe and deviceProfile', () => {
 
         const tenBitEntries = hevcRanges.filter((r) => r.includes('HDR10'));
 
-        expect(tenBitEntries).toHaveLength(2);
+        expect(tenBitEntries).toHaveLength(1);
         expect(tenBitEntries[0]).toStrictEqual(
             expect.arrayContaining([
                 'SDR',
@@ -876,7 +920,9 @@ describe('capabilityProbe and deviceProfile', () => {
         const snapshot: DeviceCapabilitiesSnapshot = Object.freeze({
             ac3Supported: true,
             audioCodecs: Object.freeze(['aac', 'flac', 'ac3', 'alac']),
+            castLiteOnly: false,
             displaySupported: true,
+            dpadInputSupported: false,
             dtsSupported: false,
             dvSupported: false,
             eac3Supported: false,
@@ -886,10 +932,14 @@ describe('capabilityProbe and deviceProfile', () => {
             hlsFmp4VideoCodecs: Object.freeze([]),
             hlsTsAudioCodecs: Object.freeze(['aac']),
             hlsTsVideoCodecs: Object.freeze([]),
+            isGroup: false,
             maxDefaultBitrate: 10_000_000,
+            maxFramerate: 60,
             mp4AudioCodecs: Object.freeze(['aac']),
             mp4VideoCodecs: Object.freeze(['h264'] as const),
+            sleepTimerOverlaySupported: false,
             surroundSupported: true,
+            touchInputSupported: false,
             videoCodecs: Object.freeze([
                 Object.freeze({
                     codec: 'av1' as const,
@@ -970,7 +1020,7 @@ describe('capabilityProbe and deviceProfile', () => {
             { AudioCodec: 'aac', Container: 'm4a', Type: 'Audio' },
             { AudioCodec: 'flac', Container: 'flac', Type: 'Audio' },
             { AudioCodec: 'ac3', Container: 'ac3', Type: 'Audio' },
-            { AudioCodec: 'alac', Container: 'alac', Type: 'Audio' }
+            { AudioCodec: 'alac', Container: 'm4a,mp4', Type: 'Audio' }
         ]);
 
         expect(
@@ -1015,7 +1065,7 @@ describe('capabilityProbe and deviceProfile', () => {
                     profiles: Object.freeze([
                         Object.freeze({
                             maxBitDepth: 10,
-                            maxLevel: 5.0,
+                            maxLevel: 50,
                             maxResolution: Object.freeze({
                                 height: 2160,
                                 width: 3840
@@ -1084,5 +1134,185 @@ describe('capabilityProbe and deviceProfile', () => {
         expect(
             videoHlsProfiles(tsOnly).map((entry) => entry.Container)
         ).toStrictEqual(['ts']);
+    });
+
+    test('honors hiResAudioSupported on FLAC, omits VP8 VideoLevel, respects maxFramerate, supports VP9-in-MP4, and steps Dolby Vision down to HDR10', () => {
+        const standardAudio = buildMockProfile({
+            hiResAudio: false,
+            vp9InMp4: true
+        });
+        const flacStandard = standardAudio.CodecProfiles.find(
+            (entry) =>
+                entry.Type === 'Audio' &&
+                entry.Codec === 'flac' &&
+                entry.Conditions.some((c) => c.Property === 'AudioSampleRate')
+        );
+
+        expect(flacStandard?.Conditions).toStrictEqual([
+            {
+                Condition: 'LessThanEqual',
+                IsRequired: false,
+                Property: 'AudioSampleRate',
+                Value: '48000'
+            },
+            {
+                Condition: 'LessThanEqual',
+                IsRequired: false,
+                Property: 'AudioBitDepth',
+                Value: '16'
+            }
+        ]);
+
+        const vp8CodecProfile = standardAudio.CodecProfiles.find(
+            (entry) => entry.Type === 'Video' && entry.Codec === 'vp8'
+        );
+
+        expect(vp8CodecProfile).toBeDefined();
+        expect(
+            vp8CodecProfile?.Conditions.some((c) => c.Property === 'VideoLevel')
+        ).toBe(false);
+
+        const vp9CodecProfile = standardAudio.CodecProfiles.find(
+            (entry) =>
+                entry.Type === 'Video' &&
+                entry.Codec === 'vp9' &&
+                entry.Conditions.some((c) => c.Property === 'VideoLevel')
+        );
+
+        expect(
+            vp9CodecProfile?.Conditions.find((c) => c.Property === 'VideoLevel')
+                ?.Value
+        ).toBe('62');
+
+        expect(videoHlsProfiles(standardAudio)[0]?.VideoCodec).toBe('vp9,h264');
+
+        const tv30Fps = buildMockProfile({
+            hdr: true,
+            hevc: true,
+            maxFramerate: 30,
+            maxHeight: 2160,
+            maxWidth: 3840
+        });
+        const framerateConditions = tv30Fps.CodecProfiles.filter(
+            (entry) => entry.Type === 'Video'
+        ).flatMap((entry) =>
+            entry.Conditions.filter(
+                (c) => (c.Property as string) === 'VideoFramerate'
+            )
+        );
+
+        expect(framerateConditions.length).toBeGreaterThan(0);
+        expect(
+            framerateConditions.every(
+                (c) => c.Condition === 'LessThanEqual' && c.Value === '30'
+            )
+        ).toBe(true);
+
+        const tv60Fps = buildMockProfile({
+            hdr: true,
+            hevc: true,
+            maxFramerate: 60
+        });
+
+        expect(
+            tv60Fps.CodecProfiles.some((entry) =>
+                entry.Conditions.some(
+                    (c) => (c.Property as string) === 'VideoFramerate'
+                )
+            )
+        ).toBe(false);
+
+        const flagshipCaps = probeMockCapabilities({
+            av1: true,
+            castLiteOnly: false,
+            dovi: true,
+            dpadInputSupported: true,
+            dvSupported: true,
+            hdr: true,
+            hevc: true,
+            isGroup: false,
+            maxHeight: 2160,
+            maxWidth: 3840,
+            sleepTimerOverlaySupported: true,
+            touchInputSupported: false
+        });
+        const noDvEffective = applyCapabilityOverrides(flagshipCaps, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableDolbyVision: true
+        });
+
+        expect(noDvEffective.dvSupported).toBe(false);
+        expect(noDvEffective.hdrSupported).toBe(true);
+        expect(noDvEffective.dpadInputSupported).toBe(true);
+        expect(noDvEffective.sleepTimerOverlaySupported).toBe(true);
+        expect(noDvEffective.maxFramerate).toBe(60);
+
+        const noDvHevcMain10 = noDvEffective.videoCodecs
+            .find((c) => c.codec === 'hevc')
+            ?.profiles.find((p) => p.profile === 'main 10');
+
+        expect(noDvHevcMain10?.ranges).toStrictEqual([
+            'SDR',
+            'HDR10',
+            'HDR10Plus',
+            'HLG'
+        ]);
+
+        const noDvH264High = noDvEffective.videoCodecs
+            .find((c) => c.codec === 'h264')
+            ?.profiles.find((p) => p.profile === 'high');
+
+        expect(noDvH264High?.ranges).toStrictEqual(['SDR']);
+
+        const doviOnlyRangeSnapshot: DeviceCapabilitiesSnapshot = Object.freeze(
+            {
+                ...flagshipCaps,
+                videoCodecs: Object.freeze([
+                    Object.freeze({
+                        codec: 'hevc' as const,
+                        profiles: Object.freeze([
+                            Object.freeze({
+                                maxBitDepth: 10,
+                                maxLevel: 150,
+                                maxResolution: Object.freeze({
+                                    height: 2160,
+                                    width: 3840
+                                }),
+                                minBitDepth: 8,
+                                profile: 'main 10',
+                                ranges: Object.freeze(['DOVI'] as const)
+                            })
+                        ])
+                    })
+                ])
+            }
+        );
+        const strippedToSdr = applyCapabilityOverrides(doviOnlyRangeSnapshot, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableDolbyVision: true
+        });
+
+        expect(strippedToSdr.videoCodecs[0]?.profiles[0]?.ranges).toStrictEqual(
+            ['SDR']
+        );
+
+        const dvOnlyDevice = probeMockCapabilities({
+            dovi: true,
+            dvSupported: true,
+            hdr: false,
+            hevc: true
+        });
+        const dvOnlyDisabled = applyCapabilityOverrides(dvOnlyDevice, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableDolbyVision: true
+        });
+
+        expect(dvOnlyDisabled.dvSupported).toBe(false);
+        expect(dvOnlyDisabled.hdrSupported).toBe(false);
+        expect(
+            dvOnlyDisabled.videoCodecs
+                .find((c) => c.codec === 'hevc')
+                ?.profiles.map((p) => p.profile)
+        ).toStrictEqual(['main']);
     });
 });

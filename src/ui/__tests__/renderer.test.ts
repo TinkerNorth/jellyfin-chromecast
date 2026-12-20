@@ -82,6 +82,7 @@ const BASE_VM: ReceiverViewModel = {
     details: null,
     errorBanner: null,
     loading: null,
+    locale: 'en',
     mediaBadges: [],
     mode: 'waiting',
     music: null,
@@ -89,6 +90,7 @@ const BASE_VM: ReceiverViewModel = {
     segmentToast: null,
     stats: null,
     trickplay: null,
+    trickplayChapterName: null,
     upNext: null,
     waiting: {
         imageUrl: 'https://jf.local/bd.jpg',
@@ -144,6 +146,7 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
             : null,
         errorBanner: vm.errorBanner,
         loading: vm.loading ? { ...vm.loading } : null,
+        locale: vm.locale,
         mediaBadges: [...vm.mediaBadges],
         mode: vm.mode,
         music: vm.music
@@ -156,6 +159,7 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
         segmentToast: vm.segmentToast,
         stats: vm.stats ? { ...vm.stats } : null,
         trickplay: vm.trickplay ? { ...vm.trickplay } : null,
+        trickplayChapterName: vm.trickplayChapterName,
         upNext: vm.upNext ? { ...vm.upNext } : null,
         waiting: { ...vm.waiting }
     };
@@ -331,6 +335,7 @@ describe('createDomRenderer', () => {
         expect(layer1.style.backgroundImage).toBe(
             'url("https://jf.local/bd-2.jpg")'
         );
+        expect(layer0.style.backgroundImage).toBe('');
         expect(layer1.classList.contains('backdropActive')).toBe(true);
         expect(layer0.classList.contains('backdropActive')).toBe(false);
 
@@ -346,6 +351,7 @@ describe('createDomRenderer', () => {
         expect(layer0.style.backgroundImage).toBe(
             'url("https://jf.local/bd-3.jpg")'
         );
+        expect(layer1.style.backgroundImage).toBe('');
         expect(layer0.classList.contains('backdropActive')).toBe(true);
         expect(layer1.classList.contains('backdropActive')).toBe(false);
         expect(label.classList.contains('d-none')).toBe(true);
@@ -406,6 +412,8 @@ describe('createDomRenderer', () => {
             playerBackdropUrl: 'https://jf.local/load.jpg'
         });
         expect(document.body.className).toBe('loading');
+        expect(waitingBackdrop.style.backgroundImage).toBe('');
+        expect(waitingBackdropAlt.style.backgroundImage).toBe('');
         expect(loadingBackdrop.style.backgroundImage).toBe(
             'url("https://jf.local/load.jpg")'
         );
@@ -494,13 +502,13 @@ describe('createDomRenderer', () => {
             segmentToast: 'Skipped Intro',
             stats: BASE_STATS,
             trickplay: BASE_TRICKPLAY,
+            trickplayChapterName: 'Chapter 1: Arrakis',
             upNext: BASE_UP_NEXT
         });
 
         expect(document.body.className).toBe('playback');
-        expect(waitingBackdrop.style.backgroundImage).toBe(
-            'url("https://jf.local/det-bd.jpg")'
-        );
+        expect(waitingBackdrop.style.backgroundImage).toBe('');
+        expect(waitingBackdropAlt.style.backgroundImage).toBe('');
         expect(detailImage.style.backgroundImage).toBe('');
         expect(detailLogo.style.backgroundImage).toBe('');
         expect(videoPlayer.style.getPropertyValue('--background-image')).toBe(
@@ -554,6 +562,7 @@ describe('createDomRenderer', () => {
         expect(trickplay.style.backgroundPosition).toBe('-320px -180px');
         expect(trickplay.style.width).toBe('320px');
         expect(trickplay.style.height).toBe('180px');
+        expect(trickplay.textContent).toBe('Chapter 1: Arrakis');
 
         expect(
             getElement('#up-next-overlay').classList.contains('d-none')
@@ -627,6 +636,7 @@ describe('createDomRenderer', () => {
         );
         expect(trickplay.classList.contains('d-none')).toBe(true);
         expect(trickplay.style.backgroundImage).toBe('');
+        expect(trickplay.textContent).toBe('');
         expect(
             getElement('#up-next-overlay').classList.contains('d-none')
         ).toBe(true);
@@ -754,6 +764,7 @@ describe('createDomRenderer', () => {
                 subtitle: '2024 • 2h 46m',
                 title: 'Dune: Part Two'
             },
+            locale: 'en',
             mediaBadges: ['4K', 'HDR10'],
             mode: 'details',
             music: BASE_MUSIC,
@@ -761,6 +772,7 @@ describe('createDomRenderer', () => {
             segmentToast: 'Skipped Intro',
             stats: BASE_STATS,
             trickplay: BASE_TRICKPLAY,
+            trickplayChapterName: 'Prologue',
             upNext: BASE_UP_NEXT,
             waiting: {
                 imageUrl: 'https://jf.local/wait.jpg',
@@ -823,6 +835,11 @@ describe('createDomRenderer', () => {
             trickplayPreview.style,
             'setProperty'
         );
+        const trickplayTextSpy = vi.spyOn(
+            trickplayPreview,
+            'textContent',
+            'set'
+        );
         const upNextToggleSpy = vi.spyOn(upNextOverlay.classList, 'toggle');
         const upNextCountdownSpy = vi.spyOn(
             upNextCountdown,
@@ -868,6 +885,7 @@ describe('createDomRenderer', () => {
             segmentTextSpy.mockClear();
             errorTextSpy.mockClear();
             trickplayStyleSpy.mockClear();
+            trickplayTextSpy.mockClear();
             upNextToggleSpy.mockClear();
             upNextCountdownSpy.mockClear();
             statsTextSpy.mockClear();
@@ -912,6 +930,7 @@ describe('createDomRenderer', () => {
         expect(segmentTextSpy).not.toHaveBeenCalled();
         expect(errorTextSpy).not.toHaveBeenCalled();
         expect(trickplayStyleSpy).not.toHaveBeenCalled();
+        expect(trickplayTextSpy).not.toHaveBeenCalled();
         expect(upNextToggleSpy).not.toHaveBeenCalled();
         expect(upNextCountdownSpy).not.toHaveBeenCalled();
         expect(statsTextSpy).not.toHaveBeenCalled();
@@ -923,6 +942,7 @@ describe('createDomRenderer', () => {
             music: { ...BASE_MUSIC, progressPercent: 145 },
             stats: { ...BASE_STATS, liveBitrateMbps: '22.0 Mbps' },
             trickplay: { ...BASE_TRICKPLAY, offsetX: 640 },
+            trickplayChapterName: 'Act II',
             upNext: { ...BASE_UP_NEXT, countdownSec: 14 }
         });
         expect(badgesReplaceSpy).toHaveBeenCalledTimes(1);
@@ -932,6 +952,8 @@ describe('createDomRenderer', () => {
         expect(statsTextSpy).toHaveBeenCalledTimes(1);
         expect(statsToggleSpy).not.toHaveBeenCalled();
         expect(trickplayStyleSpy).toHaveBeenCalledTimes(1);
+        expect(trickplayTextSpy).toHaveBeenCalledTimes(1);
+        expect(trickplayPreview.textContent).toBe('Act II');
         expect(upNextCountdownSpy).toHaveBeenCalledTimes(1);
         expect(upNextToggleSpy).not.toHaveBeenCalled();
         expect(bodyClassSpy).not.toHaveBeenCalled();
@@ -950,6 +972,7 @@ describe('createDomRenderer', () => {
                 offsetX: 640,
                 width: 426
             },
+            trickplayChapterName: 'Act II',
             upNext: { ...BASE_UP_NEXT, countdownSec: 14 }
         });
         expect(bodyClassSpy).toHaveBeenCalledTimes(1);
@@ -959,6 +982,7 @@ describe('createDomRenderer', () => {
         expect(waitingTextSpy).toHaveBeenCalledTimes(1);
         expect(removePropSpy).toHaveBeenCalledTimes(1);
         expect(trickplayStyleSpy).toHaveBeenCalledTimes(2);
+        expect(trickplayTextSpy).not.toHaveBeenCalled();
         expect(badgesReplaceSpy).not.toHaveBeenCalled();
         clearAllSpies();
 
@@ -984,6 +1008,7 @@ describe('createDomRenderer', () => {
                 offsetX: 640,
                 width: 426
             },
+            trickplayChapterName: 'Act II',
             upNext: { ...BASE_UP_NEXT, countdownSec: 14 }
         });
         expect(criticToggleSpy).toHaveBeenCalledTimes(2);
@@ -1019,6 +1044,7 @@ describe('createDomRenderer', () => {
                 subtitle: 'Subtitle',
                 title: 'Loading Title'
             },
+            locale: 'en',
             mediaBadges: ['4K', 'Atmos'],
             mode: 'details',
             music: BASE_MUSIC,
@@ -1026,6 +1052,7 @@ describe('createDomRenderer', () => {
             segmentToast: 'Skipped Intro',
             stats: BASE_STATS,
             trickplay: BASE_TRICKPLAY,
+            trickplayChapterName: 'Opening',
             upNext: BASE_UP_NEXT,
             waiting: {
                 imageUrl: 'https://jf.local/bd.jpg',
@@ -1076,6 +1103,7 @@ describe('createDomRenderer', () => {
         expect(
             getElement('#trickplay-preview').classList.contains('d-none')
         ).toBe(true);
+        expect(getElement('#trickplay-preview').textContent).toBe('');
         expect(
             getElement('#up-next-overlay').classList.contains('d-none')
         ).toBe(true);
@@ -1110,6 +1138,7 @@ describe('createDomRenderer', () => {
         expect(
             getElement('#trickplay-preview').classList.contains('d-none')
         ).toBe(false);
+        expect(getElement('#trickplay-preview').textContent).toBe('Opening');
         expect(
             getElement('#up-next-overlay').classList.contains('d-none')
         ).toBe(false);
@@ -1285,5 +1314,178 @@ describe('createDomRenderer', () => {
             )
         ).toBe('');
         expect(getElement('#up-next-thumb').style.backgroundImage).toBe('');
+    });
+
+    test('releases both waiting backdrop GPU textures when leaving waiting mode and restores cleanly upon return', () => {
+        const renderer = createDomRenderer(document, true);
+        const layer0 = getElement('#waiting-container-backdrop');
+        const layer1 = getElement('#waiting-backdrop-alt');
+
+        renderer.render({
+            ...BASE_VM,
+            waiting: {
+                imageUrl: 'https://jf.local/ambient-1.jpg',
+                label: 'Continue Watching',
+                title: 'Show One'
+            }
+        });
+        expect(layer0.style.backgroundImage).toBe(
+            'url("https://jf.local/ambient-1.jpg")'
+        );
+        expect(layer1.style.backgroundImage).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            waiting: {
+                imageUrl: 'https://jf.local/ambient-2.jpg',
+                label: 'Continue Watching',
+                title: 'Show Two'
+            }
+        });
+        expect(layer0.style.backgroundImage).toBe('');
+        expect(layer1.style.backgroundImage).toBe(
+            'url("https://jf.local/ambient-2.jpg")'
+        );
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback'
+        });
+        expect(layer0.style.backgroundImage).toBe('');
+        expect(layer1.style.backgroundImage).toBe('');
+        expect(layer0.classList.contains('backdropActive')).toBe(false);
+        expect(layer1.classList.contains('backdropActive')).toBe(false);
+
+        renderer.render({
+            ...BASE_VM,
+            waiting: {
+                imageUrl: 'https://jf.local/ambient-2.jpg',
+                label: 'Continue Watching',
+                title: 'Show Two'
+            }
+        });
+        expect(layer0.style.backgroundImage).toBe(
+            'url("https://jf.local/ambient-2.jpg")'
+        );
+        expect(layer0.classList.contains('backdropActive')).toBe(true);
+        expect(layer1.style.backgroundImage).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            details: null,
+            mode: 'details'
+        });
+        expect(layer0.style.backgroundImage).toBe('');
+        expect(layer1.style.backgroundImage).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            waiting: {
+                imageUrl: 'https://jf.local/ambient-3.jpg',
+                label: '',
+                title: 'Show Three'
+            }
+        });
+        renderer.render({
+            ...BASE_VM,
+            waiting: {
+                imageUrl: 'https://jf.local/ambient-4.jpg',
+                label: '',
+                title: 'Show Four'
+            }
+        });
+        expect(layer1.style.backgroundImage).toBe(
+            'url("https://jf.local/ambient-4.jpg")'
+        );
+
+        renderer.render({
+            ...BASE_VM,
+            details: BASE_DETAILS,
+            mode: 'details'
+        });
+        expect(layer0.style.backgroundImage).toBe(
+            'url("https://jf.local/det-bd.jpg")'
+        );
+        expect(layer1.style.backgroundImage).toBe('');
+        expect(layer1.classList.contains('backdropActive')).toBe(false);
+    });
+
+    test('renders and clears trickplayChapterName on #trickplay-preview across chapter changes and hiding', () => {
+        const renderer = createDomRenderer(document, true);
+        const trickplay = getElement('#trickplay-preview');
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            trickplay: BASE_TRICKPLAY,
+            trickplayChapterName: 'Chapter 1: Intro'
+        });
+        expect(trickplay.textContent).toBe('Chapter 1: Intro');
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            trickplay: BASE_TRICKPLAY,
+            trickplayChapterName: null
+        });
+        expect(trickplay.textContent).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            trickplay: BASE_TRICKPLAY,
+            trickplayChapterName: 'Chapter 2: The Sandworm'
+        });
+        expect(trickplay.textContent).toBe('Chapter 2: The Sandworm');
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            trickplay: null,
+            trickplayChapterName: 'Chapter 2: The Sandworm'
+        });
+        expect(trickplay.classList.contains('d-none')).toBe(true);
+        expect(trickplay.textContent).toBe('');
+    });
+
+    test('renders localized Up Next countdown strings across supported locales', () => {
+        const renderer = createDomRenderer(document, true);
+        const countdown = getElement('#up-next-countdown');
+        const upNext: UpNextViewModel = {
+            ...BASE_UP_NEXT,
+            countdownSec: 12
+        };
+
+        renderer.render({
+            ...BASE_VM,
+            locale: 'en',
+            mode: 'playback',
+            upNext
+        });
+        expect(countdown.textContent).toBe('Up Next in 12s');
+
+        renderer.render({
+            ...BASE_VM,
+            locale: 'fr',
+            mode: 'playback',
+            upNext
+        });
+        expect(countdown.textContent).toBe('À suivre dans 12s');
+
+        renderer.render({
+            ...BASE_VM,
+            locale: 'de',
+            mode: 'playback',
+            upNext
+        });
+        expect(countdown.textContent).toBe('Als Nächstes in 12s');
+
+        renderer.render({
+            ...BASE_VM,
+            locale: 'es',
+            mode: 'playback',
+            upNext
+        });
+        expect(countdown.textContent).toBe('A continuación en 12s');
     });
 });

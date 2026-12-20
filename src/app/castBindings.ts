@@ -7,8 +7,11 @@ import {
 } from '../cast/connectSdkAdapter';
 import type { CastRuntimePort } from '../cast/types';
 import { getStreamByIndex, secondsToTicks } from '../domain/mediaSource';
+import type { SessionTransferState } from '../domain/metadata';
+import { computePositionTicks } from '../domain/reporting';
 import type { ReceiverEvent, ReceiverState } from '../domain/state';
 import { resolveSubtitleSwitchAction } from '../domain/subtitles';
+import type { MediaStream } from '../jellyfin/types';
 
 export interface CastBindingsDependencies {
     readonly castRuntime: CastRuntimePort;
@@ -18,6 +21,68 @@ export interface CastBindingsDependencies {
     readonly nowMs: () => number;
     readonly onReady: () => void;
     readonly onShutdown: () => void;
+}
+
+/**
+ * Normalize an RFC 5646 language tag for case-insensitive matching.
+ * @param language - Candidate language tag.
+ * @returns Lowercase hyphenated language tag or empty string.
+ */
+function normalizeLanguageTag(language: string | null | undefined): string {
+    return language ? language.trim().toLowerCase().replace(/_/g, '-') : '';
+}
+
+/**
+ * Find the first track ID in activeTrackIds matching a Jellyfin MediaStream of the requested type.
+ * @param mediaStreams - Active MediaSource streams.
+ * @param type - Jellyfin MediaStream Type ('Audio' or 'Subtitle').
+ * @param activeTrackIds - CAF activeTrackIds array.
+ * @returns Matched track ID and stream pair, or undefined.
+ */
+function findStreamInTrackIds(
+    mediaStreams: readonly MediaStream[],
+    type: 'Audio' | 'Subtitle',
+    activeTrackIds: readonly number[]
+): Readonly<{ id: number; stream: MediaStream }> | undefined {
+    for (const id of activeTrackIds) {
+        const stream = getStreamByIndex(mediaStreams, type, id);
+
+        if (stream) {
+            return { id, stream };
+        }
+    }
+
+    return undefined;
+}
+
+/**
+ * Find the first Audio MediaStream matching a requested language by exact or prefix match.
+ * @param mediaStreams - Active MediaSource streams.
+ * @param targetLanguage - Normalized non-empty lowercase language tag.
+ * @returns Matching Audio MediaStream with numeric Index, or undefined.
+ */
+function findAudioStreamByLanguage(
+    mediaStreams: readonly MediaStream[],
+    targetLanguage: string
+): Readonly<{ index: number; stream: MediaStream }> | undefined {
+    for (const stream of mediaStreams) {
+        if (stream.Type !== 'Audio' || stream.Index == null) {
+            continue;
+        }
+
+        const streamLanguage = normalizeLanguageTag(stream.Language);
+
+        if (
+            streamLanguage &&
+            (streamLanguage === targetLanguage ||
+                streamLanguage.startsWith(`${targetLanguage}-`) ||
+                targetLanguage.startsWith(`${streamLanguage}-`))
+        ) {
+            return { index: stream.Index, stream };
+        }
+    }
+
+    return undefined;
 }
 
 /**
@@ -87,6 +152,13 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
             onPlaying: (currentMediaTimeSec): void => {
                 deps.dispatch({ currentMediaTimeSec, type: 'PlayerPlaying' });
             },
+            onRateChange: (playbackRate, currentMediaTimeSec): void => {
+                deps.dispatch({
+                    currentMediaTimeSec,
+                    playbackRate,
+                    type: 'PlayerRateChanged'
+                });
+            },
             onTimeUpdate: (currentMediaTimeSec): void => {
                 deps.dispatch({
                     currentMediaTimeSec,
@@ -95,6 +167,42 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
             }
         }),
         deps.castRuntime.installInterceptors({
+            onEditAudioTracks: (language): boolean => {
+                const state = deps.getState();
+                const targetLanguage = normalizeLanguageTag(language);
+
+                if (!state.session.itemId || !targetLanguage) {
+                    return false;
+                }
+
+                const mediaStreams =
+                    state.session.mediaSource?.MediaStreams ?? [];
+                const matched = findAudioStreamByLanguage(
+                    mediaStreams,
+                    targetLanguage
+                );
+
+                if (!matched) {
+                    return false;
+                }
+
+                const inPlaceTrackId =
+                    state.session.playMethod !== 'Transcode'
+                        ? deps.castRuntime.findInPlaceAudioTrackId(
+                              matched.index,
+                              matched.stream.Language
+                          )
+                        : undefined;
+
+                deps.dispatch({
+                    currentMediaTimeSec: deps.castRuntime.getCurrentTimeSec(),
+                    index: matched.index,
+                    ...(inPlaceTrackId !== undefined ? { inPlaceTrackId } : {}),
+                    type: 'SetAudioStreamIndexRequested'
+                });
+
+                return true;
+            },
             onEditTracksInfo: (activeTrackIds): boolean => {
                 const state = deps.getState();
 
@@ -102,43 +210,80 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
                     return false;
                 }
 
-                const [firstTrackId] = activeTrackIds;
-                const targetIndex = firstTrackId ?? -1;
+                const currentMediaTimeSec =
+                    deps.castRuntime.getCurrentTimeSec();
                 const mediaStreams =
                     state.session.mediaSource?.MediaStreams ?? [];
-                const currentStream =
-                    state.session.subtitleStreamIndex != null
-                        ? getStreamByIndex(
-                              mediaStreams,
-                              'Subtitle',
-                              state.session.subtitleStreamIndex
-                          )
-                        : undefined;
-                const targetStream =
-                    targetIndex !== -1
-                        ? getStreamByIndex(
-                              mediaStreams,
-                              'Subtitle',
-                              targetIndex
-                          )
-                        : undefined;
-                const action = resolveSubtitleSwitchAction(
-                    currentStream,
-                    targetIndex,
-                    targetStream,
-                    state.auth?.serverAddress ?? ''
+                const requestedAudio = findStreamInTrackIds(
+                    mediaStreams,
+                    'Audio',
+                    activeTrackIds
                 );
+                let audioNeedsReload = false;
+                let audioSwitched = false;
 
-                deps.dispatch({
-                    currentMediaTimeSec: deps.castRuntime.getCurrentTimeSec(),
-                    index: targetIndex,
-                    type: 'SetSubtitleStreamIndexRequested'
-                });
+                if (
+                    requestedAudio &&
+                    requestedAudio.id !== state.session.audioStreamIndex
+                ) {
+                    const inPlaceTrackId =
+                        state.session.playMethod !== 'Transcode'
+                            ? deps.castRuntime.findInPlaceAudioTrackId(
+                                  requestedAudio.id,
+                                  requestedAudio.stream.Language
+                              )
+                            : undefined;
 
-                return (
-                    action.kind === 'reload-stream' ||
-                    action.kind === 'apply-client'
+                    audioSwitched = true;
+                    audioNeedsReload = inPlaceTrackId === undefined;
+                    deps.dispatch({
+                        currentMediaTimeSec,
+                        index: requestedAudio.id,
+                        ...(inPlaceTrackId !== undefined
+                            ? { inPlaceTrackId }
+                            : {}),
+                        type: 'SetAudioStreamIndexRequested'
+                    });
+                }
+
+                const requestedSubtitle = findStreamInTrackIds(
+                    mediaStreams,
+                    'Subtitle',
+                    activeTrackIds
                 );
+                const targetIndex = requestedSubtitle?.id ?? -1;
+                const currentSubtitleIndex =
+                    state.session.subtitleStreamIndex ?? -1;
+                const subtitleChanged = targetIndex !== currentSubtitleIndex;
+                let subtitleNeedsIntercept = false;
+
+                if (!audioSwitched || subtitleChanged) {
+                    const currentStream =
+                        currentSubtitleIndex !== -1
+                            ? getStreamByIndex(
+                                  mediaStreams,
+                                  'Subtitle',
+                                  currentSubtitleIndex
+                              )
+                            : undefined;
+                    const action = resolveSubtitleSwitchAction(
+                        currentStream,
+                        targetIndex,
+                        requestedSubtitle?.stream,
+                        state.auth?.serverAddress ?? ''
+                    );
+
+                    deps.dispatch({
+                        currentMediaTimeSec,
+                        index: targetIndex,
+                        type: 'SetSubtitleStreamIndexRequested'
+                    });
+                    subtitleNeedsIntercept =
+                        action.kind === 'reload-stream' ||
+                        action.kind === 'apply-client';
+                }
+
+                return audioNeedsReload || subtitleNeedsIntercept;
             },
             onQueueJump: (jump): boolean => {
                 if (jump > 0) {
@@ -155,10 +300,27 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
 
                 return false;
             },
+            onResumeSession: (transferState): boolean => {
+                deps.dispatch({
+                    transferState,
+                    type: 'ResumeSessionRequested'
+                });
+
+                return true;
+            },
             onSeek: (currentTimeSec): boolean => {
                 const state = deps.getState();
 
-                if (!state.session.itemId || state.session.canClientSeek) {
+                if (!state.session.itemId) {
+                    return false;
+                }
+
+                if (state.session.canClientSeek) {
+                    deps.dispatch({
+                        positionSec: currentTimeSec,
+                        type: 'NativeSeekPerformed'
+                    });
+
                     return false;
                 }
 
@@ -170,8 +332,37 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
 
                 return true;
             },
+            onSetPlaybackRate: (playbackRate): boolean => {
+                deps.dispatch({
+                    fromNativeCaf: true,
+                    playbackRate,
+                    type: 'SetPlaybackRateRequested'
+                });
+
+                return false;
+            },
             onStop: (): void => {
                 deps.dispatch({ fromNativeCaf: true, type: 'StopRequested' });
+            },
+            onStoreSession: (): SessionTransferState | null => {
+                const state = deps.getState();
+
+                if (!state.auth || state.queue.items.length === 0) {
+                    return null;
+                }
+
+                return Object.freeze({
+                    auth: state.auth,
+                    currentIndex: state.queue.currentIndex,
+                    playbackRate: state.playbackRate,
+                    preferences: state.preferences,
+                    queueItems: state.queue.items,
+                    repeatMode: state.repeatMode,
+                    startPositionTicks: computePositionTicks(
+                        state.session,
+                        deps.castRuntime.getCurrentTimeSec()
+                    )
+                });
             }
         }),
         deps.castRuntime.addCustomMessageListener(
@@ -215,7 +406,29 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
                 }
 
                 for (const event of translated.events) {
-                    deps.dispatch(event);
+                    if (event.type === 'SetAudioStreamIndexRequested') {
+                        const state = deps.getState();
+                        const audioStream = getStreamByIndex(
+                            state.session.mediaSource?.MediaStreams ?? [],
+                            'Audio',
+                            event.index
+                        );
+                        const inPlaceTrackId =
+                            state.session.playMethod !== 'Transcode'
+                                ? deps.castRuntime.findInPlaceAudioTrackId(
+                                      event.index,
+                                      audioStream?.Language
+                                  )
+                                : undefined;
+
+                        deps.dispatch(
+                            inPlaceTrackId !== undefined
+                                ? Object.freeze({ ...event, inPlaceTrackId })
+                                : event
+                        );
+                    } else {
+                        deps.dispatch(event);
+                    }
                 }
             }
         ),

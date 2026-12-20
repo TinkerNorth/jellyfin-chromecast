@@ -266,7 +266,13 @@ export function normalizeServerUrl(raw: string): string | null {
         return null;
     }
 
-    return parsed.href.replace(/\/+$/, '');
+    let end = parsed.href.length;
+
+    while (parsed.href[end - 1] === '/') {
+        end -= 1;
+    }
+
+    return parsed.href.slice(0, end);
 }
 
 /**
@@ -727,6 +733,7 @@ export function mountSettingsApp(
             '#preferences-form',
             HTMLFormElement
         ),
+        preferencesHeading: requireElement(doc, '#preferences-heading'),
         preferencesSection: requireElement(doc, '#preferences-section'),
         quickConnectCancelButton: requireTypedElement(
             doc,
@@ -843,6 +850,14 @@ export function mountSettingsApp(
 
     const showStatus = (tone: StatusTone, message: string): void => {
         elements.statusBanner.textContent = message;
+        elements.statusBanner.setAttribute(
+            'role',
+            tone === 'error' ? 'alert' : 'status'
+        );
+        elements.statusBanner.setAttribute(
+            'aria-live',
+            tone === 'error' ? 'assertive' : 'polite'
+        );
         elements.statusBanner.classList.remove(
             'd-none',
             'statusError',
@@ -1193,6 +1208,7 @@ export function mountSettingsApp(
         elements.quickConnectStatus.textContent =
             'Approve this code in your Jellyfin app (User Settings -> Quick Connect)…';
         elements.quickConnectCodeBox.classList.remove('d-none');
+        elements.quickConnectCode.focus();
 
         try {
             const startedAt = nowMs();
@@ -1477,6 +1493,7 @@ export function mountSettingsApp(
                 );
                 elements.connectionSummary.textContent = `Connected as ${nextSession.userName} on ${nextSession.serverUrl}`;
                 elements.preferencesSection.classList.remove('d-none');
+                elements.preferencesHeading.focus();
                 showStatus(
                     'success',
                     `Loaded Cast receiver preferences for ${nextSession.userName}.`

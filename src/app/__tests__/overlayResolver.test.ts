@@ -7,6 +7,7 @@ import {
 } from '../../jellyfin/client';
 import type { JellyfinItem } from '../../jellyfin/types';
 import {
+    BACKDROP_POOL_TTL_MS,
     BACKDROP_ROTATION_MS,
     CLOCK_TICK_MS,
     createOverlayResolver
@@ -150,10 +151,11 @@ describe('overlayResolver', () => {
         expect(dispatch).not.toHaveBeenCalled();
     });
 
-    test('prioritizes Continue Watching resume backdrops, cycles across candidates, and falls back to PG-13 library items when empty or failing', async () => {
+    test('caches Continue Watching candidate pool for 5 minutes, rotates without re-fetching, and falls back to PG-13 library items after TTL expiry or failure', async () => {
         vi.useFakeTimers();
 
         const events: ReceiverEvent[] = [];
+        let now = Date.UTC(2026, 0, 1, 10, 0);
         let resumeMode: 'empty' | 'error' | 'noBackdrop' | 'ok' | 'undefined' =
             'ok';
         const client = createMockClient({
@@ -161,7 +163,12 @@ describe('overlayResolver', () => {
             getResumeItems: vi.fn(() => {
                 if (resumeMode === 'ok') {
                     return Promise.resolve({
-                        Items: [NO_BACKDROP_ITEM, RESUME_EPISODE, RESUME_MOVIE]
+                        Items: [
+                            NO_BACKDROP_ITEM,
+                            RESUME_EPISODE,
+                            RESUME_EPISODE,
+                            RESUME_MOVIE
+                        ]
                     });
                 }
 
@@ -189,13 +196,14 @@ describe('overlayResolver', () => {
             getDisplaySupported: () => true,
             isDisposed: () => false,
             isIdle: () => true,
-            nowMs: () => Date.UTC(2026, 0, 1, 10, 0),
+            nowMs: () => now,
             preloadImage: (url) => Promise.resolve(url)
         });
 
         resolver.startWaitingBackdropRotation();
         await flushMicrotasks();
 
+        expect(client.getResumeItems).toHaveBeenCalledTimes(1);
         expect(client.getResumeItems).toHaveBeenCalledWith(
             5,
             expect.any(AbortSignal)
@@ -204,37 +212,42 @@ describe('overlayResolver', () => {
         expect(events[0]).toStrictEqual({
             backdrop: {
                 imageUrl:
-                    'https://jf.example/Items/series-1/Images/Backdrop/0?tag=pbd-1',
+                    'https://jf.example/Items/series-1/Images/Backdrop/0?tag=pbd-1&maxWidth=1920&quality=85',
                 label: 'Continue Watching',
                 title: 'S2:E4: The Signal'
             },
             type: 'WaitingBackdropLoaded'
         });
 
+        now += BACKDROP_ROTATION_MS;
         await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
+        expect(client.getResumeItems).toHaveBeenCalledTimes(1);
         expect(events[1]).toStrictEqual({
             backdrop: {
                 imageUrl:
-                    'https://jf.example/Items/resume-2/Images/Backdrop/0?tag=bd-resume',
+                    'https://jf.example/Items/resume-2/Images/Backdrop/0?tag=bd-resume&maxWidth=1920&quality=85',
                 label: 'Continue Watching',
                 title: 'Arrival'
             },
             type: 'WaitingBackdropLoaded'
         });
 
+        now += BACKDROP_POOL_TTL_MS;
         resumeMode = 'noBackdrop';
         await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
+        expect(client.getResumeItems).toHaveBeenCalledTimes(2);
         expect(client.getItems).toHaveBeenCalledTimes(1);
         expect(events[2]).toStrictEqual({
             backdrop: {
                 imageUrl:
-                    'https://jf.example/Items/item-1/Images/Backdrop/0?tag=bd-1',
+                    'https://jf.example/Items/item-1/Images/Backdrop/0?tag=bd-1&maxWidth=1920&quality=85',
                 label: '',
                 title: 'Interstellar'
             },
             type: 'WaitingBackdropLoaded'
         });
 
+        now += BACKDROP_POOL_TTL_MS;
         resumeMode = 'undefined';
         await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
         expect(client.getItems).toHaveBeenCalledTimes(2);
@@ -243,6 +256,7 @@ describe('overlayResolver', () => {
             type: 'WaitingBackdropLoaded'
         });
 
+        now += BACKDROP_POOL_TTL_MS;
         resumeMode = 'error';
         await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
         expect(client.getItems).toHaveBeenCalledTimes(3);
@@ -251,6 +265,7 @@ describe('overlayResolver', () => {
             type: 'WaitingBackdropLoaded'
         });
 
+        now += BACKDROP_POOL_TTL_MS;
         resumeMode = 'empty';
         await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
         expect(client.getItems).toHaveBeenCalledTimes(4);
@@ -258,13 +273,120 @@ describe('overlayResolver', () => {
         resolver.stopAll();
     });
 
-    test('rotates waiting backdrops every 30s, handles empty items, aborts on stopAll, and swallows errors', async () => {
+    test('enriches single-item resume pool with fallback library backdrops, refreshes on client switch, and preserves last good backdrop on preload failure', async () => {
+        vi.useFakeTimers();
+
+        const events: ReceiverEvent[] = [];
+        let now = Date.UTC(2026, 0, 1, 11, 0);
+        let preloadMode: 'null' | 'ok' | 'reject' = 'ok';
+        const clientA = createMockClient({
+            getItems: vi.fn(() =>
+                Promise.resolve({
+                    Items: [NO_BACKDROP_ITEM, RESUME_MOVIE, SAMPLE_ITEM]
+                })
+            ),
+            getResumeItems: vi.fn(() =>
+                Promise.resolve({ Items: [RESUME_MOVIE] })
+            )
+        });
+        const clientB = createMockClient({
+            getItems: vi.fn(() => Promise.resolve({ Items: [SAMPLE_ITEM] })),
+            getResumeItems: vi.fn(() => Promise.resolve({ Items: [] }))
+        });
+        let activeClient: JellyfinClient = clientA;
+
+        const resolver = createOverlayResolver({
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getClient: () => activeClient,
+            getClock24h: () => false,
+            getDisplaySupported: () => true,
+            isDisposed: () => false,
+            isIdle: () => true,
+            nowMs: () => now,
+            preloadImage: (url) => {
+                if (preloadMode === 'null') {
+                    return Promise.resolve(null);
+                }
+
+                if (preloadMode === 'reject') {
+                    return Promise.reject(new Error('decode error'));
+                }
+
+                return Promise.resolve(url);
+            }
+        });
+
+        resolver.startWaitingBackdropRotation();
+        await flushMicrotasks();
+
+        expect(clientA.getResumeItems).toHaveBeenCalledTimes(1);
+        expect(clientA.getItems).toHaveBeenCalledTimes(1);
+        expect(events).toHaveLength(1);
+        expect(events[0]).toStrictEqual({
+            backdrop: {
+                imageUrl:
+                    'https://jf.example/Items/resume-2/Images/Backdrop/0?tag=bd-resume&maxWidth=1920&quality=85',
+                label: 'Continue Watching',
+                title: 'Arrival'
+            },
+            type: 'WaitingBackdropLoaded'
+        });
+
+        now += BACKDROP_ROTATION_MS;
+        await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
+        expect(clientA.getResumeItems).toHaveBeenCalledTimes(1);
+        expect(clientA.getItems).toHaveBeenCalledTimes(1);
+        expect(events).toHaveLength(2);
+        expect(events[1]).toStrictEqual({
+            backdrop: {
+                imageUrl:
+                    'https://jf.example/Items/item-1/Images/Backdrop/0?tag=bd-1&maxWidth=1920&quality=85',
+                label: '',
+                title: 'Interstellar'
+            },
+            type: 'WaitingBackdropLoaded'
+        });
+
+        preloadMode = 'null';
+        now += BACKDROP_ROTATION_MS;
+        await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
+        expect(events).toHaveLength(2);
+
+        preloadMode = 'reject';
+        now += BACKDROP_ROTATION_MS;
+        await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
+        expect(events).toHaveLength(2);
+
+        preloadMode = 'ok';
+        activeClient = clientB;
+        now += BACKDROP_ROTATION_MS;
+        await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
+        expect(clientB.getResumeItems).toHaveBeenCalledTimes(1);
+        expect(clientB.getItems).toHaveBeenCalledTimes(1);
+        expect(events).toHaveLength(3);
+        expect(events[2]).toStrictEqual({
+            backdrop: {
+                imageUrl:
+                    'https://jf.example/Items/item-1/Images/Backdrop/0?tag=bd-1&maxWidth=1920&quality=85',
+                label: '',
+                title: 'Interstellar'
+            },
+            type: 'WaitingBackdropLoaded'
+        });
+
+        resolver.stopAll();
+    });
+
+    test('rotates waiting backdrops every 30s, keeps existing backdrop on empty/error refreshes, aborts on stopAll, and swallows errors', async () => {
         vi.useFakeTimers();
 
         const events: ReceiverEvent[] = [];
         let activeClient: JellyfinClient | null = null;
         let disposed = false;
         let fetchCount = 0;
+        let now = Date.UTC(2026, 0, 1, 9, 15);
 
         const client = createMockClient({
             getItems: vi.fn(() => {
@@ -296,7 +418,7 @@ describe('overlayResolver', () => {
             getDisplaySupported: () => true,
             isDisposed: () => disposed,
             isIdle: () => true,
-            nowMs: () => Date.UTC(2026, 0, 1, 9, 15),
+            nowMs: () => now,
             preloadImage
         });
 
@@ -307,22 +429,22 @@ describe('overlayResolver', () => {
         expect(events[0]).toStrictEqual({
             backdrop: {
                 imageUrl:
-                    'https://jf.example/Items/item-1/Images/Backdrop/0?tag=bd-1',
+                    'https://jf.example/Items/item-1/Images/Backdrop/0?tag=bd-1&maxWidth=1920&quality=85',
                 label: '',
                 title: 'Interstellar'
             },
             type: 'WaitingBackdropLoaded'
         });
 
+        now += BACKDROP_POOL_TTL_MS;
         await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
-        expect(events).toHaveLength(2);
-        expect(events[1]).toStrictEqual({
-            backdrop: { imageUrl: null, label: '', title: '' },
-            type: 'WaitingBackdropLoaded'
-        });
+        expect(fetchCount).toBe(2);
+        expect(events).toHaveLength(1);
 
+        now += BACKDROP_ROTATION_MS;
         await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
-        expect(events).toHaveLength(2);
+        expect(fetchCount).toBe(3);
+        expect(events).toHaveLength(1);
 
         activeClient = null;
         await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
@@ -346,6 +468,7 @@ describe('overlayResolver', () => {
         let rejectResume: ((err: Error) => void) | undefined;
         let resolveItems:
             ((res: { Items: readonly JellyfinItem[] }) => void) | undefined;
+        let rejectItems: ((err: Error) => void) | undefined;
         let resolvePreload: ((url: string | null) => void) | undefined;
         let resumePending = true;
 
@@ -353,8 +476,9 @@ describe('overlayResolver', () => {
             getItems: vi.fn(
                 () =>
                     new Promise<{ Items: readonly JellyfinItem[] }>(
-                        (resolve) => {
+                        (resolve, reject) => {
                             resolveItems = resolve;
+                            rejectItems = reject;
                         }
                     )
             ),
@@ -417,6 +541,14 @@ describe('overlayResolver', () => {
 
         resolver.startWaitingBackdropRotation();
         await flushMicrotasks();
+        resolver.stopAll();
+        rejectItems?.(new Error('aborted items'));
+        await flushMicrotasks();
+        expect(preloadImage).not.toHaveBeenCalled();
+        expect(events).toHaveLength(0);
+
+        resolver.startWaitingBackdropRotation();
+        await flushMicrotasks();
         resolveItems?.({ Items: [SAMPLE_ITEM] });
         await flushMicrotasks();
         expect(preloadImage).toHaveBeenCalledTimes(1);
@@ -425,6 +557,56 @@ describe('overlayResolver', () => {
         resolvePreload?.('https://jf.example/backdrop.jpg');
         await flushMicrotasks();
         expect(events).toHaveLength(0);
+    });
+
+    test('forwards optional getLocale to formatClockTime and localizes ambient Continue Watching label', async () => {
+        const events: ReceiverEvent[] = [];
+        const now = new Date(2026, 3, 15, 14, 5).getTime();
+        let activeLocale: string | null = 'fr-CA';
+        const client = createMockClient({
+            getResumeItems: vi.fn(() =>
+                Promise.resolve({ Items: [RESUME_EPISODE, RESUME_MOVIE] })
+            )
+        });
+
+        const resolver = createOverlayResolver({
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getClient: () => client,
+            getClock24h: () => true,
+            getDisplaySupported: () => true,
+            getLocale: () => activeLocale,
+            isDisposed: () => false,
+            isIdle: () => true,
+            nowMs: () => now,
+            preloadImage: (url) => Promise.resolve(url)
+        });
+
+        resolver.refreshClock();
+        expect(events[0]).toStrictEqual({
+            formattedTime: formatClockTime(now, true, 'fr-CA'),
+            type: 'ClockTick'
+        });
+
+        resolver.startWaitingBackdropRotation();
+        await flushMicrotasks();
+        expect(events[1]).toMatchObject({
+            backdrop: {
+                label: 'Reprendre la lecture',
+                title: 'S2:E4: The Signal'
+            },
+            type: 'WaitingBackdropLoaded'
+        });
+
+        activeLocale = 'de';
+        resolver.refreshClock();
+        expect(events[2]).toStrictEqual({
+            formattedTime: formatClockTime(now, true, 'de'),
+            type: 'ClockTick'
+        });
+
+        resolver.stopAll();
     });
 
     test('ticks ambient wall clock immediately and every 30s, refreshes on 12h/24h toggle, survives stopBackdropRotation, and clears on stopAll', async () => {
@@ -522,12 +704,12 @@ describe('overlayResolver', () => {
         expect(events[0]).toStrictEqual({
             details: {
                 backdropUrl:
-                    'https://jf.example/Items/item-1/Images/Backdrop/0?tag=bd-1',
+                    'https://jf.example/Items/item-1/Images/Backdrop/0?tag=bd-1&maxWidth=1920&quality=85',
                 item: SAMPLE_ITEM,
                 logoUrl:
-                    'https://jf.example/Items/item-1/Images/Logo/0?tag=logo-1',
+                    'https://jf.example/Items/item-1/Images/Logo/0?tag=logo-1&maxWidth=800&quality=85',
                 posterUrl:
-                    'https://jf.example/Items/item-1/Images/Primary/0?tag=pri-1'
+                    'https://jf.example/Items/item-1/Images/Primary/0?tag=pri-1&maxWidth=600&quality=85'
             },
             type: 'DetailsLoaded'
         });

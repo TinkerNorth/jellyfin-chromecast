@@ -145,7 +145,7 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
         const delivered = resolveDeliveredStream(session);
 
         expect(delivered).toMatchObject({
-            audioBitrateBps: 256_000,
+            audioBitrateBps: 4_288_624,
             audioChannels: 2,
             audioCodec: 'aac',
             container: 'mp4',
@@ -164,7 +164,7 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
             sourceHeight: 2160,
             sourceVideoCodec: 'hevc',
             sourceWidth: 3840,
-            totalBitrateBps: 35_967_376,
+            totalBitrateBps: 40_000_000,
             videoCodec: 'hevc',
             width: 3840
         });
@@ -189,7 +189,7 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
 
         expect(stats).toStrictEqual({
             audioCodec: 'TrueHD 7.1 → AAC 2.0',
-            bitrateMbps: '65.4 → 36.0 Mbps',
+            bitrateMbps: '65.4 → 40.0 Mbps',
             container: 'MKV → MP4',
             droppedFrames: '0 / 2400',
             hdrRange: 'HDR10 → SDR (Tone-mapped)',
@@ -236,7 +236,7 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
             isHdrDelivered: true,
             isToneMapped: false,
             isVideoTranscoded: false,
-            totalBitrateBps: 60_780_721,
+            totalBitrateBps: 64_813_345,
             videoCodec: 'hevc'
         });
         expect(buildMediaBadges(videoCopySession)).toStrictEqual([
@@ -248,7 +248,7 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
         ]);
         expect(buildPlaybackStats(videoCopySession)).toMatchObject({
             audioCodec: 'TrueHD 7.1 → AAC 2.0',
-            bitrateMbps: '65.4 → 60.8 Mbps',
+            bitrateMbps: '65.4 → 64.8 Mbps',
             container: 'MKV → MP4',
             hdrRange: 'HDR10',
             playMethod: 'Transcode (Container, Audio codec)',
@@ -374,14 +374,14 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
         });
 
         expect(resolveDeliveredStream(downscaledSession)).toMatchObject({
-            audioBitrateBps: 128_000,
+            audioBitrateBps: 192_000,
             audioChannels: 1,
             audioCodec: 'aac',
             hdrLabel: 'SDR',
             height: 800,
             isToneMapped: true,
             isVideoTranscoded: true,
-            totalBitrateBps: 10_128_000,
+            totalBitrateBps: 10_192_000,
             videoCodec: 'avc',
             width: 1920
         });
@@ -393,7 +393,7 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
             'Transcode'
         ]);
         expect(buildPlaybackStats(downscaledSession)).toMatchObject({
-            bitrateMbps: '60.0 → 10.1 Mbps',
+            bitrateMbps: '60.0 → 10.2 Mbps',
             hdrRange: 'HDR10 → SDR (Tone-mapped)',
             playMethod: 'Transcode (CustomReason, HDR range)',
             resolution: '3840×1600 → 1920×800',
@@ -588,7 +588,7 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
         expect(
             resolveDeliveredStream(audioChannelExceedsCapSession)
         ).toMatchObject({
-            audioBitrateBps: 256_000,
+            audioBitrateBps: 512_000,
             audioChannels: 2,
             audioCodec: 'aac',
             isAudioTranscoded: true,
@@ -750,9 +750,9 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
         );
 
         expect(resolveDeliveredStream(lossyNoChannelsVideoTx)).toMatchObject({
-            audioBitrateBps: 256_000,
+            audioBitrateBps: 512_000,
             audioChannels: null,
-            totalBitrateBps: 8_256_000
+            totalBitrateBps: 8_512_000
         });
 
         const videoOnlyBitrateNoAudio = patchPlaybackSession(
@@ -908,5 +908,96 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
                 videoCodec: 'HEVC'
             }
         );
+    });
+
+    test('preserves sourceContainer on DirectPlay/DirectStream and trusts explicit Jellyfin AudioBitrate without artificial capping', () => {
+        const directPlayWebmWithTranscodingContainer = patchPlaybackSession(
+            createEmptySession(),
+            {
+                item: MOVIE,
+                itemId: 'dp-webm',
+                mediaSource: {
+                    Bitrate: 12_000_000,
+                    Container: 'webm',
+                    MediaStreams: [
+                        {
+                            Codec: 'vp9',
+                            Height: 2160,
+                            Index: 0,
+                            Type: 'Video',
+                            Width: 3840
+                        },
+                        {
+                            BitRate: 256_000,
+                            Channels: 2,
+                            Codec: 'opus',
+                            Index: 1,
+                            Type: 'Audio'
+                        }
+                    ],
+                    TranscodingContainer: 'mp4'
+                },
+                playMethod: 'DirectPlay'
+            }
+        );
+
+        expect(
+            resolveDeliveredStream(directPlayWebmWithTranscodingContainer)
+        ).toMatchObject({
+            container: 'webm',
+            sourceContainer: 'webm'
+        });
+
+        const directStreamMkv = patchPlaybackSession(createEmptySession(), {
+            item: MOVIE,
+            itemId: 'ds-mkv',
+            mediaSource: {
+                Container: 'mkv',
+                MediaStreams: [{ Codec: 'h264', Index: 0, Type: 'Video' }],
+                TranscodingContainer: 'ts'
+            },
+            playMethod: 'DirectStream'
+        });
+
+        expect(resolveDeliveredStream(directStreamMkv)).toMatchObject({
+            container: 'mkv',
+            sourceContainer: 'mkv'
+        });
+
+        const highBitrateLossyAudio = patchPlaybackSession(
+            createEmptySession(),
+            {
+                item: MOVIE,
+                itemId: 'eac3-640',
+                mediaSource: {
+                    Container: 'mkv',
+                    MediaStreams: [
+                        {
+                            BitRate: 15_000_000,
+                            Codec: 'hevc',
+                            Index: 0,
+                            Type: 'Video'
+                        },
+                        {
+                            Channels: 6,
+                            Codec: 'dts',
+                            Index: 1,
+                            Type: 'Audio'
+                        }
+                    ],
+                    TranscodingContainer: 'mp4',
+                    TranscodingUrl:
+                        '/videos/eac3-640/main.m3u8?VideoCodec=hevc&AudioCodec=eac3&AudioBitrate=640000&eac3-audiochannels=6&TranscodeReasons=AudioCodecNotSupported'
+                },
+                playMethod: 'Transcode'
+            }
+        );
+
+        expect(resolveDeliveredStream(highBitrateLossyAudio)).toMatchObject({
+            audioBitrateBps: 640_000,
+            audioChannels: 6,
+            audioCodec: 'eac3',
+            totalBitrateBps: 15_640_000
+        });
     });
 });

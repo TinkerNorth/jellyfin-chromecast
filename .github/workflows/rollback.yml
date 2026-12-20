@@ -1,0 +1,99 @@
+name: Rollback Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Stable release tag to roll back to (e.g. v4.1.0; prereleases rejected)'
+        required: true
+        type: string
+      reason:
+        description: 'Reason for emergency rollback (recorded in the workflow summary)'
+        required: true
+        type: string
+
+concurrency:
+  group: rollback-pages
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  rollback-pages:
+    name: Roll back Cast Receiver on GitHub Pages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      pages: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download and verify immutable release archive
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_REASON: ${{ inputs.reason }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG}"
+          reason="${INPUT_REASON}"
+
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Rollback tag must be a stable SemVer tag (e.g. v4.1.0); prereleases are rejected: ${tag}" >&2
+            exit 1
+          fi
+          if [[ -z "${reason//[[:space:]]/}" ]]; then
+            echo "::error::A non-empty rollback reason is required." >&2
+            exit 1
+          fi
+
+          version="${tag#v}"
+          archive="jellyfin-chromecast-${version}.zip"
+
+          mkdir -p rollback-assets dist
+          gh release download "${tag}" \
+            --repo "${GH_REPO}" \
+            --dir rollback-assets \
+            --pattern "${archive}" \
+            --pattern "SHA256SUMS.txt"
+
+          (
+            cd rollback-assets
+            if ! awk -v target="${archive}" '$2 == target { found = 1 } END { exit !found }' SHA256SUMS.txt; then
+              echo "::error::SHA256SUMS.txt does not contain an entry for ${archive}" >&2
+              exit 1
+            fi
+            sha256sum --ignore-missing -c SHA256SUMS.txt
+          )
+
+          unzip -q "rollback-assets/${archive}" -d dist
+          if [[ ! -f dist/index.html ]]; then
+            echo "::error::Extracted release archive is missing dist/index.html" >&2
+            exit 1
+          fi
+
+          {
+            echo "### Cast Receiver Emergency Rollback"
+            echo ""
+            echo "- **Target release tag**: \`${tag}\`"
+            echo "- **Verified archive**: \`${archive}\` (SHA-256 verified against \`SHA256SUMS.txt\`)"
+            echo "- **Triggered by**: \`${GITHUB_ACTOR}\`"
+            echo "- **Reason**: ${reason}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: dist
+
+      - name: Deploy rollback to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -7,10 +7,16 @@ import {
 } from '../../cast/connectSdkAdapter';
 import { formatClockTime } from '../../domain/formatting';
 import type {
+    ClientCapabilitiesPayload,
     JellyfinItem,
     PlaybackInfoRequest,
     PlaybackInfoResponse
 } from '../../jellyfin/types';
+import type {
+    WebSocketEventListener,
+    WebSocketEventType,
+    WebSocketLike
+} from '../../jellyfin/websocket';
 import { FakeCastRuntime, mountReceiverDom } from '../../test/fakeCastRuntime';
 import { createDomRenderer } from '../../ui/renderer';
 import {
@@ -18,6 +24,87 @@ import {
     STALL_WATCHDOG_MS,
     type ReceiverController
 } from '../receiver';
+
+/**
+ * In-memory WebSocketLike test double capturing connections and simulating server frames.
+ */
+class FakeWebSocket implements WebSocketLike {
+    public closed = false;
+    public readyState = 1;
+    public readonly sent: string[] = [];
+    public readonly url: string;
+    private readonly listeners = new Map<
+        WebSocketEventType,
+        Set<WebSocketEventListener>
+    >();
+
+    /**
+     * Construct a FakeWebSocket bound to a Jellyfin WebSocket URL.
+     * @param url - Resolved WebSocket endpoint URL.
+     */
+    constructor(url: string) {
+        this.url = url;
+    }
+
+    /**
+     * Register a socket event listener.
+     * @param type - Socket event name.
+     * @param listener - Callback handler.
+     */
+    public addEventListener(
+        type: WebSocketEventType,
+        listener: WebSocketEventListener
+    ): void {
+        let bucket = this.listeners.get(type);
+
+        if (!bucket) {
+            bucket = new Set();
+            this.listeners.set(type, bucket);
+        }
+
+        bucket.add(listener);
+    }
+
+    /**
+     * Mark the fake socket closed.
+     */
+    public close(): void {
+        this.closed = true;
+        this.readyState = 3;
+    }
+
+    /**
+     * Emit a serialized JSON message event to registered message listeners.
+     * @param payload - Serializable Jellyfin WebSocket frame.
+     */
+    public emitMessage(payload: unknown): void {
+        const event = { data: JSON.stringify(payload) };
+
+        for (const listener of [...(this.listeners.get('message') ?? [])]) {
+            listener(event);
+        }
+    }
+
+    /**
+     * Unregister a socket event listener.
+     * @param type - Socket event name.
+     * @param listener - Callback handler to remove.
+     */
+    public removeEventListener(
+        type: WebSocketEventType,
+        listener: WebSocketEventListener
+    ): void {
+        this.listeners.get(type)?.delete(listener);
+    }
+
+    /**
+     * Record an outgoing frame sent over the socket.
+     * @param data - Serialized payload.
+     */
+    public send(data: string): void {
+        this.sent.push(data);
+    }
+}
 
 const MOVIE_A: JellyfinItem = {
     BackdropImageTags: ['bd-a'],
@@ -71,6 +158,15 @@ describe('createReceiver end-to-end integration', () => {
         readonly url: string;
     }[];
     let now: number;
+    let sockets: FakeWebSocket[];
+
+    const createWebSocket = (url: string): WebSocketLike => {
+        const socket = new FakeWebSocket(url);
+
+        sockets.push(socket);
+
+        return socket;
+    };
 
     beforeEach(() => {
         mountReceiverDom(document);
@@ -78,6 +174,7 @@ describe('createReceiver end-to-end integration', () => {
         runtime.autoEmitOnLoad = true;
         recordedCalls = [];
         now = 10_000;
+        sockets = [];
     });
 
     afterEach(() => {
@@ -162,6 +259,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -303,6 +401,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -447,6 +546,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -579,6 +679,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: fastRenderer
@@ -763,6 +864,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.1.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -814,6 +916,7 @@ describe('createReceiver end-to-end integration', () => {
         const receiver2 = createReceiver({
             castRuntime: runtime2,
             clientVersion: '3.1.0',
+            createWebSocket,
             fetchFn,
             renderer: createDomRenderer(document, true)
         });
@@ -908,6 +1011,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.1.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -927,15 +1031,15 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().phase).toBe('playing');
 
         now += 3_000;
-        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.advanceTimersByTimeAsync(5_000);
         expect(pingCalls).toBe(0);
 
         now += 2_500;
-        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.advanceTimersByTimeAsync(5_000);
         expect(pingCalls).toBe(1);
 
         now += 1_000;
-        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.advanceTimersByTimeAsync(5_000);
         expect(pingCalls).toBe(1);
 
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
@@ -947,7 +1051,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(runtime.stopCalls).toHaveLength(1);
 
         now += 10_000;
-        await vi.advanceTimersByTimeAsync(2_000);
+        await vi.advanceTimersByTimeAsync(10_000);
         expect(pingCalls).toBe(1);
     });
 
@@ -987,6 +1091,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.1.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -1145,6 +1250,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.1.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -1182,6 +1288,7 @@ describe('createReceiver end-to-end integration', () => {
         const earlyReceiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.1.0',
+            createWebSocket,
             renderer: createDomRenderer(document, true)
         });
 
@@ -1228,6 +1335,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.1.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -1305,6 +1413,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.1.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -1396,6 +1505,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '3.1.2',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -1500,6 +1610,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: {
@@ -1581,7 +1692,7 @@ describe('createReceiver end-to-end integration', () => {
             recordedPlaybackReqs[0]?.DeviceProfile.SubtitleProfiles.map(
                 (s) => s.Format
             )
-        ).toStrictEqual(['vtt', 'vtt']);
+        ).toStrictEqual(['vtt', 'vtt', 'ttml']);
         expect(runtime.autoResumeDurationSec).toBe(2);
     });
 
@@ -1673,6 +1784,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -1801,6 +1913,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -1916,6 +2029,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true),
@@ -2026,6 +2140,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -2141,6 +2256,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.0.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -2303,6 +2419,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.0.1',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer
@@ -2470,6 +2587,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.0.3',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -2519,7 +2637,7 @@ describe('createReceiver end-to-end integration', () => {
         );
         expect(statsText).toContain('Audio: TrueHD 7.1 → AAC 2.0 • MKV → MP4');
         expect(statsText).toContain(
-            'Bitrate: 65.4 → 36.0 Mbps (Live: 35.9 Mbps)'
+            'Bitrate: 65.4 → 40.0 Mbps (Live: 35.9 Mbps)'
         );
         expect(statsText).toContain('TV Output: 3840×2160 • SDR • Stereo 2.0');
         expect(statsText).toContain('Frames: Dropped 0 / 1500 • Stalls 0');
@@ -2598,6 +2716,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.1.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -2696,6 +2815,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.1.0',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -2901,6 +3021,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.1.1',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true)
@@ -3026,7 +3147,7 @@ describe('createReceiver end-to-end integration', () => {
         const segmentsSignalAfterReload = lastSegmentsSignal;
 
         expect(thirdBlobUrl).toMatch(/^blob:/);
-        expect(segmentsSignalBeforeEos?.aborted).toBe(true);
+        expect(segmentsSignalAfterReload).toBe(segmentsSignalBeforeEos);
         expect(segmentsSignalAfterReload?.aborted).toBe(false);
 
         runtime.emitMediaFinished('END_OF_STREAM');
@@ -3186,6 +3307,7 @@ describe('createReceiver end-to-end integration', () => {
         receiver = createReceiver({
             castRuntime: runtime,
             clientVersion: '4.1.1',
+            createWebSocket,
             fetchFn,
             nowMs: () => now,
             renderer: createDomRenderer(document, true),
@@ -3208,7 +3330,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(subtitleRenderer.setAssTrack).toHaveBeenCalledTimes(1);
 
         now += 6_000;
-        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.advanceTimersByTimeAsync(5_000);
 
         const pingsBeforeFail = recordedCalls.filter((c) =>
             c.url.includes('/Sessions/Playing/Ping')
@@ -3295,5 +3417,1961 @@ describe('createReceiver end-to-end integration', () => {
         expect(document.getElementById('error-toast')?.textContent).toBe(
             'Playback failed (LoadFailed)'
         );
+    });
+
+    test('inserts PlayNext immediately after active item, appends PlayLast to end, reports Photo capabilities, updates bandwidth hint, and avoids redundant telemetry re-render', async () => {
+        const movieC: JellyfinItem = {
+            Id: 'movie-c',
+            MediaType: 'Video',
+            Name: 'Movie C',
+            RunTimeTicks: 30_000_000_000,
+            Type: 'Movie'
+        };
+        const movieD: JellyfinItem = {
+            Id: 'movie-d',
+            MediaType: 'Video',
+            Name: 'Movie D',
+            RunTimeTicks: 30_000_000_000,
+            Type: 'Movie'
+        };
+        const capabilitiesBodies: ClientCapabilitiesPayload[] = [];
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.includes('/Sessions/Capabilities/Full')) {
+                capabilitiesBodies.push(
+                    JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as ClientCapabilitiesPayload
+                );
+
+                return Promise.resolve(jsonOk({}));
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-a',
+                                Protocol: 'Http',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-q-1'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        const baseRenderer = createDomRenderer(document, true);
+        const renderSpy = vi.fn(baseRenderer.render);
+        const trackedRenderer = {
+            ...baseRenderer,
+            render: renderSpy
+        };
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: trackedRenderer
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-queue-1',
+            command: 'PlayNow',
+            maxBitrate: 18_500_000,
+            options: { items: [MOVIE_A, MOVIE_B] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(capabilitiesBodies[0]?.PlayableMediaTypes).toStrictEqual([
+            'Audio',
+            'Photo',
+            'Video'
+        ]);
+        expect(runtime.streamingBandwidthHintBps).toBe(18_500_000);
+        expect(sockets).toHaveLength(1);
+        expect(sockets[0]?.url).toContain(
+            'wss://jellyfin.example/socket?api_key=token-queue-1'
+        );
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-queue-1',
+            command: 'PlayNext',
+            options: { items: [movieC] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(receiver.getState().queue.items.map((i) => i.Id)).toStrictEqual([
+            'movie-a',
+            'movie-c',
+            'movie-b'
+        ]);
+        expect(
+            runtime.syncedQueue?.items.map((i) => i.contentId)
+        ).toStrictEqual(['movie-a', 'movie-c', 'movie-b']);
+        expect(runtime.syncedQueue?.currentIndex).toBe(0);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-queue-1',
+            command: 'PlayLast',
+            options: { items: [movieD] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(receiver.getState().queue.items.map((i) => i.Id)).toStrictEqual([
+            'movie-a',
+            'movie-c',
+            'movie-b',
+            'movie-d'
+        ]);
+        expect(
+            runtime.syncedQueue?.items.map((i) => i.contentId)
+        ).toStrictEqual(['movie-a', 'movie-c', 'movie-b', 'movie-d']);
+
+        runtime.telemetry = {
+            decodedFrames: 100,
+            droppedFrames: 1,
+            estimatedBandwidthBps: 19_000_000,
+            height: 1080,
+            stallsDetected: 0,
+            streamBandwidthBps: 12_000_000,
+            width: 1920
+        };
+        renderSpy.mockClear();
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'ToggleStats'
+        });
+
+        expect(renderSpy).toHaveBeenCalledTimes(1);
+        expect(receiver.getState().telemetry?.decodedFrames).toBe(100);
+        expect(document.getElementById('stats-overlay')?.textContent).toContain(
+            'Dropped 1 / 100'
+        );
+    });
+
+    test('closes LiveStreams on Stop, item switch, MediaFinished, fatal PlayerError, and SHUTDOWN with keepalive', async () => {
+        let liveCounter = 0;
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            recordedCalls.push({
+                headers: (init?.headers ?? {}) as Record<string, string>,
+                keepalive: init?.keepalive,
+                method: init?.method ?? 'GET',
+                signal: init?.signal,
+                url
+            });
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                const isB = url.includes('/Items/movie-b/');
+
+                if (isB) {
+                    return Promise.resolve(
+                        jsonOk({
+                            MediaSources: [
+                                {
+                                    Container: 'mp4',
+                                    Id: 'src-b',
+                                    Protocol: 'Http',
+                                    SupportsDirectPlay: true
+                                }
+                            ],
+                            PlaySessionId: 'ps-direct-b'
+                        })
+                    );
+                }
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                Id: 'src-live',
+                                OpenToken: 'open-live',
+                                RequiresOpening: true,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl: '/videos/movie-a/live.m3u8'
+                            }
+                        ],
+                        PlaySessionId: `ps-live-${liveCounter + 1}`
+                    })
+                );
+            }
+
+            if (url.includes('/LiveStreams/Open')) {
+                liveCounter += 1;
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSource: {
+                            Container: 'mkv',
+                            Id: 'src-live-open',
+                            LiveStreamId: `ls-${liveCounter}`,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl: `/videos/movie-a/live-${liveCounter}.m3u8`
+                        }
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        const playLive = async (): Promise<void> => {
+            runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+                accessToken: 'token-live-1',
+                command: 'PlayNow',
+                maxBitrate: 20_000_000,
+                options: { items: [MOVIE_A] },
+                serverAddress: 'https://jellyfin.example'
+            });
+            await flushAsync();
+        };
+
+        const closedLiveStreams = (): readonly {
+            readonly keepalive?: boolean;
+            readonly url: string;
+        }[] =>
+            recordedCalls.filter(
+                (c) =>
+                    c.method === 'POST' && c.url.includes('/LiveStreams/Close')
+            );
+
+        await playLive();
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-live-1',
+            command: 'Stop',
+            options: {},
+            serverAddress: 'https://jellyfin.example'
+        });
+        expect(
+            closedLiveStreams().some((c) => c.url.includes('liveStreamId=ls-1'))
+        ).toBe(true);
+
+        await playLive();
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-live-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_B] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(
+            closedLiveStreams().some((c) => c.url.includes('liveStreamId=ls-2'))
+        ).toBe(true);
+
+        await playLive();
+        runtime.emitMediaFinished('END_OF_STREAM', 30, 'ps-live-3');
+        expect(
+            closedLiveStreams().some((c) => c.url.includes('liveStreamId=ls-3'))
+        ).toBe(true);
+
+        await playLive();
+        runtime.emitError(false, 'FATAL_LIVE_ERR');
+        expect(
+            closedLiveStreams().some((c) => c.url.includes('liveStreamId=ls-4'))
+        ).toBe(true);
+
+        await playLive();
+        runtime.emitShutdown();
+        expect(
+            closedLiveStreams().some(
+                (c) =>
+                    c.url.includes('liveStreamId=ls-5') && c.keepalive === true
+            )
+        ).toBe(true);
+        expect(sockets[0]?.closed).toBe(true);
+    });
+
+    test('transfers full Cast session state via STREAM_TRANSFER and resumes seamlessly on a fresh receiver', async () => {
+        const recordedPlaybackReqs: PlaybackInfoRequest[] = [];
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                recordedPlaybackReqs.push(
+                    JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as PlaybackInfoRequest
+                );
+
+                const isB = url.includes('/Items/movie-b/');
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: isB ? 'src-b' : 'src-a',
+                                Protocol: 'Http',
+                                RunTimeTicks: 42_000_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: isB ? 'ps-tr-b' : 'ps-tr-a'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-transfer-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: {
+                items: [MOVIE_A, MOVIE_B],
+                startIndex: 1
+            },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-transfer-1',
+            command: 'SetRepeatMode',
+            options: { RepeatMode: 'RepeatAll' },
+            serverAddress: 'https://jellyfin.example'
+        });
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UpdatePreferences',
+            preferences: { ambientClock24h: true, autoSkipRecap: true }
+        });
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SetPlaybackRate',
+            rate: 1.5
+        });
+        runtime.currentTimeSec = 45;
+
+        const transfer = runtime.invokeStoreSession();
+
+        expect(transfer).not.toBeNull();
+        expect(transfer?.currentIndex).toBe(1);
+        expect(transfer?.playbackRate).toBe(1.5);
+        expect(transfer?.repeatMode).toBe('RepeatAll');
+        expect(transfer?.startPositionTicks).toBe(450_000_000);
+        expect(transfer?.preferences.ambientClock24h).toBe(true);
+        expect(transfer?.queueItems.map((i) => i.Id)).toStrictEqual([
+            'movie-a',
+            'movie-b'
+        ]);
+
+        const runtime2 = new FakeCastRuntime();
+
+        runtime2.autoEmitOnLoad = true;
+
+        const receiver2 = createReceiver({
+            castRuntime: runtime2,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+
+        receiver2.start();
+        expect(transfer ? runtime2.invokeResumeSession(transfer) : false).toBe(
+            true
+        );
+        await flushAsync();
+
+        expect(receiver2.getState().auth?.accessToken).toBe('token-transfer-1');
+        expect(receiver2.getState().queue.currentIndex).toBe(1);
+        expect(receiver2.getState().repeatMode).toBe('RepeatAll');
+        expect(receiver2.getState().playbackRate).toBe(1.5);
+        expect(receiver2.getState().preferences.autoSkipRecap).toBe(true);
+        expect(recordedPlaybackReqs.at(-1)?.StartTimeTicks).toBe(450_000_000);
+        expect(runtime2.loadSpecs[0]?.customData.itemId).toBe('movie-b');
+        expect(runtime2.loadSpecs[0]?.playbackRate).toBe(1.5);
+        expect(runtime2.playbackRate).toBe(1.5);
+        expect(sockets).toHaveLength(2);
+
+        receiver2.dispose();
+    });
+
+    test('applies PLAYBACK_RATE via interceptor, command, and CAF rate change while reporting PlaybackRate and forwarding subtitle language', async () => {
+        const progressBodies: Record<string, unknown>[] = [];
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.includes('/Sessions/Playing/Progress')) {
+                progressBodies.push(
+                    JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as Record<string, unknown>
+                );
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                DefaultSubtitleStreamIndex: 2,
+                                Id: 'src-rate',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'vtt',
+                                        DeliveryMethod: 'External',
+                                        DeliveryUrl: '/subs/en.vtt',
+                                        Index: 2,
+                                        Language: 'eng',
+                                        Type: 'Subtitle'
+                                    }
+                                ],
+                                Protocol: 'Http',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-rate'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-rate-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(runtime.appliedTextTracks.at(-1)?.trackIndex).toBe(2);
+        expect(runtime.appliedTextTracks.at(-1)?.language).toBe('eng');
+
+        expect(runtime.invokeSetPlaybackRate(1.5)).toBe(false);
+        expect(runtime.playbackRateCalls).toStrictEqual([]);
+        expect(receiver.getState().playbackRate).toBe(1.5);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-rate-1',
+            command: 'SetPlaybackRate',
+            options: { rate: 2 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        expect(runtime.playbackRateCalls).toStrictEqual([2]);
+
+        runtime.emitRateChange(1.75, 20);
+        expect(receiver.getState().playbackRate).toBe(1.75);
+        expect(progressBodies.at(-1)?.['PlaybackRate']).toBe(1.75);
+        expect(runtime.sentMessages.at(-1)?.message).toMatchObject({
+            data: {
+                PlayState: {
+                    PlaybackRate: 1.75
+                }
+            },
+            type: 'playstatechange'
+        });
+    });
+
+    test('switches multi-audio DirectStream tracks in-place without reload, reloads for Transcode or unavailable tracks, and supports EDIT_AUDIO_TRACKS by language', async () => {
+        const playbackReqs: PlaybackInfoRequest[] = [];
+        let forceTranscode = false;
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                playbackReqs.push(
+                    JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as PlaybackInfoRequest
+                );
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                DefaultAudioStreamIndex: 1,
+                                Id: 'src-audio',
+                                MediaStreams: [
+                                    { Codec: 'h264', Index: 0, Type: 'Video' },
+                                    {
+                                        Codec: 'aac',
+                                        Index: 1,
+                                        Language: 'eng',
+                                        Type: 'Audio'
+                                    },
+                                    {
+                                        Codec: 'aac',
+                                        Index: 2,
+                                        Language: 'jpn',
+                                        Type: 'Audio'
+                                    },
+                                    {
+                                        Codec: 'aac',
+                                        Index: 3,
+                                        Language: 'spa',
+                                        Type: 'Audio'
+                                    }
+                                ],
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectStream: !forceTranscode,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl: '/videos/movie-a/main.m3u8'
+                            }
+                        ],
+                        PlaySessionId: `ps-aud-${playbackReqs.length}`
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-audio-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        runtime.setAudioTracks([
+            { language: 'eng', trackId: 101 },
+            { language: 'jpn', trackId: 102 }
+        ]);
+        expect(playbackReqs).toHaveLength(1);
+        expect(runtime.loadSpecs).toHaveLength(1);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-audio-1',
+            command: 'SetAudioStreamIndex',
+            options: { index: 2 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(runtime.appliedAudioTracks.at(-1)).toStrictEqual({
+            language: 'jpn',
+            trackId: 102
+        });
+        expect(runtime.activeAudioTrackId).toBe(102);
+        expect(playbackReqs).toHaveLength(1);
+        expect(runtime.loadSpecs).toHaveLength(1);
+
+        expect(runtime.invokeEditAudioTracks('eng')).toBe(true);
+        await flushAsync();
+        expect(runtime.activeAudioTrackId).toBe(101);
+        expect(playbackReqs).toHaveLength(1);
+
+        expect(runtime.invokeEditAudioTracks('spa')).toBe(true);
+        await flushAsync();
+        expect(playbackReqs).toHaveLength(2);
+        expect(playbackReqs[1]?.AudioStreamIndex).toBe(3);
+        expect(runtime.loadSpecs).toHaveLength(2);
+
+        // Transcode streams ALWAYS reload on audio switches (never false-positive in-place)
+        forceTranscode = true;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-audio-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(receiver.getState().session.playMethod).toBe('Transcode');
+
+        const appliedCountBeforeTranscodeSwitch =
+            runtime.appliedAudioTracks.length;
+        const reqCountBeforeTranscodeSwitch = playbackReqs.length;
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-audio-1',
+            command: 'SetAudioStreamIndex',
+            options: { index: 2 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(runtime.appliedAudioTracks).toHaveLength(
+            appliedCountBeforeTranscodeSwitch
+        );
+        expect(playbackReqs).toHaveLength(reqCountBeforeTranscodeSwitch + 1);
+        expect(playbackReqs.at(-1)?.AudioStreamIndex).toBe(2);
+
+        const ws = sockets[0];
+
+        ws?.emitMessage({
+            Data: { Arguments: { Index: 1 }, Name: 'SetAudioStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        await flushAsync();
+        expect(runtime.appliedAudioTracks).toHaveLength(
+            appliedCountBeforeTranscodeSwitch
+        );
+        expect(playbackReqs).toHaveLength(reqCountBeforeTranscodeSwitch + 2);
+        expect(playbackReqs.at(-1)?.AudioStreamIndex).toBe(1);
+    });
+
+    test('triggers Trickplay preview and chapter label on native CAF seek', async () => {
+        const chapterMovie: JellyfinItem = {
+            ...MOVIE_A,
+            Chapters: [
+                { Name: 'Opening', StartPositionTicks: 0 },
+                { Name: 'The Heist', StartPositionTicks: 600_000_000 },
+                { Name: 'Finale', StartPositionTicks: 1_800_000_000 }
+            ],
+            Trickplay: {
+                'src-chap': {
+                    '320': {
+                        Height: 180,
+                        Interval: 10_000,
+                        ThumbnailCount: 50,
+                        TileHeight: 5,
+                        TileWidth: 5,
+                        Width: 320
+                    }
+                }
+            }
+        };
+        const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+        const fetchFn = vi.fn((url: string) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(chapterMovie));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-chap',
+                                Protocol: 'Http',
+                                RunTimeTicks: 3_600_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-chap'
+                    })
+                );
+            }
+
+            if (url.includes('/Trickplay/320/0.jpg')) {
+                return Promise.resolve(
+                    new Response(jpegBytes, {
+                        headers: { 'Content-Type': 'image/jpeg' },
+                        status: 200
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-chap-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [chapterMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(runtime.triggerSeekInterceptor(95)).toBe(false);
+        await flushAsync();
+
+        const trickplayEl = document.getElementById('trickplay-preview');
+
+        expect(trickplayEl?.classList.contains('d-none')).toBe(false);
+        expect(trickplayEl?.textContent).toBe('The Heist');
+    });
+
+    test('supports NextChapter/PreviousChapter, Outro credits skip (client-seek and reload), SetMediaSourceId multi-version switch, and music gapless prefetch', async () => {
+        const chapterMovie: JellyfinItem = {
+            ...MOVIE_A,
+            Chapters: [
+                { Name: 'Ch 1', StartPositionTicks: 0 },
+                { Name: 'Ch 2', StartPositionTicks: 600_000_000 },
+                { Name: 'Ch 3', StartPositionTicks: 1_800_000_000 }
+            ],
+            RunTimeTicks: 1_200_000_000
+        };
+        const song1: JellyfinItem = {
+            Id: 'song-gap-1',
+            MediaType: 'Audio',
+            Name: 'Track One',
+            RunTimeTicks: 600_000_000,
+            Type: 'Audio'
+        };
+        const song2: JellyfinItem = {
+            Id: 'song-gap-2',
+            MediaType: 'Audio',
+            Name: 'Track Two',
+            RunTimeTicks: 600_000_000,
+            Type: 'Audio'
+        };
+        const playbackReqs: PlaybackInfoRequest[] = [];
+        let forceHttpNonSeekable = false;
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(chapterMovie));
+            }
+
+            if (url.endsWith('/Items/song-gap-1')) {
+                return Promise.resolve(jsonOk(song1));
+            }
+
+            if (url.endsWith('/Items/song-gap-2')) {
+                return Promise.resolve(jsonOk(song2));
+            }
+
+            if (url.includes('/MediaSegments/movie-a')) {
+                return Promise.resolve(
+                    jsonOk({
+                        Items: [
+                            {
+                                EndTicks: 1_200_000_000,
+                                Id: 'seg-outro-1',
+                                StartTicks: 1_000_000_000,
+                                Type: 'Outro'
+                            }
+                        ]
+                    })
+                );
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                const req = JSON.parse(
+                    typeof init?.body === 'string' ? init.body : '{}'
+                ) as PlaybackInfoRequest;
+
+                playbackReqs.push(req);
+
+                if (url.includes('/song-gap-')) {
+                    const isSecond = url.includes('song-gap-2');
+
+                    return Promise.resolve(
+                        jsonOk({
+                            MediaSources: [
+                                {
+                                    Container: 'mp3',
+                                    Id: isSecond ? 'src-song-2' : 'src-song-1',
+                                    Protocol: 'Http',
+                                    RunTimeTicks: 600_000_000,
+                                    SupportsDirectPlay: true
+                                }
+                            ],
+                            PlaySessionId: isSecond ? 'ps-s2' : 'ps-s1'
+                        })
+                    );
+                }
+
+                if (forceHttpNonSeekable) {
+                    return Promise.resolve(
+                        jsonOk({
+                            MediaSources: [
+                                {
+                                    Container: 'mkv',
+                                    Id: 'src-http-tx',
+                                    RunTimeTicks: 1_200_000_000,
+                                    SupportsTranscoding: true,
+                                    TranscodingContainer: 'mp4',
+                                    TranscodingSubProtocol: 'http',
+                                    TranscodingUrl: '/videos/movie-a/tx.mp4'
+                                }
+                            ],
+                            PlaySessionId: `ps-tx-${playbackReqs.length}`
+                        })
+                    );
+                }
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-4k',
+                                Protocol: 'Http',
+                                RunTimeTicks: 1_200_000_000,
+                                SupportsDirectPlay: true
+                            },
+                            {
+                                Container: 'mp4',
+                                Id: 'src-1080p',
+                                Protocol: 'Http',
+                                RunTimeTicks: 1_200_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: `ps-mv-${playbackReqs.length}`
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-chap-2',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [chapterMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        runtime.currentTimeSec = 10;
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'NextChapter'
+        });
+        expect(runtime.seekCalls.at(-1)).toBe(60);
+
+        runtime.currentTimeSec = 70;
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'PreviousChapter'
+        });
+        expect(runtime.seekCalls.at(-1)).toBe(60);
+
+        runtime.currentTimeSec = 61;
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'PreviousChapter'
+        });
+        expect(runtime.seekCalls.at(-1)).toBe(0);
+
+        runtime.currentTimeSec = 105;
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SkipSegment'
+        });
+        expect(runtime.seekCalls.at(-1)).toBe(119.5);
+
+        runtime.currentTimeSec = 42;
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SetMediaSourceId',
+            mediaSourceId: 'src-1080p'
+        });
+        await flushAsync();
+        expect(playbackReqs.at(-1)?.MediaSourceId).toBe('src-1080p');
+        expect(receiver.getState().session.mediaSourceId).toBe('src-1080p');
+
+        forceHttpNonSeekable = true;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-chap-2',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [chapterMovie] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const stopCallsBeforeOutroSkip = runtime.stopCalls.length;
+
+        runtime.currentTimeSec = 105;
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SkipSegment'
+        });
+        await flushAsync();
+        expect(receiver.getState().phase).toBe('idle');
+        expect(runtime.stopCalls).toHaveLength(stopCallsBeforeOutroSkip + 1);
+
+        forceHttpNonSeekable = false;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-chap-2',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [song1, song2] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const reqsBeforePrefetch = playbackReqs.length;
+
+        runtime.emitTimeUpdate(40);
+        await flushAsync();
+        expect(receiver.getState().prefetchedNext?.itemId).toBe('song-gap-2');
+        expect(playbackReqs.length).toBe(reqsBeforePrefetch + 1);
+
+        runtime.emitMediaFinished('END_OF_STREAM', 60, 'ps-s1');
+        await flushAsync();
+        expect(playbackReqs.length).toBe(reqsBeforePrefetch + 1);
+        expect(runtime.loadSpecs.at(-1)?.customData.itemId).toBe('song-gap-2');
+    });
+
+    test('handles Jellyfin WebSocket remote Playstate, Play, GeneralCommand, SyncPlayGroupUpdate, and scheduled SyncPlayCommand', async () => {
+        vi.useFakeTimers();
+
+        const movieC: JellyfinItem = {
+            Id: 'movie-c',
+            MediaType: 'Video',
+            Name: 'Movie C',
+            RunTimeTicks: 30_000_000_000,
+            Type: 'Movie'
+        };
+        const playbackReqs: PlaybackInfoRequest[] = [];
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.endsWith('/Items/movie-c')) {
+                return Promise.resolve(jsonOk(movieC));
+            }
+
+            if (url.endsWith('/Items/song-mix')) {
+                return Promise.resolve(
+                    jsonOk({
+                        Id: 'song-mix',
+                        MediaType: 'Audio',
+                        Name: 'Mix Seed',
+                        Type: 'Audio'
+                    })
+                );
+            }
+
+            if (url.includes('/InstantMix')) {
+                return Promise.resolve(jsonOk({ Items: [MOVIE_A] }));
+            }
+
+            if (url.includes('/Items?')) {
+                return Promise.resolve(jsonOk({ Items: [MOVIE_A, MOVIE_B] }));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                playbackReqs.push(
+                    JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as PlaybackInfoRequest
+                );
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                DefaultAudioStreamIndex: 1,
+                                Id: 'src-ws',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'aac',
+                                        Index: 1,
+                                        Language: 'eng',
+                                        Type: 'Audio'
+                                    },
+                                    {
+                                        Codec: 'aac',
+                                        Index: 2,
+                                        Language: 'jpn',
+                                        Type: 'Audio'
+                                    },
+                                    {
+                                        Codec: 'aac',
+                                        Index: 3,
+                                        Language: 'spa',
+                                        Type: 'Audio'
+                                    },
+                                    {
+                                        Codec: 'vtt',
+                                        DeliveryMethod: 'External',
+                                        DeliveryUrl: '/subs/en.vtt',
+                                        Index: 4,
+                                        Language: 'eng',
+                                        Type: 'Subtitle'
+                                    }
+                                ],
+                                Protocol: 'Http',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: `ps-ws-${playbackReqs.length}`
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-ws-1',
+            command: 'Identify',
+            maxBitrate: 20_000_000,
+            options: {},
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        const ws = sockets[0];
+
+        expect(ws).toBeDefined();
+
+        ws?.emitMessage({ Data: {}, MessageType: 'Play' });
+        ws?.emitMessage({ Data: { ItemIds: [] }, MessageType: 'Play' });
+        ws?.emitMessage({
+            Data: { ItemIds: 'not-array', PlayCommand: 'PlayNow' },
+            MessageType: 'Play'
+        });
+        ws?.emitMessage({
+            Data: { ItemIds: [123, '', '   '], PlayCommand: 'PlayNow' },
+            MessageType: 'Play'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: 'not-an-object',
+                Name: 'SetAudioStreamIndex'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Arguments: ['not-a-record'], Name: 'SetRepeatMode' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Arguments: { Index: null }, Name: 'SetAudioStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Arguments: { Index: 1.5 }, Name: 'SetAudioStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Arguments: { Index: '1' }, Name: 'SetAudioStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { ItemIds: ['movie-a'], PlayCommand: 'Unknown' },
+            MessageType: 'Play'
+        });
+        ws?.emitMessage({
+            Data: {
+                Command: 'Seek',
+                PositionTicks: 'not-a-number',
+                When: 12345
+            },
+            MessageType: 'SyncPlayCommand'
+        });
+        ws?.emitMessage({
+            Data: { GroupId: 999, Type: 'GroupJoined' },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+        ws?.emitMessage({
+            Data: { GroupId: '', Type: 'GroupJoined' },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+        expect(receiver.getState().syncPlayGroupId).toBeNull();
+
+        ws?.emitMessage({
+            Data: {
+                AudioStreamIndex: 1,
+                ItemIds: ['movie-a', 'movie-b'],
+                MediaSourceId: 'src-ws',
+                PlayCommand: 'PlayNow',
+                StartIndex: 0,
+                StartPositionTicks: 100_000_000,
+                SubtitleStreamIndex: 4
+            },
+            MessageType: 'Play'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(receiver.getState().phase).toBe('playing');
+        expect(playbackReqs.at(-1)?.AudioStreamIndex).toBe(1);
+        expect(playbackReqs.at(-1)?.SubtitleStreamIndex).toBe(4);
+        expect(playbackReqs.at(-1)?.StartTimeTicks).toBe(100_000_000);
+
+        ws?.emitMessage({
+            Data: { ItemIds: ['movie-c'], PlayCommand: 'PlayNext' },
+            MessageType: 'Play'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().queue.items.map((i) => i.Id)).toStrictEqual([
+            'movie-a',
+            'movie-c',
+            'movie-b'
+        ]);
+
+        ws?.emitMessage({
+            Data: { ItemIds: ['movie-a'], PlayCommand: 'PlayLast' },
+            MessageType: 'Play'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().queue.items).toHaveLength(4);
+
+        ws?.emitMessage({
+            Data: { Command: 'Pause' },
+            MessageType: 'Playstate'
+        });
+        expect(runtime.pauseCalls).toHaveLength(1);
+
+        ws?.emitMessage({
+            Data: { Command: 'PlayPause' },
+            MessageType: 'Playstate'
+        });
+        expect(runtime.playCalls).toHaveLength(1);
+
+        ws?.emitMessage({
+            Data: { Command: 'Unpause' },
+            MessageType: 'Playstate'
+        });
+        expect(runtime.playCalls).toHaveLength(2);
+
+        ws?.emitMessage({
+            Data: { Command: 'Seek', SeekPositionTicks: null },
+            MessageType: 'Playstate'
+        });
+        ws?.emitMessage({
+            Data: { Command: 'Seek', SeekPositionTicks: 500_000_000 },
+            MessageType: 'Playstate'
+        });
+        expect(runtime.seekCalls.at(-1)).toBe(50);
+
+        ws?.emitMessage({
+            Data: { Command: 'Rewind' },
+            MessageType: 'Playstate'
+        });
+        expect(runtime.seekCalls.at(-1)).toBe(20);
+
+        ws?.emitMessage({
+            Data: { Command: 'FastForward' },
+            MessageType: 'Playstate'
+        });
+        expect(runtime.seekCalls.at(-1)).toBe(50);
+
+        ws?.emitMessage({
+            Data: { Command: 'NextTrack' },
+            MessageType: 'Playstate'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().queue.currentIndex).toBe(1);
+
+        ws?.emitMessage({
+            Data: { Command: 'PreviousTrack' },
+            MessageType: 'Playstate'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().queue.currentIndex).toBe(0);
+
+        ws?.emitMessage({
+            Data: { Command: 'UnknownPlaystate' },
+            MessageType: 'Playstate'
+        });
+
+        runtime.setAudioTracks([
+            { language: 'eng', trackId: 101 },
+            { language: 'jpn', trackId: 102 }
+        ]);
+        ws?.emitMessage({
+            Data: { Arguments: { Index: '' }, Name: 'SetAudioStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Arguments: { Index: 'abc' }, Name: 'SetAudioStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Arguments: { Index: '2' }, Name: 'SetAudioStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        expect(runtime.activeAudioTrackId).toBe(102);
+
+        ws?.emitMessage({
+            Data: { Arguments: { Index: 1 }, Name: 'SetAudioStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        expect(runtime.activeAudioTrackId).toBe(101);
+
+        ws?.emitMessage({
+            Data: { Arguments: { Index: '3' }, Name: 'SetAudioStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(playbackReqs.at(-1)?.AudioStreamIndex).toBe(3);
+
+        ws?.emitMessage({
+            Data: { Arguments: {}, Name: 'SetSubtitleStreamIndex' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { Index: '4' },
+                Name: 'SetSubtitleStreamIndex'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(runtime.appliedTextTracks.at(-1)?.trackIndex).toBe(4);
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: { RepeatMode: 'RepeatAll' },
+                Name: 'SetRepeatMode'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().repeatMode).toBe('RepeatAll');
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: { RepeatMode: 'RepeatOne' },
+                Name: 'SetRepeatMode'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().repeatMode).toBe('RepeatOne');
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: { RepeatMode: 'Other' },
+                Name: 'SetRepeatMode'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().repeatMode).toBe('RepeatNone');
+
+        ws?.emitMessage({
+            Data: { Name: 'SetShuffleQueue' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Name: 'UnknownGeneral' },
+            MessageType: 'GeneralCommand'
+        });
+
+        ws?.emitMessage({
+            Data: { GroupId: 'group-42', Type: 'GroupJoined' },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+        expect(receiver.getState().syncPlayGroupId).toBe('group-42');
+
+        ws?.emitMessage({
+            Data: { Type: 'GroupLeft' },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+        expect(receiver.getState().syncPlayGroupId).toBeNull();
+
+        ws?.emitMessage({
+            Data: { GroupId: 'group-99', Type: 'GroupJoined' },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+        ws?.emitMessage({
+            Data: { Type: 'NotInGroup' },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+        expect(receiver.getState().syncPlayGroupId).toBeNull();
+
+        ws?.emitMessage({
+            Data: { Type: 'OtherUpdate' },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+
+        ws?.emitMessage({
+            Data: { Command: 'Pause' },
+            MessageType: 'SyncPlayCommand'
+        });
+        expect(runtime.pauseCalls).toHaveLength(2);
+
+        ws?.emitMessage({
+            Data: { Command: 'Unpause', PositionTicks: 600_000_000 },
+            MessageType: 'SyncPlayCommand'
+        });
+        expect(runtime.seekCalls.at(-1)).toBe(60);
+        expect(runtime.playCalls).toHaveLength(3);
+
+        ws?.emitMessage({
+            Data: { Command: 'Unpause' },
+            MessageType: 'SyncPlayCommand'
+        });
+        expect(runtime.playCalls).toHaveLength(4);
+
+        ws?.emitMessage({
+            Data: { Command: 'Seek', PositionTicks: 750_000_000 },
+            MessageType: 'SyncPlayCommand'
+        });
+        expect(runtime.seekCalls.at(-1)).toBe(75);
+
+        ws?.emitMessage({
+            Data: { Command: 'Seek', PositionTicks: null },
+            MessageType: 'SyncPlayCommand'
+        });
+        ws?.emitMessage({
+            Data: { Command: 'UnknownSyncPlay' },
+            MessageType: 'SyncPlayCommand'
+        });
+
+        const futureIso = new Date(now + 2_000).toISOString();
+
+        ws?.emitMessage({
+            Data: { Command: 'Pause', When: futureIso },
+            MessageType: 'SyncPlayCommand'
+        });
+        expect(runtime.pauseCalls).toHaveLength(2);
+
+        const farFutureIso = new Date(now + 30_000).toISOString();
+
+        ws?.emitMessage({
+            Data: { Command: 'Pause', When: farFutureIso },
+            MessageType: 'SyncPlayCommand'
+        });
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(runtime.pauseCalls).toHaveLength(2);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(runtime.pauseCalls).toHaveLength(3);
+
+        ws?.emitMessage({
+            Data: {
+                Command: 'Pause',
+                When: new Date(now + 5_000).toISOString()
+            },
+            MessageType: 'SyncPlayCommand'
+        });
+        ws?.emitMessage({
+            Data: { Command: 'Stop' },
+            MessageType: 'Playstate'
+        });
+        expect(receiver.getState().phase).toBe('idle');
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(runtime.pauseCalls).toHaveLength(3);
+
+        ws?.emitMessage({
+            Data: { ItemIds: ['movie-a'], PlayCommand: 'PlayShuffle' },
+            MessageType: 'Play'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('playing');
+
+        ws?.emitMessage({
+            Data: { ItemIds: ['song-mix'], PlayCommand: 'PlayInstantMix' },
+            MessageType: 'Play'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('playing');
+
+        ws?.emitMessage({
+            Data: { Command: 'Stop' },
+            MessageType: 'SyncPlayCommand'
+        });
+        expect(receiver.getState().phase).toBe('idle');
+    });
+
+    test('loads and cleans MKV font attachments, syncs seek-offset rAF ASS subtitles with verticalPosition, and runs ClientSubtitleLoadFailed and DV->HDR10->SDR recovery', async () => {
+        const fontCleanups: (() => void)[] = [];
+        const registeredFonts: string[] = [];
+        const registerFontFace = vi.fn(
+            (family: string): Promise<(() => void) | undefined> => {
+                registeredFonts.push(family);
+
+                const cleanup = vi.fn();
+
+                fontCleanups.push(cleanup);
+
+                return Promise.resolve(cleanup);
+            }
+        );
+        let nextFrameId = 1;
+        const rafCallbacks = new Map<number, FrameRequestCallback>();
+        const requestAnimationFrameMock = vi.fn(
+            (onFrame: FrameRequestCallback): number => {
+                const id = nextFrameId;
+
+                nextFrameId += 1;
+                rafCallbacks.set(id, onFrame);
+
+                return id;
+            }
+        );
+        const cancelAnimationFrameMock = vi.fn((id: number): void => {
+            rafCallbacks.delete(id);
+        });
+
+        const animatedAss = [
+            '[Script Info]',
+            'PlayResX: 1920',
+            'PlayResY: 1080',
+            '[V4+ Styles]',
+            'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+            'Style: Default,CustomFont,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1',
+            '[Events]',
+            'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+            'Dialogue: 0,0:01:40.00,0:02:10.00,Default,,0,0,0,,{\\fad(200,200)}Seek offset animated line'
+        ].join('\n');
+
+        let scenario: 'assFonts' | 'dvRecovery' | 'pgsFail' = 'assFonts';
+        const playbackReqs: PlaybackInfoRequest[] = [];
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/Attachments/10')) {
+                return Promise.resolve(
+                    new Response(new Uint8Array([0, 1, 0, 0]))
+                );
+            }
+
+            if (url.endsWith('/subs/anim.ass')) {
+                return Promise.resolve(new Response(animatedAss));
+            }
+
+            if (url.endsWith('/subs/broken.sup')) {
+                return Promise.resolve(
+                    new Response('Internal Error', { status: 500 })
+                );
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                const req = JSON.parse(
+                    typeof init?.body === 'string' ? init.body : '{}'
+                ) as PlaybackInfoRequest;
+
+                playbackReqs.push(req);
+
+                if (scenario === 'assFonts') {
+                    return Promise.resolve(
+                        jsonOk({
+                            MediaSources: [
+                                {
+                                    Container: 'mkv',
+                                    DefaultSubtitleStreamIndex: 5,
+                                    Id: 'src-ass-http',
+                                    MediaAttachments: [
+                                        {
+                                            FileName: 'CustomFont.ttf',
+                                            Index: 10,
+                                            MimeType:
+                                                'application/x-truetype-font'
+                                        }
+                                    ],
+                                    MediaStreams: [
+                                        {
+                                            Codec: 'ass',
+                                            DeliveryMethod: 'External',
+                                            DeliveryUrl: '/subs/anim.ass',
+                                            Index: 5,
+                                            Type: 'Subtitle'
+                                        }
+                                    ],
+                                    RunTimeTicks: 3_600_000_000,
+                                    SupportsTranscoding: true,
+                                    TranscodingContainer: 'mp4',
+                                    TranscodingSubProtocol: 'http',
+                                    TranscodingUrl: '/videos/movie-a/tx.mp4'
+                                }
+                            ],
+                            PlaySessionId: 'ps-ass-http'
+                        })
+                    );
+                }
+
+                if (scenario === 'pgsFail') {
+                    const clientSubsDisabled =
+                        !req.DeviceProfile.SubtitleProfiles.some(
+                            (p) => p.Format === 'pgssub'
+                        );
+
+                    return Promise.resolve(
+                        jsonOk({
+                            MediaSources: [
+                                {
+                                    Container: 'mkv',
+                                    DefaultSubtitleStreamIndex: 4,
+                                    Id: 'src-pgs-fail',
+                                    MediaStreams: [
+                                        clientSubsDisabled
+                                            ? {
+                                                  Codec: 'pgssub',
+                                                  DeliveryMethod: 'Encode',
+                                                  Index: 4,
+                                                  Type: 'Subtitle'
+                                              }
+                                            : {
+                                                  Codec: 'pgssub',
+                                                  DeliveryMethod: 'External',
+                                                  DeliveryUrl:
+                                                      '/subs/broken.sup',
+                                                  Index: 4,
+                                                  Type: 'Subtitle'
+                                              }
+                                    ],
+                                    Protocol: 'Http',
+                                    RunTimeTicks: 3_600_000_000,
+                                    SupportsDirectPlay: !clientSubsDisabled,
+                                    SupportsTranscoding: true,
+                                    ...(clientSubsDisabled
+                                        ? {
+                                              TranscodingContainer: 'mp4',
+                                              TranscodingSubProtocol: 'hls',
+                                              TranscodingUrl:
+                                                  '/videos/movie-a/sub-burn.m3u8'
+                                          }
+                                        : {})
+                                }
+                            ],
+                            PlaySessionId: `ps-pgs-${playbackReqs.length}`
+                        })
+                    );
+                }
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-dv',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'hevc',
+                                        Height: 2160,
+                                        Index: 0,
+                                        Type: 'Video',
+                                        VideoRangeType: 'DOVIWithHDR10',
+                                        Width: 3840
+                                    }
+                                ],
+                                Protocol: 'Http',
+                                RunTimeTicks: 3_600_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: `ps-dv-${playbackReqs.length}`
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        const canvas = document.getElementById(
+            'subtitle-canvas'
+        ) as HTMLCanvasElement;
+        const fillTextSpy = vi.fn();
+
+        vi.spyOn(canvas, 'getContext').mockReturnValue({
+            clearRect: vi.fn(),
+            fillText: fillTextSpy,
+            measureText: vi.fn(() => ({ width: 50 })),
+            restore: vi.fn(),
+            rotate: vi.fn(),
+            save: vi.fn(),
+            scale: vi.fn(),
+            strokeText: vi.fn(),
+            translate: vi.fn()
+        } as unknown as CanvasRenderingContext2D);
+
+        runtime.rawCaps = {
+            ...runtime.rawCaps,
+            dvSupported: true,
+            hdrSupported: true
+        };
+        runtime.canDisplayType = (mimeType: string, codecs?: string): boolean =>
+            mimeType === 'video/mp4' &&
+            (!codecs ||
+                codecs.startsWith('avc1') ||
+                codecs.startsWith('hev1') ||
+                codecs.startsWith('dvhe.08'));
+
+        receiver = createReceiver({
+            cancelAnimationFrame: cancelAnimationFrameMock,
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            registerFontFace,
+            renderer: createDomRenderer(document, true),
+            requestAnimationFrame: requestAnimationFrameMock
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-sub-1',
+            command: 'PlayNow',
+            maxBitrate: 40_000_000,
+            options: {
+                items: [MOVIE_A],
+                startPositionTicks: 1_000_000_000
+            },
+            serverAddress: 'https://jellyfin.example',
+            subtitleAppearance: { verticalPosition: 85 }
+        });
+        await flushAsync();
+
+        expect(registeredFonts).toStrictEqual(['CustomFont']);
+        expect(requestAnimationFrameMock).toHaveBeenCalled();
+
+        runtime.emitTimeUpdate(5);
+        expect(
+            fillTextSpy.mock.calls.map(([text]) => String(text)).join('')
+        ).toBe('Seek offset animated line');
+        expect(fillTextSpy.mock.calls[0]?.[2]).toBe(858);
+
+        const pendingRaf = [...rafCallbacks.values()][0];
+
+        pendingRaf?.(16);
+        expect(requestAnimationFrameMock.mock.calls.length).toBeGreaterThan(1);
+
+        runtime.emitPaused(6);
+        expect(cancelAnimationFrameMock).toHaveBeenCalled();
+
+        runtime.emitPlaying(6);
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-sub-1',
+            command: 'SetSubtitleStreamIndex',
+            options: { index: -1 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        expect(fontCleanups[0]).toHaveBeenCalledTimes(1);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-sub-1',
+            command: 'SetSubtitleStreamIndex',
+            options: { index: 5 },
+            serverAddress: 'https://jellyfin.example',
+            subtitleAppearance: { textColor: '#FFFFFFFF' }
+        });
+        await flushAsync();
+        expect(registeredFonts).toStrictEqual(['CustomFont', 'CustomFont']);
+
+        scenario = 'pgsFail';
+        playbackReqs.length = 0;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-sub-1',
+            command: 'PlayNow',
+            maxBitrate: 40_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(
+            receiver.getState().recovery.overrides.disableClientSubtitles
+        ).toBe(true);
+        expect(playbackReqs).toHaveLength(2);
+        expect(
+            playbackReqs[1]?.DeviceProfile.SubtitleProfiles.map((p) => p.Format)
+        ).toStrictEqual(['vtt', 'vtt', 'ttml']);
+
+        scenario = 'dvRecovery';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-sub-1',
+            command: 'PlayNow',
+            maxBitrate: 40_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(receiver.getState().recovery.overrides.disableDolbyVision).toBe(
+            false
+        );
+
+        runtime.emitError(false, 'DECODE_DV');
+        await flushAsync();
+        expect(receiver.getState().recovery.overrides.disableDolbyVision).toBe(
+            true
+        );
+        expect(receiver.getState().recovery.overrides.disableHdr).toBe(false);
+
+        runtime.emitError(false, 'DECODE_HDR10');
+        await flushAsync();
+        expect(receiver.getState().recovery.overrides.disableHdr).toBe(true);
+    });
+
+    test('wires subtitleRenderer.setVideoAspectRatio across video dimensions, invalid dimensions, audio, idle, and dispose', async () => {
+        const setVideoAspectRatio = vi.fn();
+        const subtitleRenderer = {
+            clear: vi.fn(),
+            dispose: vi.fn(),
+            renderAtTime: vi.fn(),
+            setAssTrack: vi.fn(),
+            setPgsTrack: vi.fn(),
+            setVideoAspectRatio
+        };
+        const audioTrack: JellyfinItem = {
+            Id: 'song-ar',
+            MediaType: 'Audio',
+            Name: 'Audio Track',
+            RunTimeTicks: 1_800_000_000,
+            Type: 'Audio'
+        };
+        let videoDims: { Height?: number | null; Width?: number | null } = {
+            Height: 800,
+            Width: 1920
+        };
+
+        const fetchFn = vi.fn((url: string) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/song-ar')) {
+                return Promise.resolve(jsonOk(audioTrack));
+            }
+
+            if (url.includes('/Items/song-ar/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp3',
+                                Id: 'src-audio-ar',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'mp3',
+                                        Index: 0,
+                                        Type: 'Audio'
+                                    },
+                                    {
+                                        Codec: 'mjpeg',
+                                        Height: 600,
+                                        Index: 1,
+                                        Type: 'Video',
+                                        Width: 600
+                                    }
+                                ],
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-audio-ar'
+                    })
+                );
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-ar',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'h264',
+                                        Index: 0,
+                                        Type: 'Video',
+                                        ...videoDims
+                                    }
+                                ],
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-ar'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.2.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true),
+            subtitleRenderer
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-ar-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(setVideoAspectRatio).toHaveBeenLastCalledWith(2.4);
+
+        videoDims = { Height: 1080, Width: 0 };
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-ar-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(setVideoAspectRatio).toHaveBeenLastCalledWith(null);
+
+        videoDims = { Height: 0, Width: 1920 };
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-ar-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(setVideoAspectRatio).toHaveBeenLastCalledWith(null);
+
+        videoDims = { Height: 1080, Width: 1920 };
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-ar-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(setVideoAspectRatio).toHaveBeenLastCalledWith(1920 / 1080);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-ar-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [audioTrack] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(setVideoAspectRatio).toHaveBeenLastCalledWith(null);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-ar-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(setVideoAspectRatio).toHaveBeenLastCalledWith(1920 / 1080);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-ar-1',
+            command: 'Stop',
+            options: {},
+            serverAddress: 'https://jellyfin.example'
+        });
+        expect(setVideoAspectRatio).toHaveBeenLastCalledWith(null);
+
+        const callsBeforeDispose = setVideoAspectRatio.mock.calls.length;
+
+        receiver.dispose();
+        expect(setVideoAspectRatio).toHaveBeenCalledTimes(
+            callsBeforeDispose + 1
+        );
+        expect(setVideoAspectRatio).toHaveBeenLastCalledWith(null);
     });
 });

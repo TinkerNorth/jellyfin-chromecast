@@ -9,7 +9,7 @@ import type {
     CastSystemEventCallbacks,
     PlaybackTelemetry
 } from '../cast/types';
-import type { MediaLoadSpec } from '../domain/metadata';
+import type { MediaLoadSpec, SessionTransferState } from '../domain/metadata';
 import type { BusMessage } from '../domain/state';
 import type { TextTrackStyleSpec } from '../domain/subtitles';
 
@@ -19,35 +19,96 @@ export interface SentCustomMessage {
 }
 
 export interface AppliedTextTrackCall {
+    readonly language?: string | null;
     readonly style: TextTrackStyleSpec;
     readonly trackIndex: number | null;
+}
+
+export interface AppliedAudioTrackCall {
+    readonly language?: string;
+    readonly trackId: number;
+}
+
+export interface FakeAudioTrackFixture {
+    readonly language?: string;
+    readonly name?: string;
+    readonly trackId: number;
+}
+
+const MAX_PLAYBACK_RATE = 4;
+const MIN_PLAYBACK_RATE = 0.25;
+
+/**
+ * Normalize an RFC 5646 language tag for prefix matching.
+ * @param language - Candidate language string.
+ * @returns Lowercase hyphenated tag or empty string.
+ */
+function normalizeLanguageTag(language: string | null | undefined): string {
+    return language ? language.trim().toLowerCase().replace(/_/g, '-') : '';
+}
+
+/**
+ * Compare a fixture track language against a normalized RFC 5646 language prefix.
+ * @param trackLanguage - Track language tag.
+ * @param targetLanguage - Normalized target tag.
+ * @returns True when tags match exactly or by RFC 5646 prefix.
+ */
+function matchesLanguageTag(
+    trackLanguage: string | undefined,
+    targetLanguage: string
+): boolean {
+    const track = normalizeLanguageTag(trackLanguage);
+
+    if (!track) {
+        return false;
+    }
+
+    if (track === targetLanguage) {
+        return true;
+    }
+
+    return (
+        track.startsWith(`${targetLanguage}-`) ||
+        targetLanguage.startsWith(`${track}-`)
+    );
 }
 
 /**
  * Strongly typed in-memory implementation of CastRuntimePort for unit and integration tests.
  */
 export class FakeCastRuntime implements CastRuntimePort {
+    public activeAudioTrackId: number | null = null;
+    public readonly appliedAudioTracks: AppliedAudioTrackCall[] = [];
     public readonly appliedTextTracks: AppliedTextTrackCall[] = [];
     public autoEmitOnLoad = false;
     public autoEmitOnStop = false;
     public autoResumeDurationSec = 5;
+    public availableAudioTracks: FakeAudioTrackFixture[] = [];
     public currentTimeSec = 0;
     public loadError: Error | null = null;
     public readonly loadSpecs: MediaLoadSpec[] = [];
     public readonly pauseCalls: number[] = [];
+    public playbackRate = 1;
+    public readonly playbackRateCalls: number[] = [];
     public readonly playCalls: number[] = [];
     public primarySenderId: string | null = 'sender-1';
     public rawCaps: RawDeviceCapabilities = {
+        castLiteOnly: false,
         displaySupported: true,
         dolbyAtmosSupported: false,
+        dpadInputSupported: false,
         dvSupported: false,
         hdrSupported: false,
-        hiResAudioSupported: false
+        hiResAudioSupported: false,
+        isGroup: false,
+        sleepTimerOverlaySupported: false,
+        touchInputSupported: false
     };
     public readonly seekCalls: number[] = [];
     public readonly sentMessages: SentCustomMessage[] = [];
     public started = false;
     public readonly stopCalls: number[] = [];
+    public streamingBandwidthHintBps: number | null = null;
     public syncedQueue: Readonly<{
         currentIndex: number;
         items: readonly CastQueueSyncItem[];
@@ -111,6 +172,14 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 
     /**
+     * Replace the simulated CAF AudioTracksManager track fixtures.
+     * @param tracks - Audio track fixtures exposed for in-place audio switching.
+     */
+    public setAudioTracks(tracks: readonly FakeAudioTrackFixture[]): void {
+        this.availableAudioTracks = [...tracks];
+    }
+
+    /**
      * Simulate receiving a custom message on a namespace.
      * @param namespace - Cast custom namespace.
      * @param data - Raw payload.
@@ -166,6 +235,23 @@ export class FakeCastRuntime implements CastRuntimePort {
 
         for (const sub of [...this.playerSubscribers]) {
             sub.onTimeUpdate(timeSec);
+        }
+    }
+
+    /**
+     * Emit CAF RATE_CHANGE event.
+     * @param playbackRate - Active playback speed multiplier.
+     * @param timeSec - Current media time in seconds.
+     */
+    public emitRateChange(
+        playbackRate: number,
+        timeSec = this.currentTimeSec
+    ): void {
+        this.playbackRate = playbackRate;
+        this.currentTimeSec = timeSec;
+
+        for (const sub of [...this.playerSubscribers]) {
+            sub.onRateChange?.(playbackRate, timeSec);
         }
     }
 
@@ -274,6 +360,41 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 
     /**
+     * Invoke the registered SESSION_STATE interceptor to serialize transfer state.
+     * @returns Serialized SessionTransferState or null.
+     */
+    public invokeStoreSession(): SessionTransferState | null {
+        return this.interceptors?.onStoreSession?.() ?? null;
+    }
+
+    /**
+     * Invoke the registered RESUME_SESSION interceptor.
+     * @param transferState - Transferred Jellyfin session state.
+     * @returns True if handled by the receiver.
+     */
+    public invokeResumeSession(transferState: SessionTransferState): boolean {
+        return this.interceptors?.onResumeSession?.(transferState) ?? false;
+    }
+
+    /**
+     * Invoke the registered SET_PLAYBACK_RATE interceptor.
+     * @param playbackRate - Requested playback speed multiplier.
+     * @returns True if handled by the receiver.
+     */
+    public invokeSetPlaybackRate(playbackRate: number): boolean {
+        return this.interceptors?.onSetPlaybackRate?.(playbackRate) ?? false;
+    }
+
+    /**
+     * Invoke the registered EDIT_AUDIO_TRACKS interceptor.
+     * @param language - Optional requested RFC 5646 audio language tag.
+     * @returns True if handled by the receiver.
+     */
+    public invokeEditAudioTracks(language?: string): boolean {
+        return this.interceptors?.onEditAudioTracks?.(language) ?? false;
+    }
+
+    /**
      * Register a custom message listener.
      * @param namespace - Cast namespace.
      * @param listener - Callback handler.
@@ -298,15 +419,62 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 
     /**
+     * Apply an in-place audio track selection against configured fixtures.
+     * @param trackId - Target CAF audio track ID.
+     * @param language - Optional fallback RFC 5646 language tag.
+     * @returns True when a matching audio track was activated.
+     */
+    public applyAudioTrack(trackId: number, language?: string): boolean {
+        this.appliedAudioTracks.push(
+            Object.freeze({
+                ...(language !== undefined ? { language } : {}),
+                trackId
+            })
+        );
+
+        const byId = this.availableAudioTracks.find(
+            (track) => track.trackId === trackId
+        );
+
+        if (byId) {
+            this.activeAudioTrackId = byId.trackId;
+
+            return true;
+        }
+
+        const normalizedLanguage = normalizeLanguageTag(language);
+
+        if (normalizedLanguage) {
+            const byLanguage = this.availableAudioTracks.find((track) =>
+                matchesLanguageTag(track.language, normalizedLanguage)
+            );
+
+            if (byLanguage) {
+                this.activeAudioTrackId = byLanguage.trackId;
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Record a text track activation/style change.
      * @param trackIndex - Track ID or null.
      * @param style - Text track style spec.
+     * @param language - Optional language hint for HLS in-band matching.
      */
     public applyTextTrack(
         trackIndex: number | null,
-        style: TextTrackStyleSpec
+        style: TextTrackStyleSpec,
+        language?: string | null
     ): void {
-        this.appliedTextTracks.push({ style, trackIndex });
+        this.appliedTextTracks.push({
+            ...(language !== undefined ? { language } : {}),
+            style,
+            trackIndex
+        });
     }
 
     /**
@@ -315,15 +483,17 @@ export class FakeCastRuntime implements CastRuntimePort {
      * @param codecs - Optional codec string.
      * @param width - Optional width.
      * @param height - Optional height.
+     * @param framerate - Optional framerate.
      * @returns True if supported.
      */
     public canDisplayType(
         mimeType: string,
         codecs?: string,
         width = 0,
-        height = 0
+        height = 0,
+        framerate = 0
     ): boolean {
-        if (width > 1920 || height > 1080) {
+        if (width > 1920 || height > 1080 || framerate > 60) {
             return false;
         }
 
@@ -335,11 +505,55 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 
     /**
+     * Locate a matching in-place CAF audio track ID across configured multi-audio fixtures.
+     * @param audioStreamIndex - Jellyfin audio stream index.
+     * @param language - Optional RFC 5646 language tag.
+     * @returns Matching CAF audio track ID or undefined.
+     */
+    public findInPlaceAudioTrackId(
+        audioStreamIndex: number,
+        language?: string | null
+    ): number | undefined {
+        if (this.availableAudioTracks.length <= 1) {
+            return undefined;
+        }
+
+        const exactMatch = this.availableAudioTracks.find(
+            (track) => track.trackId === audioStreamIndex
+        );
+
+        if (exactMatch) {
+            return exactMatch.trackId;
+        }
+
+        const normalizedLanguage = normalizeLanguageTag(language);
+
+        if (!normalizedLanguage) {
+            return undefined;
+        }
+
+        const matches = this.availableAudioTracks.filter((track) =>
+            matchesLanguageTag(track.language, normalizedLanguage)
+        );
+        const [firstMatch, secondMatch] = matches;
+
+        return firstMatch && !secondMatch ? firstMatch.trackId : undefined;
+    }
+
+    /**
      * Return simulated playback time in seconds.
      * @returns Current time in seconds.
      */
     public getCurrentTimeSec(): number {
         return this.currentTimeSec;
+    }
+
+    /**
+     * Return simulated CAF playback speed multiplier.
+     * @returns Active playback rate.
+     */
+    public getPlaybackRate(): number {
+        return this.playbackRate;
     }
 
     /**
@@ -401,6 +615,7 @@ export class FakeCastRuntime implements CastRuntimePort {
 
         this.loadedSpec = spec;
         this.currentTimeSec = spec.currentTime ?? 0;
+        this.playbackRate = spec.playbackRate ?? 1;
 
         if (this.autoEmitOnLoad) {
             for (const sub of [...this.playerSubscribers]) {
@@ -465,6 +680,36 @@ export class FakeCastRuntime implements CastRuntimePort {
      */
     public setAutoResumeDuration(seconds: number): void {
         this.autoResumeDurationSec = seconds;
+    }
+
+    /**
+     * Clamp and record a playback speed change request.
+     * @param rate - Target playback speed multiplier.
+     */
+    public setPlaybackRate(rate: number): void {
+        if (!Number.isFinite(rate) || rate <= 0) {
+            return;
+        }
+
+        const clamped = Math.min(
+            MAX_PLAYBACK_RATE,
+            Math.max(MIN_PLAYBACK_RATE, rate)
+        );
+
+        this.playbackRate = clamped;
+        this.playbackRateCalls.push(clamped);
+    }
+
+    /**
+     * Store a positive finite streaming bandwidth hint in bits per second.
+     * @param bitrateBps - Measured bandwidth in bps.
+     */
+    public setStreamingBandwidthHint(bitrateBps: number): void {
+        if (!Number.isFinite(bitrateBps) || bitrateBps <= 0) {
+            return;
+        }
+
+        this.streamingBandwidthHintBps = bitrateBps;
     }
 
     /**

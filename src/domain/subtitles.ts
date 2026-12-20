@@ -167,6 +167,13 @@ export function resolveSubtitleSwitchAction(
         return Object.freeze({ kind: 'noop' });
     }
 
+    if (targetStream.DeliveryMethod === 'Hls' && !currentIsEncoded) {
+        return Object.freeze({
+            kind: 'apply-vtt',
+            trackIndex: targetIndex
+        });
+    }
+
     if (targetStream.DeliveryMethod === 'External' && !currentIsEncoded) {
         const clientFormat = classifyClientSubtitleFormat(targetStream.Codec);
 

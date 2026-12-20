@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to build and deploy (e.g. v3.1.0)'
+        description: 'Existing release tag to build and deploy (e.g. v4.1.0)'
         required: true
         type: string
 
@@ -79,7 +79,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
+      attestations: write
       contents: read
+      id-token: write
     steps:
       - name: Checkout release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,15 +103,22 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Stamp release version into package.json
+      - name: Stamp release version into package.json and package-lock.json
         env:
           RELEASE_VERSION: ${{ needs.version-consistency.outputs.version }}
         run: |
           node -e '
             const fs = require("node:fs");
+            const version = process.env.RELEASE_VERSION;
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            pkg.version = process.env.RELEASE_VERSION;
+            pkg.version = version;
             fs.writeFileSync("package.json", `${JSON.stringify(pkg, null, 4)}\n`);
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            lock.version = version;
+            if (lock.packages && lock.packages[""]) {
+              lock.packages[""].version = version;
+            }
+            fs.writeFileSync("package-lock.json", `${JSON.stringify(lock, null, 4)}\n`);
           '
 
       - name: Check zero lint and type suppressions
@@ -124,7 +133,7 @@ jobs:
       - name: Run Playwright E2E suite
         run: npm run test:e2e
 
-      - name: Package release archive, SBOM, and checksums
+      - name: Package reproducible release archive, SBOMs, and checksums
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.version-consistency.outputs.tag }}
@@ -134,17 +143,33 @@ jobs:
           mkdir -p release-assets
           archive="jellyfin-chromecast-${RELEASE_VERSION}.zip"
           sbom="jellyfin-chromecast-${RELEASE_VERSION}.cdx.json"
+          full_sbom="jellyfin-chromecast-${RELEASE_VERSION}-full.cdx.json"
 
-          (cd dist && zip -qr "../release-assets/${archive}" .)
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          find dist -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+          (
+            cd dist
+            TZ=UTC LC_ALL=C find . -type f | LC_ALL=C sort | TZ=UTC zip -X -q -@ "../release-assets/${archive}"
+          )
+
           npm sbom --sbom-format=cyclonedx --omit=dev > "release-assets/${sbom}"
+          npm sbom --sbom-format=cyclonedx > "release-assets/${full_sbom}"
           python3 scripts/check_version_consistency.py \
             --tag "${RELEASE_TAG}" \
             --print-notes > release-assets/RELEASE_NOTES.md
 
           (
             cd release-assets
-            sha256sum "${archive}" "${sbom}" > SHA256SUMS.txt
+            sha256sum "${archive}" "${sbom}" "${full_sbom}" > SHA256SUMS.txt
           )
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/jellyfin-chromecast-${{ needs.version-consistency.outputs.version }}.zip
+            release-assets/SHA256SUMS.txt
 
       - name: Upload release assets artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -154,9 +179,11 @@ jobs:
           if-no-files-found: error
 
       - name: Configure GitHub Pages
+        if: ${{ !contains(needs.version-consistency.outputs.tag, '-') }}
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Upload GitHub Pages artifact
+        if: ${{ !contains(needs.version-consistency.outputs.tag, '-') }}
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: dist
@@ -164,7 +191,9 @@ jobs:
   deploy-pages:
     name: Deploy Cast Receiver to GitHub Pages
     needs:
+      - version-consistency
       - build-and-verify
+    if: ${{ !contains(needs.version-consistency.outputs.tag, '-') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -184,6 +213,7 @@ jobs:
       - version-consistency
       - build-and-verify
       - deploy-pages
+    if: ${{ always() && !cancelled() && needs.version-consistency.result == 'success' && needs.build-and-verify.result == 'success' && (needs.deploy-pages.result == 'success' || needs.deploy-pages.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -206,6 +236,7 @@ jobs:
           set -euo pipefail
           archive="release-assets/jellyfin-chromecast-${RELEASE_VERSION}.zip"
           sbom="release-assets/jellyfin-chromecast-${RELEASE_VERSION}.cdx.json"
+          full_sbom="release-assets/jellyfin-chromecast-${RELEASE_VERSION}-full.cdx.json"
           checksums="release-assets/SHA256SUMS.txt"
           notes="release-assets/RELEASE_NOTES.md"
 
@@ -215,11 +246,11 @@ jobs:
           fi
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" "${archive}" "${sbom}" "${checksums}" --clobber
-            gh release edit "${RELEASE_TAG}" --title "${RELEASE_TAG}" --notes-file "${notes}" --draft=false
+            gh release upload "${RELEASE_TAG}" "${archive}" "${sbom}" "${full_sbom}" "${checksums}" --clobber
+            gh release edit "${RELEASE_TAG}" --title "${RELEASE_TAG}" --notes-file "${notes}" --draft=false "${prerelease_flags[@]}"
           else
             gh release create "${RELEASE_TAG}" \
-              "${archive}" "${sbom}" "${checksums}" \
+              "${archive}" "${sbom}" "${full_sbom}" "${checksums}" \
               --title "${RELEASE_TAG}" \
               --notes-file "${notes}" \
               --draft \

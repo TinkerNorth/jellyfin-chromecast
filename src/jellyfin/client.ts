@@ -7,6 +7,7 @@ import type {
     JellyfinUser,
     LiveStreamResponse,
     LyricResponseDto,
+    MediaAttachment,
     MediaSegmentsResult,
     OpenLiveStreamRequest,
     PlaybackInfoRequest,
@@ -41,9 +42,18 @@ const BITRATE_TEST_LIMIT_BYTES = 10_000_000;
 const BITRATE_TEST_INITIAL_BYTES = 500_000;
 const BITRATE_TEST_MIN_CEILING_BYTES = 1_000_000;
 const BITRATE_TEST_TIMEOUT_MS = 5_000;
+const FONT_CODECS = new Set(['otf', 'ttc', 'ttf', 'woff', 'woff2']);
+const FONT_EXTENSION_RE = /\.(?:otf|ttc|ttf|woff2?)$/i;
+const FONT_MIME_RE = /font|truetype|opentype/i;
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const OPTIONAL_REQUEST_TIMEOUT_MS = 3_000;
+
+export interface ImageUrlOptions {
+    readonly maxHeight?: number;
+    readonly maxWidth?: number;
+    readonly quality?: number;
+}
 
 export interface JellyfinClientOptions {
     readonly optionalRequestTimeoutMs?: number;
@@ -112,29 +122,69 @@ export function buildAuthorizationHeader(auth: JellyfinAuthContext): string {
 }
 
 /**
+ * Strip all trailing forward slashes from a string in linear time.
+ * @param value - Input URL or pathname string.
+ * @returns String without trailing '/' characters.
+ */
+function stripTrailingSlashes(value: string): string {
+    let end = value.length;
+
+    while (end > 0 && value[end - 1] === '/') {
+        end -= 1;
+    }
+
+    return value.slice(0, end);
+}
+
+/**
+ * Strip all leading forward slashes from a string in linear time.
+ * @param value - Input relative path string.
+ * @returns String without leading '/' characters.
+ */
+function stripLeadingSlashes(value: string): string {
+    let start = 0;
+
+    while (start < value.length && value[start] === '/') {
+        start += 1;
+    }
+
+    return value.slice(start);
+}
+
+/**
+ * Check whether a URL protocol string is HTTP or HTTPS.
+ * @param protocol - Parsed URL protocol (including trailing colon).
+ * @returns True only for 'http:' or 'https:'.
+ */
+function isHttpProtocol(protocol: string): boolean {
+    return protocol === 'http:' || protocol === 'https:';
+}
+
+/**
  * Join a Jellyfin server base URL and relative path without duplicate slashes.
  * @param serverAddress - Jellyfin server origin/base URL.
  * @param path - Relative API or media path.
  * @returns Normalized absolute URL, or empty string when serverAddress is blank.
  */
 export function buildServerUrl(serverAddress: string, path: string): string {
-    const base = serverAddress.trim().replace(/\/+$/, '');
+    const base = stripTrailingSlashes(serverAddress.trim());
 
     if (!base) {
         return '';
     }
 
-    const cleanPath = path.replace(/^\/+/, '');
+    const cleanPath = stripLeadingSlashes(path);
 
     return `${base}/${cleanPath}`;
 }
 
 /**
  * Check whether a request URL belongs to the configured Jellyfin server origin and base path.
- * Prevents prefix-bypass leaks such as https://jf.example.evil.com matching https://jf.example.
+ * Prevents prefix-bypass leaks such as https://jf.example.evil.com matching https://jf.example
+ * and rejects non-HTTP(S) opaque-origin URLs whose URL.origin serializes to "null".
  * @param serverAddress - Authenticated Jellyfin server base URL.
  * @param requestUrl - Outgoing CAF or fetch request URL.
- * @returns True only when origin matches and pathname stays within the server base path.
+ * @returns True only when both URLs use http(s), origin matches, and pathname stays within the server base path.
  */
 export function isSameServerOrigin(
     serverAddress: string,
@@ -150,11 +200,18 @@ export function isSameServerOrigin(
         const expected = new URL(trimmedServer);
         const actual = new URL(requestUrl);
 
+        if (
+            !isHttpProtocol(expected.protocol) ||
+            !isHttpProtocol(actual.protocol)
+        ) {
+            return false;
+        }
+
         if (expected.origin !== actual.origin) {
             return false;
         }
 
-        const expectedBasePath = expected.pathname.replace(/\/+$/, '');
+        const expectedBasePath = stripTrailingSlashes(expected.pathname);
 
         if (!expectedBasePath) {
             return true;
@@ -176,6 +233,7 @@ export function isSameServerOrigin(
  * @param imageType - Image category (Primary, Backdrop, Logo).
  * @param imageTag - Cache-busting Jellyfin image tag.
  * @param index - Image index (defaults to 0).
+ * @param options - Optional image sizing and quality constraints.
  * @returns Complete image URL.
  */
 export function buildImageUrl(
@@ -183,12 +241,113 @@ export function buildImageUrl(
     itemId: string,
     imageType: string,
     imageTag: string,
-    index = 0
+    index = 0,
+    options?: ImageUrlOptions
 ): string {
+    const basePath = `Items/${encodeURIComponent(itemId)}/Images/${encodeURIComponent(imageType)}/${index}?tag=${encodeURIComponent(imageTag)}`;
+
+    if (!options) {
+        return buildServerUrl(serverAddress, basePath);
+    }
+
+    const params = new URLSearchParams();
+
+    if (
+        options.maxWidth !== undefined &&
+        Number.isFinite(options.maxWidth) &&
+        options.maxWidth > 0
+    ) {
+        params.set(
+            'maxWidth',
+            String(Math.max(1, Math.round(options.maxWidth)))
+        );
+    }
+
+    if (
+        options.maxHeight !== undefined &&
+        Number.isFinite(options.maxHeight) &&
+        options.maxHeight > 0
+    ) {
+        params.set(
+            'maxHeight',
+            String(Math.max(1, Math.round(options.maxHeight)))
+        );
+    }
+
+    if (
+        options.quality !== undefined &&
+        Number.isFinite(options.quality) &&
+        options.quality > 0
+    ) {
+        params.set(
+            'quality',
+            String(Math.min(100, Math.max(1, Math.round(options.quality))))
+        );
+    }
+
+    const extra = params.toString();
+
     return buildServerUrl(
         serverAddress,
-        `Items/${encodeURIComponent(itemId)}/Images/${encodeURIComponent(imageType)}/${index}?tag=${encodeURIComponent(imageTag)}`
+        extra ? `${basePath}&${extra}` : basePath
     );
+}
+
+/**
+ * Determine whether a Jellyfin MediaAttachment represents an embedded subtitle font.
+ * @param attachment - Jellyfin MediaAttachment metadata.
+ * @returns True when MimeType, Codec, or FileName indicates a supported font file.
+ */
+export function isFontAttachment(attachment: MediaAttachment): boolean {
+    const mime = attachment.MimeType?.trim();
+
+    if (mime && FONT_MIME_RE.test(mime)) {
+        return true;
+    }
+
+    const codec = attachment.Codec?.trim().toLowerCase();
+
+    if (codec && FONT_CODECS.has(codec)) {
+        return true;
+    }
+
+    const fileName = attachment.FileName?.trim();
+
+    if (fileName && FONT_EXTENSION_RE.test(fileName)) {
+        return true;
+    }
+
+    return false;
+}
+
+/**
+ * Resolve the download URL for a Jellyfin MediaAttachment.
+ * @param serverAddress - Jellyfin server base URL.
+ * @param itemId - Jellyfin item identifier.
+ * @param mediaSourceId - Jellyfin media source identifier.
+ * @param attachment - Jellyfin MediaAttachment metadata.
+ * @returns Resolved attachment URL, or empty string when insufficient metadata is provided.
+ */
+export function resolveAttachmentUrl(
+    serverAddress: string,
+    itemId: string,
+    mediaSourceId: string,
+    attachment: MediaAttachment
+): string {
+    const deliveryUrl = attachment.DeliveryUrl?.trim();
+
+    if (deliveryUrl) {
+        return resolveResourceUrl(serverAddress, deliveryUrl);
+    }
+
+    if (itemId && mediaSourceId && attachment.Index !== undefined) {
+        return buildServerUrl(
+            serverAddress,
+            `Videos/${encodeURIComponent(itemId)}/${encodeURIComponent(mediaSourceId)}/Attachments/${attachment.Index}`
+        );
+    }
+
+    return '';
 }
 
 /**
@@ -362,8 +521,25 @@ export function createTimeoutSignal(
     });
 }
 
+/**
+ * Check whether an error is a Jellyfin 404 Not Found or 405 Method Not Allowed HTTP error.
+ * @param error - Caught error value.
+ * @returns True when the error represents HTTP 404 or 405 from Jellyfin.
+ */
+function isNotFoundOrMethodNotAllowed(error: unknown): boolean {
+    return (
+        error instanceof JellyfinHttpError &&
+        (error.status === 404 || error.status === 405)
+    );
+}
+
 export interface JellyfinClient {
     readonly auth: JellyfinAuthContext;
+    readonly closeLiveStream: (
+        liveStreamId: string,
+        signal?: AbortSignal,
+        keepalive?: boolean
+    ) => Promise<void>;
     readonly detectBitrate: (
         signal?: AbortSignal,
         maxBitrateCeiling?: number
@@ -389,6 +565,11 @@ export interface JellyfinClient {
     ) => Promise<JellyfinItemsResult>;
     readonly getInstantMix: (
         item: JellyfinItem,
+        signal?: AbortSignal
+    ) => Promise<JellyfinItemsResult>;
+    readonly getIntros: (
+        itemId: string,
+        userId?: string | null,
         signal?: AbortSignal
     ) => Promise<JellyfinItemsResult>;
     readonly getItem: (
@@ -748,6 +929,23 @@ export function createJellyfinClient(
 
     return Object.freeze({
         auth,
+        closeLiveStream: async (
+            liveStreamId: string,
+            signal?: AbortSignal,
+            keepalive = false
+        ): Promise<void> => {
+            if (!liveStreamId) {
+                return;
+            }
+
+            await request(
+                'POST',
+                `LiveStreams/Close?liveStreamId=${encodeURIComponent(liveStreamId)}`,
+                undefined,
+                signal,
+                keepalive
+            );
+        },
         detectBitrate: (
             signal?: AbortSignal,
             maxBitrateCeiling?: number
@@ -847,6 +1045,47 @@ export function createJellyfinClient(
                 signal
             );
         },
+        getIntros: async (
+            itemId: string,
+            userId?: string | null,
+            signal?: AbortSignal
+        ): Promise<JellyfinItemsResult> => {
+            const encodedItemId = encodeURIComponent(itemId);
+
+            try {
+                return await requestJson<JellyfinItemsResult>(
+                    'GET',
+                    `Items/${encodedItemId}/Intros`,
+                    undefined,
+                    signal,
+                    optionalRequestTimeoutMs
+                );
+            } catch (error: unknown) {
+                if (!isNotFoundOrMethodNotAllowed(error)) {
+                    throw error;
+                }
+            }
+
+            if (!userId) {
+                return Object.freeze({ Items: Object.freeze([]) });
+            }
+
+            try {
+                return await requestJson<JellyfinItemsResult>(
+                    'GET',
+                    `Users/${encodeURIComponent(userId)}/Items/${encodedItemId}/Intros`,
+                    undefined,
+                    signal,
+                    optionalRequestTimeoutMs
+                );
+            } catch (error: unknown) {
+                if (isNotFoundOrMethodNotAllowed(error)) {
+                    return Object.freeze({ Items: Object.freeze([]) });
+                }
+
+                throw error;
+            }
+        },
         getItem: (
             itemId: string,
             signal?: AbortSignal
@@ -880,10 +1119,7 @@ export function createJellyfinClient(
                     optionalRequestTimeoutMs
                 );
             } catch (error: unknown) {
-                if (
-                    error instanceof JellyfinHttpError &&
-                    (error.status === 404 || error.status === 405)
-                ) {
+                if (isNotFoundOrMethodNotAllowed(error)) {
                     return Object.freeze({ Items: Object.freeze([]) });
                 }
 

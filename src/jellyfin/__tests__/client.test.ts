@@ -8,10 +8,12 @@ import {
     createTimeoutSignal,
     DEFAULT_REQUEST_TIMEOUT_MS,
     encodeDeviceId,
+    isFontAttachment,
     isSameServerOrigin,
     JellyfinHttpError,
     JellyfinTimeoutError,
     OPTIONAL_REQUEST_TIMEOUT_MS,
+    resolveAttachmentUrl,
     resolveDeviceIdentity,
     type JellyfinAuthContext
 } from '../client';
@@ -19,6 +21,7 @@ import type {
     ClientCapabilitiesPayload,
     DisplayPreferencesDto,
     LyricResponseDto,
+    MediaAttachment,
     MediaSegmentsResult,
     PlaybackProgressPayload
 } from '../types';
@@ -175,6 +178,13 @@ describe('Jellyfin auth, URL, origin, and query helpers', () => {
         expect(buildServerUrl('https://jf.local///', '///Items/1')).toBe(
             'https://jf.local/Items/1'
         );
+        expect(buildServerUrl('///', 'Items/1')).toBe('');
+        expect(buildServerUrl('https://jf.local', '///')).toBe(
+            'https://jf.local/'
+        );
+        expect(buildServerUrl('https://jf.local', '')).toBe(
+            'https://jf.local/'
+        );
         expect(buildServerUrl('   ', 'Items/1')).toBe('');
         expect(buildServerUrl('', 'Items/1')).toBe('');
         expect(
@@ -183,6 +193,121 @@ describe('Jellyfin auth, URL, origin, and query helpers', () => {
         expect(
             buildImageUrl('https://jf.local', 'id-1', 'Backdrop', 'tag-9', 2)
         ).toBe('https://jf.local/Items/id-1/Images/Backdrop/2?tag=tag-9');
+        expect(
+            buildImageUrl('https://jf.local', 'id-1', 'Primary', 'tag-9', 0, {})
+        ).toBe('https://jf.local/Items/id-1/Images/Primary/0?tag=tag-9');
+        expect(
+            buildImageUrl('https://jf.local', 'id-1', 'Primary', 'tag-9', 0, {
+                maxHeight: 1080,
+                maxWidth: 1920,
+                quality: 85
+            })
+        ).toBe(
+            'https://jf.local/Items/id-1/Images/Primary/0?tag=tag-9&maxWidth=1920&maxHeight=1080&quality=85'
+        );
+        expect(
+            buildImageUrl('https://jf.local', 'id-1', 'Primary', 'tag-9', 0, {
+                maxHeight: 0.4,
+                maxWidth: 1920.6,
+                quality: 150
+            })
+        ).toBe(
+            'https://jf.local/Items/id-1/Images/Primary/0?tag=tag-9&maxWidth=1921&maxHeight=1&quality=100'
+        );
+        expect(
+            buildImageUrl('https://jf.local', 'id-1', 'Primary', 'tag-9', 0, {
+                quality: 0.4
+            })
+        ).toBe(
+            'https://jf.local/Items/id-1/Images/Primary/0?tag=tag-9&quality=1'
+        );
+        expect(
+            buildImageUrl('https://jf.local', 'id-1', 'Primary', 'tag-9', 0, {
+                maxHeight: Number.NaN,
+                maxWidth: 0,
+                quality: -5
+            })
+        ).toBe('https://jf.local/Items/id-1/Images/Primary/0?tag=tag-9');
+        expect(
+            buildImageUrl('https://jf.local', 'id-1', 'Primary', 'tag-9', 0, {
+                maxHeight: -10,
+                maxWidth: Number.POSITIVE_INFINITY,
+                quality: Number.POSITIVE_INFINITY
+            })
+        ).toBe('https://jf.local/Items/id-1/Images/Primary/0?tag=tag-9');
+        expect(
+            buildImageUrl('', 'id-1', 'Primary', 'tag-9', 0, { maxWidth: 640 })
+        ).toBe('');
+    });
+
+    test('identifies font attachments by MimeType, Codec, or FileName and rejects cover art', () => {
+        const fontCases: readonly MediaAttachment[] = [
+            { MimeType: 'application/x-truetype-font' },
+            { MimeType: 'application/vnd.ms-opentype' },
+            { MimeType: '  FONT/WOFF2  ' },
+            { Codec: 'ttf', MimeType: 'application/octet-stream' },
+            { Codec: 'OTF' },
+            { Codec: 'ttc' },
+            { Codec: 'woff' },
+            { Codec: 'woff2' },
+            { FileName: 'DejaVuSans.ttf' },
+            { FileName: 'SubtitleFont.OTF' },
+            { FileName: 'cjk.ttc' },
+            { FileName: 'ui.woff' },
+            { FileName: 'ui.WOFF2' }
+        ];
+
+        for (const attachment of fontCases) {
+            expect(isFontAttachment(attachment)).toBe(true);
+        }
+
+        const nonFontCases: readonly MediaAttachment[] = [
+            { Codec: 'mjpeg', FileName: 'cover.jpg', MimeType: 'image/jpeg' },
+            { Codec: 'png', FileName: 'poster.png', MimeType: 'image/png' },
+            { FileName: 'font.ttf.bak' },
+            { FileName: 'ttf' },
+            {},
+            { Codec: null, FileName: null, MimeType: null }
+        ];
+
+        for (const attachment of nonFontCases) {
+            expect(isFontAttachment(attachment)).toBe(false);
+        }
+    });
+
+    test('resolves attachment URLs from DeliveryUrl or item/mediaSource/index metadata', () => {
+        expect(
+            resolveAttachmentUrl('https://jf.local/jf', 'item-1', 'src-1', {
+                DeliveryUrl: '  /Videos/item-1/src-1/Attachments/4  ',
+                Index: 4
+            })
+        ).toBe('https://jf.local/jf/Videos/item-1/src-1/Attachments/4');
+        expect(
+            resolveAttachmentUrl('https://jf.local', 'item-1', 'src-1', {
+                DeliveryUrl: 'https://cdn.example/fonts/Roboto.ttf'
+            })
+        ).toBe('https://cdn.example/fonts/Roboto.ttf');
+        expect(
+            resolveAttachmentUrl('https://jf.local', 'item/1', 'src/2', {
+                DeliveryUrl: '   ',
+                Index: 0
+            })
+        ).toBe('https://jf.local/Videos/item%2F1/src%2F2/Attachments/0');
+        expect(
+            resolveAttachmentUrl('https://jf.local', 'item-1', 'src-1', {
+                DeliveryUrl: null,
+                Index: 7
+            })
+        ).toBe('https://jf.local/Videos/item-1/src-1/Attachments/7');
+        expect(
+            resolveAttachmentUrl('https://jf.local', '', 'src-1', { Index: 1 })
+        ).toBe('');
+        expect(
+            resolveAttachmentUrl('https://jf.local', 'item-1', '', { Index: 1 })
+        ).toBe('');
+        expect(
+            resolveAttachmentUrl('https://jf.local', 'item-1', 'src-1', {})
+        ).toBe('');
     });
 
     test('validates same-origin and base-path boundaries via isSameServerOrigin', () => {
@@ -205,6 +330,30 @@ describe('Jellyfin auth, URL, origin, and query helpers', () => {
                 'https://jf.example:8096/Items'
             )
         ).toBe(true);
+        expect(
+            isSameServerOrigin(
+                'http://jf.example:8096',
+                'http://jf.example:8096/Items'
+            )
+        ).toBe(true);
+
+        // Opaque-origin and non-HTTP(S) protocol rejections (never match via "null" === "null")
+        expect(isSameServerOrigin('javascript:a', 'data:text/plain,b')).toBe(
+            false
+        );
+        expect(isSameServerOrigin('file:///a', 'file:///b')).toBe(false);
+        expect(isSameServerOrigin('javascript:foo', 'javascript:bar')).toBe(
+            false
+        );
+        expect(
+            isSameServerOrigin('data:text/plain,x', 'data:text/plain,y')
+        ).toBe(false);
+        expect(isSameServerOrigin('https://jf.example', 'javascript:foo')).toBe(
+            false
+        );
+        expect(isSameServerOrigin('http://jf.example', 'file:///a')).toBe(
+            false
+        );
 
         // Prefix/subdomain bypass, port mismatch, and scheme mismatch rejections
         expect(
@@ -1644,6 +1793,289 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
             'https://jellyfin.example/Playback/BitrateTest?size=500000'
         );
         expect(capturedSignals[3]?.aborted).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    test('closes live streams with query parameter, optional keepalive, and empty-id no-op', async () => {
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const mockFetch = vi
+            .fn((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Server Error', {
+                        status: 500,
+                        statusText: 'Internal Server Error'
+                    })
+                );
+            });
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        await client.closeLiveStream('');
+        expect(calls).toHaveLength(0);
+
+        await client.closeLiveStream('live/1&x=2', controller.signal);
+        await client.closeLiveStream('live-2', controller.signal, true);
+
+        expect(calls).toHaveLength(2);
+        expect(calls[0]?.url).toBe(
+            'https://jellyfin.example/LiveStreams/Close?liveStreamId=live%2F1%26x%3D2'
+        );
+        expect(calls[0]?.init?.method).toBe('POST');
+        expect(calls[0]?.init?.keepalive).toBeUndefined();
+        expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
+        expect(calls[0]?.init?.signal).not.toBe(controller.signal);
+        expect(getRequestHeader(calls[0]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+
+        expect(calls[1]?.url).toBe(
+            'https://jellyfin.example/LiveStreams/Close?liveStreamId=live-2'
+        );
+        expect(calls[1]?.init?.method).toBe('POST');
+        expect(calls[1]?.init?.keepalive).toBe(true);
+        expect(calls[1]?.init?.signal).toBe(controller.signal);
+
+        await expect(client.closeLiveStream('live-err')).rejects.toThrow(
+            JellyfinHttpError
+        );
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.closeLiveStream('live-abort', signal)
+        );
+    });
+
+    test('fetches cinema intros with legacy user-scoped fallback, 404/405 empty fallback, error propagation, and optional timeout', async () => {
+        const introItems = { Items: [{ Id: 'intro-1', Name: 'Pre-roll' }] };
+        const legacyItems = {
+            Items: [{ Id: 'intro-legacy', Name: 'Legacy Pre-roll' }]
+        };
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const mockFetch = vi
+            .fn((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(introItems));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(introItems));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Not Found', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Method Not Allowed', {
+                        status: 405,
+                        statusText: 'Method Not Allowed'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Not Found', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(jsonResponse(legacyItems));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Method Not Allowed', {
+                        status: 405,
+                        statusText: 'Method Not Allowed'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Not Found', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Not Found', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Method Not Allowed', {
+                        status: 405,
+                        statusText: 'Method Not Allowed'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Server Error', {
+                        status: 500,
+                        statusText: 'Internal Server Error'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Not Found', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
+                return Promise.resolve(
+                    new Response('Bad Gateway', {
+                        status: 502,
+                        statusText: 'Bad Gateway'
+                    })
+                );
+            });
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        const primary = await client.getIntros(
+            'movie/1',
+            'user-1',
+            controller.signal
+        );
+
+        expect(primary).toStrictEqual(introItems);
+        expect(calls[0]?.url).toBe(
+            'https://jellyfin.example/Items/movie%2F1/Intros'
+        );
+        expect(calls[0]?.init?.method).toBe('GET');
+
+        const missingNoUser = await client.getIntros('movie-404');
+
+        expect(missingNoUser).toStrictEqual({ Items: [] });
+        expect(Object.isFrozen(missingNoUser)).toBe(true);
+        expect(Object.isFrozen(missingNoUser.Items)).toBe(true);
+
+        const missingNullUser = await client.getIntros('movie-405', null);
+
+        expect(missingNullUser).toStrictEqual({ Items: [] });
+
+        const legacyHit = await client.getIntros(
+            'movie-legacy',
+            'user/9',
+            controller.signal
+        );
+
+        expect(legacyHit).toStrictEqual(legacyItems);
+        expect(calls[3]?.url).toBe(
+            'https://jellyfin.example/Items/movie-legacy/Intros'
+        );
+        expect(calls[4]?.url).toBe(
+            'https://jellyfin.example/Users/user%2F9/Items/movie-legacy/Intros'
+        );
+
+        const bothMissing404 = await client.getIntros(
+            'movie-both-404',
+            'user-1'
+        );
+
+        expect(bothMissing404).toStrictEqual({ Items: [] });
+        expect(Object.isFrozen(bothMissing404)).toBe(true);
+
+        const bothMissing405 = await client.getIntros(
+            'movie-both-405',
+            'user-1'
+        );
+
+        expect(bothMissing405).toStrictEqual({ Items: [] });
+
+        await expect(client.getIntros('movie-500', 'user-1')).rejects.toThrow(
+            JellyfinHttpError
+        );
+        await expect(
+            client.getIntros('movie-legacy-502', 'user-1')
+        ).rejects.toThrow(JellyfinHttpError);
+
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.getIntros('movie-abort', 'user-1', signal)
+        );
+
+        vi.useFakeTimers();
+
+        const hangingFetch = vi.fn(
+            (_url: string, init?: RequestInit) =>
+                new Promise<Response>((_resolve, reject) => {
+                    init?.signal?.addEventListener(
+                        'abort',
+                        () => {
+                            reject(new DOMException('Aborted', 'AbortError'));
+                        },
+                        { once: true }
+                    );
+                })
+        );
+        const timeoutClient = createJellyfinClient(AUTH, hangingFetch);
+        const introTimeout = captureRejection(
+            timeoutClient.getIntros('movie-slow', 'user-1')
+        );
+
+        await vi.advanceTimersByTimeAsync(OPTIONAL_REQUEST_TIMEOUT_MS);
+
+        const caught = await introTimeout;
+
+        expect(caught).toBeInstanceOf(JellyfinTimeoutError);
+        expect((caught as JellyfinTimeoutError).timeoutMs).toBe(
+            OPTIONAL_REQUEST_TIMEOUT_MS
+        );
         expect(vi.getTimerCount()).toBe(0);
     });
 });

@@ -27,18 +27,20 @@ _Screenshot media credits: Tears of Steel (Blender Foundation, CC BY 3.0), Sprin
 
 ## Official Stable vs. TinkerNorth v4
 
-| Capability                               | Official Stable (`F007D354`)               | TinkerNorth v4 (`B6A716E6`)                                                              |
-| ---------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------- |
-| Movie-to-movie switching                 | Frequent black screen with audio only      | Fixed via single-flight generation gate + explicit FSM                                   |
-| Orphaned server FFmpeg teardown          | Often left running after switch/disconnect | `keepalive` teardown on switch, stop, error, and `SHUTDOWN`                              |
-| Surround sound (5.1 / 7.1)               | Often falls back to stereo AAC             | Prioritizes E-AC-3 / AC-3 / Opus / FLAC / ALAC / DTS over fMP4 HLS                       |
-| Blu-ray PGS (`.sup`) & ASS/SSA subtitles | Forces full video transcode burn-in        | Zero-dependency `<canvas>` subtitle renderer loaded on demand                            |
-| Playback error recovery                  | Fails hard or stalls indefinitely          | 15s stall watchdog + surgical downgrade (`retry -> stereo -> SDR -> H.264 -> transcode`) |
-| Binge-watching & Media Segments          | None                                       | Intro/Recap auto-skip + pre-fetched gapless Up Next countdown                            |
-| Music casting                            | Basic audio screen                         | Dedicated Music Now Playing view + synced 3-line LRC lyrics                              |
-| Per-user receiver preferences            | None                                       | Persisted in Jellyfin `DisplayPreferences` via `/settings.html`                          |
-| Runtime npm dependencies                 | `@jellyfin/sdk` + `axios` (~220 kB)        | **0** runtime dependencies (~35 kB gzipped)                                              |
-| Test coverage & CI gates                 | Minimal                                    | 100% Vitest V8 coverage across 36 modules + Playwright Chromium E2E                      |
+| Capability                                 | Official Stable (`F007D354`)               | TinkerNorth v4 (`B6A716E6`)                                                                                               |
+| ------------------------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| Movie-to-movie switching                   | Frequent black screen with audio only      | Fixed via single-flight generation gate + explicit FSM                                                                    |
+| Orphaned FFmpeg & Live TV tuner teardown   | Often left running after switch/disconnect | `keepalive` transcode & `LiveStreams/Close` teardown on switch, stop, error, and `SHUTDOWN`                               |
+| Surround sound (5.1 / 7.1) & audio tracks  | Often falls back to stereo AAC             | Prioritizes E-AC-3 / AC-3 / Opus / FLAC / ALAC / DTS over fMP4 HLS + in-place HLS `AudioTracksManager` switching          |
+| Blu-ray PGS (`.sup`) & ASS/SSA subtitles   | Forces full video transcode burn-in        | Lazy on-demand `<canvas>` PGS (8-entry LRU) + animated ASS/SSA engine with MKV embedded font attachments                  |
+| Playback error recovery                    | Fails hard or stalls indefinitely          | 15s stall watchdog + surgical downgrade (`retry -> stereo -> DV -> HDR10 -> SDR -> H.264 -> client subs -> transcode`)    |
+| Remote control, SyncPlay & Stream Transfer | Basic Cast control only                    | Jellyfin WebSocket (`/socket`) remote & SyncPlay + CAF `STREAM_TRANSFER`, `PLAYBACK_RATE`, chapters & full queue controls |
+| Binge-watching & Media Segments            | None                                       | Intro/Recap/Outro skip, Cinema Intros, chapters + pre-fetched gapless Up Next countdown                                   |
+| Music & Audiobook casting                  | Basic audio screen                         | Touch-friendly Music Now Playing + synced 3-line LRC lyrics, gapless audio prefetch & `AudiobookChapterMediaMetadata`     |
+| TV ergonomics & OLED safety                | Unprotected static UI                      | 180s OLED pixel-orbit anti-burn-in, 5% overscan safe margins, `clamp()` 720p–4K scaling & 1 GB GPU-light overlays         |
+| Per-user receiver preferences              | None                                       | Persisted in Jellyfin `DisplayPreferences` via `/settings.html` (auto light/dark, Quick Connect & 1-click admin setup)    |
+| Runtime npm dependencies                   | `@jellyfin/sdk` + `axios` (~220 kB)        | **0** runtime dependencies (~60 kB gzipped)                                                                               |
+| Test coverage & CI gates                   | Minimal                                    | 100% Vitest V8 coverage across 38 modules + Playwright Chromium E2E + SLSA Build L2+ provenance & `rollback.yml`          |
 
 ## Quick Setup (Hosted TinkerNorth Receiver)
 
@@ -103,8 +105,8 @@ Any user on your Jellyfin server can visit [`https://jellyfin-cast.tinkernorth.c
 
 ### Self-Hosting Your Own Receiver
 
-1. Build the static bundle with `npm ci && npm run build` (or download a versioned release zip with SHA-256 checksums and CycloneDX SBOM from [GitHub Releases](https://github.com/TinkerNorth/jellyfin-chromecast/releases)).
-2. Serve `dist/` over HTTPS (Google Cast requires a valid TLS certificate).
+1. Build the static bundle with `npm ci && npm run build` (or download a reproducible versioned release zip with `SHA256SUMS.txt`, dual runtime + full build-toolchain CycloneDX SBOMs, and SLSA Build L2+ provenance attestations from [GitHub Releases](https://github.com/TinkerNorth/jellyfin-chromecast/releases)).
+2. Serve `dist/` over HTTPS (Google Cast requires a valid TLS certificate). If deploying to **Cloudflare Pages**, Vite automatically copies `src/public/_headers` to `dist/_headers` for HSTS, HTTP CSP (`frame-ancestors 'none'`), and immutable `/assets/*` caching (ignored harmlessly on GitHub Pages).
 3. Register a Custom Receiver in the [Google Cast SDK Developer Console](https://cast.google.com/publish/) pointing to your HTTPS URL, and add your generated Application ID to Jellyfin's `CastReceiverApplications`.
 
 ## Local Network, HTTPS & Reverse-Proxy CORS
@@ -135,12 +137,12 @@ The receiver authenticates Jellyfin REST requests, HLS manifests/segments, subti
 
 ## Highlights
 
-- **Zero runtime npm dependencies (~35 kB gzipped):** Custom `fetch`-based Jellyfin client with strict origin+base-path `MediaBrowser` `Authorization` headers, bounded per-request timeouts (`15 s` critical / `3 s` optional enrichments), `keepalive` shutdown reporting, and native `AbortSignal` cancellation.
-- **Surround, HDR & Client-Side Subtitle Engine:** Probes CAF `EventType.READY` EDID flags (`IS_HDR_SUPPORTED`, `IS_DV_SUPPORTED`, `IS_DOLBY_ATMOS_SUPPORTED`, `HI_RES_AUDIO_SUPPORTED`), prioritizes 5.1/7.1 `eac3`/`ac3` over `aac`, and renders Blu-ray PGS (`.sup`) and styled ASS/SSA tracks directly on a `<canvas>` overlay on demand.
-- **Smart Player Intelligence & Surgical Recovery:** Tuned Shaka MSE buffers (`bufferingGoal: 20`, `bufferBehind: 10`) sized cleanly for 1 GB RAM Chromecast Ultra devices, 15-second buffering stall watchdog, multi-step downgrade recovery, actionable TV `#error-toast` network diagnostics, Media Segments Intro/Recap auto-skip, background next-episode prefetching with Up Next countdown, header-authenticated Trickplay `blob:` seek previews, and native CAF `QueueManager` sync.
-- **Modern TV UX, Music Mode & Ambient Idle Screen:** Glassmorphic `Source → Stream` codec badges, 7-line live telemetry HUD (`ToggleStats` showing Source, Stream, and TV Output), branded loading overlay, dedicated Music Now Playing view with blurred cover art and 3-line synchronized lyrics, and dual-layer Ken Burns Continue Watching ambient idle screen.
+- **Zero runtime npm dependencies (~60 kB gzipped):** Custom `fetch`-based Jellyfin client with strict origin+base-path `MediaBrowser` `Authorization` headers, Jellyfin WebSocket (`/socket`) remote control & SyncPlay watch-party support, bounded per-request timeouts (`15 s` critical / `3 s` optional enrichments), `keepalive` transcode and Live TV (`LiveStreams/Close`) teardown, and native `AbortSignal` cancellation.
+- **Surround, HDR & Client-Side Subtitle Engine:** Probes CAF `EventType.READY` EDID flags (`IS_HDR_SUPPORTED`, `IS_DV_SUPPORTED`, `IS_DOLBY_ATMOS_SUPPORTED`, `HI_RES_AUDIO_SUPPORTED`), prioritizes 5.1/7.1 `eac3`/`ac3` over `aac`, switches HLS audio tracks in place via `AudioTracksManager`, and renders Blu-ray PGS (`.sup`, lazy on-demand RGBA decoding with 8-entry LRU cache, WDS clipping & BT.601/BT.709 color matrices) and animated ASS/SSA tracks (`requestAnimationFrame` `\t`/`\move`/`\fade`/`\clip`/karaoke, CJK/Thai wrapping, RTL/BiDi & origin-scoped MKV embedded font attachments) directly on a `<canvas>` overlay.
+- **Smart Player Intelligence, Stream Transfer & Surgical Recovery:** Adaptive Shaka MSE buffers (`bufferingGoal: 12` / `bufferBehind: 6` for `>= 30 Mbps` 4K streams, `20` / `10` otherwise) with `initialBandwidth` hints sized cleanly for 1 GB RAM Chromecast Ultra devices, 15-second buffering stall watchdog, multi-step downgrade recovery (`retry -> stereo -> DV -> HDR10 -> SDR -> H.264 -> client subtitles -> transcode`), actionable TV `#error-toast` network diagnostics, real `STREAM_TRANSFER` (`SESSION_STATE`/`RESUME_SESSION`), variable playback speed (`PLAYBACK_RATE`), chapter navigation with Trickplay chapter labels, Media Segments Intro/Recap/Outro skip, Cinema Intros, multi-version `mediaSourceId` switching, full queue controls (`PlayNext`/remove/reorder/jump/shuffle), background video & music gapless prefetching with Up Next countdown, header-authenticated Trickplay `blob:` seek previews, and native CAF `QueueManager` sync preserving `QUEUE_PREV`.
+- **Modern TV UX, OLED Safety, Music Mode & Ambient Idle Screen:** 180-second OLED pixel-orbit anti-burn-in with `prefers-reduced-motion` opt-out, 5% TV overscan title-safe margins, responsive `clamp()` 720p/1080p/4K typography, GPU-light overlays and resized Jellyfin artwork for 1 GB devices, `Source → Stream` codec badges, 7-line live telemetry HUD (`ToggleStats` showing Source, Stream, and TV Output), branded loading overlay, touch-friendly Music Now Playing view with 3-line synchronized lyrics, `AudiobookChapterMediaMetadata`, multi-locale UI strings (`en`/`de`/`es`/`fr`), and dual-layer Ken Burns Continue Watching ambient idle screen.
 - **Explicit Immutable FSM Core:** Pure `(state, event) -> { state, effects }` transitions under `src/domain/`, memoized DOM diffing, strict dependency injection, zero `window.*` globals, and zero circular imports.
-- **Zero-Suppression Engineering:** ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, automated zero-suppression checks across source/tests/scripts/workflows, 100% V8 coverage across all 36 runtime modules, Playwright Chromium E2E suites, CodeQL, OSV-Scanner, Gitleaks, and SHA-pinned GitHub Actions.
+- **Zero-Suppression Engineering & Release Supply Chain:** ESLint 10 (`strictTypeChecked`, `--max-warnings=0`, `import-x/no-cycle`), Stylelint 18, Prettier 3.10, `tsc --noEmit`, automated zero-suppression checks across source/tests/scripts/workflows, 100% V8 coverage across all 38 runtime modules, Playwright Chromium E2E suites, Cloudflare Pages `_headers`, prerelease production deploy guard, immutable SHA-256-verified `rollback.yml`, signed SLSA Build L2+ provenance attestations, dual CycloneDX SBOMs, Dependabot 7-day cooldown, CodeQL, OSV-Scanner, Gitleaks, and SHA-pinned GitHub Actions.
 
 ## Development
 
@@ -173,13 +175,15 @@ npm start
 
 ## Releases
 
-Releases are cut strictly from semantic version tags (`vX.Y.Z`) matching an entry in [`CHANGELOG.md`](CHANGELOG.md). Pushing a release tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which:
+Releases are cut strictly from semantic version tags (`vX.Y.Z` or prereleases `vX.Y.Z-<id>`) matching an entry in [`CHANGELOG.md`](CHANGELOG.md). Pushing a release tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which:
 
 1. Runs the shared TinkerNorth security gates (`_security.yml`).
 2. Verifies tag and `CHANGELOG.md` consistency.
-3. Stamps `package.json` with the tag version, verifies zero suppressions, runs `npm run check` and Playwright Chromium E2E tests, and builds `dist/`.
-4. Packages `jellyfin-chromecast-<version>.zip`, a CycloneDX SBOM (`jellyfin-chromecast-<version>.cdx.json`), and `SHA256SUMS.txt`.
-5. Deploys `dist/` to GitHub Pages (`https://jellyfin-cast.tinkernorth.com/`) and atomically publishes the GitHub Release.
+3. Stamps `package.json` and `package-lock.json` with the tag version, verifies zero suppressions, runs `npm run check` and Playwright Chromium E2E tests, and builds `dist/`.
+4. Packages a reproducible archive (`jellyfin-chromecast-<version>.zip` via `SOURCE_DATE_EPOCH` and deterministic `zip -X`), dual runtime (`jellyfin-chromecast-<version>.cdx.json`) and full build-toolchain (`jellyfin-chromecast-<version>-full.cdx.json`) CycloneDX SBOMs, `SHA256SUMS.txt`, and signed SLSA Build L2+ provenance attestations (`actions/attest-build-provenance`).
+5. Deploys `dist/` to GitHub Pages (`https://jellyfin-cast.tinkernorth.com/`) for stable tags only (prerelease tags containing `-` skip live Pages deployment to protect `B6A716E6`) and atomically publishes the GitHub Release.
+
+For emergency production recovery, maintainers can invoke [`.github/workflows/rollback.yml`](.github/workflows/rollback.yml) with any prior stable tag to download its immutable release archive, verify its SHA-256 digest against `SHA256SUMS.txt`, and redeploy straight to GitHub Pages.
 
 ## Documentation
 

@@ -11,13 +11,17 @@ import {
     formatRunningTime,
     resolveBackdropImageUrl,
     resolveCriticVerdict,
+    resolveCurrentChapterName,
     resolveLogoImageUrl,
     resolvePlayedIndicator,
     resolvePrimaryImageUrl,
-    resolveProgressBarState
+    resolveProgressBarState,
+    resolveThumbnailImageUrl
 } from '../formatting';
+import { formatLocaleClock } from '../i18n';
 import { normalizeLyrics } from '../lyrics';
 import {
+    buildAudioTrackSpecs,
     buildExternalSubtitleTracks,
     buildStreamInfo,
     getStreamByIndex,
@@ -42,7 +46,12 @@ import {
     getCurrentQueueItem,
     getNextQueueItem,
     hasPreviousQueueItem,
-    retreatQueue
+    insertNextItems,
+    jumpToQueueIndex,
+    removeQueueItem,
+    reorderQueueItem,
+    retreatQueue,
+    shuffleRemainingQueue
 } from '../queue';
 import {
     buildReportingParams,
@@ -149,6 +158,203 @@ describe('queue module', () => {
         expect(getCurrentQueueItem({ currentIndex: 10, items })).toBeNull();
         expect(hasPreviousQueueItem({ currentIndex: 10, items })).toBe(false);
         expect(retreatQueue({ currentIndex: 10, items }).item).toBeNull();
+    });
+
+    test('supports insertNextItems, removeQueueItem, reorderQueueItem, jumpToQueueIndex, shuffleRemainingQueue, and RepeatAll retreat wrap-around', () => {
+        const empty = createEmptyQueue();
+        const itemB: JellyfinItem = { Id: 'm-2', Name: 'B' };
+        const itemC: JellyfinItem = { Id: 'm-3', Name: 'C' };
+        const itemD: JellyfinItem = { Id: 'm-4', Name: 'D' };
+        const itemE: JellyfinItem = { Id: 'm-5', Name: 'E' };
+
+        expect(insertNextItems(empty, [])).toBe(empty);
+
+        const seededFromEmpty = insertNextItems(empty, [MOVIE, itemB]);
+
+        expect(seededFromEmpty.currentIndex).toBe(-1);
+        expect(seededFromEmpty.items.map((i) => i.Id)).toStrictEqual([
+            'm-1',
+            'm-2'
+        ]);
+        expect(Object.isFrozen(seededFromEmpty)).toBe(true);
+
+        const startedFromEmpty = advanceQueue(seededFromEmpty, 'RepeatNone');
+
+        expect(startedFromEmpty.item?.Id).toBe('m-1');
+        expect(startedFromEmpty.queue.currentIndex).toBe(0);
+
+        const insertedWhileUnstarted = insertNextItems(seededFromEmpty, [
+            itemC
+        ]);
+
+        expect(insertedWhileUnstarted.currentIndex).toBe(-1);
+        expect(insertedWhileUnstarted.items.map((i) => i.Id)).toStrictEqual([
+            'm-3',
+            'm-1',
+            'm-2'
+        ]);
+
+        const insertedAfterCurrent = insertNextItems(startedFromEmpty.queue, [
+            itemC,
+            itemD
+        ]);
+
+        expect(insertedAfterCurrent.currentIndex).toBe(0);
+        expect(insertedAfterCurrent.items.map((i) => i.Id)).toStrictEqual([
+            'm-1',
+            'm-3',
+            'm-4',
+            'm-2'
+        ]);
+        expect(Object.isFrozen(insertedAfterCurrent)).toBe(true);
+
+        expect(removeQueueItem(insertedAfterCurrent, -1)).toBe(
+            insertedAfterCurrent
+        );
+        expect(removeQueueItem(insertedAfterCurrent, 99)).toBe(
+            insertedAfterCurrent
+        );
+        expect(removeQueueItem(insertedAfterCurrent, 1.5)).toBe(
+            insertedAfterCurrent
+        );
+        expect(removeQueueItem(createQueue([MOVIE]), 0)).toBe(empty);
+
+        const atMiddle = createQueue([MOVIE, itemB, itemC, itemD], 2);
+        const removedBefore = removeQueueItem(atMiddle, 0);
+
+        expect(removedBefore.currentIndex).toBe(1);
+        expect(getCurrentQueueItem(removedBefore)?.Id).toBe('m-3');
+
+        const removedAfter = removeQueueItem(atMiddle, 3);
+
+        expect(removedAfter.currentIndex).toBe(2);
+        expect(getCurrentQueueItem(removedAfter)?.Id).toBe('m-3');
+
+        const removedCurrentMid = removeQueueItem(atMiddle, 2);
+
+        expect(removedCurrentMid.currentIndex).toBe(2);
+        expect(getCurrentQueueItem(removedCurrentMid)?.Id).toBe('m-4');
+
+        const removedCurrentTail = removeQueueItem(
+            createQueue([MOVIE, itemB], 1),
+            1
+        );
+
+        expect(removedCurrentTail.currentIndex).toBe(0);
+        expect(getCurrentQueueItem(removedCurrentTail)?.Id).toBe('m-1');
+
+        const reorderBase = createQueue([MOVIE, itemB, itemC, itemD], 1);
+
+        expect(reorderQueueItem(reorderBase, -1, 2)).toBe(reorderBase);
+        expect(reorderQueueItem(reorderBase, 1, 99)).toBe(reorderBase);
+        expect(reorderQueueItem(reorderBase, 1, 1)).toBe(reorderBase);
+
+        const moveActive = reorderQueueItem(reorderBase, 1, 3);
+
+        expect(moveActive.currentIndex).toBe(3);
+        expect(moveActive.items.map((i) => i.Id)).toStrictEqual([
+            'm-1',
+            'm-3',
+            'm-4',
+            'm-2'
+        ]);
+
+        const moveBeforePastActive = reorderQueueItem(reorderBase, 0, 2);
+
+        expect(moveBeforePastActive.currentIndex).toBe(0);
+        expect(getCurrentQueueItem(moveBeforePastActive)?.Id).toBe('m-2');
+
+        const moveAfterBeforeActive = reorderQueueItem(reorderBase, 3, 1);
+
+        expect(moveAfterBeforeActive.currentIndex).toBe(2);
+        expect(getCurrentQueueItem(moveAfterBeforeActive)?.Id).toBe('m-2');
+
+        const moveUnrelated = reorderQueueItem(reorderBase, 2, 3);
+
+        expect(moveUnrelated.currentIndex).toBe(1);
+        expect(moveUnrelated.items.map((i) => i.Id)).toStrictEqual([
+            'm-1',
+            'm-2',
+            'm-4',
+            'm-3'
+        ]);
+
+        const invalidJump = jumpToQueueIndex(reorderBase, 5);
+
+        expect(invalidJump).toStrictEqual({ item: null, queue: reorderBase });
+
+        const validJump = jumpToQueueIndex(reorderBase, 3);
+
+        expect(validJump.item?.Id).toBe('m-4');
+        expect(validJump.queue.currentIndex).toBe(3);
+
+        expect(shuffleRemainingQueue(empty)).toBe(empty);
+
+        const atTail = createQueue([MOVIE, itemB], 1);
+
+        expect(shuffleRemainingQueue(atTail)).toBe(atTail);
+
+        const onlyOneRemaining = createQueue([MOVIE, itemB], 0);
+
+        expect(shuffleRemainingQueue(onlyOneRemaining)).toBe(onlyOneRemaining);
+
+        const shuffleBase = createQueue([MOVIE, itemB, itemC, itemD, itemE], 1);
+        const shuffledZero = shuffleRemainingQueue(shuffleBase, () => 0);
+
+        expect(shuffledZero.currentIndex).toBe(1);
+        expect(shuffledZero.items.map((i) => i.Id)).toStrictEqual([
+            'm-1',
+            'm-2',
+            'm-4',
+            'm-5',
+            'm-3'
+        ]);
+
+        const shuffledIdentity = shuffleRemainingQueue(shuffleBase, () => 0.99);
+
+        expect(shuffledIdentity.items.map((i) => i.Id)).toStrictEqual([
+            'm-1',
+            'm-2',
+            'm-3',
+            'm-4',
+            'm-5'
+        ]);
+
+        const shuffledDefault = shuffleRemainingQueue(shuffleBase);
+
+        expect(shuffledDefault.currentIndex).toBe(1);
+        expect(
+            shuffledDefault.items.slice(0, 2).map((i) => i.Id)
+        ).toStrictEqual(['m-1', 'm-2']);
+        expect(
+            shuffledDefault.items
+                .slice(2)
+                .map((i) => i.Id)
+                .sort()
+        ).toStrictEqual(['m-3', 'm-4', 'm-5']);
+
+        const singleItem = createQueue([MOVIE], 0);
+
+        expect(hasPreviousQueueItem(singleItem, 'RepeatAll')).toBe(false);
+        expect(retreatQueue(singleItem, 'RepeatAll').item).toBeNull();
+
+        const multiAtStart = createQueue([MOVIE, itemB, itemC], 0);
+
+        expect(hasPreviousQueueItem(multiAtStart, 'RepeatNone')).toBe(false);
+        expect(hasPreviousQueueItem(multiAtStart, 'RepeatOne')).toBe(false);
+        expect(hasPreviousQueueItem(multiAtStart, 'RepeatAll')).toBe(true);
+        expect(retreatQueue(multiAtStart, 'RepeatNone').item).toBeNull();
+        expect(retreatQueue(multiAtStart, 'RepeatOne').item).toBeNull();
+
+        const wrapped = retreatQueue(multiAtStart, 'RepeatAll');
+
+        expect(wrapped.item?.Id).toBe('m-3');
+        expect(wrapped.queue.currentIndex).toBe(2);
+
+        const normalRepeatAllBack = retreatQueue(wrapped.queue, 'RepeatAll');
+
+        expect(normalRepeatAllBack.item?.Id).toBe('m-2');
+        expect(normalRepeatAllBack.queue.currentIndex).toBe(1);
     });
 });
 
@@ -284,6 +490,30 @@ describe('subtitles module', () => {
             kind: 'reload-stream',
             targetIndex: 4
         });
+
+        const hlsSub = {
+            Codec: 'vtt',
+            DeliveryMethod: 'Hls' as const,
+            Index: 8
+        };
+
+        expect(
+            resolveSubtitleSwitchAction(undefined, 8, hlsSub, SERVER)
+        ).toEqual({
+            kind: 'apply-vtt',
+            trackIndex: 8
+        });
+        expect(resolveSubtitleSwitchAction(vttExt, 8, hlsSub, SERVER)).toEqual({
+            kind: 'apply-vtt',
+            trackIndex: 8
+        });
+        expect(resolveSubtitleSwitchAction(enc, 8, hlsSub, SERVER)).toEqual({
+            kind: 'reload-stream',
+            targetIndex: 8
+        });
+        expect(resolveSubtitleSwitchAction(hlsSub, -1, undefined)).toEqual({
+            kind: 'disable'
+        });
     });
 
     test('maps font scales and CAF text track styles including fallback shadow and alpha hex values', () => {
@@ -414,6 +644,35 @@ describe('mediaSource and metadata modules', () => {
 
         expect(selectOptimalMediaSource([unplayableSource])).toBeNull();
         expect(selectOptimalMediaSource([])).toBeNull();
+
+        expect(
+            selectOptimalMediaSource(
+                [directPlaySource, headerSource, fileSource],
+                'hdr-1'
+            )?.Id
+        ).toBe('hdr-1');
+        expect(
+            selectOptimalMediaSource([directPlaySource, fileSource], 'file-1')
+                ?.Id
+        ).toBe('file-1');
+        expect(
+            selectOptimalMediaSource(
+                [unplayableSource, directPlaySource],
+                'dp-1'
+            )?.Id
+        ).toBe('dp-1');
+        expect(
+            selectOptimalMediaSource(
+                [unplayableSource, directPlaySource],
+                'none-1'
+            )?.Id
+        ).toBe('dp-1');
+        expect(
+            selectOptimalMediaSource(
+                [directPlaySource, headerSource],
+                'missing-id'
+            )?.Id
+        ).toBe('dp-1');
     });
 
     test('builds external subtitle tracks, HLS/DirectPlay/DirectStream/progressive StreamInfo, and consistent seek offsets', () => {
@@ -517,9 +776,10 @@ describe('mediaSource and metadata modules', () => {
 
         const tracks = buildExternalSubtitleTracks(hlsSource, SERVER);
 
-        expect(tracks).toHaveLength(2);
+        expect(tracks).toHaveLength(5);
         expect(resolveInitialActiveTrackIds(2, tracks)).toStrictEqual([2]);
         expect(resolveInitialActiveTrackIds(5, tracks)).toStrictEqual([]);
+        expect(resolveInitialActiveTrackIds(99, tracks)).toStrictEqual([]);
         expect(tracks[0]).toStrictEqual({
             contentId: 'https://jellyfin.example/subs/en.vtt',
             contentType: 'text/vtt',
@@ -534,6 +794,165 @@ describe('mediaSource and metadata modules', () => {
             name: 'Subtitle 3',
             trackId: 3
         });
+        expect(tracks[2]).toStrictEqual({
+            contentId: '',
+            contentType: 'text/vtt',
+            isClientRendered: true,
+            language: 'eng',
+            name: 'English PGS',
+            trackId: 5
+        });
+        expect(tracks[3]).toStrictEqual({
+            contentId: '',
+            contentType: 'text/vtt',
+            isClientRendered: true,
+            language: 'jpn',
+            name: 'Japanese ASS',
+            trackId: 6
+        });
+        expect(tracks[4]).toStrictEqual({
+            contentId: '',
+            contentType: 'text/vtt',
+            isClientRendered: true,
+            language: 'spa',
+            name: 'Spanish SSA',
+            trackId: 7
+        });
+
+        const advancedSubSource: MediaSourceInfo = {
+            MediaStreams: [
+                {
+                    Codec: 'ttml',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/de.xml',
+                    DisplayTitle: 'German TTML',
+                    Index: 10,
+                    Language: 'deu',
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'subrip',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/it.ttml?api_key=1',
+                    Index: 11,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'Hls',
+                    DisplayTitle: 'HLS VTT',
+                    Index: 12,
+                    Language: 'eng',
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'webvtt',
+                    DeliveryMethod: 'Hls',
+                    Index: 13,
+                    Type: 'Subtitle'
+                },
+                {
+                    DeliveryMethod: 'Hls',
+                    Index: 14,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'Hls',
+                    Index: 15,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/anon.sup',
+                    Index: 16,
+                    Type: 'Subtitle'
+                }
+            ]
+        };
+        const advancedTracks = buildExternalSubtitleTracks(
+            advancedSubSource,
+            SERVER
+        );
+
+        expect(advancedTracks).toStrictEqual([
+            {
+                contentId: 'https://jellyfin.example/subs/de.xml',
+                contentType: 'application/ttml+xml',
+                language: 'deu',
+                name: 'German TTML',
+                trackId: 10
+            },
+            {
+                contentId: 'https://jellyfin.example/subs/it.ttml?api_key=1',
+                contentType: 'application/ttml+xml',
+                language: 'und',
+                name: 'Subtitle 11',
+                trackId: 11
+            },
+            {
+                contentId: '',
+                contentType: 'text/vtt',
+                isHlsInband: true,
+                language: 'eng',
+                name: 'HLS VTT',
+                trackId: 12
+            },
+            {
+                contentId: '',
+                contentType: 'text/vtt',
+                isHlsInband: true,
+                language: 'und',
+                name: 'Subtitle 13',
+                trackId: 13
+            },
+            {
+                contentId: '',
+                contentType: 'text/vtt',
+                isHlsInband: true,
+                language: 'und',
+                name: 'Subtitle 14',
+                trackId: 14
+            },
+            {
+                contentId: '',
+                contentType: 'text/vtt',
+                isClientRendered: true,
+                language: 'und',
+                name: 'Subtitle 16',
+                trackId: 16
+            }
+        ]);
+        expect(resolveInitialActiveTrackIds(10, advancedTracks)).toStrictEqual([
+            10
+        ]);
+        expect(resolveInitialActiveTrackIds(12, advancedTracks)).toStrictEqual([
+            12
+        ]);
+        expect(resolveInitialActiveTrackIds(16, advancedTracks)).toStrictEqual(
+            []
+        );
+
+        expect(buildAudioTrackSpecs({})).toStrictEqual([]);
+        expect(
+            buildAudioTrackSpecs({
+                MediaStreams: [
+                    { Index: 0, Type: 'Video' },
+                    {
+                        DisplayTitle: 'English 5.1',
+                        Index: 1,
+                        Language: 'eng',
+                        Type: 'Audio'
+                    },
+                    { Index: 2, Type: 'Audio' },
+                    { Type: 'Audio' }
+                ]
+            })
+        ).toStrictEqual([
+            { language: 'eng', name: 'English 5.1', trackId: 1 },
+            { language: 'und', name: 'Audio 2', trackId: 2 }
+        ]);
         expect(
             getStreamByIndex(hlsSource.MediaStreams ?? [], 'Subtitle', 2)?.Index
         ).toBe(2);
@@ -692,6 +1111,84 @@ describe('mediaSource and metadata modules', () => {
         expect(audioDefaultContainer.url).toContain(
             '/Audio/song-1/stream.mp3?'
         );
+
+        const directLiveTv = buildStreamInfo(
+            { Id: 'ch-1', MediaType: 'Video', Type: 'TvChannel' },
+            {
+                Container: 'ts',
+                Id: 'live-dp',
+                IsInfiniteStream: true,
+                MediaStreams: [
+                    {
+                        DisplayTitle: 'English Stereo',
+                        Index: 1,
+                        Language: 'eng',
+                        Type: 'Audio'
+                    }
+                ],
+                Protocol: 'Http',
+                SupportsDirectPlay: true
+            },
+            100_000_000,
+            SERVER,
+            'tok'
+        );
+
+        expect(directLiveTv.isLive).toBe(true);
+        expect(directLiveTv.canClientSeek).toBe(false);
+        expect(directLiveTv.playerStartPositionTicks).toBe(0);
+        expect(directLiveTv.audioTracks).toStrictEqual([
+            { language: 'eng', name: 'English Stereo', trackId: 1 }
+        ]);
+
+        const photoWithTag = buildStreamInfo(
+            {
+                Id: 'photo-1',
+                ImageTags: { Primary: 'ptag-1' },
+                MediaType: 'Photo',
+                Type: 'Photo'
+            },
+            {},
+            500,
+            SERVER,
+            'tok'
+        );
+
+        expect(photoWithTag).toMatchObject({
+            audioTracks: [],
+            canClientSeek: false,
+            contentType: 'image/jpeg',
+            isLive: false,
+            playMethod: 'DirectPlay',
+            tracks: [],
+            url: 'https://jellyfin.example/Items/photo-1/Images/Primary/0?tag=ptag-1'
+        });
+
+        const photoDownloadFallback = buildStreamInfo(
+            {
+                Id: 'photo-2',
+                MediaType: 'Photo',
+                Type: 'Image'
+            },
+            {},
+            0,
+            SERVER,
+            'tok'
+        );
+
+        expect(photoDownloadFallback.url).toBe(
+            'https://jellyfin.example/Items/photo-2/Download?api_key=tok'
+        );
+
+        const photoNoId = buildStreamInfo(
+            { Type: 'Photo' },
+            {},
+            0,
+            SERVER,
+            'tok'
+        );
+
+        expect(photoNoId.url).toBe('');
     });
 
     test('builds metadata specs and MediaLoadSpec for all item types, live streams, and missing optional fields', () => {
@@ -701,19 +1198,25 @@ describe('mediaSource and metadata modules', () => {
                 { Id: 'm-1', ImageTags: { Primary: 'p-1' } },
                 SERVER
             )
-        ).toContain('/Items/m-1/Images/Primary/0?tag=p-1');
+        ).toBe(
+            'https://jellyfin.example/Items/m-1/Images/Primary/0?tag=p-1&maxWidth=600&quality=85'
+        );
         expect(
             resolveMetadataPosterUrl(
                 { AlbumId: 'al-1', AlbumPrimaryImageTag: 'ap-1' },
                 SERVER
             )
-        ).toContain('/Items/al-1/Images/Primary/0?tag=ap-1');
+        ).toBe(
+            'https://jellyfin.example/Items/al-1/Images/Primary/0?tag=ap-1&maxWidth=600&quality=85'
+        );
         expect(
             resolveMetadataPosterUrl(
                 { SeriesId: 's-1', SeriesPrimaryImageTag: 'sp-1' },
                 SERVER
             )
-        ).toContain('/Items/s-1/Images/Primary/0?tag=sp-1');
+        ).toBe(
+            'https://jellyfin.example/Items/s-1/Images/Primary/0?tag=sp-1&maxWidth=600&quality=85'
+        );
 
         const episodeFull = buildMediaMetadataSpec(
             {
@@ -802,11 +1305,89 @@ describe('mediaSource and metadata modules', () => {
                 .kind
         ).toBe('generic');
 
+        const audiobookFull = buildMediaMetadataSpec(
+            {
+                Album: 'Dune',
+                Artists: ['Frank Herbert', 'Scott Brick'],
+                Chapters: [
+                    { Name: '  Book One  ', StartPositionTicks: 0 },
+                    { Name: 'Book Two', StartPositionTicks: 3_600_000_000 }
+                ],
+                Id: 'ab-1',
+                ImageTags: { Primary: 'ab-tag' },
+                IndexNumber: 2,
+                MediaType: 'Audio',
+                Name: 'Part 2',
+                PremiereDate: '1965-08-01T00:00:00Z',
+                Type: 'AudioBook'
+            },
+            SERVER
+        );
+
+        expect(audiobookFull).toStrictEqual({
+            artist: 'Frank Herbert, Scott Brick',
+            bookTitle: 'Dune',
+            chapterNumber: 2,
+            chapterTitle: 'Book One',
+            kind: 'audiobook',
+            posterUrl:
+                'https://jellyfin.example/Items/ab-1/Images/Primary/0?tag=ab-tag&maxWidth=600&quality=85',
+            releaseDate: '1965-08-01T00:00:00Z',
+            title: 'Part 2'
+        });
+
+        const audiobookFallback = buildMediaMetadataSpec(
+            {
+                AlbumArtist: 'Narrator',
+                Artists: [],
+                Chapters: [{ Name: 'Prologue', StartPositionTicks: 0 }],
+                MediaType: 'Book',
+                Name: 'Standalone Book',
+                Type: 'Book'
+            },
+            SERVER
+        );
+
+        expect(audiobookFallback).toStrictEqual({
+            artist: 'Narrator',
+            bookTitle: 'Standalone Book',
+            chapterNumber: 1,
+            chapterTitle: 'Prologue',
+            kind: 'audiobook',
+            posterUrl: null,
+            releaseDate: undefined,
+            title: 'Standalone Book'
+        });
+
+        const audiobookMinimal = buildMediaMetadataSpec(
+            { Type: 'AudioBook' },
+            SERVER
+        );
+
+        expect(audiobookMinimal).toStrictEqual({
+            artist: undefined,
+            bookTitle: undefined,
+            chapterNumber: undefined,
+            chapterTitle: undefined,
+            kind: 'audiobook',
+            posterUrl: null,
+            releaseDate: undefined,
+            title: ''
+        });
+
         const hlsInfo = buildStreamInfo(
             MOVIE,
             {
                 Id: 'hls-1',
                 LiveStreamId: 'live-7',
+                MediaStreams: [
+                    {
+                        DisplayTitle: 'English',
+                        Index: 1,
+                        Language: 'eng',
+                        Type: 'Audio'
+                    }
+                ],
                 RunTimeTicks: 36_000_000_000,
                 SupportsTranscoding: true,
                 TranscodingContainer: 'mp4',
@@ -817,9 +1398,46 @@ describe('mediaSource and metadata modules', () => {
             SERVER,
             'tok'
         );
-        const bufferedSpec = buildMediaLoadSpec('ps-1', MOVIE, hlsInfo, SERVER);
+        const bufferedSpec = buildMediaLoadSpec(
+            'ps-1',
+            MOVIE,
+            hlsInfo,
+            SERVER,
+            {
+                displaySupported: true,
+                dvSupported: false,
+                hdrSupported: true,
+                surroundSupported: true
+            },
+            1.5
+        );
 
         expect(bufferedSpec.activeTrackIds).toStrictEqual([]);
+        expect(bufferedSpec.audioTracks).toStrictEqual([
+            { language: 'eng', name: 'English', trackId: 1 }
+        ]);
+        expect(bufferedSpec.playbackRate).toBe(1.5);
+        expect(bufferedSpec.customData.outputCapabilities).toStrictEqual({
+            displaySupported: true,
+            dvSupported: false,
+            hdrSupported: true,
+            surroundSupported: true
+        });
+        expect(
+            createPlaybackSession(
+                bufferedSpec.customData,
+                MOVIE,
+                hlsInfo.mediaSource,
+                false,
+                false,
+                1.5
+            ).outputCapabilities
+        ).toStrictEqual({
+            displaySupported: true,
+            dvSupported: false,
+            hdrSupported: true,
+            surroundSupported: true
+        });
         expect(bufferedSpec.currentTime).toBe(60);
         expect(bufferedSpec.duration).toBe(3600);
         expect(bufferedSpec.streamType).toBe('BUFFERED');
@@ -993,6 +1611,20 @@ describe('reporting, formatting, and viewModel modules', () => {
         expect(params.VolumeLevel).toBe(75);
         expect(params.IsPaused).toBe(true);
         expect(params.CanSeek).toBe(true);
+        expect('PlaybackRate' in params).toBe(false);
+
+        const fastSession = patchPlaybackSession(session, {
+            playbackRate: 1.5
+        });
+        const fastParams = buildReportingParams(
+            fastSession,
+            10,
+            false,
+            { level: 1, muted: false },
+            'RepeatNone'
+        );
+
+        expect(fastParams.PlaybackRate).toBe(1.5);
 
         const sender = buildSenderReportingData(session, params, 'Video');
 
@@ -1091,22 +1723,30 @@ describe('reporting, formatting, and viewModel modules', () => {
     });
 
     test('covers all artwork fallbacks, display formatting, playback stats fallbacks, and viewModel modes', () => {
-        expect(resolvePrimaryImageUrl(MOVIE, SERVER)).toContain('pri-1');
+        expect(resolvePrimaryImageUrl(MOVIE, SERVER)).toBe(
+            'https://jellyfin.example/Items/m-1/Images/Primary/0?tag=pri-1&maxWidth=600&quality=85'
+        );
         expect(
             resolvePrimaryImageUrl(
                 { AlbumId: 'al-1', AlbumPrimaryImageTag: 'ap-1' },
                 SERVER
             )
-        ).toContain('/Items/al-1/Images/Primary/0?tag=ap-1');
+        ).toBe(
+            'https://jellyfin.example/Items/al-1/Images/Primary/0?tag=ap-1&maxWidth=600&quality=85'
+        );
         expect(
             resolvePrimaryImageUrl(
                 { SeriesId: 's-1', SeriesPrimaryImageTag: 'sp-1' },
                 SERVER
             )
-        ).toContain('/Items/s-1/Images/Primary/0?tag=sp-1');
+        ).toBe(
+            'https://jellyfin.example/Items/s-1/Images/Primary/0?tag=sp-1&maxWidth=600&quality=85'
+        );
         expect(resolvePrimaryImageUrl({}, SERVER)).toBeNull();
 
-        expect(resolveBackdropImageUrl(MOVIE, SERVER)).toContain('bd-1');
+        expect(resolveBackdropImageUrl(MOVIE, SERVER)).toBe(
+            'https://jellyfin.example/Items/m-1/Images/Backdrop/0?tag=bd-1&maxWidth=1920&quality=85'
+        );
         expect(
             resolveBackdropImageUrl(
                 {
@@ -1115,18 +1755,97 @@ describe('reporting, formatting, and viewModel modules', () => {
                 },
                 SERVER
             )
-        ).toContain('/Items/parent-1/Images/Backdrop/0?tag=pbd-1');
+        ).toBe(
+            'https://jellyfin.example/Items/parent-1/Images/Backdrop/0?tag=pbd-1&maxWidth=1920&quality=85'
+        );
         expect(resolveBackdropImageUrl({}, SERVER)).toBeNull();
         expect(resolveBackdropImageUrl(null, SERVER)).toBeNull();
 
-        expect(resolveLogoImageUrl(MOVIE, SERVER)).toContain('logo-1');
+        expect(resolveLogoImageUrl(MOVIE, SERVER)).toBe(
+            'https://jellyfin.example/Items/m-1/Images/Logo/0?tag=logo-1&maxWidth=800&quality=85'
+        );
         expect(
             resolveLogoImageUrl(
                 { ParentLogoImageTag: 'pl-1', ParentLogoItemId: 'parent-1' },
                 SERVER
             )
-        ).toContain('/Items/parent-1/Images/Logo/0?tag=pl-1');
+        ).toBe(
+            'https://jellyfin.example/Items/parent-1/Images/Logo/0?tag=pl-1&maxWidth=800&quality=85'
+        );
         expect(resolveLogoImageUrl({}, SERVER)).toBeNull();
+
+        expect(resolveThumbnailImageUrl(null, SERVER)).toBeNull();
+        expect(resolveThumbnailImageUrl({}, SERVER)).toBeNull();
+        expect(resolveThumbnailImageUrl(MOVIE, SERVER)).toBe(
+            'https://jellyfin.example/Items/m-1/Images/Backdrop/0?tag=bd-1&maxWidth=320&quality=80'
+        );
+        expect(
+            resolveThumbnailImageUrl(
+                {
+                    ParentBackdropImageTags: ['pbd-1'],
+                    ParentBackdropItemId: 'parent-1'
+                },
+                SERVER
+            )
+        ).toBe(
+            'https://jellyfin.example/Items/parent-1/Images/Backdrop/0?tag=pbd-1&maxWidth=320&quality=80'
+        );
+        expect(
+            resolveThumbnailImageUrl(
+                { Id: 'ep-1', ImageTags: { Primary: 'ep-pri' } },
+                SERVER
+            )
+        ).toBe(
+            'https://jellyfin.example/Items/ep-1/Images/Primary/0?tag=ep-pri&maxWidth=320&quality=80'
+        );
+        expect(
+            resolveThumbnailImageUrl(
+                { AlbumId: 'al-1', AlbumPrimaryImageTag: 'ap-1' },
+                SERVER
+            )
+        ).toBe(
+            'https://jellyfin.example/Items/al-1/Images/Primary/0?tag=ap-1&maxWidth=320&quality=80'
+        );
+        expect(
+            resolveThumbnailImageUrl(
+                { SeriesId: 's-1', SeriesPrimaryImageTag: 'sp-1' },
+                SERVER
+            )
+        ).toBe(
+            'https://jellyfin.example/Items/s-1/Images/Primary/0?tag=sp-1&maxWidth=320&quality=80'
+        );
+
+        expect(resolveCurrentChapterName(null, 0)).toBeNull();
+        expect(resolveCurrentChapterName({ Chapters: [] }, 0)).toBeNull();
+
+        const chapterItem: JellyfinItem = {
+            Chapters: [
+                { Name: 'Act Two', StartPositionTicks: 600_000_000 },
+                { Name: '  Opening  ', StartPositionTicks: 100_000_000 },
+                { Name: '   ', StartPositionTicks: 1_200_000_000 },
+                { StartPositionTicks: 1_500_000_000 },
+                { Name: 'Negative', StartPositionTicks: -10 },
+                { Name: 'MissingStart' }
+            ]
+        };
+
+        expect(resolveCurrentChapterName(chapterItem, Number.NaN)).toBeNull();
+        expect(resolveCurrentChapterName(chapterItem, 50_000_000)).toBeNull();
+        expect(resolveCurrentChapterName(chapterItem, 100_000_000)).toBe(
+            'Opening'
+        );
+        expect(resolveCurrentChapterName(chapterItem, 599_000_000)).toBe(
+            'Opening'
+        );
+        expect(resolveCurrentChapterName(chapterItem, 800_000_000)).toBe(
+            'Act Two'
+        );
+        expect(
+            resolveCurrentChapterName(chapterItem, 1_300_000_000)
+        ).toBeNull();
+        expect(
+            resolveCurrentChapterName(chapterItem, 1_600_000_000)
+        ).toBeNull();
 
         expect(formatDisplayName(MOVIE)).toBe('Arrival');
         expect(formatDisplayName({})).toBe('');
@@ -1313,6 +2032,9 @@ describe('reporting, formatting, and viewModel modules', () => {
         const initial = createInitialState();
 
         expect(deriveViewModel(initial).mode).toBe('waiting');
+        expect(deriveViewModel(initial).locale).toBe('en');
+        expect(deriveViewModel({ ...initial, locale: 'de' }).locale).toBe('de');
+        expect(deriveViewModel({ ...initial, locale: 'fr' }).locale).toBe('fr');
         expect(
             deriveViewModel({ ...initial, overlayIntent: 'details' }).mode
         ).toBe('waiting');
@@ -1445,9 +2167,16 @@ describe('reporting, formatting, and viewModel modules', () => {
         expect(
             formatClockTime(new Date(2026, 0, 1, 13, 7).getTime(), false)
         ).toBe('1:07 PM');
-        expect(
-            formatClockTime(new Date(2026, 0, 1, 23, 59).getTime(), true)
-        ).toBe('23:59');
+
+        const sampleClockMs = new Date(2026, 0, 1, 23, 59).getTime();
+
+        expect(formatClockTime(sampleClockMs, true)).toBe('23:59');
+        expect(formatClockTime(sampleClockMs, true, 'de-DE')).toBe(
+            formatLocaleClock(sampleClockMs, true, 'de-DE')
+        );
+        expect(formatClockTime(sampleClockMs, false, 'en-US')).toBe(
+            formatLocaleClock(sampleClockMs, false, 'en-US')
+        );
 
         expect(formatDurationMmSs(-5)).toBe('00:00');
         expect(formatDurationMmSs(Number.NaN)).toBe('00:00');
@@ -1704,7 +2433,7 @@ describe('reporting, formatting, and viewModel modules', () => {
             album: 'Random Access Memories',
             artist: 'Daft Punk, Pharrell Williams',
             artworkUrl:
-                'https://jellyfin.example/Items/alb-ram/Images/Primary/0?tag=tag-ram',
+                'https://jellyfin.example/Items/alb-ram/Images/Primary/0?tag=tag-ram&maxWidth=600&quality=85',
             audioBadge: 'FLAC · 24-bit / 96 kHz',
             durationLabel: '06:09',
             lyrics: {
@@ -1716,6 +2445,26 @@ describe('reporting, formatting, and viewModel modules', () => {
             positionLabel: '00:15',
             progressPercent: 4,
             title: 'Get Lucky'
+        });
+
+        const unsyncedLyrics = normalizeLyrics([
+            { Text: 'Verse 1' },
+            { Text: 'Verse 2' },
+            { Text: 'Chorus' },
+            { Text: 'Outro' }
+        ]);
+        const scrolledMusicVm = buildMusicViewModel(
+            musicSession,
+            200,
+            unsyncedLyrics,
+            SERVER
+        );
+
+        expect(scrolledMusicVm?.lyrics).toStrictEqual({
+            active: 'Chorus',
+            next: 'Outro',
+            previous: 'Verse 2',
+            synced: false
         });
 
         const defaultAudioStreamMusicSession = patchPlaybackSession(
@@ -1763,7 +2512,7 @@ describe('reporting, formatting, and viewModel modules', () => {
             album: '',
             artist: 'Solo Artist',
             artworkUrl:
-                'https://jellyfin.example/Items/trk-min/Images/Primary/0?tag=p-min',
+                'https://jellyfin.example/Items/trk-min/Images/Primary/0?tag=p-min&maxWidth=600&quality=85',
             audioBadge: 'MP3',
             durationLabel: '00:00',
             lyrics: null,
@@ -1848,7 +2597,15 @@ describe('reporting, formatting, and viewModel modules', () => {
             phase: 'playing' as const,
             queue: createQueue([MOVIE, nextEpisodeWithPoster], 0),
             segmentToast: { expiresAtMs: 8_000, label: 'Skipped Intro' },
-            session: dovi4kSession,
+            session: patchPlaybackSession(dovi4kSession, {
+                item: {
+                    ...MOVIE,
+                    Chapters: [
+                        { Name: 'Prologue', StartPositionTicks: 0 },
+                        { Name: 'The Arrival', StartPositionTicks: 300_000_000 }
+                    ]
+                }
+            }),
             trickplayBlobUrl,
             trickplayPreview: trickplaySample,
             trickplayVisibleUntilMs: 9_000,
@@ -1860,6 +2617,12 @@ describe('reporting, formatting, and viewModel modules', () => {
                 { ...richVideoState, trickplayBlobUrl: null },
                 7_500
             ).trickplay
+        ).toBeNull();
+        expect(
+            deriveViewModel(
+                { ...richVideoState, trickplayBlobUrl: null },
+                7_500
+            ).trickplayChapterName
         ).toBeNull();
 
         const activeOverlaysVm = deriveViewModel(richVideoState, 7_500);
@@ -1876,10 +2639,11 @@ describe('reporting, formatting, and viewModel modules', () => {
             ...trickplaySample,
             url: trickplayBlobUrl
         });
+        expect(activeOverlaysVm.trickplayChapterName).toBe('The Arrival');
         expect(Object.isFrozen(activeOverlaysVm.trickplay)).toBe(true);
         expect(activeOverlaysVm.upNext).toStrictEqual({
             artworkUrl:
-                'https://jellyfin.example/Items/ep-2/Images/Primary/0?tag=ep2-poster',
+                'https://jellyfin.example/Items/ep-2/Images/Primary/0?tag=ep2-poster&maxWidth=320&quality=80',
             countdownSec: 12,
             subtitle: 'Dark',
             title: 'S1:E2: Lies'
@@ -1890,6 +2654,7 @@ describe('reporting, formatting, and viewModel modules', () => {
         expect(expiredOverlaysVm.mediaBadges).toStrictEqual([]);
         expect(expiredOverlaysVm.segmentToast).toBeNull();
         expect(expiredOverlaysVm.trickplay).toBeNull();
+        expect(expiredOverlaysVm.trickplayChapterName).toBeNull();
 
         const pausedAfterExpiryVm = deriveViewModel(
             { ...richVideoState, phase: 'paused' },
@@ -1927,7 +2692,7 @@ describe('reporting, formatting, and viewModel modules', () => {
 
         expect(upNextMovieBackdropVm.upNext).toStrictEqual({
             artworkUrl:
-                'https://jellyfin.example/Items/m-1/Images/Backdrop/0?tag=bd-1',
+                'https://jellyfin.example/Items/m-1/Images/Backdrop/0?tag=bd-1&maxWidth=320&quality=80',
             countdownSec: 12,
             subtitle: '2016  •  PG-13  •  1h 56m',
             title: 'Arrival'

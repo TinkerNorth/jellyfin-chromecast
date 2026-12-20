@@ -99,17 +99,6 @@ const AUDIO_TRANSCODE_REASONS: ReadonlySet<string> = new Set([
     'secondaryaudionotsupported'
 ]);
 
-const LOSSY_AUDIO_CODECS: ReadonlySet<string> = new Set([
-    'aac',
-    'ac3',
-    'eac3',
-    'mp3',
-    'opus',
-    'vorbis'
-]);
-
-const LOSSY_AUDIO_BPS_PER_CHANNEL = 128_000;
-
 /**
  * Normalize common video codec aliases to canonical lowercase Jellyfin identifiers.
  * @param codec - Raw video codec identifier.
@@ -517,7 +506,7 @@ export function resolveDeliveredStream(
             audioBitrateBps: audioStream?.BitRate ?? null,
             audioChannels: sourceAudioChannels,
             audioCodec: sourceAudioCodec,
-            container: mediaSource.TranscodingContainer ?? sourceContainer,
+            container: sourceContainer,
             hasTranscodingQuery: false,
             hdrLabel: sourceHdrLabel,
             height: dimensions.height,
@@ -641,15 +630,7 @@ export function resolveDeliveredStream(
 
     const deliveredAudioBitrateBps =
         isAudioTranscoded && query.audioBitrate != null
-            ? videoStream &&
-              deliveredAudioCodec &&
-              LOSSY_AUDIO_CODECS.has(deliveredAudioCodec.toLowerCase())
-                ? Math.min(
-                      query.audioBitrate,
-                      (deliveredAudioChannels ?? 2) *
-                          LOSSY_AUDIO_BPS_PER_CHANNEL
-                  )
-                : query.audioBitrate
+            ? query.audioBitrate
             : (audioStream?.BitRate ?? null);
 
     let totalBitrateBps: number | null;

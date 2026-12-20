@@ -55,6 +55,16 @@ class CheckVersionConsistencyTest(unittest.TestCase):
         self.assertIn("Tag-based GitHub Release", notes or "")
         self.assertIn("Eliminated black-screen", notes or "")
 
+    def test_valid_prerelease_tag_returns_extracted_notes(self) -> None:
+        prerelease_changelog = (
+            "# Changelog\n\n## [Unreleased]\n\n"
+            "## [4.2.0-rc.1] - 2026-12-20\n\n### Added\n- Release candidate.\n"
+        )
+        changelog, pkg = self._write_fixture(changelog_text=prerelease_changelog)
+        notes = checker.check_consistency(changelog, pkg, tag="v4.2.0-rc.1")
+        self.assertIsNotNone(notes)
+        self.assertIn("Release candidate.", notes or "")
+
     def test_stamped_package_json_matching_tag_passes(self) -> None:
         changelog, pkg = self._write_fixture(package_version="2.0.0")
         notes = checker.check_consistency(changelog, pkg, tag="v2.0.0")

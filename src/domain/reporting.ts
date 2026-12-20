@@ -25,6 +25,7 @@ export interface PlaybackSession {
     readonly mediaSource: MediaSourceInfo | null;
     readonly mediaSourceId: string | null;
     readonly outputCapabilities?: EffectiveOutputCapabilities;
+    readonly playbackRate: number;
     readonly playMethod: PlayMethod | null;
     readonly playNextItemBool: boolean;
     readonly playSessionId: string | null;
@@ -47,6 +48,7 @@ export interface SenderReportingPayload {
         readonly IsPaused: boolean;
         readonly LiveStreamId: string | null;
         readonly MediaSourceId: string | null;
+        readonly PlaybackRate?: number;
         readonly PlayMethod: PlayMethod | null;
         readonly PlaySessionId: string | null;
         readonly PositionTicks: number;
@@ -81,6 +83,7 @@ const EMPTY_SESSION: PlaybackSession = Object.freeze({
     liveStreamId: null,
     mediaSource: null,
     mediaSourceId: null,
+    playbackRate: 1,
     playMethod: null,
     playNextItemBool: false,
     playSessionId: null,
@@ -109,6 +112,7 @@ export function createEmptySession(): PlaybackSession {
  * @param mediaSource - Selected normalized MediaSourceInfo.
  * @param isChangingStream - True when reloading the stream for the same item.
  * @param hasFallenBackToTranscode - True when forced-transcode fallback already ran.
+ * @param playbackRate - Active playback speed multiplier (defaults to 1).
  * @returns Frozen PlaybackSession.
  */
 export function createPlaybackSession(
@@ -116,7 +120,8 @@ export function createPlaybackSession(
     item: JellyfinItem,
     mediaSource: MediaSourceInfo,
     isChangingStream = false,
-    hasFallenBackToTranscode = false
+    hasFallenBackToTranscode = false,
+    playbackRate = 1
 ): PlaybackSession {
     return Object.freeze({
         audioStreamIndex: customData.audioStreamIndex,
@@ -132,6 +137,7 @@ export function createPlaybackSession(
         ...(customData.outputCapabilities
             ? { outputCapabilities: customData.outputCapabilities }
             : {}),
+        playbackRate,
         playMethod: customData.playMethod,
         playNextItemBool: false,
         playSessionId: customData.playSessionId || null,
@@ -202,6 +208,9 @@ export function buildReportingParams(
         ItemId: session.itemId,
         LiveStreamId: session.liveStreamId,
         MediaSourceId: session.mediaSourceId,
+        ...(session.playbackRate !== 1
+            ? { PlaybackRate: session.playbackRate }
+            : {}),
         PlayMethod: session.playMethod,
         PlaySessionId: session.playSessionId,
         PositionTicks: computePositionTicks(session, mediaTimeSec),

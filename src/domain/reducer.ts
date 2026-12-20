@@ -1,22 +1,33 @@
 import type { ReduceResult } from './reducer/helpers';
 import {
     handleInstantMixRequested,
+    handleJumpToQueueIndexRequested,
+    handleNativeSeekPerformed,
+    handleNextChapterRequested,
     handleNextTrackRequested,
     handlePauseRequested,
     handlePlayPauseRequested,
     handlePlayRequested,
+    handlePreviousChapterRequested,
     handlePreviousTrackRequested,
     handleQueueItemsAppended,
+    handleQueueItemsInsertedNext,
+    handleRemoveQueueItemRequested,
+    handleReorderQueueItemRequested,
     handleSeekRequested,
     handleSetAudioStreamIndexRequested,
+    handleSetMediaSourceIdRequested,
+    handleSetPlaybackRateRequested,
     handleSetRepeatModeRequested,
     handleSetSubtitleStreamIndexRequested,
+    handleShuffleQueueRequested,
     handleShuffleRequested,
     handleSkipActiveSegmentRequested,
     handleStopRequested,
     handleUnpauseRequested
 } from './reducer/playbackCommands';
 import {
+    handleClientSubtitleLoadFailed,
     handleLyricsLoaded,
     handleMediaFinished,
     handleMediaSegmentsLoaded,
@@ -29,6 +40,7 @@ import {
     handlePlayerLoadComplete,
     handlePlayerPaused,
     handlePlayerPlaying,
+    handlePlayerRateChanged,
     handlePlayerTimeUpdate,
     handlePlayItemsResolved,
     handleTrickplayTileLoaded
@@ -40,7 +52,9 @@ import {
     handleDisplayContentRequested,
     handleIdentifyRequested,
     handlePreferencesLoaded,
+    handleResumeSessionRequested,
     handleShutdownRequested,
+    handleSyncPlayStateChanged,
     handleSystemVolumeChanged,
     handleTelemetryUpdated,
     handleToggleStatsRequested,
@@ -87,6 +101,10 @@ export function reduceReceiver(
             return handleSystemVolumeChanged(state, event);
         case 'ToggleStatsRequested':
             return handleToggleStatsRequested(state);
+        case 'SyncPlayStateChanged':
+            return handleSyncPlayStateChanged(state, event);
+        case 'ResumeSessionRequested':
+            return handleResumeSessionRequested(state, event);
         case 'ShutdownRequested':
             return handleShutdownRequested(state, event);
         case 'UnsupportedCommand':
@@ -105,6 +123,26 @@ export function reduceReceiver(
             return handlePreviousTrackRequested(state);
         case 'QueueItemsAppended':
             return handleQueueItemsAppended(state, event);
+        case 'QueueItemsInsertedNext':
+            return handleQueueItemsInsertedNext(state, event);
+        case 'RemoveQueueItemRequested':
+            return handleRemoveQueueItemRequested(state, event);
+        case 'ReorderQueueItemRequested':
+            return handleReorderQueueItemRequested(state, event);
+        case 'JumpToQueueIndexRequested':
+            return handleJumpToQueueIndexRequested(state, event);
+        case 'ShuffleQueueRequested':
+            return handleShuffleQueueRequested(state);
+        case 'SetPlaybackRateRequested':
+            return handleSetPlaybackRateRequested(state, event);
+        case 'SetMediaSourceIdRequested':
+            return handleSetMediaSourceIdRequested(state, event);
+        case 'NextChapterRequested':
+            return handleNextChapterRequested(state, event);
+        case 'PreviousChapterRequested':
+            return handlePreviousChapterRequested(state, event);
+        case 'NativeSeekPerformed':
+            return handleNativeSeekPerformed(state, event, nowMs);
         case 'SeekRequested':
             return handleSeekRequested(state, event, nowMs);
         case 'SetAudioStreamIndexRequested':
@@ -137,6 +175,8 @@ export function reduceReceiver(
             return handlePlaybackResolutionFailed(state, event);
         case 'PlaybackStalled':
             return handlePlaybackStalled(state, event);
+        case 'ClientSubtitleLoadFailed':
+            return handleClientSubtitleLoadFailed(state, event);
         case 'PlayerLoadComplete':
             return handlePlayerLoadComplete(state);
         case 'PlayerBuffering':
@@ -145,6 +185,8 @@ export function reduceReceiver(
             return handlePlayerPlaying(state, event, nowMs);
         case 'PlayerPaused':
             return handlePlayerPaused(state, event);
+        case 'PlayerRateChanged':
+            return handlePlayerRateChanged(state, event);
         case 'PlayerTimeUpdate':
             return handlePlayerTimeUpdate(state, event, nowMs);
         case 'PlayerError':

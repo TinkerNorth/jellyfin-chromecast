@@ -25,7 +25,8 @@ export function normalizeLyrics(
         return Object.freeze([]);
     }
 
-    const parsed: SyncedLyricLine[] = [];
+    const timed: Readonly<{ startSec: number; text: string }>[] = [];
+    const untimed: SyncedLyricLine[] = [];
 
     for (const line of lines) {
         const text = line.Text.trim();
@@ -34,36 +35,35 @@ export function normalizeLyrics(
             continue;
         }
 
-        const startSec =
-            typeof line.Start === 'number' && Number.isFinite(line.Start)
-                ? Math.max(0, ticksToSeconds(line.Start))
-                : null;
-
-        parsed.push(Object.freeze({ startSec, text }));
+        if (typeof line.Start === 'number' && Number.isFinite(line.Start)) {
+            timed.push(
+                Object.freeze({
+                    startSec: Math.max(0, ticksToSeconds(line.Start)),
+                    text
+                })
+            );
+        } else {
+            untimed.push(Object.freeze({ startSec: null, text }));
+        }
     }
 
-    const allTimed = parsed.every(
-        (entry): entry is Readonly<{ startSec: number; text: string }> =>
-            entry.startSec !== null
-    );
+    timed.sort((a, b) => a.startSec - b.startSec);
 
-    if (allTimed) {
-        parsed.sort((a, b) => a.startSec - b.startSec);
-    }
-
-    return Object.freeze(parsed);
+    return Object.freeze([...untimed, ...timed]);
 }
 
 /**
  * Resolve the 3-line karaoke window (previous, active, next) at the given playback time.
- * Uses binary search for synced LRC lyrics and falls back to static preview for unsynced text.
+ * Uses binary search for synced LRC lyrics and proportional scrolling for unsynced text when duration is known.
  * @param lines - Normalized SyncedLyricLine list.
  * @param timeSec - Current playback position in seconds.
+ * @param durationSec - Optional total track duration in seconds for unsynced progression.
  * @returns Frozen ActiveLyricsWindow or null when no lyrics exist.
  */
 export function resolveActiveLyricsWindow(
     lines: readonly SyncedLyricLine[],
-    timeSec: number
+    timeSec: number,
+    durationSec?: number
 ): ActiveLyricsWindow | null {
     const [first] = lines;
 
@@ -78,10 +78,31 @@ export function resolveActiveLyricsWindow(
     const [firstTimed] = timedLines;
 
     if (!firstTimed) {
+        const progress =
+            durationSec !== undefined &&
+            Number.isFinite(durationSec) &&
+            durationSec > 0
+                ? Math.max(0, Math.min(1, timeSec / durationSec))
+                : 0;
+        const activeIdx = Math.min(
+            lines.length - 1,
+            Math.floor(progress * lines.length)
+        );
+        const activeEntry = lines[activeIdx];
+
+        if (!activeEntry) {
+            return Object.freeze({
+                active: first.text,
+                next: lines[1]?.text ?? '',
+                previous: '',
+                synced: false
+            });
+        }
+
         return Object.freeze({
-            active: first.text,
-            next: lines[1]?.text ?? '',
-            previous: '',
+            active: activeEntry.text,
+            next: lines[activeIdx + 1]?.text ?? '',
+            previous: lines[activeIdx - 1]?.text ?? '',
             synced: false
         });
     }

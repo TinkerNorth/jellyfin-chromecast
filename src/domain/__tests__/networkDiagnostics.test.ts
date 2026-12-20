@@ -150,7 +150,7 @@ describe('classifyServerAddress', () => {
 
     test('normalizes public domain URLs and distinguishes http vs https protocols', () => {
         const httpsDiag = classifyServerAddress(
-            '  https://Jellyfin.Example.COM./jf  '
+            '  https://Jellyfin.Example.COM.../jf  '
         );
 
         expect(httpsDiag).toStrictEqual({

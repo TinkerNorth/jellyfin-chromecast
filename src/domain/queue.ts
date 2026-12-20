@@ -72,6 +72,193 @@ export function enqueueItems(
 }
 
 /**
+ * Return a new immutable queue with items inserted immediately after the currently active item.
+ * Keeps currentIndex at -1 when the existing queue is empty so advancing starts at index 0.
+ * @param queue - Existing queue.
+ * @param items - Items to insert next.
+ * @returns Frozen updated PlaybackQueue.
+ */
+export function insertNextItems(
+    queue: PlaybackQueue,
+    items: readonly JellyfinItem[]
+): PlaybackQueue {
+    if (items.length === 0) {
+        return queue;
+    }
+
+    if (queue.items.length === 0) {
+        return Object.freeze({
+            currentIndex: -1,
+            items: Object.freeze([...items])
+        });
+    }
+
+    const insertAt = Math.max(
+        0,
+        Math.min(queue.currentIndex + 1, queue.items.length)
+    );
+
+    return Object.freeze({
+        currentIndex: queue.currentIndex,
+        items: Object.freeze([
+            ...queue.items.slice(0, insertAt),
+            ...items,
+            ...queue.items.slice(insertAt)
+        ])
+    });
+}
+
+/**
+ * Return a new immutable queue with the item at the given zero-based index removed.
+ * Adjusts currentIndex so active playback stays anchored to the same item when unaffected.
+ * @param queue - Existing queue.
+ * @param index - Zero-based index of the item to remove.
+ * @returns Frozen updated PlaybackQueue.
+ */
+export function removeQueueItem(
+    queue: PlaybackQueue,
+    index: number
+): PlaybackQueue {
+    if (queue.items[index] === undefined) {
+        return queue;
+    }
+
+    const nextItems = [
+        ...queue.items.slice(0, index),
+        ...queue.items.slice(index + 1)
+    ];
+
+    if (nextItems.length === 0) {
+        return EMPTY_QUEUE;
+    }
+
+    const nextCurrentIndex =
+        index < queue.currentIndex
+            ? queue.currentIndex - 1
+            : index === queue.currentIndex
+              ? Math.min(queue.currentIndex, nextItems.length - 1)
+              : queue.currentIndex;
+
+    return Object.freeze({
+        currentIndex: nextCurrentIndex,
+        items: Object.freeze(nextItems)
+    });
+}
+
+/**
+ * Return a new immutable queue with one item moved from fromIndex to toIndex.
+ * Preserves active item tracking across every relative move direction.
+ * @param queue - Existing queue.
+ * @param fromIndex - Zero-based source index.
+ * @param toIndex - Zero-based destination index.
+ * @returns Frozen updated PlaybackQueue.
+ */
+export function reorderQueueItem(
+    queue: PlaybackQueue,
+    fromIndex: number,
+    toIndex: number
+): PlaybackQueue {
+    const moved = queue.items[fromIndex];
+
+    if (
+        moved === undefined ||
+        queue.items[toIndex] === undefined ||
+        fromIndex === toIndex
+    ) {
+        return queue;
+    }
+
+    const nextItems = [...queue.items];
+
+    nextItems.splice(fromIndex, 1);
+    nextItems.splice(toIndex, 0, moved);
+
+    let nextCurrentIndex = queue.currentIndex;
+
+    if (queue.currentIndex === fromIndex) {
+        nextCurrentIndex = toIndex;
+    } else if (
+        fromIndex < queue.currentIndex &&
+        toIndex >= queue.currentIndex
+    ) {
+        nextCurrentIndex = queue.currentIndex - 1;
+    } else if (
+        fromIndex > queue.currentIndex &&
+        toIndex <= queue.currentIndex
+    ) {
+        nextCurrentIndex = queue.currentIndex + 1;
+    }
+
+    return Object.freeze({
+        currentIndex: nextCurrentIndex,
+        items: Object.freeze(nextItems)
+    });
+}
+
+/**
+ * Jump directly to an arbitrary valid zero-based queue index.
+ * @param queue - Existing queue.
+ * @param index - Target zero-based item index.
+ * @returns Frozen QueueStepResult with the selected item and updated queue.
+ */
+export function jumpToQueueIndex(
+    queue: PlaybackQueue,
+    index: number
+): QueueStepResult {
+    const item = queue.items[index];
+
+    if (!item) {
+        return Object.freeze({ item: null, queue });
+    }
+
+    return Object.freeze({
+        item,
+        queue: Object.freeze({
+            currentIndex: index,
+            items: queue.items
+        })
+    });
+}
+
+/**
+ * Fisher-Yates shuffle all upcoming queue items strictly after currentIndex without interrupting active playback.
+ * @param queue - Existing queue.
+ * @param randomFn - Optional uniform [0, 1) random generator for deterministic testing.
+ * @returns Frozen updated PlaybackQueue.
+ */
+export function shuffleRemainingQueue(
+    queue: PlaybackQueue,
+    randomFn: () => number = Math.random
+): PlaybackQueue {
+    const startIndex = Math.max(0, queue.currentIndex + 1);
+
+    if (queue.items.length - startIndex <= 1) {
+        return queue;
+    }
+
+    const remaining = queue.items.slice(startIndex);
+
+    for (let i = remaining.length - 1; i > 0; i -= 1) {
+        const clamped = Math.min(Math.max(randomFn(), 0), 0.999999999);
+        const j = Math.floor(clamped * (i + 1));
+
+        if (i !== j) {
+            const swapped = remaining.splice(j, 1, ...remaining.splice(i, 1));
+
+            remaining.splice(i, 0, ...swapped);
+        }
+    }
+
+    return Object.freeze({
+        currentIndex: queue.currentIndex,
+        items: Object.freeze([
+            ...queue.items.slice(0, startIndex),
+            ...remaining
+        ])
+    });
+}
+
+/**
  * Return the currently active item in the queue, or null if empty.
  * @param queue - Playback queue.
  * @returns Active JellyfinItem or null.
@@ -121,9 +308,21 @@ export function getNextQueueItem(
 /**
  * Check whether retreating to a previous item is possible.
  * @param queue - Playback queue.
+ * @param repeatMode - Optional active Jellyfin RepeatMode.
  * @returns True when a valid previous item exists in the queue.
  */
-export function hasPreviousQueueItem(queue: PlaybackQueue): boolean {
+export function hasPreviousQueueItem(
+    queue: PlaybackQueue,
+    repeatMode: RepeatMode = 'RepeatNone'
+): boolean {
+    if (
+        repeatMode === 'RepeatAll' &&
+        queue.currentIndex === 0 &&
+        queue.items.length > 1
+    ) {
+        return true;
+    }
+
     return queue.items[queue.currentIndex - 1] !== undefined;
 }
 
@@ -153,12 +352,21 @@ export function advanceQueue(
 }
 
 /**
- * Retreat the queue by one item when possible.
+ * Retreat the queue by one item when possible, wrapping to the tail under RepeatAll.
  * @param queue - Existing queue.
+ * @param repeatMode - Optional active Jellyfin RepeatMode.
  * @returns Frozen step result with updated queue and previous item.
  */
-export function retreatQueue(queue: PlaybackQueue): QueueStepResult {
-    const previousIndex = queue.currentIndex - 1;
+export function retreatQueue(
+    queue: PlaybackQueue,
+    repeatMode: RepeatMode = 'RepeatNone'
+): QueueStepResult {
+    const previousIndex =
+        repeatMode === 'RepeatAll' &&
+        queue.currentIndex === 0 &&
+        queue.items.length > 1
+            ? queue.items.length - 1
+            : queue.currentIndex - 1;
     const item = queue.items[previousIndex];
 
     if (!item) {

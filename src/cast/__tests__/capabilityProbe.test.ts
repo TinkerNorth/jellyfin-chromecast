@@ -34,30 +34,32 @@ describe('formatCodecString and getMinimumBitDepth', () => {
             'avc1.42000a'
         );
 
-        expect(formatCodecString('hevc')).toBe('hev1.1.0.L30.B0');
-        expect(formatCodecString('hevc', 'main', 90)).toBe('hev1.1.0.L90.B0');
+        expect(formatCodecString('hevc')).toBe('hev1.1.6.L30.B0');
+        expect(formatCodecString('hevc', 'main', 90)).toBe('hev1.1.6.L90.B0');
         expect(formatCodecString('hevc', 'Main 10', 120)).toBe(
             'hev1.2.4.L120.B0'
         );
-        expect(formatCodecString('hevc', 'high', 150)).toBe('hev1.1.4.H150.B0');
-        expect(formatCodecString('hevc', 'HIGH 10', 180)).toBe(
-            'hev1.2.4.H180.B0'
-        );
+        expect(formatCodecString('hevc', 'unknown')).toBe('hev1.1.6.L30.B0');
 
         expect(formatCodecString('vp8')).toBe('vp8');
         expect(formatCodecString('vp8', '', 0, 8)).toBe('vp8');
 
         expect(formatCodecString('vp9')).toBe('vp09.00.10.08');
-        expect(formatCodecString('vp9', 'Profile 0', 4.1, 8)).toBe(
+        expect(formatCodecString('vp9', 'Profile 0')).toBe('vp09.00.10.08');
+        expect(formatCodecString('vp9', 'Profile 0', 41, 8)).toBe(
             'vp09.00.41.08'
         );
-        expect(formatCodecString('vp9', 'Profile 1', 5.0, 8)).toBe(
+        expect(formatCodecString('vp9', 'Profile 1', 50, 8)).toBe(
             'vp09.01.50.08'
         );
-        expect(formatCodecString('vp9', 'Profile 2', 5.1, 10)).toBe(
+        expect(formatCodecString('vp9', 'Profile 2')).toBe('vp09.02.10.10');
+        expect(formatCodecString('vp9', 'Profile 2', 51)).toBe('vp09.02.51.10');
+        expect(formatCodecString('vp9', 'Profile 2', 51, 10)).toBe(
             'vp09.02.51.10'
         );
-        expect(formatCodecString('vp9', 'Profile 3', 6.0, 12)).toBe(
+        expect(formatCodecString('vp9', 'Profile 3')).toBe('vp09.03.10.10');
+        expect(formatCodecString('vp9', 'Profile 3', 60)).toBe('vp09.03.60.10');
+        expect(formatCodecString('vp9', 'Profile 3', 60, 12)).toBe(
             'vp09.03.60.12'
         );
         expect(formatCodecString('vp9', 'unknown')).toBe('vp09.00.10.08');
@@ -111,6 +113,7 @@ describe('probeDeviceCapabilities', () => {
                 return (
                     codec.startsWith('avc1') ||
                     codec.startsWith('hev1') ||
+                    codec.startsWith('vp09') ||
                     codec.startsWith('av01') ||
                     codec === 'dvhe.05.13' ||
                     codec === 'dvhe.08.13' ||
@@ -131,21 +134,32 @@ describe('probeDeviceCapabilities', () => {
         };
 
         const snapshot = probeDeviceCapabilities(canDisplayType, {
+            castLiteOnly: false,
             displaySupported: true,
             dolbyAtmosSupported: true,
+            dpadInputSupported: true,
             dvSupported: true,
             hdrSupported: true,
-            hiResAudioSupported: true
+            hiResAudioSupported: true,
+            isGroup: false,
+            sleepTimerOverlaySupported: true,
+            touchInputSupported: false
         });
 
         expect(Object.isFrozen(snapshot)).toBe(true);
+        expect(snapshot.castLiteOnly).toBe(false);
         expect(snapshot.displaySupported).toBe(true);
+        expect(snapshot.dpadInputSupported).toBe(true);
         expect(snapshot.hdrSupported).toBe(true);
         expect(snapshot.dvSupported).toBe(true);
         expect(snapshot.ac3Supported).toBe(true);
         expect(snapshot.eac3Supported).toBe(true);
         expect(snapshot.dtsSupported).toBe(true);
+        expect(snapshot.isGroup).toBe(false);
+        expect(snapshot.maxFramerate).toBe(60);
+        expect(snapshot.sleepTimerOverlaySupported).toBe(true);
         expect(snapshot.surroundSupported).toBe(true);
+        expect(snapshot.touchInputSupported).toBe(false);
         expect(snapshot.hiResAudioSupported).toBe(true);
         expect(snapshot.maxDefaultBitrate).toBe(40_000_000);
         expect(snapshot.audioCodecs).toStrictEqual([
@@ -184,10 +198,16 @@ describe('probeDeviceCapabilities', () => {
             'aac',
             'mp3'
         ]);
-        expect(snapshot.mp4VideoCodecs).toStrictEqual(['av1', 'hevc', 'h264']);
+        expect(snapshot.mp4VideoCodecs).toStrictEqual([
+            'av1',
+            'hevc',
+            'vp9',
+            'h264'
+        ]);
         expect(snapshot.hlsFmp4VideoCodecs).toStrictEqual([
             'av1',
             'hevc',
+            'vp9',
             'h264'
         ]);
         expect(snapshot.hlsTsVideoCodecs).toStrictEqual(['h264']);
@@ -217,8 +237,12 @@ describe('probeDeviceCapabilities', () => {
         expect(hevcMain?.ranges).toStrictEqual(['SDR']);
 
         const av1 = findCodec(snapshot.videoCodecs, 'av1');
+        const av1Main = av1?.profiles.find((p) => p.profile === 'main');
+        const av1High = av1?.profiles.find((p) => p.profile === 'high');
         const av1Prof = av1?.profiles.find((p) => p.profile === 'professional');
 
+        expect(av1Main?.maxBitDepth).toBe(10);
+        expect(av1High?.maxBitDepth).toBe(10);
         expect(av1Prof?.maxLevel).toBe(19);
         expect(av1Prof?.maxBitDepth).toBe(10);
         expect(av1Prof?.ranges).toStrictEqual([
@@ -239,7 +263,7 @@ describe('probeDeviceCapabilities', () => {
 
         expect(vp9Profile2?.minBitDepth).toBe(10);
         expect(vp9Profile2?.maxBitDepth).toBe(12);
-        expect(vp9Profile2?.maxLevel).toBe(6.2);
+        expect(vp9Profile2?.maxLevel).toBe(62);
         expect(vp9Profile2?.ranges).toStrictEqual(['SDR', 'HDR10']);
 
         const h264 = findCodec(snapshot.videoCodecs, 'h264');
@@ -269,7 +293,7 @@ describe('probeDeviceCapabilities', () => {
             findCodec(hevc8BitOnly.videoCodecs, 'hevc')?.profiles.map(
                 (p) => p.profile
             )
-        ).toStrictEqual(['main', 'high']);
+        ).toStrictEqual(['main']);
 
         const vp8 = findCodec(snapshot.videoCodecs, 'vp8');
 
@@ -652,8 +676,10 @@ describe('probeDeviceCapabilities', () => {
         expect(hevcMain10?.ranges).toStrictEqual(['SDR', 'DOVI']);
 
         const av1 = findCodec(snapshot.videoCodecs, 'av1');
+        const av1Main = av1?.profiles.find((p) => p.profile === 'main');
         const av1Prof = av1?.profiles.find((p) => p.profile === 'professional');
 
+        expect(av1Main?.maxBitDepth).toBe(10);
         expect(av1Prof?.maxLevel).toBe(12);
         expect(av1Prof?.maxBitDepth).toBe(8);
         expect(av1Prof?.ranges).toStrictEqual([
@@ -672,10 +698,90 @@ describe('probeDeviceCapabilities', () => {
             (p) => p.profile === 'Profile 3'
         );
 
-        expect(vp9Profile2?.maxLevel).toBe(5.0);
+        expect(vp9Profile2?.maxLevel).toBe(50);
         expect(vp9Profile2?.maxBitDepth).toBe(10);
         expect(vp9Profile2?.ranges).toStrictEqual(['SDR']);
-        expect(vp9Profile3?.maxBitDepth).toBe(0);
+        expect(vp9Profile3).toBeUndefined();
+    });
+
+    test('probes VP9 Profile 2 and Profile 3 with 10-bit codec strings and detects VP9 HDR10 on strict RFC 6381 decoders', () => {
+        const probedVp9Codecs: string[] = [];
+        const strictVp9Decoder: CanDisplayTypeFn = (
+            mimeType,
+            codec = '',
+            width = 0,
+            height = 0
+        ): boolean => {
+            if (width > 3840 || height > 2160) {
+                return false;
+            }
+
+            if (mimeType !== 'video/webm' || !codec.startsWith('vp09.')) {
+                return false;
+            }
+
+            probedVp9Codecs.push(codec);
+
+            if (
+                codec === 'vp09.02.51.10.01.09.16.09.01' ||
+                codec === 'vp09.03.50.10.01.09.16.09.01'
+            ) {
+                return true;
+            }
+
+            const match = /^vp09\.(\d{2})\.(\d{2})\.(\d{2})$/.exec(codec);
+
+            if (!match) {
+                return false;
+            }
+
+            const profileCode = match[1];
+            const level = Number(match[2]);
+            const depth = Number(match[3]);
+
+            if (profileCode === '00') {
+                return depth === 8 && level <= 51;
+            }
+
+            if (profileCode === '02') {
+                return depth === 10 && level <= 51;
+            }
+
+            if (profileCode === '03') {
+                return depth === 10 && level <= 50;
+            }
+
+            return false;
+        };
+
+        const snapshot = probeDeviceCapabilities(strictVp9Decoder, {
+            displaySupported: true,
+            dvSupported: false,
+            hdrSupported: true
+        });
+        const vp9 = findCodec(snapshot.videoCodecs, 'vp9');
+        const profile2 = vp9?.profiles.find((p) => p.profile === 'Profile 2');
+        const profile3 = vp9?.profiles.find((p) => p.profile === 'Profile 3');
+
+        expect(
+            probedVp9Codecs.some((c) => /^vp09\.0[23]\.\d{2}\.08$/.test(c))
+        ).toBe(false);
+        expect(probedVp9Codecs).toContain('vp09.02.10.10');
+        expect(probedVp9Codecs).toContain('vp09.03.10.10');
+        expect(profile2).toMatchObject({
+            maxBitDepth: 10,
+            maxLevel: 51,
+            minBitDepth: 10,
+            profile: 'Profile 2',
+            ranges: ['SDR', 'HDR10']
+        });
+        expect(profile3).toMatchObject({
+            maxBitDepth: 10,
+            maxLevel: 50,
+            minBitDepth: 10,
+            profile: 'Profile 3',
+            ranges: ['SDR', 'HDR10']
+        });
     });
 
     test('derives 4K bitrate for tall portrait displays (height >= 2160) and audio-only 1 Mbps tier', () => {
@@ -716,11 +822,18 @@ describe('probeDeviceCapabilities', () => {
         });
 
         const audioOnly = probeDeviceCapabilities(tallPortraitCanDisplay, {
+            castLiteOnly: true,
             displaySupported: false,
-            hdrSupported: false
+            hdrSupported: false,
+            isGroup: true,
+            touchInputSupported: true
         });
 
+        expect(audioOnly.castLiteOnly).toBe(true);
         expect(audioOnly.displaySupported).toBe(false);
+        expect(audioOnly.isGroup).toBe(true);
+        expect(audioOnly.maxFramerate).toBe(0);
+        expect(audioOnly.touchInputSupported).toBe(true);
         expect(audioOnly.videoCodecs).toStrictEqual([]);
         expect(audioOnly.maxDefaultBitrate).toBe(1_000_000);
     });
@@ -853,6 +966,31 @@ describe('probeDeviceCapabilities', () => {
         expect(transientResult.mp4VideoCodecs).toStrictEqual(['h264']);
         expect(transientResult.videoCodecs).toStrictEqual([]);
 
+        let vp9Profile3Calls = 0;
+        const flakyBitDepth: CanDisplayTypeFn = (mimeType, codec = '') => {
+            if (mimeType === 'video/webm' && codec === 'vp09.00.10.08') {
+                return true;
+            }
+
+            if (mimeType === 'video/webm' && codec === 'vp09.03.10.10') {
+                vp9Profile3Calls += 1;
+
+                return vp9Profile3Calls === 1;
+            }
+
+            return false;
+        };
+        const flakyBitDepthSnap = probeDeviceCapabilities(flakyBitDepth, {
+            displaySupported: true,
+            hdrSupported: false
+        });
+
+        expect(
+            findCodec(flakyBitDepthSnap.videoCodecs, 'vp9')?.profiles.find(
+                (p) => p.profile === 'Profile 3'
+            )?.maxBitDepth
+        ).toBe(0);
+
         const throwingProbe: CanDisplayTypeFn = () => {
             throw new Error('CAF media probe unavailable');
         };
@@ -863,5 +1001,142 @@ describe('probeDeviceCapabilities', () => {
                 hdrSupported: false
             })
         ).toThrow('CAF media probe unavailable');
+    });
+
+    test('probes ec+3 Atmos, caps framerate on 30fps TVs, avoids IPC storm, and strictly passes integer resolutions', () => {
+        const ecPlus3Only = probeDeviceCapabilities(
+            (mimeType, codec) => mimeType === 'audio/mp4' && codec === 'ec+3',
+            { displaySupported: false, hdrSupported: false }
+        );
+
+        expect(ecPlus3Only.eac3Supported).toBe(true);
+        expect(ecPlus3Only.surroundSupported).toBe(true);
+        expect(ecPlus3Only.maxFramerate).toBe(0);
+
+        const probedWidths: number[] = [];
+        const probedHeights: number[] = [];
+        const capped30Fps: CanDisplayTypeFn = (
+            mimeType,
+            codec = '',
+            width,
+            height,
+            framerate
+        ): boolean => {
+            if (width !== undefined) {
+                probedWidths.push(width);
+            }
+
+            if (height !== undefined) {
+                probedHeights.push(height);
+            }
+
+            if (framerate !== undefined && framerate > 30) {
+                return false;
+            }
+
+            if ((width ?? 0) > 1920 || (height ?? 0) > 1080) {
+                return false;
+            }
+
+            return mimeType === 'video/mp4' && codec.startsWith('avc1.6400');
+        };
+
+        const thirtyFpsSnap = probeDeviceCapabilities(
+            (mimeType, codec = '', width, height, framerate) => {
+                if (mimeType === 'video/mp4' && codec === 'avc1.42000a') {
+                    return width === undefined;
+                }
+
+                return capped30Fps(mimeType, codec, width, height, framerate);
+            },
+            { displaySupported: true, hdrSupported: false }
+        );
+
+        expect(thirtyFpsSnap.maxFramerate).toBe(30);
+        expect(probedWidths.every((w) => Number.isInteger(w))).toBe(true);
+        expect(probedHeights.every((h) => Number.isInteger(h))).toBe(true);
+        expect(Math.max(...probedWidths)).toBeLessThanOrEqual(3839);
+
+        const tallNineteenPointFive = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0) =>
+                mimeType === 'video/mp4' &&
+                codec.startsWith('avc1') &&
+                width <= 1920 &&
+                height <= 4200,
+            { displaySupported: true, hdrSupported: false }
+        );
+
+        expect(
+            findCodec(tallNineteenPointFive.videoCodecs, 'h264')?.profiles[0]
+                ?.maxResolution
+        ).toStrictEqual({
+            height: 4160,
+            width: 1920
+        });
+
+        const zeroResFallback = probeDeviceCapabilities(
+            (mimeType, codec = '', width, height) =>
+                mimeType === 'video/webm' &&
+                codec === 'vp8' &&
+                width === undefined &&
+                height === undefined,
+            { displaySupported: true, hdrSupported: false }
+        );
+
+        expect(
+            findCodec(zeroResFallback.videoCodecs, 'vp8')?.profiles[0]
+                ?.maxResolution
+        ).toStrictEqual({ height: 0, width: 0 });
+        expect(zeroResFallback.maxFramerate).toBe(30);
+
+        const noFpsSupported = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0, framerate) => {
+                if (framerate !== undefined) {
+                    return false;
+                }
+
+                return (
+                    mimeType === 'video/webm' &&
+                    codec === 'vp8' &&
+                    width <= 1920 &&
+                    height <= 1080
+                );
+            },
+            { displaySupported: true, hdrSupported: false }
+        );
+
+        expect(noFpsSupported.maxFramerate).toBe(30);
+
+        const mixedFps4k = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0, framerate) => {
+                if (width > 3840 || height > 2160) {
+                    return false;
+                }
+
+                if (mimeType === 'video/mp4' && codec.startsWith('avc1')) {
+                    return framerate === undefined || framerate <= 30;
+                }
+
+                if (mimeType === 'video/mp4' && codec.startsWith('hev1')) {
+                    return framerate === undefined || framerate <= 60;
+                }
+
+                return false;
+            },
+            { displaySupported: true, hdrSupported: false }
+        );
+
+        expect(mixedFps4k.maxFramerate).toBe(60);
+
+        const unboundedResolution = probeDeviceCapabilities(
+            (mimeType, codec = '') =>
+                mimeType === 'video/webm' && codec === 'vp8',
+            { displaySupported: true, hdrSupported: false }
+        );
+
+        expect(
+            findCodec(unboundedResolution.videoCodecs, 'vp8')?.profiles[0]
+                ?.maxResolution.width
+        ).toBeGreaterThanOrEqual(30720);
     });
 });
