@@ -5,7 +5,7 @@ import {
     translateLegacyMessage,
     translateTinkerNorthMessage
 } from '../cast/connectSdkAdapter';
-import type { CastRuntimePort } from '../cast/types';
+import type { CastDeviceUiCapabilities, CastRuntimePort } from '../cast/types';
 import { getStreamByIndex, secondsToTicks } from '../domain/mediaSource';
 import type { SessionTransferState } from '../domain/metadata';
 import { computePositionTicks } from '../domain/reporting';
@@ -19,6 +19,7 @@ export interface CastBindingsDependencies {
     readonly dispatch: (event: ReceiverEvent) => void;
     readonly getState: () => ReceiverState;
     readonly nowMs: () => number;
+    readonly onDeviceUiCapabilities?: (caps: CastDeviceUiCapabilities) => void;
     readonly onReady: () => void;
     readonly onShutdown: () => void;
 }
@@ -114,7 +115,44 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
     cleanups.push(
         deps.castRuntime.subscribeSystemEvents({
             onReady: (): void => {
+                deps.dispatch({
+                    stage: 'checking_tv',
+                    type: 'BootStageChanged'
+                });
+
+                const uiCaps = deps.castRuntime.getDeviceUiCapabilities?.();
+
+                if (uiCaps) {
+                    deps.onDeviceUiCapabilities?.(uiCaps);
+                }
+
+                const senderCount =
+                    deps.castRuntime.getConnectedSenderCount?.() ?? 0;
+
+                if (senderCount > 0) {
+                    deps.dispatch({
+                        senderCount,
+                        type: 'SenderConnected'
+                    });
+                }
+
                 deps.onReady();
+                deps.dispatch({
+                    stage: 'ready',
+                    type: 'BootStageChanged'
+                });
+            },
+            onSenderConnected: (senderCount: number): void => {
+                deps.dispatch({
+                    senderCount,
+                    type: 'SenderConnected'
+                });
+            },
+            onSenderDisconnected: (senderCount: number): void => {
+                deps.dispatch({
+                    senderCount,
+                    type: 'SenderDisconnected'
+                });
             },
             onShutdown: (): void => {
                 deps.dispatch({

@@ -12,6 +12,7 @@ import type { RawDeviceCapabilities } from './capabilityProbe';
 import type {
     CastAuthHeaderProvider,
     CastCustomMessageEvent,
+    CastDeviceUiCapabilities,
     CastInterceptorHandlers,
     CastPlayerEventCallbacks,
     CastQueueSyncItem,
@@ -442,6 +443,20 @@ export function createCafRuntime(): CastRuntimePort {
     let streamingBandwidthHintBps: number | null = null;
 
     /**
+     * Read the number of currently connected Cast senders safely.
+     * @returns Non-negative connected sender count.
+     */
+    function readConnectedSenderCount(): number {
+        try {
+            const senders: unknown = context.getSenders();
+
+            return Array.isArray(senders) ? senders.length : 0;
+        } catch {
+            return 0;
+        }
+    }
+
+    /**
      * Read all CAF DeviceCapabilities flags into a frozen RawDeviceCapabilities snapshot.
      * @returns Frozen RawDeviceCapabilities.
      */
@@ -662,7 +677,17 @@ export function createCafRuntime(): CastRuntimePort {
                 return undefined;
             }
         },
+        getConnectedSenderCount: (): number => readConnectedSenderCount(),
         getCurrentTimeSec: (): number => playerManager.getCurrentTimeSec(),
+        getDeviceUiCapabilities: (): CastDeviceUiCapabilities => {
+            const caps = readRawDeviceCapabilities();
+
+            return Object.freeze({
+                castLiteOnly: Boolean(caps.castLiteOnly),
+                dpadInputSupported: Boolean(caps.dpadInputSupported),
+                touchInputSupported: Boolean(caps.touchInputSupported)
+            });
+        },
         getPlaybackRate: (): number => readNormalizedPlaybackRate(),
         getPlaybackTelemetry: (): PlaybackTelemetry | null => {
             try {
@@ -1227,6 +1252,12 @@ export function createCafRuntime(): CastRuntimePort {
             const onReady = (): void => {
                 callbacks.onReady();
             };
+            const onSenderConnected = (): void => {
+                callbacks.onSenderConnected?.(readConnectedSenderCount());
+            };
+            const onSenderDisconnected = (): void => {
+                callbacks.onSenderDisconnected?.(readConnectedSenderCount());
+            };
             const onShutdown = (): void => {
                 callbacks.onShutdown();
             };
@@ -1250,11 +1281,27 @@ export function createCafRuntime(): CastRuntimePort {
             };
 
             context.addEventListener(EventType.READY, onReady);
+            context.addEventListener(
+                EventType.SENDER_CONNECTED,
+                onSenderConnected
+            );
+            context.addEventListener(
+                EventType.SENDER_DISCONNECTED,
+                onSenderDisconnected
+            );
             context.addEventListener(EventType.SHUTDOWN, onShutdown);
             context.addEventListener(EventType.SYSTEM_VOLUME_CHANGED, onVolume);
 
             return (): void => {
                 context.removeEventListener(EventType.READY, onReady);
+                context.removeEventListener(
+                    EventType.SENDER_CONNECTED,
+                    onSenderConnected
+                );
+                context.removeEventListener(
+                    EventType.SENDER_DISCONNECTED,
+                    onSenderDisconnected
+                );
                 context.removeEventListener(EventType.SHUTDOWN, onShutdown);
                 context.removeEventListener(
                     EventType.SYSTEM_VOLUME_CHANGED,

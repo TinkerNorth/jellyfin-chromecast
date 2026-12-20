@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { RawDeviceCapabilities } from '../cast/capabilityProbe';
 import type {
     CastAuthHeaderProvider,
@@ -35,8 +37,8 @@ export interface FakeAudioTrackFixture {
     readonly trackId: number;
 }
 
-const MAX_PLAYBACK_RATE = 4;
-const MIN_PLAYBACK_RATE = 0.25;
+const MAX_PLAYBACK_RATE = 2;
+const MIN_PLAYBACK_RATE = 0.5;
 
 /**
  * Normalize an RFC 5646 language tag for prefix matching.
@@ -773,93 +775,24 @@ export class FakeCastRuntime implements CastRuntimePort {
     }
 }
 
+const RECEIVER_INDEX_HTML = readFileSync(
+    resolve(import.meta.dirname, '../index.html'),
+    'utf8'
+);
+
 /**
- * Mount the receiver's DOM markup into a Happy DOM Document.
+ * Mount the production receiver's DOM markup from src/index.html into a Happy DOM Document.
  * @param doc - Target Document.
  */
 export function mountReceiverDom(doc: Document): void {
-    doc.body.className = 'waiting';
+    const match = /<body[^>]*>([\s\S]*)<\/body>/i.exec(RECEIVER_INDEX_HTML);
+
+    if (!match?.[1]) {
+        throw new Error('Failed to extract <body> from src/index.html');
+    }
+
+    doc.body.className = 'boot';
+    doc.body.dataset['loader'] = 'shimmer-nord';
     doc.body.style.display = '';
-    doc.body.innerHTML = `
-        <div id="waiting-container-backdrop"></div>
-        <div id="waiting-backdrop-alt"></div>
-        <div id="waiting-container">
-            <div id="waiting-clock" class="waitingClock"></div>
-            <div class="waitingContent">Ready to cast</div>
-            <div class="waitingMeta">
-                <div id="waiting-label" class="waitingLabel d-none"></div>
-                <div id="waiting-description" class="waitingDescription"></div>
-            </div>
-        </div>
-        <div id="loading-overlay">
-            <div id="loading-backdrop"></div>
-            <div class="loadingContent">
-                <div class="loadingSpinner"></div>
-                <div class="loadingMeta">
-                    <div id="loading-title" class="loadingTitle"></div>
-                    <div id="loading-subtitle" class="loadingSubtitle"></div>
-                </div>
-            </div>
-        </div>
-        <cast-media-player id="video-player"></cast-media-player>
-        <canvas id="subtitle-canvas" width="1920" height="1080"></canvas>
-        <div id="music-overlay">
-            <div id="music-backdrop"></div>
-            <div class="musicContent">
-                <div id="music-cover" class="musicCover"></div>
-                <div class="musicInfo">
-                    <div id="music-title" class="musicTitle"></div>
-                    <div id="music-artist" class="musicArtist"></div>
-                    <div id="music-album" class="musicAlbum"></div>
-                    <div id="music-badge" class="musicBadge d-none"></div>
-                    <div class="musicProgressRow">
-                        <span id="music-position"></span>
-                        <progress id="music-progress" max="100" value="0"></progress>
-                        <span id="music-duration"></span>
-                    </div>
-                    <div class="musicLyrics">
-                        <div id="music-lyric-prev" class="lyricLine lyricPrev"></div>
-                        <div id="music-lyric-active" class="lyricLine lyricActive"></div>
-                        <div id="music-lyric-next" class="lyricLine lyricNext"></div>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <div class="detailContent">
-            <div class="detailImage">
-                <div id="played-indicator-ok" class="playedIndicator d-none"></div>
-                <div id="played-indicator-value" class="playedIndicator d-none"></div>
-                <div class="detailImageProgressContainer d-none">
-                    <progress class="itemProgressBar" max="100"></progress>
-                </div>
-            </div>
-            <div class="detailInfo">
-                <p class="displayNameContainer">
-                    <span class="displayName"></span><span id="miscInfo"></span>
-                </p>
-                <div class="detailRating">
-                    <div id="star-rating" class="starRating d-none"></div>
-                    <div id="star-rating-value" class="starRatingValue d-none"></div>
-                    <div id="critic-rating" class="rottentomatoesicon d-none"></div>
-                    <div id="critic-rating-value" class="criticRating d-none"></div>
-                </div>
-                <p class="genres"></p>
-                <p class="overview"></p>
-            </div>
-        </div>
-        <div class="detailLogo"></div>
-        <div id="media-badges" class="mediaBadges d-none"></div>
-        <div id="segment-toast" class="segmentToast d-none"></div>
-        <div id="error-toast" class="errorToast d-none"></div>
-        <div id="trickplay-preview" class="trickplayPreview d-none"></div>
-        <div id="up-next-overlay" class="upNextOverlay d-none">
-            <div id="up-next-thumb" class="upNextThumb"></div>
-            <div class="upNextMeta">
-                <div id="up-next-countdown" class="upNextCountdown"></div>
-                <div id="up-next-title" class="upNextTitle"></div>
-                <div id="up-next-subtitle" class="upNextSubtitle"></div>
-            </div>
-        </div>
-        <div id="stats-overlay" class="statsOverlay d-none"></div>
-    `;
+    doc.body.innerHTML = match[1];
 }

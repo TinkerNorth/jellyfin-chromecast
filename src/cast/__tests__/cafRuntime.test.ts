@@ -324,6 +324,7 @@ interface MockCafHarness {
     readonly setPlaybackRateValue: (rate: number) => void;
     readonly setQueueManagerAvailable: (available: boolean) => void;
     readonly setSenders: (senders: readonly { readonly id: string }[]) => void;
+    readonly setSendersProvider: (provider: (() => unknown) | null) => void;
     readonly setStatsProvider: (provider: () => unknown) => void;
     readonly setTextManagerError: (err: Error | null) => void;
     readonly setTracks: (tracks: readonly MockTrackEntry[]) => void;
@@ -375,6 +376,7 @@ function installMockCaf(): MockCafHarness {
     let playbackRateValue = 1;
     let queueManagerAvailable = true;
     let senders: readonly { readonly id: string }[] = [];
+    let sendersProvider: (() => unknown) | null = null;
     let startOptions: MockCastReceiverOptions | null = null;
     let statsProvider: () => unknown = () => ({});
     let textManagerError: Error | null = null;
@@ -559,7 +561,8 @@ function installMockCaf(): MockCafHarness {
         getDeviceCapabilities: ():
             Readonly<Record<string, boolean>> | null | undefined => deviceCaps,
         getPlayerManager: (): typeof playerManager => playerManager,
-        getSenders: (): readonly { readonly id: string }[] => senders,
+        getSenders: (): unknown =>
+            sendersProvider ? sendersProvider() : senders,
         removeCustomMessageListener: (
             namespace: string,
             listener: MockListener
@@ -688,6 +691,8 @@ function installMockCaf(): MockCafHarness {
                 },
                 EventType: {
                     READY: 'ready',
+                    SENDER_CONNECTED: 'senderconnected',
+                    SENDER_DISCONNECTED: 'senderdisconnected',
                     SHUTDOWN: 'shutdown',
                     SYSTEM_VOLUME_CHANGED: 'systemvolumechanged'
                 }
@@ -790,6 +795,10 @@ function installMockCaf(): MockCafHarness {
         },
         setSenders: (next): void => {
             senders = next;
+            sendersProvider = null;
+        },
+        setSendersProvider: (provider): void => {
+            sendersProvider = provider;
         },
         setStatsProvider: (provider): void => {
             statsProvider = provider;
@@ -2308,12 +2317,16 @@ describe('createCafRuntime', () => {
         unsubWithoutRate();
     });
 
-    test('subscribes to READY, SHUTDOWN, and SYSTEM_VOLUME_CHANGED system events and unsubscribes all 3', () => {
+    test('subscribes to READY, SENDER_CONNECTED, SENDER_DISCONNECTED, SHUTDOWN, and SYSTEM_VOLUME_CHANGED system events and unsubscribes all 5', () => {
         const env = installMockCaf();
         const runtime = createCafRuntime();
 
+        const onSenderConnected = vi.fn();
+        const onSenderDisconnected = vi.fn();
         const callbacks: CastSystemEventCallbacks = {
             onReady: vi.fn(),
+            onSenderConnected,
+            onSenderDisconnected,
             onShutdown: vi.fn(),
             onVolumeChanged: vi.fn()
         };
@@ -2321,6 +2334,14 @@ describe('createCafRuntime', () => {
         const unsubscribe = runtime.subscribeSystemEvents(callbacks);
 
         env.dispatchSystemEvent('ready');
+        env.setSenders([{ id: 'sender-1' }]);
+        env.dispatchSystemEvent('senderconnected');
+        env.setSenders([{ id: 'sender-1' }, { id: 'sender-2' }]);
+        env.dispatchSystemEvent('senderconnected');
+        env.setSenders([{ id: 'sender-1' }]);
+        env.dispatchSystemEvent('senderdisconnected');
+        env.setSenders([]);
+        env.dispatchSystemEvent('senderdisconnected');
         env.dispatchSystemEvent('shutdown');
         env.dispatchSystemEvent('systemvolumechanged', {
             data: { level: 0.65, muted: true }
@@ -2336,6 +2357,10 @@ describe('createCafRuntime', () => {
         });
 
         expect(callbacks.onReady).toHaveBeenCalledTimes(1);
+        expect(onSenderConnected).toHaveBeenNthCalledWith(1, 1);
+        expect(onSenderConnected).toHaveBeenNthCalledWith(2, 2);
+        expect(onSenderDisconnected).toHaveBeenNthCalledWith(1, 1);
+        expect(onSenderDisconnected).toHaveBeenNthCalledWith(2, 0);
         expect(callbacks.onShutdown).toHaveBeenCalledTimes(1);
         expect(callbacks.onVolumeChanged).toHaveBeenCalledTimes(1);
         expect(callbacks.onVolumeChanged).toHaveBeenCalledWith(0.65, true);
@@ -2343,20 +2368,104 @@ describe('createCafRuntime', () => {
         unsubscribe();
 
         expect(env.systemListeners.get('ready')?.size ?? 0).toBe(0);
+        expect(env.systemListeners.get('senderconnected')?.size ?? 0).toBe(0);
+        expect(env.systemListeners.get('senderdisconnected')?.size ?? 0).toBe(
+            0
+        );
         expect(env.systemListeners.get('shutdown')?.size ?? 0).toBe(0);
         expect(env.systemListeners.get('systemvolumechanged')?.size ?? 0).toBe(
             0
         );
 
         env.dispatchSystemEvent('ready');
+        env.dispatchSystemEvent('senderconnected');
+        env.dispatchSystemEvent('senderdisconnected');
         env.dispatchSystemEvent('shutdown');
         env.dispatchSystemEvent('systemvolumechanged', {
             data: { level: 0.2, muted: false }
         });
 
         expect(callbacks.onReady).toHaveBeenCalledTimes(1);
+        expect(onSenderConnected).toHaveBeenCalledTimes(2);
+        expect(onSenderDisconnected).toHaveBeenCalledTimes(2);
         expect(callbacks.onShutdown).toHaveBeenCalledTimes(1);
         expect(callbacks.onVolumeChanged).toHaveBeenCalledTimes(1);
+
+        const unsubMinimal = runtime.subscribeSystemEvents({
+            onReady: vi.fn(),
+            onShutdown: vi.fn(),
+            onVolumeChanged: vi.fn()
+        });
+
+        env.setSenders([{ id: 'sender-a' }]);
+        expect(() => {
+            env.dispatchSystemEvent('senderconnected');
+            env.dispatchSystemEvent('senderdisconnected');
+        }).not.toThrow();
+        unsubMinimal();
+    });
+
+    test('reports connected sender count and device UI capabilities safely across edge cases', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+
+        expect(runtime.getConnectedSenderCount).toBeTypeOf('function');
+        expect(runtime.getDeviceUiCapabilities).toBeTypeOf('function');
+
+        env.setSenders([]);
+        expect(runtime.getConnectedSenderCount?.()).toBe(0);
+
+        env.setSenders([{ id: 'sender-1' }, { id: 'sender-2' }]);
+        expect(runtime.getConnectedSenderCount?.()).toBe(2);
+
+        env.setSendersProvider(() => null);
+        expect(runtime.getConnectedSenderCount?.()).toBe(0);
+
+        env.setSendersProvider(() => undefined);
+        expect(runtime.getConnectedSenderCount?.()).toBe(0);
+
+        env.setSendersProvider(() => {
+            throw new Error('CAF context not ready');
+        });
+        expect(runtime.getConnectedSenderCount?.()).toBe(0);
+
+        env.setDeviceCapabilities({
+            cast_lite_only: true,
+            dpad_input_supported: true,
+            touch_input_supported: true
+        });
+
+        const allEnabled = runtime.getDeviceUiCapabilities?.();
+
+        expect(allEnabled).toStrictEqual({
+            castLiteOnly: true,
+            dpadInputSupported: true,
+            touchInputSupported: true
+        });
+        expect(Object.isFrozen(allEnabled)).toBe(true);
+
+        env.setDeviceCapabilities({
+            dpad_input_supported: true
+        });
+        expect(runtime.getDeviceUiCapabilities?.()).toStrictEqual({
+            castLiteOnly: false,
+            dpadInputSupported: true,
+            touchInputSupported: false
+        });
+
+        env.setDeviceCapabilities(null);
+        expect(runtime.getDeviceUiCapabilities?.()).toStrictEqual({
+            castLiteOnly: false,
+            dpadInputSupported: false,
+            touchInputSupported: false
+        });
+
+        env.setDeviceCapabilities(undefined);
+        expect(runtime.getDeviceUiCapabilities?.()).toStrictEqual({
+            castLiteOnly: false,
+            dpadInputSupported: false,
+            touchInputSupported: false
+        });
     });
 
     test('forwards custom messages, senders, all 10 device capabilities, 5-param display checks, and player commands', () => {

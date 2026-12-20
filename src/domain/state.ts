@@ -7,16 +7,24 @@ import type {
     RepeatMode
 } from '../jellyfin/types';
 import type {
+    AudiobookViewModel,
     CriticVerdict,
+    LiveTvViewModel,
+    PauseHudViewModel,
+    PhotoViewModel,
     PlaybackStatsSummary,
     PlayedIndicatorState,
-    ProgressBarState
+    PosterAspect,
+    ProgressBarState,
+    QueuePreviewItem
 } from './formatting';
 import type { SupportedLocale } from './i18n';
 import type { ActiveLyricsWindow, SyncedLyricLine } from './lyrics';
 import type { MediaLoadSpec, SessionTransferState } from './metadata';
+import type { RecoveryErrorState } from './networkDiagnostics';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
+    type LoaderStyleId,
     type ReceiverPreferences
 } from './preferences';
 import type { PlaybackQueue } from './queue';
@@ -32,6 +40,70 @@ import { createEmptySession, createProgressThrottleState } from './reporting';
 import type { MediaSegment } from './segments';
 import type { SubtitleAppearance } from './subtitles';
 import type { TrickplayTilePreview } from './trickplay';
+
+export type {
+    AudiobookViewModel,
+    LiveTvViewModel,
+    PauseHudViewModel,
+    PhotoViewModel,
+    PosterAspect,
+    QueuePreviewItem
+} from './formatting';
+export type {
+    RecoveryErrorKind,
+    RecoveryErrorState
+} from './networkDiagnostics';
+
+export type BootStage =
+    'checking_tv' | 'contacting_jellyfin' | 'ready' | 'starting';
+
+export type OsdToastAccent = 'amber' | 'frost' | 'green' | 'red' | 'violet';
+
+export type OsdToastKind =
+    | 'audio'
+    | 'chapter'
+    | 'disconnect'
+    | 'recovery'
+    | 'repeat'
+    | 'shuffle'
+    | 'speed'
+    | 'subtitle'
+    | 'syncplay'
+    | 'volume';
+
+export interface OsdToastState {
+    readonly accent: OsdToastAccent;
+    readonly detail?: string;
+    readonly expiresAtMs: number;
+    readonly kind: OsdToastKind;
+    readonly label: string;
+}
+
+export type SyncPlayGroupStatus = 'idle' | 'paused' | 'playing' | 'waiting';
+
+export interface SyncPlayUiState {
+    readonly groupId: string | null;
+    readonly groupName: string | null;
+    readonly groupState: SyncPlayGroupStatus;
+    readonly participants: readonly string[];
+    readonly pendingSyncUntilMs: number | null;
+}
+
+export type WebSocketConnectionStatus =
+    'connected' | 'disconnected' | 'reconnecting';
+
+export type OverlayTimerId =
+    | 'buffering'
+    | 'error_return'
+    | 'network_retry'
+    | 'osd'
+    | 'pause_dim'
+    | 'photo_caption'
+    | 'photo_slide'
+    | 'segment_toast'
+    | 'skip_next'
+    | 'syncplay_resync'
+    | 'trickplay';
 
 export type ReceiverPhase =
     'buffering' | 'idle' | 'loading' | 'paused' | 'playing' | 'resolving';
@@ -106,24 +178,38 @@ export interface SegmentToastState {
 export interface ReceiverState {
     readonly ambientClock: string;
     readonly auth: JellyfinAuthContext | null;
+    readonly bootStage: BootStage;
+    readonly bufferingSinceMs: number | null;
     readonly capabilitiesReportedKey: string | null;
+    readonly cinemaIntroFeatureTitle: string | null;
+    readonly connectedSenderCount: number;
     readonly currentMediaTimeSec: number;
     readonly details: DetailsArtworkState | null;
+    readonly detailsLoadingItemId: string | null;
     readonly errorBanner: string | null;
+    readonly hasRenderedFirstFrame: boolean;
+    readonly isShuttingDown: boolean;
     readonly loadGeneration: number;
     readonly locale: SupportedLocale;
     readonly lyrics: readonly SyncedLyricLine[];
     readonly maxBitrateOverride: number | null;
     readonly mediaBadgesVisibleUntilMs: number;
+    readonly networkRetryAttempt: number;
+    readonly osdToast: OsdToastState | null;
     readonly overlayIntent: OverlayIntent;
+    readonly pausedSinceMs: number | null;
     readonly pendingItem: JellyfinItem | null;
+    readonly pendingPlayOptions: PlayOptions | null;
     readonly phase: ReceiverPhase;
+    readonly photoCaptionVisibleUntilMs: number;
     readonly playbackRate: number;
     readonly prefetchedNext: PrefetchedPlayback | null;
     readonly preferences: ReceiverPreferences;
     readonly progressThrottle: ProgressThrottleState;
     readonly queue: PlaybackQueue;
     readonly recovery: RecoveryState;
+    readonly recoveryError: RecoveryErrorState | null;
+    readonly recoveryReason: string | null;
     readonly repeatMode: RepeatMode;
     readonly segmentToast: SegmentToastState | null;
     readonly segments: readonly MediaSegment[];
@@ -131,6 +217,7 @@ export interface ReceiverState {
     readonly skippedSegmentIds: readonly string[];
     readonly statsVisible: boolean;
     readonly subtitleAppearance: SubtitleAppearance | null;
+    readonly syncPlay: SyncPlayUiState;
     readonly syncPlayGroupId: string | null;
     readonly telemetry: PlaybackTelemetry | null;
     readonly trickplayBlobUrl: string | null;
@@ -139,6 +226,8 @@ export interface ReceiverState {
     readonly upNextCountdownSec: number | null;
     readonly volume: SystemVolumeState;
     readonly waitingBackdrop: WaitingBackdropState;
+    readonly wsReconnectAttempt: number;
+    readonly wsStatus: WebSocketConnectionStatus;
 }
 
 export type ReceiverEvent =
@@ -150,6 +239,10 @@ export type ReceiverEvent =
           type: 'Authenticate';
       }>
     | Readonly<{
+          stage: BootStage;
+          type: 'BootStageChanged';
+      }>
+    | Readonly<{
           currentMediaTimeSec: number;
           type: 'ClientSubtitleLoadFailed';
       }>
@@ -158,7 +251,12 @@ export type ReceiverEvent =
           details: DetailsArtworkState;
           type: 'DetailsLoaded';
       }>
+    | Readonly<{
+          itemId: string;
+          type: 'DetailsLoadFailed';
+      }>
     | Readonly<{ itemId: string; type: 'DisplayContentRequested' }>
+    | Readonly<{ type: 'ErrorScreenExpired' }>
     | Readonly<{ currentMediaTimeSec: number; type: 'IdentifyRequested' }>
     | Readonly<{
           item: JellyfinItem;
@@ -189,6 +287,7 @@ export type ReceiverEvent =
           positionSec: number;
           type: 'NativeSeekPerformed';
       }>
+    | Readonly<{ type: 'NetworkRetryTriggered' }>
     | Readonly<{
           currentMediaTimeSec: number;
           type: 'NextChapterRequested';
@@ -198,7 +297,13 @@ export type ReceiverEvent =
           type: 'NextItemPrefetched';
       }>
     | Readonly<{ type: 'NextTrackRequested' }>
+    | Readonly<{ type: 'OverlayTimerExpired' }>
     | Readonly<{ type: 'PauseRequested' }>
+    | Readonly<{ type: 'PhotoAdvanceRequested' }>
+    | Readonly<{
+          itemId: string;
+          type: 'PhotoLoaded';
+      }>
     | Readonly<{
           currentMediaTimeSec: number;
           generation: number;
@@ -245,6 +350,7 @@ export type ReceiverEvent =
           type: 'PlayerTimeUpdate';
       }>
     | Readonly<{
+          cinemaIntroCount?: number;
           generation: number;
           items: readonly JellyfinItem[];
           options: PlayOptions;
@@ -290,6 +396,14 @@ export type ReceiverEvent =
           currentMediaTimeSec: number;
           positionTicks: number;
           type: 'SeekRequested';
+      }>
+    | Readonly<{
+          senderCount: number;
+          type: 'SenderConnected';
+      }>
+    | Readonly<{
+          senderCount: number;
+          type: 'SenderDisconnected';
       }>
     | Readonly<{
           currentMediaTimeSec: number;
@@ -338,7 +452,15 @@ export type ReceiverEvent =
           type: 'StopRequested';
       }>
     | Readonly<{
+          action: 'pause' | 'seek' | 'unpause';
+          type: 'SyncPlayCommandPending';
+          untilMs: number;
+      }>
+    | Readonly<{
           groupId: string | null;
+          groupName?: string | null;
+          groupState?: SyncPlayGroupStatus;
+          participants?: readonly string[];
           type: 'SyncPlayStateChanged';
       }>
     | Readonly<{
@@ -366,6 +488,11 @@ export type ReceiverEvent =
     | Readonly<{
           backdrop: WaitingBackdropState;
           type: 'WaitingBackdropLoaded';
+      }>
+    | Readonly<{
+          attempt: number;
+          status: WebSocketConnectionStatus;
+          type: 'WebSocketStatusChanged';
       }>;
 
 export type ReceiverEffect =
@@ -380,6 +507,10 @@ export type ReceiverEffect =
           type: 'ApplyTextTrack';
       }>
     | Readonly<{ message: BusMessage; type: 'BroadcastBus' }>
+    | Readonly<{
+          timerId: OverlayTimerId;
+          type: 'CancelOverlayTimer';
+      }>
     | Readonly<{ type: 'ClearClientSubtitle' }>
     | Readonly<{ type: 'ClearFontAttachments' }>
     | Readonly<{ type: 'ClearTrickplayCache' }>
@@ -402,8 +533,8 @@ export type ReceiverEffect =
       }>
     | Readonly<{
           format: 'ass' | 'pgs';
-          url: string;
           type: 'LoadClientSubtitle';
+          url: string;
       }>
     | Readonly<{
           attachments: readonly MediaAttachment[];
@@ -422,6 +553,7 @@ export type ReceiverEffect =
     | Readonly<{ positionSec: number; type: 'PlayerSeek' }>
     | Readonly<{ type: 'PlayerStop' }>
     | Readonly<{ item: JellyfinItem; type: 'PrefetchNextItem' }>
+    | Readonly<{ type: 'PrefetchPhoto'; url: string }>
     | Readonly<{
           serverKey: string;
           type: 'ReportCapabilities';
@@ -473,6 +605,11 @@ export type ReceiverEffect =
           options: PlayOptions;
           type: 'ResolveShuffle';
       }>
+    | Readonly<{
+          delayMs: number;
+          timerId: OverlayTimerId;
+          type: 'ScheduleOverlayTimer';
+      }>
     | Readonly<{ seconds: number; type: 'SetAutoResumeDuration' }>
     | Readonly<{
           playbackRate: number;
@@ -493,24 +630,42 @@ export type ReceiverEffect =
           type: 'SyncCastQueue';
       }>;
 
+export interface BootViewModel {
+    readonly stage: BootStage;
+    readonly statusLabel: string;
+}
+
 export interface DetailsViewModel {
+    readonly aspect: PosterAspect;
     readonly backdropUrl: string | null;
     readonly communityRating: string | null;
     readonly criticRating: string | null;
     readonly criticVerdict: CriticVerdict;
     readonly genres: string;
+    readonly isLoading?: boolean;
     readonly logoUrl: string | null;
     readonly miscInfo: string;
     readonly overview: string;
     readonly playedIndicator: PlayedIndicatorState;
     readonly posterUrl: string | null;
     readonly progressBar: ProgressBarState;
+    readonly tagline: string;
     readonly title: string;
 }
 
 export interface LoadingViewModel {
+    readonly aspect: PosterAspect;
     readonly backdropUrl: string | null;
+    readonly badges: readonly string[];
+    readonly isCinemaIntro: boolean;
+    readonly isLiveTv: boolean;
+    readonly logoUrl: string | null;
+    readonly mediaNoun: string;
+    readonly posterUrl: string | null;
+    readonly recoveryReason: string | null;
+    readonly statusLabel: string;
     readonly subtitle: string;
+    readonly tagline: string;
     readonly title: string;
 }
 
@@ -527,56 +682,133 @@ export interface MusicViewModel {
     readonly artworkUrl: string | null;
     readonly audioBadge: string;
     readonly durationLabel: string;
+    readonly isBuffering: boolean;
+    readonly isDimmed: boolean;
+    readonly isPaused: boolean;
     readonly lyrics: ActiveLyricsWindow | null;
     readonly positionLabel: string;
     readonly progressPercent: number;
+    readonly repeatMode: RepeatMode;
     readonly title: string;
+    readonly trackCounter: string | null;
+    readonly upcomingTracks: readonly QueuePreviewItem[];
+    readonly year: string;
+}
+
+export interface RebufferCapsuleViewModel {
+    readonly accent: 'amber' | 'frost' | 'violet';
+    readonly badge: string | null;
+    readonly label: string;
+    readonly sublabel: string | null;
+}
+
+export interface SyncPlayLobbyViewModel {
+    readonly backdropUrl: string | null;
+    readonly groupName: string;
+    readonly itemSubtitle: string;
+    readonly itemTitle: string | null;
+    readonly participants: readonly string[];
+    readonly statusLabel: string;
 }
 
 export interface ReceiverViewModel {
     readonly ambientClock: string;
+    readonly audiobook: AudiobookViewModel | null;
+    readonly boot: BootViewModel | null;
+    readonly cinemaIntroBanner: string | null;
+    readonly connectedSenderCount: number;
     readonly details: DetailsViewModel | null;
+    readonly detailsLoading: boolean;
     readonly errorBanner: string | null;
+    readonly errorCountdownSec: number | null;
+    readonly isMuted: boolean;
+    readonly isShuttingDown: boolean;
+    readonly liveTv: LiveTvViewModel | null;
+    readonly loaderStyle: LoaderStyleId;
     readonly loading: LoadingViewModel | null;
     readonly locale: SupportedLocale;
     readonly mediaBadges: readonly string[];
-    readonly mode: 'details' | 'loading' | 'music' | 'playback' | 'waiting';
+    readonly mode:
+        | 'audiobook'
+        | 'boot'
+        | 'details'
+        | 'error'
+        | 'loading'
+        | 'music'
+        | 'photo'
+        | 'playback'
+        | 'syncplay_lobby'
+        | 'waiting';
     readonly music: MusicViewModel | null;
+    readonly osdToast: OsdToastState | null;
+    readonly pauseHud: PauseHudViewModel | null;
+    readonly photo: PhotoViewModel | null;
     readonly playerBackdropUrl: string | null;
+    readonly rebufferCapsule: RebufferCapsuleViewModel | null;
+    readonly recoveryError: RecoveryErrorState | null;
     readonly segmentToast: string | null;
+    readonly showAmbientFanart: boolean;
     readonly stats: PlaybackStatsSummary | null;
+    readonly syncPlayLobby: SyncPlayLobbyViewModel | null;
     readonly trickplay: TrickplayTilePreview | null;
     readonly trickplayChapterName: string | null;
+    readonly trickplayTimeLabel: string | null;
     readonly upNext: UpNextViewModel | null;
     readonly waiting: WaitingBackdropState;
+    readonly wsReconnecting: boolean;
 }
+
+const INITIAL_SYNC_PLAY_STATE: SyncPlayUiState = Object.freeze({
+    groupId: null,
+    groupName: null,
+    groupState: 'idle',
+    participants: Object.freeze([]),
+    pendingSyncUntilMs: null
+});
 
 /**
  * Create the initial frozen ReceiverState at startup.
+ * @param initialBootStage - Initial boot stage (defaults to 'ready' for unit compatibility; runtime passes 'starting').
  * @returns Frozen initial ReceiverState.
  */
-export function createInitialState(): ReceiverState {
+export function createInitialState(
+    initialBootStage: BootStage = 'ready'
+): ReceiverState {
     return Object.freeze({
         ambientClock: '',
         auth: null,
+        bootStage: initialBootStage,
+        bufferingSinceMs: null,
         capabilitiesReportedKey: null,
+        cinemaIntroFeatureTitle: null,
+        connectedSenderCount: 0,
         currentMediaTimeSec: 0,
         details: null,
+        detailsLoadingItemId: null,
         errorBanner: null,
+        hasRenderedFirstFrame: false,
+        isShuttingDown: false,
         loadGeneration: 0,
         locale: 'en',
         lyrics: Object.freeze([]),
         maxBitrateOverride: null,
         mediaBadgesVisibleUntilMs: 0,
+        networkRetryAttempt: 0,
+        osdToast: null,
         overlayIntent: 'waiting',
+        pausedSinceMs: null,
         pendingItem: null,
+        pendingPlayOptions: null,
         phase: 'idle',
+        photoCaptionVisibleUntilMs: 0,
         playbackRate: 1,
         preferences: DEFAULT_RECEIVER_PREFERENCES,
         prefetchedNext: null,
         progressThrottle: createProgressThrottleState(),
         queue: createEmptyQueue(),
         recovery: createInitialRecoveryState(),
+        recoveryError: null,
+        recoveryReason: null,
         repeatMode: 'RepeatNone',
         segments: Object.freeze([]),
         segmentToast: null,
@@ -584,6 +816,7 @@ export function createInitialState(): ReceiverState {
         skippedSegmentIds: Object.freeze([]),
         statsVisible: false,
         subtitleAppearance: null,
+        syncPlay: INITIAL_SYNC_PLAY_STATE,
         syncPlayGroupId: null,
         telemetry: null,
         trickplayBlobUrl: null,
@@ -595,6 +828,8 @@ export function createInitialState(): ReceiverState {
             imageUrl: null,
             label: '',
             title: ''
-        })
+        }),
+        wsReconnectAttempt: 0,
+        wsStatus: 'disconnected'
     });
 }

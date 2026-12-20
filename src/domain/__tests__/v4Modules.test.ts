@@ -8,6 +8,7 @@ import type {
 import { normalizeLyrics, resolveActiveLyricsWindow } from '../lyrics';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
+    LOADER_STYLE_IDS,
     parseReceiverPreferences,
     RECEIVER_PREFERENCES_CLIENT,
     RECEIVER_PREFERENCES_ID,
@@ -32,6 +33,16 @@ describe('preferences module', () => {
         expect(RECEIVER_PREFERENCES_CLIENT).toBe('tinkernorth-cast');
         expect(RECEIVER_PREFERENCES_ID).toBe('usersettings');
         expect(Object.isFrozen(DEFAULT_RECEIVER_PREFERENCES)).toBe(true);
+        expect(Object.isFrozen(LOADER_STYLE_IDS)).toBe(true);
+        expect(LOADER_STYLE_IDS).toStrictEqual([
+            'shimmer-nord',
+            'shimmer-dual',
+            'ring-nord',
+            'pulse-tn',
+            'dual-relay',
+            'dual-swap'
+        ]);
+        expect(DEFAULT_RECEIVER_PREFERENCES.loaderStyle).toBe('shimmer-nord');
 
         expect(parseReceiverPreferences(null)).toBe(
             DEFAULT_RECEIVER_PREFERENCES
@@ -44,11 +55,18 @@ describe('preferences module', () => {
             ambientClock24h: 'true',
             autoSkipIntro: '0',
             autoSkipRecap: ' 1 ',
+            enableCinemaIntros: 'true',
             enableClientSubtitles: 'FALSE',
             enableHdr: false,
             enableSurroundSound: true,
+            loaderStyle: '  RING-NORD  ',
             maxBitrateCap: '24000000.6',
+            pauseDimDelaySec: '300',
+            photoKenBurns: 'false',
+            photoSlideshowSec: 20,
+            showAmbientFanart: '0',
             showCodecBadges: 'invalid-bool',
+            showOsdToasts: false,
             showStatsOverlay: 42,
             showUpNext: null
         });
@@ -58,11 +76,18 @@ describe('preferences module', () => {
             ambientClock24h: true,
             autoSkipIntro: false,
             autoSkipRecap: true,
+            enableCinemaIntros: true,
             enableClientSubtitles: false,
             enableHdr: false,
             enableSurroundSound: true,
+            loaderStyle: 'ring-nord',
             maxBitrateCap: 24_000_001,
+            pauseDimDelaySec: 300,
+            photoKenBurns: false,
+            photoSlideshowSec: 20,
+            showAmbientFanart: false,
             showCodecBadges: true,
+            showOsdToasts: false,
             showStatsOverlay: false,
             showUpNext: true
         });
@@ -74,11 +99,18 @@ describe('preferences module', () => {
             ambientClock24h: 'true',
             autoSkipIntro: 'false',
             autoSkipRecap: 'true',
+            enableCinemaIntros: 'true',
             enableClientSubtitles: 'false',
             enableHdr: 'false',
             enableSurroundSound: 'true',
+            loaderStyle: 'ring-nord',
             maxBitrateCap: '24000001',
+            pauseDimDelaySec: '300',
+            photoKenBurns: 'false',
+            photoSlideshowSec: '20',
+            showAmbientFanart: 'false',
             showCodecBadges: 'true',
+            showOsdToasts: 'false',
             showStatsOverlay: 'false',
             showUpNext: 'true'
         });
@@ -89,6 +121,64 @@ describe('preferences module', () => {
                 'maxBitrateCap'
             ]
         ).toBe('');
+    });
+
+    test('validates loaderStyle, pauseDimDelaySec, and photoSlideshowSec fallbacks cleanly', () => {
+        const base = parseReceiverPreferences({
+            loaderStyle: 'dual-swap',
+            pauseDimDelaySec: 60,
+            photoSlideshowSec: 12
+        });
+
+        expect(base.loaderStyle).toBe('dual-swap');
+        expect(base.pauseDimDelaySec).toBe(60);
+        expect(base.photoSlideshowSec).toBe(12);
+
+        expect(
+            parseReceiverPreferences({ loaderStyle: 123 }, base).loaderStyle
+        ).toBe('dual-swap');
+        expect(
+            parseReceiverPreferences({ loaderStyle: 'unknown-loader' }, base)
+                .loaderStyle
+        ).toBe('dual-swap');
+        expect(
+            parseReceiverPreferences({ loaderStyle: 'pulse-tn' }, base)
+                .loaderStyle
+        ).toBe('pulse-tn');
+
+        expect(
+            parseReceiverPreferences({ pauseDimDelaySec: 0 }, base)
+                .pauseDimDelaySec
+        ).toBe(0);
+        expect(
+            parseReceiverPreferences({ pauseDimDelaySec: '' }, base)
+                .pauseDimDelaySec
+        ).toBe(60);
+        expect(
+            parseReceiverPreferences({ pauseDimDelaySec: '45' }, base)
+                .pauseDimDelaySec
+        ).toBe(60);
+        expect(
+            parseReceiverPreferences({ pauseDimDelaySec: true }, base)
+                .pauseDimDelaySec
+        ).toBe(60);
+
+        expect(
+            parseReceiverPreferences({ photoSlideshowSec: '0' }, base)
+                .photoSlideshowSec
+        ).toBe(0);
+        expect(
+            parseReceiverPreferences({ photoSlideshowSec: '5' }, base)
+                .photoSlideshowSec
+        ).toBe(5);
+        expect(
+            parseReceiverPreferences({ photoSlideshowSec: 99 }, base)
+                .photoSlideshowSec
+        ).toBe(12);
+        expect(
+            parseReceiverPreferences({ photoSlideshowSec: null }, base)
+                .photoSlideshowSec
+        ).toBe(12);
     });
 
     test('handles every maxBitrateCap edge case and merges partial patches onto a custom base', () => {

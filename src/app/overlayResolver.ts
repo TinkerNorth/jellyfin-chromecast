@@ -8,11 +8,13 @@ import {
 import { resolveLocale, t } from '../domain/i18n';
 import type { ReceiverEvent } from '../domain/state';
 import type { JellyfinClient } from '../jellyfin/client';
+import type { JellyfinItem } from '../jellyfin/types';
 import type { DomRenderer } from '../ui/renderer';
 
 export const BACKDROP_POOL_TTL_MS = 300_000;
 export const BACKDROP_ROTATION_MS = 30_000;
-export const CLOCK_TICK_MS = 30_000;
+export const CLOCK_MIN_DELAY_MS = 1_000;
+export const CLOCK_MINUTE_MS = 60_000;
 
 const FALLBACK_BACKDROP_LIMIT = 5;
 const RESUME_BACKDROP_LIMIT = 5;
@@ -32,7 +34,10 @@ export interface OverlayResolverDependencies {
     readonly isDisposed: () => boolean;
     readonly isIdle: () => boolean;
     readonly nowMs: () => number;
+    readonly onDetailsFailed?: (itemId: string) => void;
     readonly preloadImage: DomRenderer['preloadImage'];
+    readonly shouldRotateFanart?: () => boolean;
+    readonly shouldUpdateClock?: () => boolean;
 }
 
 export interface OverlayResolver {
@@ -45,6 +50,27 @@ export interface OverlayResolver {
 }
 
 /**
+ * Compute milliseconds until the next exact wall-clock minute boundary with a 1s minimum floor.
+ * @param nowMs - Current epoch timestamp in milliseconds.
+ * @returns Delay in milliseconds before the next minute-aligned ClockTick.
+ */
+export function computeNextMinuteDelayMs(nowMs: number): number {
+    const remainder =
+        ((nowMs % CLOCK_MINUTE_MS) + CLOCK_MINUTE_MS) % CLOCK_MINUTE_MS;
+
+    return Math.max(CLOCK_MIN_DELAY_MS, CLOCK_MINUTE_MS - remainder);
+}
+
+/**
+ * Narrow an unknown runtime value returned by JellyfinClient.getItem to a non-null JellyfinItem record.
+ * @param value - Unknown candidate item payload.
+ * @returns True when value is a non-null plain object.
+ */
+function isJellyfinItemObject(value: unknown): value is JellyfinItem {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
  * Read signal.aborted via a function boundary so TypeScript preserves async narrowing.
  * @param signal - AbortSignal to inspect.
  * @returns True if the signal has been aborted.
@@ -54,8 +80,8 @@ function isAborted(signal: AbortSignal): boolean {
 }
 
 /**
- * Create an overlay resolver managing waiting-backdrop rotation, ambient wall clock, and DisplayContent artwork fetches.
- * @param deps - Dispatch callback, display capability flag, client accessor, clock accessors, and image preloader.
+ * Create an overlay resolver managing waiting-backdrop rotation, minute-aligned ambient wall clock, and DisplayContent artwork fetches.
+ * @param deps - Dispatch callback, display capability flag, client accessor, clock accessors, fanart toggle, failure hook, and image preloader.
  * @returns Frozen OverlayResolver handle with deterministic AbortController and timer cleanup.
  */
 export function createOverlayResolver(
@@ -67,7 +93,7 @@ export function createOverlayResolver(
     let cachedClient: JellyfinClient | null = null;
     let cachedPoolAtMs = 0;
     let candidateCursor = 0;
-    let clockTimer: ReturnType<typeof setInterval> | null = null;
+    let clockTimer: ReturnType<typeof setTimeout> | null = null;
 
     /**
      * Cancel and replace the active overlay AbortController.
@@ -81,13 +107,49 @@ export function createOverlayResolver(
     }
 
     /**
-     * Emit a ClockTick event with the formatted wall-clock time while idle on display-capable devices.
+     * Determine whether ambient library fanart rotation is currently enabled.
+     * @returns True when ambient fanart should rotate.
+     */
+    function isFanartEnabled(): boolean {
+        return deps.shouldRotateFanart ? deps.shouldRotateFanart() : true;
+    }
+
+    /**
+     * Determine whether ambient wall-clock updates are enabled for the current UI state.
+     * @returns True when the ambient clock should tick and refresh.
+     */
+    function isClockUpdateEnabled(): boolean {
+        return deps.shouldUpdateClock
+            ? deps.shouldUpdateClock()
+            : deps.isIdle();
+    }
+
+    /**
+     * Notify the caller when a DisplayContent item lookup fails without abort or disposal.
+     * @param itemId - Failed Jellyfin item identifier.
+     */
+    function notifyDetailsFailed(itemId: string): void {
+        deps.onDetailsFailed?.(itemId);
+    }
+
+    /**
+     * Clear any pending minute-aligned ambient clock timeout.
+     */
+    function clearClockTimer(): void {
+        if (clockTimer !== null) {
+            clearTimeout(clockTimer);
+            clockTimer = null;
+        }
+    }
+
+    /**
+     * Emit a ClockTick event with the formatted wall-clock time when clock updates are enabled on display-capable devices.
      */
     function emitClockTick(): void {
         if (
             !deps.getDisplaySupported() ||
             deps.isDisposed() ||
-            !deps.isIdle()
+            !isClockUpdateEnabled()
         ) {
             return;
         }
@@ -103,21 +165,28 @@ export function createOverlayResolver(
     }
 
     /**
-     * Start the 30-second ambient wall-clock ticker and emit an immediate ClockTick.
+     * Schedule the next ambient wall-clock tick aligned to the upcoming exact minute boundary.
      */
-    function startClock(): void {
+    function scheduleNextClockTick(): void {
+        clearClockTimer();
+
         if (!deps.getDisplaySupported() || deps.isDisposed()) {
             return;
         }
 
-        if (clockTimer !== null) {
-            clearInterval(clockTimer);
-        }
-
-        emitClockTick();
-        clockTimer = setInterval(() => {
+        clockTimer = setTimeout(() => {
+            clockTimer = null;
             emitClockTick();
-        }, CLOCK_TICK_MS);
+            scheduleNextClockTick();
+        }, computeNextMinuteDelayMs(deps.nowMs()));
+    }
+
+    /**
+     * Start the exact-minute aligned ambient wall-clock ticker and emit an immediate ClockTick.
+     */
+    function startClock(): void {
+        emitClockTick();
+        scheduleNextClockTick();
     }
 
     /**
@@ -138,11 +207,7 @@ export function createOverlayResolver(
      */
     function stopAll(): void {
         stopBackdropRotation();
-
-        if (clockTimer !== null) {
-            clearInterval(clockTimer);
-            clockTimer = null;
-        }
+        clearClockTimer();
     }
 
     /**
@@ -236,7 +301,12 @@ export function createOverlayResolver(
      * Rotate across the cached waiting-backdrop candidate pool (refreshed every 5 minutes or on empty/client change), keeping the last good backdrop on preload failure.
      */
     async function fetchWaitingBackdrop(): Promise<void> {
-        if (!deps.getDisplaySupported() || deps.isDisposed()) {
+        if (
+            !deps.getDisplaySupported() ||
+            deps.isDisposed() ||
+            !deps.isIdle() ||
+            !isFanartEnabled()
+        ) {
             return;
         }
 
@@ -304,18 +374,20 @@ export function createOverlayResolver(
     }
 
     /**
-     * Start rotating waiting backdrops every 30s and fetch one immediately.
+     * Start rotating waiting backdrops every 30s and fetch one immediately when ambient fanart is enabled.
      */
     function startWaitingBackdropRotation(): void {
+        stopBackdropRotation();
+
         if (
             !deps.getDisplaySupported() ||
             deps.isDisposed() ||
+            !isFanartEnabled() ||
             !deps.getClient()
         ) {
             return;
         }
 
-        stopBackdropRotation();
         backdropTimer = setInterval(() => {
             void fetchWaitingBackdrop();
         }, BACKDROP_ROTATION_MS);
@@ -342,12 +414,19 @@ export function createOverlayResolver(
         const signal = resetAbort();
 
         try {
-            const item = await client.getItem(itemId, signal);
+            const rawItem: unknown = await client.getItem(itemId, signal);
 
             if (isAborted(signal) || deps.isDisposed()) {
                 return;
             }
 
+            if (!isJellyfinItemObject(rawItem)) {
+                notifyDetailsFailed(itemId);
+
+                return;
+            }
+
+            const item = rawItem;
             const { serverAddress } = client.auth;
             const [backdropUrl, posterUrl, logoUrl] = await Promise.all([
                 deps.preloadImage(
@@ -378,7 +457,9 @@ export function createOverlayResolver(
                 type: 'DetailsLoaded'
             });
         } catch {
-            return;
+            if (!isAborted(signal) && !deps.isDisposed()) {
+                notifyDetailsFailed(itemId);
+            }
         }
     }
 

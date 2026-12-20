@@ -36,10 +36,17 @@ export interface WebSocketLike {
 
 export type WebSocketFactory = (url: string) => WebSocketLike;
 
+export type WebSocketConnectionStatus =
+    'connected' | 'disconnected' | 'reconnecting';
+
 export interface JellyfinWebSocketHandlers {
     readonly onGeneralCommand?: (data: GeneralCommandData) => void;
     readonly onPlay?: (data: PlayRequestData) => void;
     readonly onPlaystate?: (data: PlaystateRequestData) => void;
+    readonly onStatusChange?: (
+        status: WebSocketConnectionStatus,
+        attempt: number
+    ) => void;
     readonly onSyncPlayCommand?: (data: SyncPlayCommandData) => void;
     readonly onSyncPlayGroupUpdate?: (data: SyncPlayGroupUpdateData) => void;
 }
@@ -281,13 +288,15 @@ export function createJellyfinWebSocket(
             reconnectTimer = undefined;
             openSocket(auth);
         }, delayMs);
+        deps.handlers.onStatusChange?.('reconnecting', reconnectAttempt);
     }
 
     /**
-     * Reset reconnect backoff once a socket finishes opening.
+     * Reset reconnect backoff and notify listeners once a socket finishes opening.
      */
     function onOpen(): void {
         reconnectAttempt = 0;
+        deps.handlers.onStatusChange?.('connected', 0);
     }
 
     /**
@@ -409,10 +418,16 @@ export function createJellyfinWebSocket(
      * Close the active connection, cancel all timers, and suppress automatic reconnection.
      */
     function disconnect(): void {
+        const wasActive = active !== null || activeAuthKey !== null;
+
         activeAuthKey = null;
         reconnectAttempt = 0;
         clearReconnect();
         teardownSocket(true);
+
+        if (wasActive) {
+            deps.handlers.onStatusChange?.('disconnected', 0);
+        }
     }
 
     /**

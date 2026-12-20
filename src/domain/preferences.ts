@@ -1,12 +1,36 @@
+export type LoaderStyleId =
+    | 'dual-relay'
+    | 'dual-swap'
+    | 'pulse-tn'
+    | 'ring-nord'
+    | 'shimmer-dual'
+    | 'shimmer-nord';
+
+export const LOADER_STYLE_IDS: readonly LoaderStyleId[] = Object.freeze([
+    'shimmer-nord',
+    'shimmer-dual',
+    'ring-nord',
+    'pulse-tn',
+    'dual-relay',
+    'dual-swap'
+]);
+
 export interface ReceiverPreferences {
     readonly ambientClock24h: boolean;
     readonly autoSkipIntro: boolean;
     readonly autoSkipRecap: boolean;
+    readonly enableCinemaIntros: boolean;
     readonly enableClientSubtitles: boolean;
     readonly enableHdr: boolean;
     readonly enableSurroundSound: boolean;
+    readonly loaderStyle: LoaderStyleId;
     readonly maxBitrateCap: number | null;
+    readonly pauseDimDelaySec: number;
+    readonly photoKenBurns: boolean;
+    readonly photoSlideshowSec: number;
+    readonly showAmbientFanart: boolean;
     readonly showCodecBadges: boolean;
+    readonly showOsdToasts: boolean;
     readonly showStatsOverlay: boolean;
     readonly showUpNext: boolean;
 }
@@ -18,14 +42,28 @@ export const DEFAULT_RECEIVER_PREFERENCES: ReceiverPreferences = Object.freeze({
     ambientClock24h: false,
     autoSkipIntro: true,
     autoSkipRecap: false,
+    enableCinemaIntros: false,
     enableClientSubtitles: true,
     enableHdr: true,
     enableSurroundSound: true,
+    loaderStyle: 'shimmer-nord',
     maxBitrateCap: null,
+    pauseDimDelaySec: 120,
+    photoKenBurns: true,
+    photoSlideshowSec: 8,
+    showAmbientFanart: true,
     showCodecBadges: true,
+    showOsdToasts: true,
     showStatsOverlay: false,
     showUpNext: true
 });
+
+const VALID_PAUSE_DIM_DELAYS: readonly number[] = Object.freeze([
+    0, 60, 120, 300
+]);
+const VALID_PHOTO_SLIDESHOW_SECS: readonly number[] = Object.freeze([
+    0, 5, 8, 12, 20
+]);
 
 /**
  * Parse a stringified boolean preference with a deterministic fallback.
@@ -90,6 +128,62 @@ function parseBitrateCap(
 }
 
 /**
+ * Parse a loader style identifier against the allowlisted LoaderStyleId values.
+ * @param raw - Raw unknown preference value.
+ * @param fallback - Base LoaderStyleId when unset or unrecognized.
+ * @returns Valid LoaderStyleId.
+ */
+function parseLoaderStyle(
+    raw: unknown,
+    fallback: LoaderStyleId
+): LoaderStyleId {
+    if (typeof raw !== 'string') {
+        return fallback;
+    }
+
+    const normalized = raw.trim().toLowerCase();
+
+    for (const candidate of LOADER_STYLE_IDS) {
+        if (candidate === normalized) {
+            return candidate;
+        }
+    }
+
+    return fallback;
+}
+
+/**
+ * Parse an allowlisted integer preference value from a number or numeric string.
+ * @param raw - Raw unknown preference value.
+ * @param allowed - Allowed discrete numeric values.
+ * @param fallback - Base value when unset or invalid.
+ * @returns Matching allowed numeric value or fallback.
+ */
+function parseAllowedIntPref(
+    raw: unknown,
+    allowed: readonly number[],
+    fallback: number
+): number {
+    let parsed: number;
+
+    if (typeof raw === 'number') {
+        parsed = raw;
+    } else if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+
+        if (!trimmed) {
+            return fallback;
+        }
+
+        parsed = Number(trimmed);
+    } else {
+        return fallback;
+    }
+
+    return allowed.includes(parsed) ? parsed : fallback;
+}
+
+/**
  * Parse a partial CustomPrefs map or JSON object into frozen ReceiverPreferences.
  * @param raw - Unknown record from Jellyfin DisplayPreferences or custom Cast message.
  * @param base - Base ReceiverPreferences to merge on top of.
@@ -140,6 +234,10 @@ export function parseReceiverPreferences(
             readBoolOrStr('autoSkipRecap'),
             base.autoSkipRecap
         ),
+        enableCinemaIntros: parseBooleanPref(
+            readBoolOrStr('enableCinemaIntros'),
+            base.enableCinemaIntros
+        ),
         enableClientSubtitles: parseBooleanPref(
             readBoolOrStr('enableClientSubtitles'),
             base.enableClientSubtitles
@@ -149,10 +247,33 @@ export function parseReceiverPreferences(
             readBoolOrStr('enableSurroundSound'),
             base.enableSurroundSound
         ),
+        loaderStyle: parseLoaderStyle(raw['loaderStyle'], base.loaderStyle),
         maxBitrateCap: parseBitrateCap(typedBitrate, base.maxBitrateCap),
+        pauseDimDelaySec: parseAllowedIntPref(
+            raw['pauseDimDelaySec'],
+            VALID_PAUSE_DIM_DELAYS,
+            base.pauseDimDelaySec
+        ),
+        photoKenBurns: parseBooleanPref(
+            readBoolOrStr('photoKenBurns'),
+            base.photoKenBurns
+        ),
+        photoSlideshowSec: parseAllowedIntPref(
+            raw['photoSlideshowSec'],
+            VALID_PHOTO_SLIDESHOW_SECS,
+            base.photoSlideshowSec
+        ),
+        showAmbientFanart: parseBooleanPref(
+            readBoolOrStr('showAmbientFanart'),
+            base.showAmbientFanart
+        ),
         showCodecBadges: parseBooleanPref(
             readBoolOrStr('showCodecBadges'),
             base.showCodecBadges
+        ),
+        showOsdToasts: parseBooleanPref(
+            readBoolOrStr('showOsdToasts'),
+            base.showOsdToasts
         ),
         showStatsOverlay: parseBooleanPref(
             readBoolOrStr('showStatsOverlay'),
@@ -177,11 +298,18 @@ export function serializeReceiverPreferences(
         ambientClock24h: String(prefs.ambientClock24h),
         autoSkipIntro: String(prefs.autoSkipIntro),
         autoSkipRecap: String(prefs.autoSkipRecap),
+        enableCinemaIntros: String(prefs.enableCinemaIntros),
         enableClientSubtitles: String(prefs.enableClientSubtitles),
         enableHdr: String(prefs.enableHdr),
         enableSurroundSound: String(prefs.enableSurroundSound),
+        loaderStyle: prefs.loaderStyle,
         maxBitrateCap: prefs.maxBitrateCap ? String(prefs.maxBitrateCap) : '',
+        pauseDimDelaySec: String(prefs.pauseDimDelaySec),
+        photoKenBurns: String(prefs.photoKenBurns),
+        photoSlideshowSec: String(prefs.photoSlideshowSec),
+        showAmbientFanart: String(prefs.showAmbientFanart),
         showCodecBadges: String(prefs.showCodecBadges),
+        showOsdToasts: String(prefs.showOsdToasts),
         showStatsOverlay: String(prefs.showStatsOverlay),
         showUpNext: String(prefs.showUpNext)
     });

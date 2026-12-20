@@ -1,10 +1,15 @@
-import { buildImageUrl } from '../jellyfin/client';
-import type { JellyfinItem, PlayMethod } from '../jellyfin/types';
+import { buildImageUrl, buildServerUrl } from '../jellyfin/client';
+import type { JellyfinItem, PlayMethod, RepeatMode } from '../jellyfin/types';
 import {
     resolveDeliveredStream,
     type PlaybackTelemetryInput
 } from './deliveredStream';
-import { formatLocaleClock } from './i18n';
+import {
+    formatLocaleClock,
+    t,
+    type MessageKey,
+    type SupportedLocale
+} from './i18n';
 import {
     resolveActiveLyricsWindow,
     type ActiveLyricsWindow,
@@ -12,10 +17,14 @@ import {
 } from './lyrics';
 import {
     getStreamByIndex,
+    isAudiobookItem,
+    isLiveTvItem,
+    isPhotoItem,
     TICKS_PER_SECOND,
     ticksToSeconds
 } from './mediaSource';
 import type { EffectiveOutputCapabilities } from './metadata';
+import { getNextQueueItem, type PlaybackQueue } from './queue';
 import { computePositionTicks, type PlaybackSession } from './reporting';
 
 export type { PlaybackTelemetryInput } from './deliveredStream';
@@ -48,16 +57,119 @@ export interface PlaybackStatsSummary {
     readonly videoCodec: string;
 }
 
+export type PosterAspect = 'portrait' | 'square' | 'wide';
+
+export interface QueuePreviewItem {
+    readonly artist: string;
+    readonly artworkUrl: string | null;
+    readonly durationLabel: string;
+    readonly title: string;
+}
+
+export interface AudiobookViewModel {
+    readonly author: string;
+    readonly chapterName: string | null;
+    readonly chapterProgressPercent: number | null;
+    readonly coverUrl: string | null;
+    readonly durationLabel: string;
+    readonly isBuffering: boolean;
+    readonly isDimmed: boolean;
+    readonly isPaused: boolean;
+    readonly positionLabel: string;
+    readonly progressPercent: number;
+    readonly remainingLabel: string;
+    readonly speedLabel: string;
+    readonly title: string;
+}
+
+export interface AudiobookViewModelOptions {
+    readonly isBuffering?: boolean;
+    readonly isDimmed?: boolean;
+    readonly isPaused?: boolean;
+    readonly locale?: SupportedLocale;
+    readonly playbackRate?: number;
+}
+
+export interface PhotoViewModel {
+    readonly album: string;
+    readonly captionVisible: boolean;
+    readonly dateTaken: string;
+    readonly imageUrl: string;
+    readonly indexLabel: string;
+    readonly isPaused: boolean;
+    readonly kenBurns: boolean;
+    readonly nextImageUrl: string | null;
+    readonly title: string;
+}
+
+export interface PhotoViewModelOptions {
+    readonly accessToken?: string;
+    readonly captionVisible: boolean;
+    readonly isPaused: boolean;
+    readonly kenBurns: boolean;
+    readonly queue: PlaybackQueue;
+    readonly repeatMode: RepeatMode;
+}
+
+export interface LiveTvViewModel {
+    readonly channelLogoUrl: string | null;
+    readonly channelName: string;
+    readonly channelNumber: string | null;
+    readonly isLive: boolean;
+    readonly programProgressPercent: number | null;
+    readonly programTimeRange: string;
+    readonly programTitle: string;
+}
+
+export interface PauseHudViewModel {
+    readonly chapterName: string | null;
+    readonly cinemaIntroLabel: string | null;
+    readonly durationLabel: string;
+    readonly isDimmed: boolean;
+    readonly isLive: boolean;
+    readonly isSyncPlay: boolean;
+    readonly logoUrl: string | null;
+    readonly playbackRateLabel: string | null;
+    readonly positionLabel: string;
+    readonly progressPercent: number;
+    readonly subtitle: string;
+    readonly title: string;
+}
+
+export interface PauseHudOptions {
+    readonly cinemaIntroFeatureTitle?: string | null;
+    readonly isDimmed: boolean;
+    readonly isSyncPlay: boolean;
+    readonly locale?: SupportedLocale;
+    readonly playbackRate: number;
+}
+
+export interface MusicViewModelOptions {
+    readonly isBuffering?: boolean;
+    readonly isDimmed?: boolean;
+    readonly isPaused?: boolean;
+    readonly locale?: SupportedLocale;
+    readonly queue?: PlaybackQueue;
+    readonly repeatMode?: RepeatMode;
+}
+
 export interface MusicProjection {
     readonly album: string;
     readonly artist: string;
     readonly artworkUrl: string | null;
     readonly audioBadge: string;
     readonly durationLabel: string;
+    readonly isBuffering: boolean;
+    readonly isDimmed: boolean;
+    readonly isPaused: boolean;
     readonly lyrics: ActiveLyricsWindow | null;
     readonly positionLabel: string;
     readonly progressPercent: number;
+    readonly repeatMode: RepeatMode;
     readonly title: string;
+    readonly trackCounter: string | null;
+    readonly upcomingTracks: readonly QueuePreviewItem[];
+    readonly year: string;
 }
 
 const VIDEO_CODEC_LABELS: Readonly<Record<string, string>> = Object.freeze({
@@ -117,6 +229,148 @@ const PRIMARY_IMAGE_OPTIONS = Object.freeze({ maxWidth: 600, quality: 85 });
 const BACKDROP_IMAGE_OPTIONS = Object.freeze({ maxWidth: 1920, quality: 85 });
 const LOGO_IMAGE_OPTIONS = Object.freeze({ maxWidth: 800, quality: 85 });
 const THUMBNAIL_IMAGE_OPTIONS = Object.freeze({ maxWidth: 320, quality: 80 });
+
+/**
+ * Resolve the card poster aspect ratio for a Jellyfin item type.
+ * @param item - Optional Jellyfin item.
+ * @returns 'portrait', 'square', or 'wide'.
+ */
+export function resolvePosterAspect(
+    item: JellyfinItem | null | undefined
+): PosterAspect {
+    if (!item) {
+        return 'portrait';
+    }
+
+    if (
+        item.Type === 'Episode' ||
+        item.Type === 'TvChannel' ||
+        item.Type === 'LiveTvChannel' ||
+        item.Type === 'MusicVideo' ||
+        item.Type === 'Video'
+    ) {
+        return 'wide';
+    }
+
+    if (
+        isAudiobookItem(item) ||
+        item.Type === 'Audio' ||
+        item.Type === 'MusicAlbum' ||
+        item.Type === 'MusicArtist' ||
+        item.Type === 'Playlist' ||
+        item.MediaType?.toLowerCase() === 'audio'
+    ) {
+        return 'square';
+    }
+
+    return 'portrait';
+}
+
+/**
+ * Resolve the clear logo URL for a nullable Jellyfin item, supporting item and parent series logos.
+ * @param item - Optional Jellyfin item.
+ * @param serverAddress - Jellyfin server base URL.
+ * @returns Logo image URL or null.
+ */
+export function resolveItemLogoUrl(
+    item: JellyfinItem | null | undefined,
+    serverAddress: string
+): string | null {
+    if (!item) {
+        return null;
+    }
+
+    return resolveLogoImageUrl(item, serverAddress);
+}
+
+/**
+ * Resolve a 600px poster/artwork URL for a nullable Jellyfin item (Primary, Thumb, AlbumPrimary, or SeriesPrimary).
+ * @param item - Optional Jellyfin item.
+ * @param serverAddress - Jellyfin server base URL.
+ * @returns Poster image URL or null.
+ */
+export function resolveItemPosterUrl(
+    item: JellyfinItem | null | undefined,
+    serverAddress: string
+): string | null {
+    if (!item) {
+        return null;
+    }
+
+    const primaryTag = item.ImageTags?.['Primary'];
+
+    if (primaryTag && item.Id) {
+        return buildImageUrl(
+            serverAddress,
+            item.Id,
+            'Primary',
+            primaryTag,
+            0,
+            PRIMARY_IMAGE_OPTIONS
+        );
+    }
+
+    const thumbTag = item.ImageTags?.['Thumb'];
+
+    if (thumbTag && item.Id) {
+        return buildImageUrl(
+            serverAddress,
+            item.Id,
+            'Thumb',
+            thumbTag,
+            0,
+            PRIMARY_IMAGE_OPTIONS
+        );
+    }
+
+    if (item.AlbumPrimaryImageTag && item.AlbumId) {
+        return buildImageUrl(
+            serverAddress,
+            item.AlbumId,
+            'Primary',
+            item.AlbumPrimaryImageTag,
+            0,
+            PRIMARY_IMAGE_OPTIONS
+        );
+    }
+
+    if (item.SeriesPrimaryImageTag && item.SeriesId) {
+        return buildImageUrl(
+            serverAddress,
+            item.SeriesId,
+            'Primary',
+            item.SeriesPrimaryImageTag,
+            0,
+            PRIMARY_IMAGE_OPTIONS
+        );
+    }
+
+    return null;
+}
+
+/**
+ * Resolve the preferred square artwork URL for an audio track or album item.
+ * @param item - Jellyfin audio item.
+ * @param serverAddress - Jellyfin server base URL.
+ * @returns Artwork URL or null.
+ */
+function resolveAudioArtworkUrl(
+    item: JellyfinItem,
+    serverAddress: string
+): string | null {
+    if (item.AlbumId && item.AlbumPrimaryImageTag) {
+        return buildImageUrl(
+            serverAddress,
+            item.AlbumId,
+            'Primary',
+            item.AlbumPrimaryImageTag,
+            0,
+            PRIMARY_IMAGE_OPTIONS
+        );
+    }
+
+    return resolvePrimaryImageUrl(item, serverAddress);
+}
 
 /**
  * Resolve the primary poster URL for a Jellyfin item.
@@ -734,6 +988,545 @@ export function formatClockTime(
 }
 
 /**
+ * Format a media timestamp in seconds as M:SS or H:MM:SS without leading zero on minutes under an hour.
+ * @param seconds - Media time in seconds.
+ * @returns Concise timestamp label (e.g. '4:12' or '1:04:12').
+ */
+export function formatTimestampLabel(seconds: number): string {
+    const safeSec =
+        Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+    const hours = Math.floor(safeSec / 3600);
+    const minutes = Math.floor((safeSec % 3600) / 60);
+    const secs = safeSec % 60;
+    const paddedSec = String(secs).padStart(2, '0');
+
+    if (hours > 0) {
+        return `${hours}:${String(minutes).padStart(2, '0')}:${paddedSec}`;
+    }
+
+    return `${minutes}:${paddedSec}`;
+}
+
+/**
+ * Format a remaining duration in seconds, adjusted by playback rate, as '7h 23m', '42m', or '< 1m'.
+ * @param remainingSec - Remaining media seconds at 1x speed.
+ * @param playbackRate - Optional playback speed multiplier (defaults to 1).
+ * @returns Human-readable remaining duration string.
+ */
+export function formatRemainingDuration(
+    remainingSec: number,
+    playbackRate = 1
+): string {
+    const effectiveRate =
+        Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+    const adjustedSec =
+        Number.isFinite(remainingSec) && remainingSec > 0
+            ? remainingSec / effectiveRate
+            : 0;
+
+    if (adjustedSec < 60) {
+        return '< 1m';
+    }
+
+    const totalMinutes = Math.round(adjustedSec / 60);
+
+    if (totalMinutes < 60) {
+        return `${totalMinutes}m`;
+    }
+
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+}
+
+/**
+ * Resolve the localized loading status MessageKey appropriate for a Jellyfin item or Cinema Intro.
+ * @param item - Optional Jellyfin item being loaded.
+ * @param isCinemaIntro - True when loading a Cinema Intro pre-roll.
+ * @returns Matching loading MessageKey.
+ */
+export function resolveLoadingStatusKey(
+    item: JellyfinItem | null | undefined,
+    isCinemaIntro = false
+): MessageKey {
+    if (isCinemaIntro) {
+        return 'loadingIntro';
+    }
+
+    if (!item) {
+        return 'loadingVideo';
+    }
+
+    if (isPhotoItem(item)) {
+        return 'loadingPhoto';
+    }
+
+    if (isAudiobookItem(item)) {
+        return 'loadingAudiobook';
+    }
+
+    if (isLiveTvItem(item)) {
+        return 'loadingChannel';
+    }
+
+    if (item.Type === 'Movie') {
+        return 'loadingMovie';
+    }
+
+    if (item.Type === 'Episode') {
+        return 'loadingEpisode';
+    }
+
+    if (item.Type === 'Audio' || item.MediaType?.toLowerCase() === 'audio') {
+        return 'loadingAudio';
+    }
+
+    return 'loadingVideo';
+}
+
+/**
+ * Format a playback speed multiplier as a concise ASCII rate label (e.g. '1x', '1.25x').
+ * @param rate - Playback speed multiplier.
+ * @returns Formatted speed string.
+ */
+function formatPlaybackRateText(rate: number): string {
+    const safeRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
+
+    return `${Number(safeRate.toFixed(2))}x`;
+}
+
+/**
+ * Build up to `limit` upcoming tracks after queue.currentIndex, respecting RepeatAll wrap-around without duplicating currentIndex.
+ * @param queue - Active PlaybackQueue.
+ * @param repeatMode - Active RepeatMode.
+ * @param serverAddress - Jellyfin server base URL.
+ * @param limit - Maximum number of upcoming items to return (defaults to 3).
+ * @returns Frozen array of QueuePreviewItem entries.
+ */
+export function buildUpcomingTracks(
+    queue: PlaybackQueue,
+    repeatMode: RepeatMode,
+    serverAddress: string,
+    limit = 3
+): readonly QueuePreviewItem[] {
+    const total = queue.items.length;
+
+    if (
+        total <= 1 ||
+        queue.currentIndex < 0 ||
+        queue.currentIndex >= total ||
+        limit <= 0
+    ) {
+        return Object.freeze([]);
+    }
+
+    const afterCurrent = queue.items.slice(queue.currentIndex + 1);
+    const ordered =
+        repeatMode === 'RepeatAll'
+            ? [...afterCurrent, ...queue.items.slice(0, queue.currentIndex)]
+            : afterCurrent;
+
+    return Object.freeze(
+        ordered.slice(0, limit).map((item) => {
+            const artist =
+                item.Artists && item.Artists.length > 0
+                    ? item.Artists.join(', ')
+                    : (item.AlbumArtist ?? '');
+            const durationLabel =
+                item.RunTimeTicks && item.RunTimeTicks > 0
+                    ? formatDurationMmSs(ticksToSeconds(item.RunTimeTicks))
+                    : '';
+
+            return Object.freeze({
+                artist,
+                artworkUrl: resolveAudioArtworkUrl(item, serverAddress),
+                durationLabel,
+                title: item.Name ?? ''
+            });
+        })
+    );
+}
+
+/**
+ * Compute completion percentage within the currently active chapter of an item.
+ * @param item - Jellyfin item with optional Chapters metadata.
+ * @param positionTicks - Current playback position in ticks.
+ * @param runtimeTicks - Total item runtime in ticks.
+ * @returns Integer 0-100 percentage or null when chapter bounds cannot be determined.
+ */
+function resolveChapterProgressPercent(
+    item: JellyfinItem,
+    positionTicks: number,
+    runtimeTicks: number
+): number | null {
+    const chapters = item.Chapters;
+
+    if (!chapters || chapters.length === 0) {
+        return null;
+    }
+
+    const validStarts = chapters
+        .map((chapter) => chapter.StartPositionTicks)
+        .filter(
+            (start): start is number =>
+                typeof start === 'number' &&
+                Number.isFinite(start) &&
+                start >= 0
+        )
+        .sort((a, b) => a - b);
+
+    let activeStart = -1;
+    let nextStart: number | null = null;
+
+    for (const start of validStarts) {
+        if (start <= positionTicks) {
+            activeStart = start;
+        } else {
+            nextStart = start;
+            break;
+        }
+    }
+
+    if (activeStart < 0) {
+        return null;
+    }
+
+    const endTicks = nextStart ?? runtimeTicks;
+    const spanTicks = endTicks - activeStart;
+
+    if (spanTicks <= 0) {
+        return null;
+    }
+
+    return Math.max(
+        0,
+        Math.min(
+            100,
+            Math.round(((positionTicks - activeStart) / spanTicks) * 100)
+        )
+    );
+}
+
+/**
+ * Project an active audiobook session into a frozen AudiobookViewModel.
+ * @param session - Active PlaybackSession.
+ * @param currentTimeSec - Current media time in seconds.
+ * @param serverAddress - Active Jellyfin server base URL.
+ * @param options - Optional buffering, dimming, pause, locale, and speed parameters.
+ * @returns Frozen AudiobookViewModel or null when no item is loaded.
+ */
+export function buildAudiobookViewModel(
+    session: PlaybackSession,
+    currentTimeSec: number,
+    serverAddress: string,
+    options?: AudiobookViewModelOptions
+): AudiobookViewModel | null {
+    const item = session.item;
+
+    if (!item) {
+        return null;
+    }
+
+    const positionTicks = computePositionTicks(session, currentTimeSec);
+    const effectivePosSec = ticksToSeconds(positionTicks);
+    const runtimeTicks =
+        session.runtimeTicks > 0
+            ? session.runtimeTicks
+            : (item.RunTimeTicks ?? 0);
+    const durationSec = runtimeTicks > 0 ? ticksToSeconds(runtimeTicks) : 0;
+    const progressPercent =
+        durationSec > 0
+            ? Math.max(
+                  0,
+                  Math.min(
+                      100,
+                      Math.round((effectivePosSec / durationSec) * 100)
+                  )
+              )
+            : 0;
+    const playbackRate = options?.playbackRate ?? session.playbackRate;
+    const locale = options?.locale ?? 'en';
+    const remainingSec = Math.max(0, durationSec - effectivePosSec);
+    const remainingLabel =
+        durationSec > 0
+            ? t('remainingTime', locale, {
+                  time: formatRemainingDuration(remainingSec, playbackRate)
+              })
+            : '';
+    const author =
+        item.Artists && item.Artists.length > 0
+            ? item.Artists.join(', ')
+            : (item.AlbumArtist ?? '');
+
+    return Object.freeze({
+        author,
+        chapterName: resolveCurrentChapterName(item, positionTicks),
+        chapterProgressPercent: resolveChapterProgressPercent(
+            item,
+            positionTicks,
+            runtimeTicks
+        ),
+        coverUrl: resolveItemPosterUrl(item, serverAddress),
+        durationLabel: formatTimestampLabel(durationSec),
+        isBuffering: Boolean(options?.isBuffering),
+        isDimmed: Boolean(options?.isDimmed),
+        isPaused: Boolean(options?.isPaused),
+        positionLabel: formatTimestampLabel(effectivePosSec),
+        progressPercent,
+        remainingLabel,
+        speedLabel: formatPlaybackRateText(playbackRate),
+        title: item.Name ?? item.Album ?? ''
+    });
+}
+
+/**
+ * Resolve a high-resolution display URL for a Jellyfin Photo item.
+ * @param item - Jellyfin photo item.
+ * @param serverAddress - Jellyfin server base URL.
+ * @param accessToken - Optional API key for Download fallback when ImageTags.Primary is absent.
+ * @returns Photo URL or empty string.
+ */
+function resolvePhotoDisplayUrl(
+    item: JellyfinItem,
+    serverAddress: string,
+    accessToken?: string
+): string {
+    if (!item.Id) {
+        return '';
+    }
+
+    const primaryTag = item.ImageTags?.['Primary'];
+
+    if (primaryTag) {
+        return buildImageUrl(
+            serverAddress,
+            item.Id,
+            'Primary',
+            primaryTag,
+            0,
+            BACKDROP_IMAGE_OPTIONS
+        );
+    }
+
+    if (accessToken) {
+        const params = new URLSearchParams({ ApiKey: accessToken });
+
+        return buildServerUrl(
+            serverAddress,
+            `Items/${encodeURIComponent(item.Id)}/Download?${params.toString()}`
+        );
+    }
+
+    return '';
+}
+
+/**
+ * Format a deterministic UTC date label for a photo item's capture date or year.
+ * @param item - Jellyfin photo item.
+ * @returns Formatted date string or empty string.
+ */
+function formatPhotoDate(item: JellyfinItem): string {
+    if (item.PremiereDate) {
+        const ms = Date.parse(item.PremiereDate);
+
+        if (Number.isFinite(ms)) {
+            return new Intl.DateTimeFormat('en', {
+                day: 'numeric',
+                month: 'short',
+                timeZone: 'UTC',
+                year: 'numeric'
+            }).format(new Date(ms));
+        }
+    }
+
+    return item.ProductionYear ? String(item.ProductionYear) : '';
+}
+
+/**
+ * Project an active Photo item and queue context into a frozen PhotoViewModel.
+ * @param item - Active Jellyfin photo item, or null.
+ * @param serverAddress - Active Jellyfin server base URL.
+ * @param options - Slideshow caption, pause, Ken Burns, queue, repeatMode, and token context.
+ * @returns Frozen PhotoViewModel or null when no item is provided.
+ */
+export function buildPhotoViewModel(
+    item: JellyfinItem | null,
+    serverAddress: string,
+    options: PhotoViewModelOptions
+): PhotoViewModel | null {
+    if (!item) {
+        return null;
+    }
+
+    const nextEntry = getNextQueueItem(options.queue, options.repeatMode);
+    let nextImageUrl: string | null = null;
+
+    if (
+        nextEntry &&
+        nextEntry.index !== options.queue.currentIndex &&
+        isPhotoItem(nextEntry.item)
+    ) {
+        const candidateUrl = resolvePhotoDisplayUrl(
+            nextEntry.item,
+            serverAddress,
+            options.accessToken
+        );
+
+        nextImageUrl = candidateUrl || null;
+    }
+
+    const indexLabel =
+        options.queue.items.length > 0 && options.queue.currentIndex >= 0
+            ? `${options.queue.currentIndex + 1} / ${options.queue.items.length}`
+            : '';
+
+    return Object.freeze({
+        album: item.Album ?? '',
+        captionVisible: options.captionVisible,
+        dateTaken: formatPhotoDate(item),
+        imageUrl: resolvePhotoDisplayUrl(
+            item,
+            serverAddress,
+            options.accessToken
+        ),
+        indexLabel,
+        isPaused: options.isPaused,
+        kenBurns: options.kenBurns,
+        nextImageUrl,
+        title: item.Name ?? ''
+    });
+}
+
+/**
+ * Project an active Live TV channel item and its CurrentProgram into a frozen LiveTvViewModel.
+ * @param item - Active Live TV Jellyfin item, or null.
+ * @param serverAddress - Active Jellyfin server base URL.
+ * @param nowMs - Current timestamp in milliseconds for program progress calculation.
+ * @param use24h - True for 24-hour broadcast time range labels.
+ * @param locale - Optional locale for clock formatting.
+ * @returns Frozen LiveTvViewModel or null when no item is provided.
+ */
+export function buildLiveTvViewModel(
+    item: JellyfinItem | null,
+    serverAddress: string,
+    nowMs: number,
+    use24h = false,
+    locale?: SupportedLocale
+): LiveTvViewModel | null {
+    if (!item) {
+        return null;
+    }
+
+    const program = item.CurrentProgram ?? null;
+    const channelName = item.ChannelName ?? item.Name ?? '';
+    const trimmedNumber = item.ChannelNumber?.trim() ?? '';
+    const channelNumber = trimmedNumber || null;
+    const channelLogoUrl =
+        resolveItemLogoUrl(item, serverAddress) ??
+        resolveItemPosterUrl(item, serverAddress);
+    const startMs = program?.PremiereDate
+        ? Date.parse(program.PremiereDate)
+        : Number.NaN;
+    const endMs = program?.EndDate ? Date.parse(program.EndDate) : Number.NaN;
+    let programProgressPercent: number | null = null;
+    let programTimeRange = '';
+
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+        const startLabel = formatClockTime(startMs, use24h, locale);
+        const endLabel = formatClockTime(endMs, use24h, locale);
+
+        programTimeRange = `${startLabel} – ${endLabel}`;
+        programProgressPercent = Math.max(
+            0,
+            Math.min(
+                100,
+                Math.round(((nowMs - startMs) / (endMs - startMs)) * 100)
+            )
+        );
+    }
+
+    return Object.freeze({
+        channelLogoUrl,
+        channelName,
+        channelNumber,
+        isLive: true,
+        programProgressPercent,
+        programTimeRange,
+        programTitle: program?.Name ?? ''
+    });
+}
+
+/**
+ * Project a paused video session into a frozen PauseHudViewModel.
+ * @param session - Active PlaybackSession.
+ * @param currentTimeSec - Current media time in seconds.
+ * @param serverAddress - Active Jellyfin server base URL.
+ * @param options - Dimming, SyncPlay, Cinema Intro, locale, and playbackRate context.
+ * @returns Frozen PauseHudViewModel or null when no item is loaded.
+ */
+export function buildPauseHudViewModel(
+    session: PlaybackSession,
+    currentTimeSec: number,
+    serverAddress: string,
+    options: PauseHudOptions
+): PauseHudViewModel | null {
+    const item = session.item;
+
+    if (!item) {
+        return null;
+    }
+
+    const positionTicks = computePositionTicks(session, currentTimeSec);
+    const effectivePosSec = ticksToSeconds(positionTicks);
+    const runtimeTicks =
+        session.runtimeTicks > 0
+            ? session.runtimeTicks
+            : (item.RunTimeTicks ?? 0);
+    const durationSec = runtimeTicks > 0 ? ticksToSeconds(runtimeTicks) : 0;
+    const isLive = isLiveTvItem(item, session.mediaSource);
+    const progressPercent =
+        !isLive && durationSec > 0
+            ? Math.max(
+                  0,
+                  Math.min(
+                      100,
+                      Math.round((effectivePosSec / durationSec) * 100)
+                  )
+              )
+            : 0;
+    const locale = options.locale ?? 'en';
+    const subtitle =
+        item.Type === 'Episode' && item.SeriesName
+            ? item.SeriesName
+            : formatMiscInfo(item);
+    const playbackRateLabel =
+        options.playbackRate !== 1
+            ? formatPlaybackRateText(options.playbackRate)
+            : null;
+    const cinemaIntroLabel = options.cinemaIntroFeatureTitle
+        ? t('cinemaIntroUpNext', locale, {
+              title: options.cinemaIntroFeatureTitle
+          })
+        : null;
+
+    return Object.freeze({
+        chapterName: resolveCurrentChapterName(item, positionTicks),
+        cinemaIntroLabel,
+        durationLabel: isLive ? '' : formatTimestampLabel(durationSec),
+        isDimmed: options.isDimmed,
+        isLive,
+        isSyncPlay: options.isSyncPlay,
+        logoUrl: resolveItemLogoUrl(item, serverAddress),
+        playbackRateLabel,
+        positionLabel: isLive ? '' : formatTimestampLabel(effectivePosSec),
+        progressPercent,
+        subtitle,
+        title: formatDisplayName(item)
+    });
+}
+
+/**
  * Format a media timestamp or duration in seconds as MM:SS or H:MM:SS.
  * @param seconds - Media time in seconds.
  * @returns Clock-formatted progress label (e.g. '03:42' or '1:05:12').
@@ -957,13 +1750,15 @@ export function buildMediaBadges(
  * @param currentTimeSec - Current media time in seconds.
  * @param lyrics - Normalized SyncedLyricLine list for the active track.
  * @param serverAddress - Active Jellyfin server base URL.
+ * @param options - Optional buffering, dimming, pause, locale, queue, and repeatMode parameters.
  * @returns Frozen MusicProjection or null when no item is loaded.
  */
 export function buildMusicViewModel(
     session: PlaybackSession,
     currentTimeSec: number,
     lyrics: readonly SyncedLyricLine[],
-    serverAddress: string
+    serverAddress: string,
+    options?: MusicViewModelOptions
 ): MusicProjection | null {
     const item = session.item;
 
@@ -1014,17 +1809,7 @@ export function buildMusicViewModel(
             formatTransition(sourceBadge || null, targetBadge || null) ?? '';
     }
 
-    const artworkUrl =
-        item.AlbumId && item.AlbumPrimaryImageTag
-            ? buildImageUrl(
-                  serverAddress,
-                  item.AlbumId,
-                  'Primary',
-                  item.AlbumPrimaryImageTag,
-                  0,
-                  PRIMARY_IMAGE_OPTIONS
-              )
-            : resolvePrimaryImageUrl(item, serverAddress);
+    const artworkUrl = resolveAudioArtworkUrl(item, serverAddress);
     const effectivePosSec = ticksToSeconds(
         computePositionTicks(session, currentTimeSec)
     );
@@ -1047,6 +1832,19 @@ export function buildMusicViewModel(
         item.Artists && item.Artists.length > 0
             ? item.Artists.join(', ')
             : (item.AlbumArtist ?? '');
+    const repeatMode = options?.repeatMode ?? 'RepeatNone';
+    const locale = options?.locale ?? 'en';
+    const queue = options?.queue;
+    const trackCounter =
+        queue && queue.items.length > 1 && queue.currentIndex >= 0
+            ? t('trackOf', locale, {
+                  current: queue.currentIndex + 1,
+                  total: queue.items.length
+              })
+            : null;
+    const upcomingTracks = queue
+        ? buildUpcomingTracks(queue, repeatMode, serverAddress)
+        : Object.freeze([]);
 
     return Object.freeze({
         album: item.Album ?? '',
@@ -1054,9 +1852,16 @@ export function buildMusicViewModel(
         artworkUrl,
         audioBadge,
         durationLabel: formatDurationMmSs(durationSec),
+        isBuffering: Boolean(options?.isBuffering),
+        isDimmed: Boolean(options?.isDimmed),
+        isPaused: Boolean(options?.isPaused),
         lyrics: resolveActiveLyricsWindow(lyrics, effectivePosSec, durationSec),
         positionLabel: formatDurationMmSs(effectivePosSec),
         progressPercent,
-        title: item.Name ?? ''
+        repeatMode,
+        title: item.Name ?? '',
+        trackCounter,
+        upcomingTracks,
+        year: item.ProductionYear ? String(item.ProductionYear) : ''
     });
 }

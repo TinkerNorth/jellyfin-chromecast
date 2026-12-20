@@ -9,7 +9,9 @@ import type { JellyfinItem } from '../../jellyfin/types';
 import {
     BACKDROP_POOL_TTL_MS,
     BACKDROP_ROTATION_MS,
-    CLOCK_TICK_MS,
+    CLOCK_MIN_DELAY_MS,
+    CLOCK_MINUTE_MS,
+    computeNextMinuteDelayMs,
     createOverlayResolver
 } from '../overlayResolver';
 
@@ -609,11 +611,27 @@ describe('overlayResolver', () => {
         resolver.stopAll();
     });
 
-    test('ticks ambient wall clock immediately and every 30s, refreshes on 12h/24h toggle, survives stopBackdropRotation, and clears on stopAll', async () => {
+    test('aligns ambient wall clock to exact minute boundaries with 1s floor, refreshes on 12h/24h toggle, survives stopBackdropRotation, and clears on stopAll', async () => {
         vi.useFakeTimers();
 
+        expect(
+            computeNextMinuteDelayMs(
+                new Date(2026, 3, 15, 14, 5, 0, 0).getTime()
+            )
+        ).toBe(CLOCK_MINUTE_MS);
+        expect(
+            computeNextMinuteDelayMs(
+                new Date(2026, 3, 15, 14, 5, 45, 0).getTime()
+            )
+        ).toBe(15_000);
+        expect(
+            computeNextMinuteDelayMs(
+                new Date(2026, 3, 15, 14, 5, 59, 500).getTime()
+            )
+        ).toBe(CLOCK_MIN_DELAY_MS);
+
         const events: ReceiverEvent[] = [];
-        let now = new Date(2026, 3, 15, 14, 5).getTime();
+        let now = new Date(2026, 3, 15, 14, 5, 45, 0).getTime();
         let use24h = false;
         let disposed = false;
         let idle = true;
@@ -648,8 +666,11 @@ describe('overlayResolver', () => {
         expect(events).toHaveLength(3);
 
         resolver.stopBackdropRotation();
-        now += 60_000;
-        await vi.advanceTimersByTimeAsync(CLOCK_TICK_MS);
+        await vi.advanceTimersByTimeAsync(14_999);
+        expect(events).toHaveLength(3);
+
+        now += 15_000;
+        await vi.advanceTimersByTimeAsync(1);
         expect(events).toHaveLength(4);
         expect(events.at(-1)).toStrictEqual({
             formattedTime: formatClockTime(now, true),
@@ -657,8 +678,8 @@ describe('overlayResolver', () => {
         });
 
         idle = false;
-        now += 60_000;
-        await vi.advanceTimersByTimeAsync(CLOCK_TICK_MS);
+        now += CLOCK_MINUTE_MS;
+        await vi.advanceTimersByTimeAsync(CLOCK_MINUTE_MS);
         expect(events).toHaveLength(4);
 
         idle = true;
@@ -670,13 +691,58 @@ describe('overlayResolver', () => {
         });
 
         disposed = true;
-        await vi.advanceTimersByTimeAsync(CLOCK_TICK_MS);
+        now += CLOCK_MINUTE_MS;
+        await vi.advanceTimersByTimeAsync(CLOCK_MINUTE_MS);
         expect(events).toHaveLength(5);
 
         disposed = false;
+        resolver.startClock();
+        expect(events).toHaveLength(6);
         resolver.stopAll();
-        await vi.advanceTimersByTimeAsync(CLOCK_TICK_MS * 2);
-        expect(events).toHaveLength(5);
+        await vi.advanceTimersByTimeAsync(CLOCK_MINUTE_MS * 2);
+        expect(events).toHaveLength(6);
+    });
+
+    test('respects shouldRotateFanart toggle before starting and during active backdrop rotation', async () => {
+        vi.useFakeTimers();
+
+        const events: ReceiverEvent[] = [];
+        let rotateFanart = false;
+        const client = createMockClient({
+            getResumeItems: vi.fn(() =>
+                Promise.resolve({ Items: [RESUME_EPISODE, RESUME_MOVIE] })
+            )
+        });
+
+        const resolver = createOverlayResolver({
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getClient: () => client,
+            getClock24h: () => false,
+            getDisplaySupported: () => true,
+            isDisposed: () => false,
+            isIdle: () => true,
+            nowMs: () => Date.UTC(2026, 0, 1, 12, 0),
+            preloadImage: (url) => Promise.resolve(url),
+            shouldRotateFanart: () => rotateFanart
+        });
+
+        resolver.startWaitingBackdropRotation();
+        await flushMicrotasks();
+        expect(client.getResumeItems).not.toHaveBeenCalled();
+        expect(events).toHaveLength(0);
+
+        rotateFanart = true;
+        resolver.startWaitingBackdropRotation();
+        await flushMicrotasks();
+        expect(events).toHaveLength(1);
+
+        rotateFanart = false;
+        await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
+        expect(events).toHaveLength(1);
+
+        resolver.stopAll();
     });
 
     test('resolves DisplayContent artwork, cancels cleanly before/after preload, and swallows errors', async () => {
@@ -793,5 +859,169 @@ describe('overlayResolver', () => {
 
         await failingResolver.resolveDetails('item-err');
         expect(events).toHaveLength(1);
+
+        const failedIds: string[] = [];
+        let rejectItem: ((err: Error) => void) | undefined;
+        let disposedOnFailure = false;
+        let failureMode: 'null' | 'reject' | 'slowReject' = 'reject';
+        const nullItemClient = createJellyfinClient(AUTH, () =>
+            Promise.resolve(new Response('null', { status: 200 }))
+        );
+        const failureClient = createMockClient({
+            getItem: vi.fn((itemId: string, signal?: AbortSignal) => {
+                if (failureMode === 'null') {
+                    return nullItemClient.getItem(itemId, signal);
+                }
+
+                if (failureMode === 'slowReject') {
+                    return new Promise<JellyfinItem>((_resolve, reject) => {
+                        rejectItem = reject;
+                    });
+                }
+
+                return Promise.reject(new Error('404'));
+            })
+        });
+        const callbackResolver = createOverlayResolver({
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getClient: () => failureClient,
+            getClock24h: () => false,
+            getDisplaySupported: () => true,
+            isDisposed: () => disposedOnFailure,
+            isIdle: () => true,
+            nowMs: () => Date.UTC(2026, 0, 1, 9, 15),
+            onDetailsFailed: (itemId) => {
+                failedIds.push(itemId);
+            },
+            preloadImage
+        });
+
+        await callbackResolver.resolveDetails('missing-404');
+        expect(failedIds).toStrictEqual(['missing-404']);
+
+        failureMode = 'null';
+        await callbackResolver.resolveDetails('null-item');
+        expect(failedIds).toStrictEqual(['missing-404', 'null-item']);
+
+        failureMode = 'slowReject';
+
+        const abortedFail = callbackResolver.resolveDetails('aborted-err');
+
+        callbackResolver.stopAll();
+        rejectItem?.(new Error('aborted'));
+        await abortedFail;
+        expect(failedIds).toStrictEqual(['missing-404', 'null-item']);
+
+        const disposedFail = callbackResolver.resolveDetails('disposed-err');
+
+        disposedOnFailure = true;
+        rejectItem?.(new Error('after dispose'));
+        await disposedFail;
+        expect(failedIds).toStrictEqual(['missing-404', 'null-item']);
+    });
+
+    test('supports custom shouldUpdateClock gating independently of isIdle and keeps waiting backdrops gated on isIdle', async () => {
+        vi.useFakeTimers();
+
+        const events: ReceiverEvent[] = [];
+        let idle = false;
+        let clockEnabled = true;
+        let now = new Date(2026, 3, 15, 21, 15, 45, 0).getTime();
+        const client = createMockClient({
+            getResumeItems: vi.fn(() =>
+                Promise.resolve({ Items: [RESUME_EPISODE, RESUME_MOVIE] })
+            )
+        });
+
+        const resolver = createOverlayResolver({
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getClient: () => client,
+            getClock24h: () => true,
+            getDisplaySupported: () => true,
+            isDisposed: () => false,
+            isIdle: () => idle,
+            nowMs: () => now,
+            preloadImage: (url) => Promise.resolve(url),
+            shouldUpdateClock: () => clockEnabled
+        });
+
+        // Clock ticks live while not idle (e.g. Music / Audiobook / OLED Pause Dimmer)
+        resolver.startClock();
+        expect(events).toStrictEqual([
+            { formattedTime: formatClockTime(now, true), type: 'ClockTick' }
+        ]);
+
+        now += 15_000;
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(events).toHaveLength(2);
+        expect(events[1]).toStrictEqual({
+            formattedTime: formatClockTime(now, true),
+            type: 'ClockTick'
+        });
+
+        // Waiting backdrop fetch stays gated when isIdle() is false
+        resolver.startWaitingBackdropRotation();
+        await flushMicrotasks();
+        expect(client.getResumeItems).not.toHaveBeenCalled();
+
+        // Disabling shouldUpdateClock suppresses further clock ticks
+        clockEnabled = false;
+        now += CLOCK_MINUTE_MS;
+        await vi.advanceTimersByTimeAsync(CLOCK_MINUTE_MS);
+        expect(events).toHaveLength(2);
+
+        // Returning to idle resumes waiting backdrop rotation
+        idle = true;
+        await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS);
+        expect(client.getResumeItems).toHaveBeenCalledTimes(1);
+
+        resolver.stopAll();
+    });
+
+    test('aborts in-flight resolveDetails requests in startWaitingBackdropRotation even when ambient fanart is disabled', async () => {
+        const events: ReceiverEvent[] = [];
+        let capturedSignal: AbortSignal | undefined;
+        let resolveItem: ((item: JellyfinItem) => void) | undefined;
+
+        const client = createMockClient({
+            getItem: vi.fn((_itemId: string, signal?: AbortSignal) => {
+                capturedSignal = signal;
+
+                return new Promise<JellyfinItem>((resolve) => {
+                    resolveItem = resolve;
+                });
+            })
+        });
+
+        const resolver = createOverlayResolver({
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getClient: () => client,
+            getClock24h: () => false,
+            getDisplaySupported: () => true,
+            isDisposed: () => false,
+            isIdle: () => true,
+            nowMs: () => Date.UTC(2026, 0, 1, 12, 0),
+            preloadImage: (url) => Promise.resolve(url),
+            shouldRotateFanart: () => false
+        });
+
+        const pendingDetails = resolver.resolveDetails('item-1');
+
+        expect(capturedSignal?.aborted).toBe(false);
+
+        resolver.startWaitingBackdropRotation();
+        expect(capturedSignal?.aborted).toBe(true);
+
+        resolveItem?.(SAMPLE_ITEM);
+        await pendingDetails;
+
+        expect(client.getResumeItems).not.toHaveBeenCalled();
+        expect(events).toStrictEqual([]);
     });
 });

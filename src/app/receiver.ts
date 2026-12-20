@@ -6,10 +6,15 @@ import {
     LEGACY_CONNECTSDK_NAMESPACE,
     TINKERNORTH_CUSTOM_NAMESPACE
 } from '../cast/connectSdkAdapter';
-import type { CastQueueSyncItem, CastRuntimePort } from '../cast/types';
+import type {
+    CastDeviceUiCapabilities,
+    CastQueueSyncItem,
+    CastRuntimePort
+} from '../cast/types';
 import { buildDeviceProfile } from '../domain/deviceProfile';
 import {
     getStreamByIndex,
+    isAudiobookItem,
     secondsToTicks,
     ticksToSeconds
 } from '../domain/mediaSource';
@@ -22,11 +27,13 @@ import { reduceReceiver } from '../domain/reducer';
 import { computePositionTicks } from '../domain/reporting';
 import {
     createInitialState,
+    type OverlayTimerId,
     type PlaybackTelemetry,
     type PlayOptions,
     type ReceiverEffect,
     type ReceiverEvent,
-    type ReceiverState
+    type ReceiverState,
+    type SyncPlayGroupStatus
 } from '../domain/state';
 import { resolveTextTrackStyle } from '../domain/subtitles';
 import { deriveViewModel } from '../domain/viewModel';
@@ -39,6 +46,7 @@ import {
 } from '../jellyfin/client';
 import type {
     GeneralCommandData,
+    JellyfinItem,
     MediaStream,
     PlayRequestData,
     PlaystateRequestData,
@@ -56,7 +64,10 @@ import {
 } from '../subtitles/canvasSubtitleRenderer';
 import type { DomRenderer } from '../ui/renderer';
 import { bindCastRuntime } from './castBindings';
-import { resolveRequestedItems, resolveShuffleItems } from './itemResolution';
+import {
+    resolveRequestedItemsWithMeta,
+    resolveShuffleItems
+} from './itemResolution';
 import { createMediaEnricher } from './mediaEnricher';
 import { createOverlayResolver } from './overlayResolver';
 import {
@@ -94,8 +105,10 @@ export interface ReceiverController {
     readonly start: () => void;
 }
 
+const ERROR_COUNTDOWN_TICK_MS = 1_000;
 const MAX_SYNC_PLAY_DELAY_MS = 10_000;
 const SEEK_STEP_TICKS = secondsToTicks(30);
+const SYNC_PLAY_PENDING_THRESHOLD_MS = 250;
 const TRANSCODER_PING_MIN_GAP_MS = 5_000;
 
 const TELEMETRY_KEYS: readonly (keyof PlaybackTelemetry)[] = Object.freeze([
@@ -180,6 +193,77 @@ function parseIntegerArg(raw: unknown): number | undefined {
 }
 
 /**
+ * Parse a Jellyfin SyncPlay group state string into a lowercase SyncPlayGroupStatus.
+ * @param value - Untrusted State field from SyncPlayGroupUpdate.Data.
+ * @returns Normalized SyncPlayGroupStatus or undefined when unrecognized.
+ */
+function parseSyncPlayGroupStatus(
+    value: unknown
+): SyncPlayGroupStatus | undefined {
+    switch (value) {
+        case 'Idle':
+            return 'idle';
+        case 'Paused':
+            return 'paused';
+        case 'Playing':
+            return 'playing';
+        case 'Waiting':
+            return 'waiting';
+        default:
+            return undefined;
+    }
+}
+
+/**
+ * Extract non-empty trimmed participant display names from an untrusted SyncPlay Participants array.
+ * @param value - Untrusted Participants field from SyncPlayGroupUpdate.Data.
+ * @returns Frozen array of participant names, or undefined when value is not an array.
+ */
+function parseSyncPlayParticipants(
+    value: unknown
+): readonly string[] | undefined {
+    if (!Array.isArray(value)) {
+        return undefined;
+    }
+
+    return Object.freeze(
+        value
+            .filter((entry): entry is string => typeof entry === 'string')
+            .map((entry) => entry.trim())
+            .filter((entry) => entry.length > 0)
+    );
+}
+
+/**
+ * Map a scheduled SyncPlayCommandType to a SyncPlayCommandPending action label.
+ * @param command - Incoming SyncPlayCommandType.
+ * @returns Pending action ('pause' | 'seek' | 'unpause'), or null when no resync capsule applies.
+ */
+function resolveSyncPlayPendingAction(
+    command: SyncPlayCommandData['Command']
+): 'pause' | 'seek' | 'unpause' | null {
+    switch (command) {
+        case 'Pause':
+            return 'pause';
+        case 'Seek':
+            return 'seek';
+        case 'Unpause':
+            return 'unpause';
+        default:
+            return null;
+    }
+}
+
+/**
+ * Determine whether a Jellyfin item renders on an audio-first screen (Music or Audiobook) that shows the ambient clock.
+ * @param item - Candidate Jellyfin item.
+ * @returns True when the item is an audiobook or audio track.
+ */
+function isAudioOrAudiobook(item: JellyfinItem | null | undefined): boolean {
+    return isAudiobookItem(item) || item?.MediaType?.toLowerCase() === 'audio';
+}
+
+/**
  * Resolve the active video aspect ratio (width / height) for subtitle viewport anchoring, or null when idle or audio-only.
  * @param state - Current ReceiverState.
  * @returns Positive finite aspect ratio or null.
@@ -240,13 +324,19 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             requestAnimationFrame: deps.requestAnimationFrame
         });
 
+    const overlayTimers = new Map<
+        OverlayTimerId,
+        ReturnType<typeof setTimeout>
+    >();
     let activeLoadAbort: AbortController | null = null;
     let apiClient: JellyfinClient | null = null;
     let disposed = false;
+    let errorCountdownTimer: ReturnType<typeof setInterval> | null = null;
     let lastTranscoderCheckInMs = 0;
+    let photoPrefetchController: AbortController | null = null;
     let shutdownDispatched = false;
     let stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
-    let state: ReceiverState = createInitialState();
+    let state: ReceiverState = createInitialState('starting');
     let syncPlayTimer: ReturnType<typeof setTimeout> | null = null;
     let transcoderPingTimer: ReturnType<typeof setInterval> | null = null;
     let unbindCast: (() => void) | null = null;
@@ -304,6 +394,175 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
+     * Forward Cast device UI input capabilities to the DOM renderer when supported.
+     * @param uiCaps - Device input/UI capabilities snapshot.
+     */
+    function applyDeviceUiCapabilities(uiCaps: CastDeviceUiCapabilities): void {
+        deps.renderer.setDeviceUiCapabilities?.(uiCaps);
+    }
+
+    /**
+     * Cancel and remove a single scheduled overlay timer by identifier.
+     * @param timerId - OverlayTimerId to cancel.
+     */
+    function cancelOverlayTimer(timerId: OverlayTimerId): void {
+        const existing = overlayTimers.get(timerId);
+
+        if (existing !== undefined) {
+            clearTimeout(existing);
+            overlayTimers.delete(timerId);
+        }
+    }
+
+    /**
+     * Cancel and remove every active overlay timer during disposal or shutdown.
+     */
+    function clearAllOverlayTimers(): void {
+        for (const timer of overlayTimers.values()) {
+            clearTimeout(timer);
+        }
+
+        overlayTimers.clear();
+    }
+
+    /**
+     * Schedule (or replace) a one-shot overlay timer dispatching its corresponding lifecycle event when it fires.
+     * @param timerId - OverlayTimerId identifying the timer slot.
+     * @param delayMs - Delay in milliseconds before firing.
+     */
+    function scheduleOverlayTimer(
+        timerId: OverlayTimerId,
+        delayMs: number
+    ): void {
+        cancelOverlayTimer(timerId);
+
+        const safeDelayMs = Math.max(0, delayMs);
+        const handle = setTimeout(() => {
+            overlayTimers.delete(timerId);
+
+            switch (timerId) {
+                case 'error_return':
+                    dispatch({ type: 'ErrorScreenExpired' });
+                    break;
+                case 'network_retry':
+                    dispatch({ type: 'NetworkRetryTriggered' });
+                    break;
+                case 'photo_slide':
+                    dispatch({ type: 'PhotoAdvanceRequested' });
+                    break;
+                default:
+                    dispatch({ type: 'OverlayTimerExpired' });
+                    break;
+            }
+        }, safeDelayMs);
+
+        overlayTimers.set(timerId, handle);
+    }
+
+    /**
+     * Render the current ReceiverState using the latest wall-clock timestamp.
+     */
+    function renderCurrent(): void {
+        deps.renderer.render(deriveViewModel(state, nowMs()));
+    }
+
+    /**
+     * Stop the 1-second live error-screen countdown ticker when active.
+     */
+    function clearErrorCountdownTimer(): void {
+        if (errorCountdownTimer !== null) {
+            clearInterval(errorCountdownTimer);
+            errorCountdownTimer = null;
+        }
+    }
+
+    /**
+     * Start an idempotent 1-second live countdown render ticker while a recovery error deadline is active.
+     */
+    function startErrorCountdownTimer(): void {
+        if (errorCountdownTimer !== null) {
+            return;
+        }
+
+        errorCountdownTimer = setInterval(() => {
+            renderCurrent();
+        }, ERROR_COUNTDOWN_TICK_MS);
+    }
+
+    /**
+     * Abort and clear any in-flight photo image preload.
+     */
+    function cancelPhotoPrefetch(): void {
+        photoPrefetchController?.abort();
+        photoPrefetchController = null;
+    }
+
+    /**
+     * Preload a photo URL with AbortSignal cancellation, dispatching PhotoLoaded on success or PlaybackResolutionFailed on load failure for the active loading photo.
+     * @param url - Photo image URL to preload.
+     * @param expectedItemId - Active loading photo item ID, or null for silent background next-slide prefetch.
+     */
+    function prefetchPhotoUrl(
+        url: string,
+        expectedItemId: string | null
+    ): void {
+        cancelPhotoPrefetch();
+
+        const controller = new AbortController();
+
+        photoPrefetchController = controller;
+
+        void (async (): Promise<void> => {
+            let loadedUrl: string | null;
+
+            try {
+                loadedUrl = await deps.renderer.preloadImage(
+                    url,
+                    controller.signal
+                );
+            } catch {
+                loadedUrl = null;
+            }
+
+            if (photoPrefetchController === controller) {
+                photoPrefetchController = null;
+            }
+
+            if (
+                disposed ||
+                controller.signal.aborted ||
+                expectedItemId === null
+            ) {
+                return;
+            }
+
+            if (
+                state.phase !== 'loading' ||
+                state.session.itemId !== expectedItemId
+            ) {
+                return;
+            }
+
+            if (loadedUrl !== null) {
+                dispatch({
+                    itemId: expectedItemId,
+                    type: 'PhotoLoaded'
+                });
+
+                return;
+            }
+
+            dispatch({
+                errorCode: 'PhotoLoadFailed',
+                generation: state.loadGeneration,
+                httpStatus: 404,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            });
+        })();
+    }
+
+    /**
      * Re-probe CAF device capabilities after EventType.READY once HDMI EDID has settled.
      */
     function refreshCapabilities(): void {
@@ -325,7 +584,17 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         isDisposed: (): boolean => disposed,
         isIdle: (): boolean => state.phase === 'idle',
         nowMs,
-        preloadImage: deps.renderer.preloadImage
+        onDetailsFailed: (itemId: string): void => {
+            dispatch({ itemId, type: 'DetailsLoadFailed' });
+        },
+        preloadImage: deps.renderer.preloadImage,
+        shouldRotateFanart: (): boolean =>
+            state.preferences.showAmbientFanart &&
+            state.overlayIntent === 'waiting',
+        shouldUpdateClock: (): boolean =>
+            state.phase === 'idle' ||
+            state.phase === 'paused' ||
+            isAudioOrAudiobook(state.session.item)
     });
 
     const mediaEnricher = createMediaEnricher({
@@ -626,10 +895,25 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         const rawWhen: unknown = data.When;
         const whenMs =
             typeof rawWhen === 'string' ? Date.parse(rawWhen) : Number.NaN;
-        const rawDelayMs = Number.isFinite(whenMs) ? whenMs - nowMs() : 0;
+        const currentNowMs = nowMs();
+        const rawDelayMs = Number.isFinite(whenMs) ? whenMs - currentNowMs : 0;
 
         if (rawDelayMs > 0) {
             const delayMs = Math.min(MAX_SYNC_PLAY_DELAY_MS, rawDelayMs);
+
+            if (delayMs > SYNC_PLAY_PENDING_THRESHOLD_MS) {
+                const pendingAction = resolveSyncPlayPendingAction(
+                    data.Command
+                );
+
+                if (pendingAction !== null) {
+                    dispatch({
+                        action: pendingAction,
+                        type: 'SyncPlayCommandPending',
+                        untilMs: currentNowMs + delayMs
+                    });
+                }
+            }
 
             syncPlayTimer = setTimeout(() => {
                 syncPlayTimer = null;
@@ -643,29 +927,50 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
-     * Track SyncPlay group membership changes broadcast over the Jellyfin WebSocket.
+     * Track SyncPlay group membership and state updates broadcast over the Jellyfin WebSocket.
      * @param data - Incoming SyncPlayGroupUpdateData payload.
      */
     function handleWebSocketSyncPlayGroupUpdate(
         data: SyncPlayGroupUpdateData
     ): void {
-        const rawGroupId: unknown = data.GroupId;
-
-        if (
-            data.Type === 'GroupJoined' &&
-            typeof rawGroupId === 'string' &&
-            rawGroupId.length > 0
-        ) {
-            dispatch({
-                groupId: rawGroupId,
-                type: 'SyncPlayStateChanged'
-            });
-        } else if (data.Type === 'GroupLeft' || data.Type === 'NotInGroup') {
+        if (data.Type === 'GroupLeft' || data.Type === 'NotInGroup') {
             dispatch({
                 groupId: null,
                 type: 'SyncPlayStateChanged'
             });
+
+            return;
         }
+
+        const rawGroupId: unknown = data.GroupId;
+        const incomingGroupId =
+            typeof rawGroupId === 'string' && rawGroupId.length > 0
+                ? rawGroupId
+                : null;
+        const payload = isRecord(data.Data) ? data.Data : undefined;
+        const groupName = readNonEmptyString(payload?.['GroupName']);
+        const groupState = parseSyncPlayGroupStatus(payload?.['State']);
+        const participants = parseSyncPlayParticipants(
+            payload?.['Participants']
+        );
+        const targetGroupId =
+            data.Type === 'GroupJoined'
+                ? incomingGroupId
+                : data.Type === 'StateUpdate'
+                  ? (incomingGroupId ?? state.syncPlayGroupId)
+                  : null;
+
+        if (targetGroupId === null) {
+            return;
+        }
+
+        dispatch({
+            groupId: targetGroupId,
+            ...(groupName !== undefined ? { groupName } : {}),
+            ...(groupState !== undefined ? { groupState } : {}),
+            ...(participants !== undefined ? { participants } : {}),
+            type: 'SyncPlayStateChanged'
+        });
     }
 
     const jellyfinWs = createJellyfinWebSocket({
@@ -674,6 +979,13 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             onGeneralCommand: handleWebSocketGeneralCommand,
             onPlay: handleWebSocketPlay,
             onPlaystate: handleWebSocketPlaystate,
+            onStatusChange: (status, attempt): void => {
+                dispatch({
+                    attempt,
+                    status,
+                    type: 'WebSocketStatusChanged'
+                });
+            },
             onSyncPlayCommand: handleWebSocketSyncPlayCommand,
             onSyncPlayGroupUpdate: handleWebSocketSyncPlayGroupUpdate
         }
@@ -811,6 +1123,18 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             case 'PrefetchNextItem':
                 void mediaEnricher.prefetchNextItem(effect.item);
                 break;
+            case 'PrefetchPhoto':
+                prefetchPhotoUrl(
+                    effect.url,
+                    state.phase === 'loading' ? state.session.itemId : null
+                );
+                break;
+            case 'ScheduleOverlayTimer':
+                scheduleOverlayTimer(effect.timerId, effect.delayMs);
+                break;
+            case 'CancelOverlayTimer':
+                cancelOverlayTimer(effect.timerId);
+                break;
             case 'LoadClientSubtitle':
                 if (state.phase === 'playing') {
                     subtitleRenderer.startAnimationLoop?.(getEffectiveTimeSec);
@@ -879,6 +1203,13 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             }
             case 'ReportCapabilities': {
                 withApiClient((client) => {
+                    if (state.bootStage !== 'ready') {
+                        dispatch({
+                            stage: 'contacting_jellyfin',
+                            type: 'BootStageChanged'
+                        });
+                    }
+
                     void (async (): Promise<void> => {
                         try {
                             const bitrate = await bitrateResolver.resolve({
@@ -906,6 +1237,13 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                             });
                         } catch {
                             return;
+                        } finally {
+                            if (!disposed && state.bootStage !== 'ready') {
+                                dispatch({
+                                    stage: 'ready',
+                                    type: 'BootStageChanged'
+                                });
+                            }
                         }
                     })();
                 });
@@ -918,12 +1256,14 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                     void (async (): Promise<void> => {
                         try {
-                            const items = await resolveRequestedItems(
-                                client,
-                                effect.options.items,
-                                playNow,
-                                signal
-                            );
+                            const { cinemaIntroCount, items } =
+                                await resolveRequestedItemsWithMeta(
+                                    client,
+                                    effect.options.items,
+                                    playNow,
+                                    signal,
+                                    state.preferences.enableCinemaIntros
+                                );
 
                             if (signal?.aborted || disposed) {
                                 return;
@@ -931,6 +1271,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                             if (playNow) {
                                 dispatch({
+                                    cinemaIntroCount,
                                     generation: effect.generation,
                                     items,
                                     options: effect.options,
@@ -1112,12 +1453,15 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                     try {
                         await deps.castRuntime.loadMedia(effect.loadSpec);
                     } catch {
-                        if (!disposed) {
+                        if (
+                            !disposed &&
+                            state.loadGeneration === effect.generation
+                        ) {
                             dispatch({
-                                errorCode: 'LoadFailed',
-                                generation: effect.generation,
-                                isConnectionError: false,
-                                type: 'PlaybackResolutionFailed'
+                                currentMediaTimeSec: 0,
+                                detailedErrorCode: 'LOAD_FAILED',
+                                recoverable: false,
+                                type: 'PlayerError'
                             });
                         }
                     }
@@ -1261,6 +1605,9 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
         if (event.type === 'StopRequested') {
             clearSyncPlayTimer();
+            cancelPhotoPrefetch();
+        } else if (event.type === 'PlayRequested') {
+            cancelPhotoPrefetch();
         }
 
         if (state.phase !== 'buffering') {
@@ -1301,8 +1648,15 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         }
 
         const nextState = state;
+        const viewModel = deriveViewModel(nextState, currentNowMs);
 
-        deps.renderer.render(deriveViewModel(nextState, currentNowMs));
+        deps.renderer.render(viewModel);
+
+        if (viewModel.errorCountdownSec !== null) {
+            startErrorCountdownTimer();
+        } else {
+            clearErrorCountdownTimer();
+        }
 
         const prevVerticalPosition =
             prevState.subtitleAppearance?.verticalPosition ?? null;
@@ -1352,12 +1706,42 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         }
 
         if (
-            (event.type === 'PreferencesLoaded' ||
-                event.type === 'UpdatePreferencesRequested') &&
-            prevState.preferences.ambientClock24h !==
-                nextState.preferences.ambientClock24h
+            (prevState.phase !== 'paused' && nextState.phase === 'paused') ||
+            (event.type === 'PlayerPlaying' &&
+                isAudioOrAudiobook(nextState.session.item)) ||
+            (!isAudioOrAudiobook(prevState.session.item) &&
+                isAudioOrAudiobook(nextState.session.item)) ||
+            prevState.locale !== nextState.locale
         ) {
             overlayResolver.refreshClock();
+        }
+
+        if (
+            event.type === 'PreferencesLoaded' ||
+            event.type === 'UpdatePreferencesRequested'
+        ) {
+            if (
+                prevState.preferences.ambientClock24h !==
+                nextState.preferences.ambientClock24h
+            ) {
+                overlayResolver.refreshClock();
+            }
+
+            if (
+                prevState.preferences.showAmbientFanart !==
+                nextState.preferences.showAmbientFanart
+            ) {
+                if (nextState.preferences.showAmbientFanart) {
+                    if (
+                        nextState.phase === 'idle' &&
+                        nextState.overlayIntent === 'waiting'
+                    ) {
+                        overlayResolver.startWaitingBackdropRotation();
+                    }
+                } else {
+                    overlayResolver.stopBackdropRotation();
+                }
+            }
         }
     }
 
@@ -1369,7 +1753,13 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             return;
         }
 
-        deps.renderer.render(deriveViewModel(state, nowMs()));
+        const initialUiCaps = deps.castRuntime.getDeviceUiCapabilities?.();
+
+        if (initialUiCaps) {
+            applyDeviceUiCapabilities(initialUiCaps);
+        }
+
+        renderCurrent();
         overlayResolver.startClock();
         unbindCast = bindCastRuntime({
             castRuntime: deps.castRuntime,
@@ -1377,21 +1767,22 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             dispatch,
             getState: (): ReceiverState => state,
             nowMs,
+            onDeviceUiCapabilities: applyDeviceUiCapabilities,
             onReady: (): void => {
                 refreshCapabilities();
                 overlayResolver.startClock();
-                deps.renderer.render(deriveViewModel(state, nowMs()));
+                renderCurrent();
             },
             onShutdown: (): void => {
                 shutdownDispatched = true;
-                dispose();
+                disposeInternal(true);
             }
         });
         deps.castRuntime.start();
     }
 
     /**
-     * Dispatch ShutdownRequested once so active transcodes flush with keepalive, then dispose.
+     * Dispatch ShutdownRequested once so active transcodes flush with keepalive, then dispose while preserving the shutdown curtain.
      */
     function shutdown(): void {
         if (disposed || shutdownDispatched) {
@@ -1403,13 +1794,14 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             currentMediaTimeSec: deps.castRuntime.getCurrentTimeSec(),
             type: 'ShutdownRequested'
         });
-        dispose();
+        disposeInternal(true);
     }
 
     /**
      * Tear down every listener, interceptor, timer, WebSocket, subtitle renderer, and AbortController cleanly and idempotently.
+     * @param preserveShutdownCurtain - True during shutdown to preserve the body.is-shutting-down fade-to-black curtain.
      */
-    function dispose(): void {
+    function disposeInternal(preserveShutdownCurtain: boolean): void {
         if (disposed) {
             return;
         }
@@ -1417,6 +1809,9 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         disposed = true;
         activeLoadAbort?.abort();
         activeLoadAbort = null;
+        cancelPhotoPrefetch();
+        clearAllOverlayTimers();
+        clearErrorCountdownTimer();
         clearStallWatchdog();
         clearSyncPlayTimer();
         jellyfinWs.dispose();
@@ -1432,7 +1827,14 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             unbindCast = null;
         }
 
-        deps.renderer.dispose();
+        deps.renderer.dispose(preserveShutdownCurtain);
+    }
+
+    /**
+     * Tear down every listener, interceptor, timer, WebSocket, subtitle renderer, and AbortController cleanly and idempotently.
+     */
+    function dispose(): void {
+        disposeInternal(false);
     }
 
     return Object.freeze({

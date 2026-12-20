@@ -1,6 +1,108 @@
 import type { JellyfinClient } from '../jellyfin/client';
 import type { ItemsQuery, JellyfinItem } from '../jellyfin/types';
 
+export interface ResolvedItemsResult {
+    readonly cinemaIntroCount: number;
+    readonly items: readonly JellyfinItem[];
+}
+
+/**
+ * Resolve containers, playlists, artists, genres, smart episode continuations, and optional Cinema Intros,
+ * returning both the playable item list and how many Cinema Intro pre-roll items were prepended.
+ * @param client - Active JellyfinClient.
+ * @param items - Sender-requested item stubs.
+ * @param smart - When true, expands a single Episode to the rest of its series and optionally prepends Movie intros.
+ * @param signal - Optional AbortSignal.
+ * @param enableCinemaIntros - When true alongside smart mode, prepends Jellyfin Cinema Intros before a single Movie.
+ * @returns Frozen ResolvedItemsResult containing resolved items and cinemaIntroCount.
+ */
+export async function resolveRequestedItemsWithMeta(
+    client: JellyfinClient,
+    items: readonly JellyfinItem[],
+    smart: boolean,
+    signal?: AbortSignal,
+    enableCinemaIntros = false
+): Promise<ResolvedItemsResult> {
+    const [first] = items;
+
+    if (!first) {
+        return Object.freeze({ cinemaIntroCount: 0, items: [] });
+    }
+
+    if (first.Type === 'Playlist') {
+        const res = await client.getItems({ parentId: first.Id }, signal);
+
+        return Object.freeze({ cinemaIntroCount: 0, items: res.Items ?? [] });
+    }
+
+    if (first.Type === 'MusicArtist') {
+        const res = await client.getItems(
+            {
+                artistIds: first.Id ? [first.Id] : undefined,
+                filters: ['IsNotFolder'],
+                mediaTypes: ['Audio'],
+                recursive: true,
+                sortBy: ['SortName']
+            },
+            signal
+        );
+
+        return Object.freeze({ cinemaIntroCount: 0, items: res.Items ?? [] });
+    }
+
+    if (first.Type === 'MusicGenre') {
+        const res = await client.getItems(
+            {
+                filters: ['IsNotFolder'],
+                genres: first.Name ? [first.Name] : undefined,
+                mediaTypes: ['Audio'],
+                recursive: true,
+                sortBy: ['SortName']
+            },
+            signal
+        );
+
+        return Object.freeze({ cinemaIntroCount: 0, items: res.Items ?? [] });
+    }
+
+    if (first.IsFolder) {
+        const res = await client.getItems(
+            {
+                filters: ['IsNotFolder'],
+                mediaTypes: ['Audio', 'Photo', 'Video'],
+                parentId: first.Id,
+                recursive: true,
+                sortBy: ['SortName']
+            },
+            signal
+        );
+
+        return Object.freeze({ cinemaIntroCount: 0, items: res.Items ?? [] });
+    }
+
+    if (smart && first.Type === 'Episode' && items.length === 1) {
+        const expanded = await expandSmartEpisodeQueue(
+            client,
+            first,
+            items,
+            signal
+        );
+
+        return Object.freeze({ cinemaIntroCount: 0, items: expanded });
+    }
+
+    if (smart && enableCinemaIntros) {
+        const withIntros = await resolveWithCinemaIntros(client, items, signal);
+
+        return Object.freeze({
+            cinemaIntroCount: withIntros.length - items.length,
+            items: withIntros
+        });
+    }
+
+    return Object.freeze({ cinemaIntroCount: 0, items });
+}
+
 /**
  * Resolve containers, playlists, artists, genres, smart episode continuations, and optional Cinema Intros.
  * @param client - Active JellyfinClient.
@@ -17,72 +119,15 @@ export async function resolveRequestedItems(
     signal?: AbortSignal,
     enableCinemaIntros = false
 ): Promise<readonly JellyfinItem[]> {
-    const [first] = items;
+    const resolved = await resolveRequestedItemsWithMeta(
+        client,
+        items,
+        smart,
+        signal,
+        enableCinemaIntros
+    );
 
-    if (!first) {
-        return [];
-    }
-
-    if (first.Type === 'Playlist') {
-        const res = await client.getItems({ parentId: first.Id }, signal);
-
-        return res.Items ?? [];
-    }
-
-    if (first.Type === 'MusicArtist') {
-        const res = await client.getItems(
-            {
-                artistIds: first.Id ? [first.Id] : undefined,
-                filters: ['IsNotFolder'],
-                mediaTypes: ['Audio'],
-                recursive: true,
-                sortBy: ['SortName']
-            },
-            signal
-        );
-
-        return res.Items ?? [];
-    }
-
-    if (first.Type === 'MusicGenre') {
-        const res = await client.getItems(
-            {
-                filters: ['IsNotFolder'],
-                genres: first.Name ? [first.Name] : undefined,
-                mediaTypes: ['Audio'],
-                recursive: true,
-                sortBy: ['SortName']
-            },
-            signal
-        );
-
-        return res.Items ?? [];
-    }
-
-    if (first.IsFolder) {
-        const res = await client.getItems(
-            {
-                filters: ['IsNotFolder'],
-                mediaTypes: ['Audio', 'Photo', 'Video'],
-                parentId: first.Id,
-                recursive: true,
-                sortBy: ['SortName']
-            },
-            signal
-        );
-
-        return res.Items ?? [];
-    }
-
-    if (smart && first.Type === 'Episode' && items.length === 1) {
-        return expandSmartEpisodeQueue(client, first, items, signal);
-    }
-
-    if (smart && enableCinemaIntros) {
-        return resolveWithCinemaIntros(client, items, signal);
-    }
-
-    return items;
+    return resolved.items;
 }
 
 /**

@@ -1,6 +1,9 @@
-import type { ChapterInfo } from '../../jellyfin/types';
+import type { ChapterInfo, MediaStream } from '../../jellyfin/types';
+import { formatTimestampLabel, resolveCurrentChapterName } from '../formatting';
+import { t } from '../i18n';
 import {
     getStreamByIndex,
+    isPhotoItem,
     secondsToTicks,
     ticksToSeconds
 } from '../mediaSource';
@@ -17,7 +20,11 @@ import {
     retreatQueue,
     shuffleRemainingQueue
 } from '../queue';
-import { computePositionTicks, patchPlaybackSession } from '../reporting';
+import {
+    computePositionTicks,
+    createEmptySession,
+    patchPlaybackSession
+} from '../reporting';
 import { evaluateMediaSegments, formatSegmentSkipLabel } from '../segments';
 import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
 import { resolveSubtitleSwitchAction } from '../subtitles';
@@ -28,24 +35,136 @@ import {
     buildFontAttachmentEffect,
     buildProgressPair,
     buildReloadOptions,
+    cancelErrorTimers,
     clampPlaybackRate,
     commitPlaybackLoad,
     createClearedPlaybackFields,
+    createOsdToast,
+    createStartLoadingFields,
     maybeCloseLiveStreamEffect,
+    OSD_TOAST_DURATION_MS,
+    PHOTO_CAPTION_DURATION_MS,
     type ReduceResult,
-    transition
+    resolveNextCinemaIntroFeatureTitle,
+    SEGMENT_TOAST_DURATION_MS,
+    transition,
+    TRICKPLAY_VISIBLE_DURATION_MS
 } from './helpers';
 
 const PREVIOUS_CHAPTER_RESTART_THRESHOLD_TICKS = secondsToTicks(3);
-const SEGMENT_TOAST_DURATION_MS = 3_500;
-const TRICKPLAY_VISIBLE_DURATION_MS = 3_000;
 
 /**
- * Compute updated Trickplay preview state and tile-fetch effect for a target seek position.
+ * Format a concise human-readable audio or subtitle track label for OSD toasts.
+ * @param stream - Matched MediaStream metadata, if available.
+ * @param fallbackPrefix - Fallback label prefix (e.g. 'Audio' or 'Subtitle').
+ * @param index - Numeric Jellyfin stream index.
+ * @returns Human-readable track display label.
+ */
+function formatStreamTrackLabel(
+    stream: MediaStream | undefined,
+    fallbackPrefix: string,
+    index: number
+): string {
+    const displayTitle = stream?.DisplayTitle?.trim();
+
+    if (displayTitle) {
+        return displayTitle;
+    }
+
+    const language = stream?.Language?.trim();
+
+    if (language) {
+        return language.toUpperCase();
+    }
+
+    return `${fallbackPrefix} ${index}`;
+}
+
+/**
+ * Pause an active photo slideshow directly in the reducer without invoking CAF video playback controls.
+ * @param state - Current ReceiverState displaying a photo.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult transitioning to paused with slideshow timers cancelled.
+ */
+function pausePhoto(state: ReceiverState, nowMs: number): ReduceResult {
+    const nextState: ReceiverState = {
+        ...state,
+        bufferingSinceMs: null,
+        pausedSinceMs: nowMs,
+        phase: 'paused'
+    };
+    const { params, senderData } = buildProgressPair(nextState, 0);
+    const effects: ReceiverEffect[] = [
+        { timerId: 'photo_slide', type: 'CancelOverlayTimer' },
+        { timerId: 'photo_caption', type: 'CancelOverlayTimer' },
+        {
+            broadcastType: 'playstatechange',
+            params,
+            reportToServer: Boolean(nextState.session.itemId),
+            senderData,
+            type: 'ReportProgress'
+        }
+    ];
+
+    if (state.preferences.pauseDimDelaySec > 0) {
+        effects.push({
+            delayMs: state.preferences.pauseDimDelaySec * 1_000,
+            timerId: 'pause_dim',
+            type: 'ScheduleOverlayTimer'
+        });
+    }
+
+    return transition(nextState, effects);
+}
+
+/**
+ * Resume a paused photo slideshow directly in the reducer, scheduling caption fade and slide advance timers.
+ * @param state - Current ReceiverState displaying a photo.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult transitioning to playing.
+ */
+function unpausePhoto(state: ReceiverState, nowMs: number): ReduceResult {
+    const nextState: ReceiverState = {
+        ...state,
+        bufferingSinceMs: null,
+        pausedSinceMs: null,
+        phase: 'playing',
+        photoCaptionVisibleUntilMs: nowMs + PHOTO_CAPTION_DURATION_MS
+    };
+    const { params, senderData } = buildProgressPair(nextState, 0);
+    const effects: ReceiverEffect[] = [
+        { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
+        {
+            delayMs: PHOTO_CAPTION_DURATION_MS,
+            timerId: 'photo_caption',
+            type: 'ScheduleOverlayTimer'
+        },
+        {
+            broadcastType: 'playstatechange',
+            params,
+            reportToServer: Boolean(nextState.session.itemId),
+            senderData,
+            type: 'ReportProgress'
+        }
+    ];
+
+    if (state.preferences.photoSlideshowSec > 0) {
+        effects.push({
+            delayMs: state.preferences.photoSlideshowSec * 1_000,
+            timerId: 'photo_slide',
+            type: 'ScheduleOverlayTimer'
+        });
+    }
+
+    return transition(nextState, effects);
+}
+
+/**
+ * Compute updated Trickplay preview state, tile-fetch effect, and expiry timer for a target seek position.
  * @param state - Current ReceiverState.
  * @param positionSec - Target seek position in seconds.
  * @param nowMs - Current timestamp in milliseconds.
- * @returns Updated ReceiverState fragment and optional FetchTrickplayTile effects.
+ * @returns Updated ReceiverState fragment and optional Trickplay effects.
  */
 function resolveSeekTrickplayUpdate(
     state: ReceiverState,
@@ -74,7 +193,14 @@ function resolveSeekTrickplayUpdate(
             : 0
     };
     const trickplayEffects: readonly ReceiverEffect[] = preview
-        ? [{ type: 'FetchTrickplayTile', url: preview.url }]
+        ? [
+              { type: 'FetchTrickplayTile', url: preview.url },
+              {
+                  delayMs: TRICKPLAY_VISIBLE_DURATION_MS,
+                  timerId: 'trickplay',
+                  type: 'ScheduleOverlayTimer'
+              }
+          ]
         : [];
 
     return { nextState, trickplayEffects };
@@ -109,11 +235,13 @@ function extractSortedChapterStarts(
  * Seek directly on CAF when client-seekable, or reload the server-transcoded stream at targetTicks.
  * @param state - Current ReceiverState.
  * @param targetTicks - Target playback position in Jellyfin ticks.
+ * @param trailingEffects - Optional side effects appended after seek/reload effects.
  * @returns Frozen ReduceResult.
  */
 function seekOrReloadTicks(
     state: ReceiverState,
-    targetTicks: number
+    targetTicks: number,
+    trailingEffects: readonly ReceiverEffect[]
 ): ReduceResult {
     const positionSec = ticksToSeconds(targetTicks);
 
@@ -131,16 +259,19 @@ function seekOrReloadTicks(
                 reportToServer: true,
                 senderData,
                 type: 'ReportProgress'
-            }
+            },
+            ...trailingEffects
         ]);
     }
 
-    return beginStreamReload(
+    const reload = beginStreamReload(
         state,
         buildReloadOptions(state.session, {
             startPositionTicks: targetTicks
         })
     );
+
+    return transition(reload.state, [...reload.effects, ...trailingEffects]);
 }
 
 /**
@@ -169,12 +300,18 @@ export function handlePlayRequested(
     return transition(
         {
             ...state,
-            errorBanner: null,
+            ...createStartLoadingFields(),
+            cinemaIntroFeatureTitle: null,
             loadGeneration: generation,
             pendingItem: event.options.items[0] ?? null,
+            pendingPlayOptions: event.options,
             phase: 'resolving'
         },
         [
+            ...cancelErrorTimers(),
+            { timerId: 'buffering', type: 'CancelOverlayTimer' },
+            { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
+            { timerId: 'osd', type: 'CancelOverlayTimer' },
             { type: 'StopBackdropRotation' },
             {
                 generation,
@@ -201,12 +338,18 @@ export function handleShuffleRequested(
     return transition(
         {
             ...state,
-            errorBanner: null,
+            ...createStartLoadingFields(),
+            cinemaIntroFeatureTitle: null,
             loadGeneration: generation,
             pendingItem: event.item,
+            pendingPlayOptions: event.options,
             phase: 'resolving'
         },
         [
+            ...cancelErrorTimers(),
+            { timerId: 'buffering', type: 'CancelOverlayTimer' },
+            { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
+            { timerId: 'osd', type: 'CancelOverlayTimer' },
             { type: 'StopBackdropRotation' },
             {
                 generation,
@@ -233,12 +376,18 @@ export function handleInstantMixRequested(
     return transition(
         {
             ...state,
-            errorBanner: null,
+            ...createStartLoadingFields(),
+            cinemaIntroFeatureTitle: null,
             loadGeneration: generation,
             pendingItem: event.item,
+            pendingPlayOptions: event.options,
             phase: 'resolving'
         },
         [
+            ...cancelErrorTimers(),
+            { timerId: 'buffering', type: 'CancelOverlayTimer' },
+            { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
+            { timerId: 'osd', type: 'CancelOverlayTimer' },
             { type: 'StopBackdropRotation' },
             {
                 generation,
@@ -251,7 +400,7 @@ export function handleInstantMixRequested(
 }
 
 /**
- * Stop active playback and invalidate in-flight loads, preserving session metadata for CAF's subsequent MediaFinished.
+ * Stop active playback and invalidate in-flight loads, clearing mediaSource to prevent leaked stats while preserving IDs for CAF's subsequent MediaFinished.
  * @param state - Current ReceiverState.
  * @param event - Incoming StopRequested event.
  * @returns Frozen ReduceResult.
@@ -261,11 +410,46 @@ export function handleStopRequested(
     event: Extract<ReceiverEvent, { type: 'StopRequested' }>
 ): ReduceResult {
     const effects: ReceiverEffect[] = [
+        ...cancelErrorTimers(),
+        { timerId: 'buffering', type: 'CancelOverlayTimer' },
+        { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
+        { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
         { type: 'StopTranscoderPing' },
         { type: 'ClearClientSubtitle' },
         { type: 'ClearFontAttachments' },
         { type: 'ClearTrickplayCache' }
     ];
+
+    if (isPhotoItem(state.session.item)) {
+        effects.push(
+            { timerId: 'photo_slide', type: 'CancelOverlayTimer' },
+            { timerId: 'photo_caption', type: 'CancelOverlayTimer' }
+        );
+
+        if (state.session.itemId && state.session.playSessionId) {
+            const { params, senderData } = buildProgressPair(state, 0);
+
+            effects.push({ params, senderData, type: 'ReportStopped' });
+        }
+
+        if (state.auth !== null) {
+            effects.push({ type: 'StartBackdropRotation' });
+        }
+
+        return transition(
+            {
+                ...state,
+                ...createClearedPlaybackFields(),
+                loadGeneration: state.loadGeneration + 1,
+                overlayIntent: 'waiting',
+                pendingItem: null,
+                phase: 'idle',
+                queue: createEmptyQueue(),
+                session: createEmptySession()
+            },
+            effects
+        );
+    }
 
     if (
         state.session.playMethod === 'Transcode' &&
@@ -289,6 +473,7 @@ export function handleStopRequested(
 
     const nextSession = patchPlaybackSession(state.session, {
         isChangingStream: false,
+        mediaSource: null,
         ...(closeLive ? { liveStreamId: null } : {})
     });
 
@@ -326,8 +511,14 @@ export function handleNextTrackRequested(
         return commitPlaybackLoad(
             {
                 ...state,
+                cinemaIntroFeatureTitle: resolveNextCinemaIntroFeatureTitle(
+                    state.cinemaIntroFeatureTitle,
+                    step.queue
+                ),
+                hasRenderedFirstFrame: false,
                 loadGeneration: generation,
-                queue: step.queue
+                queue: step.queue,
+                recoveryReason: null
             },
             {
                 currentMediaTimeSec: state.currentMediaTimeSec,
@@ -337,7 +528,12 @@ export function handleNextTrackRequested(
                 mediaSource: prefetched.mediaSource
             },
             nowMs,
-            [{ type: 'StopBackdropRotation' }]
+            [
+                ...cancelErrorTimers(),
+                { timerId: 'buffering', type: 'CancelOverlayTimer' },
+                { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
+                { type: 'StopBackdropRotation' }
+            ]
         );
     }
 
@@ -353,6 +549,33 @@ export function handlePreviousTrackRequested(
     state: ReceiverState
 ): ReduceResult {
     return beginQueueStep(state, retreatQueue(state.queue, state.repeatMode));
+}
+
+/**
+ * Advance an active playing photo slideshow to the next queued item, or pause gracefully at the end.
+ * @param state - Current ReceiverState.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handlePhotoAdvanceRequested(
+    state: ReceiverState,
+    nowMs: number
+): ReduceResult {
+    if (!isPhotoItem(state.session.item) || state.phase !== 'playing') {
+        return transition(state);
+    }
+
+    const step = advanceQueue(state.queue, state.repeatMode);
+
+    if (
+        step.item &&
+        state.repeatMode !== 'RepeatOne' &&
+        step.queue.currentIndex !== state.queue.currentIndex
+    ) {
+        return beginQueueStep(state, step);
+    }
+
+    return pausePhoto(state, nowMs);
 }
 
 /**
@@ -526,12 +749,14 @@ export function handleJumpToQueueIndexRequested(
 }
 
 /**
- * Shuffle all remaining upcoming queue items without interrupting the currently playing item.
+ * Shuffle all remaining upcoming queue items without interrupting active playback and show a shuffle OSD toast.
  * @param state - Current ReceiverState.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleShuffleQueueRequested(
-    state: ReceiverState
+    state: ReceiverState,
+    nowMs: number
 ): ReduceResult {
     const nextQueue = shuffleRemainingQueue(state.queue);
 
@@ -539,9 +764,18 @@ export function handleShuffleQueueRequested(
         return transition(state);
     }
 
+    const osd = createOsdToast(
+        'shuffle',
+        'frost',
+        t('shuffleOn', state.locale),
+        nowMs,
+        OSD_TOAST_DURATION_MS
+    );
+
     return transition(
         {
             ...state,
+            osdToast: osd.toast,
             prefetchedNext: null,
             queue: nextQueue
         },
@@ -550,38 +784,57 @@ export function handleShuffleQueueRequested(
                 currentIndex: nextQueue.currentIndex,
                 items: nextQueue.items,
                 type: 'SyncCastQueue'
-            }
+            },
+            osd.effect
         ]
     );
 }
 
 /**
- * Clamp and apply a requested playback speed multiplier on state/session, and on CAF when not originating from native CAF.
+ * Clamp and apply a requested playback speed multiplier on state/session, emit a speed OSD toast when changed, and update CAF when not originating from native CAF.
  * @param state - Current ReceiverState.
  * @param event - Incoming SetPlaybackRateRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleSetPlaybackRateRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'SetPlaybackRateRequested' }>
+    event: Extract<ReceiverEvent, { type: 'SetPlaybackRateRequested' }>,
+    nowMs: number
 ): ReduceResult {
     const playbackRate = clampPlaybackRate(event.playbackRate);
+    const osd =
+        state.session.itemId !== null && playbackRate !== state.playbackRate
+            ? createOsdToast(
+                  'speed',
+                  'frost',
+                  t('speedLabel', state.locale, {
+                      rate: Number(playbackRate.toFixed(2))
+                  }),
+                  nowMs,
+                  OSD_TOAST_DURATION_MS
+              )
+            : null;
     const nextState: ReceiverState = {
         ...state,
+        ...(osd ? { osdToast: osd.toast } : {}),
         playbackRate,
         session: patchPlaybackSession(state.session, { playbackRate })
     };
+    const effects: ReceiverEffect[] = [];
 
-    if (event.fromNativeCaf) {
-        return transition(nextState);
-    }
-
-    return transition(nextState, [
-        {
+    if (!event.fromNativeCaf) {
+        effects.push({
             playbackRate,
             type: 'SetPlayerPlaybackRate'
-        }
-    ]);
+        });
+    }
+
+    if (osd) {
+        effects.push(osd.effect);
+    }
+
+    return transition(nextState, effects);
 }
 
 /**
@@ -611,14 +864,16 @@ export function handleSetMediaSourceIdRequested(
 }
 
 /**
- * Jump to the next chapter whose start timestamp strictly follows the current position.
+ * Jump to the next chapter whose start timestamp strictly follows the current position and emit a chapter OSD toast.
  * @param state - Current ReceiverState.
  * @param event - Incoming NextChapterRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleNextChapterRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'NextChapterRequested' }>
+    event: Extract<ReceiverEvent, { type: 'NextChapterRequested' }>,
+    nowMs: number
 ): ReduceResult {
     if (!state.session.itemId) {
         return transition(state);
@@ -635,18 +890,38 @@ export function handleNextChapterRequested(
         return transition(state);
     }
 
-    return seekOrReloadTicks(state, targetTicks);
+    const label =
+        resolveCurrentChapterName(state.session.item, targetTicks) ??
+        formatTimestampLabel(ticksToSeconds(targetTicks));
+    const osd = createOsdToast(
+        'chapter',
+        'frost',
+        label,
+        nowMs,
+        OSD_TOAST_DURATION_MS
+    );
+
+    return seekOrReloadTicks(
+        {
+            ...state,
+            osdToast: osd.toast
+        },
+        targetTicks,
+        [osd.effect]
+    );
 }
 
 /**
- * Jump to the previous chapter (going one chapter earlier when within 3 seconds of current chapter start, else restarting current chapter).
+ * Jump to the previous chapter (going one chapter earlier when within 3 seconds of current chapter start, else restarting current chapter) and emit a chapter OSD toast.
  * @param state - Current ReceiverState.
  * @param event - Incoming PreviousChapterRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handlePreviousChapterRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'PreviousChapterRequested' }>
+    event: Extract<ReceiverEvent, { type: 'PreviousChapterRequested' }>,
+    nowMs: number
 ): ReduceResult {
     if (!state.session.itemId) {
         return transition(state);
@@ -681,8 +956,25 @@ export function handlePreviousChapterRequested(
         currentTicks - currentStart <= PREVIOUS_CHAPTER_RESTART_THRESHOLD_TICKS
             ? previousStart
             : currentStart;
+    const label =
+        resolveCurrentChapterName(state.session.item, targetTicks) ??
+        formatTimestampLabel(ticksToSeconds(targetTicks));
+    const osd = createOsdToast(
+        'chapter',
+        'frost',
+        label,
+        nowMs,
+        OSD_TOAST_DURATION_MS
+    );
 
-    return seekOrReloadTicks(state, targetTicks);
+    return seekOrReloadTicks(
+        {
+            ...state,
+            osdToast: osd.toast
+        },
+        targetTicks,
+        [osd.effect]
+    );
 }
 
 /**
@@ -776,28 +1068,39 @@ export function handleSeekRequested(
 }
 
 /**
- * Switch the active audio stream in-place when CAF exposes a matching audio track, or reload at the active position.
+ * Switch the active audio stream in-place when CAF exposes a matching audio track, or reload at the active position, emitting an audio OSD toast.
  * @param state - Current ReceiverState.
  * @param event - Incoming SetAudioStreamIndexRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleSetAudioStreamIndexRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'SetAudioStreamIndexRequested' }>
+    event: Extract<ReceiverEvent, { type: 'SetAudioStreamIndexRequested' }>,
+    nowMs: number
 ): ReduceResult {
+    const audioStream = getStreamByIndex(
+        state.session.mediaSource?.MediaStreams ?? [],
+        'Audio',
+        event.index
+    );
+
     if (event.inPlaceTrackId !== undefined) {
         if (!state.session.itemId) {
             return transition(state);
         }
 
-        const audioStream = getStreamByIndex(
-            state.session.mediaSource?.MediaStreams ?? [],
-            'Audio',
-            event.index
-        );
         const language = audioStream?.Language ?? undefined;
+        const osd = createOsdToast(
+            'audio',
+            'frost',
+            formatStreamTrackLabel(audioStream, 'Audio', event.index),
+            nowMs,
+            OSD_TOAST_DURATION_MS
+        );
         const nextState: ReceiverState = {
             ...state,
+            osdToast: osd.toast,
             session: patchPlaybackSession(state.session, {
                 audioStreamIndex: event.index
             })
@@ -819,33 +1122,51 @@ export function handleSetAudioStreamIndexRequested(
                 reportToServer: true,
                 senderData,
                 type: 'ReportProgress'
-            }
+            },
+            osd.effect
         ]);
     }
 
+    if (!state.session.item) {
+        return transition(state);
+    }
+
+    const osd = createOsdToast(
+        'audio',
+        'frost',
+        formatStreamTrackLabel(audioStream, 'Audio', event.index),
+        nowMs,
+        OSD_TOAST_DURATION_MS
+    );
     const positionTicks = computePositionTicks(
         state.session,
         event.currentMediaTimeSec
     );
-
-    return beginStreamReload(
-        state,
+    const reload = beginStreamReload(
+        {
+            ...state,
+            osdToast: osd.toast
+        },
         buildReloadOptions(state.session, {
             audioStreamIndex: event.index,
             startPositionTicks: positionTicks
         })
     );
+
+    return transition(reload.state, [...reload.effects, osd.effect]);
 }
 
 /**
- * Switch subtitle tracks in-place for external VTT/TTML, HLS VTT, or client-rendered PGS/ASS tracks, or reload for burned-in streams.
+ * Switch subtitle tracks in-place for external VTT/TTML, HLS VTT, or client-rendered PGS/ASS tracks, or reload for burned-in streams, emitting a subtitle OSD toast.
  * @param state - Current ReceiverState.
  * @param event - Incoming SetSubtitleStreamIndexRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleSetSubtitleStreamIndexRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'SetSubtitleStreamIndexRequested' }>
+    event: Extract<ReceiverEvent, { type: 'SetSubtitleStreamIndexRequested' }>,
+    nowMs: number
 ): ReduceResult {
     if (!state.session.itemId) {
         return transition(state);
@@ -874,10 +1195,19 @@ export function handleSetSubtitleStreamIndexRequested(
     switch (action.kind) {
         case 'noop':
             return transition(state);
-        case 'disable':
+        case 'disable': {
+            const osd = createOsdToast(
+                'subtitle',
+                'frost',
+                t('subtitlesOff', state.locale),
+                nowMs,
+                OSD_TOAST_DURATION_MS
+            );
+
             return transition(
                 {
                     ...state,
+                    osdToast: osd.toast,
                     session: patchPlaybackSession(state.session, {
                         subtitleStreamIndex: -1
                     })
@@ -889,13 +1219,28 @@ export function handleSetSubtitleStreamIndexRequested(
                         type: 'ApplyTextTrack'
                     },
                     { type: 'ClearClientSubtitle' },
-                    { type: 'ClearFontAttachments' }
+                    { type: 'ClearFontAttachments' },
+                    osd.effect
                 ]
             );
-        case 'apply-vtt':
+        }
+        case 'apply-vtt': {
+            const osd = createOsdToast(
+                'subtitle',
+                'frost',
+                formatStreamTrackLabel(
+                    targetStream,
+                    'Subtitle',
+                    action.trackIndex
+                ),
+                nowMs,
+                OSD_TOAST_DURATION_MS
+            );
+
             return transition(
                 {
                     ...state,
+                    osdToast: osd.toast,
                     session: patchPlaybackSession(state.session, {
                         subtitleStreamIndex: action.trackIndex
                     })
@@ -907,13 +1252,28 @@ export function handleSetSubtitleStreamIndexRequested(
                         type: 'ApplyTextTrack'
                     },
                     { type: 'ClearClientSubtitle' },
-                    { type: 'ClearFontAttachments' }
+                    { type: 'ClearFontAttachments' },
+                    osd.effect
                 ]
             );
-        case 'apply-client':
+        }
+        case 'apply-client': {
+            const osd = createOsdToast(
+                'subtitle',
+                'frost',
+                formatStreamTrackLabel(
+                    targetStream,
+                    'Subtitle',
+                    action.trackIndex
+                ),
+                nowMs,
+                OSD_TOAST_DURATION_MS
+            );
+
             return transition(
                 {
                     ...state,
+                    osdToast: osd.toast,
                     session: patchPlaybackSession(state.session, {
                         subtitleStreamIndex: action.trackIndex
                     })
@@ -934,17 +1294,36 @@ export function handleSetSubtitleStreamIndexRequested(
                         state.session.itemId,
                         state.session.mediaSourceId,
                         state.session.mediaSource?.MediaAttachments
-                    )
+                    ),
+                    osd.effect
                 ]
             );
+        }
         case 'reload-stream': {
+            const osdLabel =
+                action.targetIndex < 0
+                    ? t('subtitlesOff', state.locale)
+                    : formatStreamTrackLabel(
+                          targetStream,
+                          'Subtitle',
+                          action.targetIndex
+                      );
+            const osd = createOsdToast(
+                'subtitle',
+                'frost',
+                osdLabel,
+                nowMs,
+                OSD_TOAST_DURATION_MS
+            );
             const positionTicks = computePositionTicks(
                 state.session,
                 event.currentMediaTimeSec
             );
-
-            return beginStreamReload(
-                state,
+            const reload = beginStreamReload(
+                {
+                    ...state,
+                    osdToast: osd.toast
+                },
                 buildReloadOptions(state.session, {
                     startPositionTicks: positionTicks,
                     subtitleStreamIndex: action.targetIndex
@@ -955,12 +1334,14 @@ export function handleSetSubtitleStreamIndexRequested(
                     { type: 'ClearFontAttachments' }
                 ]
             );
+
+            return transition(reload.state, [...reload.effects, osd.effect]);
         }
     }
 }
 
 /**
- * Skip the currently active skippable media segment (Intro, Recap, Commercial, Preview) on user demand.
+ * Skip the currently active skippable media segment (Intro, Recap, Commercial, Preview) on user demand and schedule toast expiry.
  * @param state - Current ReceiverState.
  * @param event - Incoming SkipActiveSegmentRequested event.
  * @param nowMs - Current timestamp in milliseconds.
@@ -1002,6 +1383,11 @@ export function handleSkipActiveSegmentRequested(
         expiresAtMs: nowMs + SEGMENT_TOAST_DURATION_MS,
         label: formatSegmentSkipLabel(target.type, state.locale)
     });
+    const segmentTimerEffect: ReceiverEffect = {
+        delayMs: SEGMENT_TOAST_DURATION_MS,
+        timerId: 'segment_toast',
+        type: 'ScheduleOverlayTimer'
+    };
     const nextState: ReceiverState = {
         ...state,
         segmentToast,
@@ -1020,7 +1406,7 @@ export function handleSkipActiveSegmentRequested(
                     ...nextResult.state,
                     segmentToast
                 },
-                nextResult.effects
+                [...nextResult.effects, segmentTimerEffect]
             );
         }
 
@@ -1034,7 +1420,8 @@ export function handleSkipActiveSegmentRequested(
                 {
                     positionSec: clampedEndSec,
                     type: 'PlayerSeek'
-                }
+                },
+                segmentTimerEffect
             ]);
         }
 
@@ -1049,30 +1436,49 @@ export function handleSkipActiveSegmentRequested(
             {
                 positionSec: target.endSec,
                 type: 'PlayerSeek'
-            }
+            },
+            segmentTimerEffect
         ]);
     }
 
-    return beginStreamReload(
+    const reload = beginStreamReload(
         nextState,
         buildReloadOptions(state.session, {
             startPositionTicks: secondsToTicks(target.endSec)
         })
     );
+
+    return transition(reload.state, [...reload.effects, segmentTimerEffect]);
 }
 
 /**
- * Update the queue repeat mode and broadcast the change to senders (and server when playing).
+ * Update the queue repeat mode, emit a repeat OSD toast, and broadcast the change to senders (and server when playing).
  * @param state - Current ReceiverState.
  * @param event - Incoming SetRepeatModeRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleSetRepeatModeRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'SetRepeatModeRequested' }>
+    event: Extract<ReceiverEvent, { type: 'SetRepeatModeRequested' }>,
+    nowMs: number
 ): ReduceResult {
+    const label =
+        event.repeatMode === 'RepeatAll'
+            ? t('repeatAll', state.locale)
+            : event.repeatMode === 'RepeatOne'
+              ? t('repeatOne', state.locale)
+              : t('repeatNone', state.locale);
+    const osd = createOsdToast(
+        'repeat',
+        'frost',
+        label,
+        nowMs,
+        OSD_TOAST_DURATION_MS
+    );
     const nextState: ReceiverState = {
         ...state,
+        osdToast: osd.toast,
         repeatMode: event.repeatMode
     };
     const { params, senderData } = buildProgressPair(
@@ -1087,16 +1493,27 @@ export function handleSetRepeatModeRequested(
             reportToServer: Boolean(nextState.session.itemId),
             senderData,
             type: 'ReportProgress'
-        }
+        },
+        osd.effect
     ]);
 }
 
 /**
- * Toggle between play and pause commands based on the current phase.
+ * Toggle between play and pause commands directly for photos or via CAF player effects for media streams.
  * @param state - Current ReceiverState.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
-export function handlePlayPauseRequested(state: ReceiverState): ReduceResult {
+export function handlePlayPauseRequested(
+    state: ReceiverState,
+    nowMs: number
+): ReduceResult {
+    if (isPhotoItem(state.session.item)) {
+        return state.phase === 'paused'
+            ? unpausePhoto(state, nowMs)
+            : pausePhoto(state, nowMs);
+    }
+
     return transition(state, [
         {
             type: state.phase === 'paused' ? 'PlayerPlay' : 'PlayerPause'
@@ -1105,19 +1522,35 @@ export function handlePlayPauseRequested(state: ReceiverState): ReduceResult {
 }
 
 /**
- * Emit a PlayerPause effect.
+ * Pause photo slideshows directly in state or emit a PlayerPause effect for CAF media streams.
  * @param state - Current ReceiverState.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
-export function handlePauseRequested(state: ReceiverState): ReduceResult {
+export function handlePauseRequested(
+    state: ReceiverState,
+    nowMs: number
+): ReduceResult {
+    if (isPhotoItem(state.session.item)) {
+        return pausePhoto(state, nowMs);
+    }
+
     return transition(state, [{ type: 'PlayerPause' }]);
 }
 
 /**
- * Emit a PlayerPlay effect.
+ * Resume photo slideshows directly in state or emit a PlayerPlay effect for CAF media streams.
  * @param state - Current ReceiverState.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
-export function handleUnpauseRequested(state: ReceiverState): ReduceResult {
+export function handleUnpauseRequested(
+    state: ReceiverState,
+    nowMs: number
+): ReduceResult {
+    if (isPhotoItem(state.session.item)) {
+        return unpausePhoto(state, nowMs);
+    }
+
     return transition(state, [{ type: 'PlayerPlay' }]);
 }
