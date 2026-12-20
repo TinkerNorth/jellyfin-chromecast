@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-19
+
 ### Added
 
 - Added a resilient Jellyfin WebSocket client (`src/jellyfin/websocket.ts`) connecting to `/socket` over `ws:`/`wss:` with `ForceKeepAlive`/`KeepAlive` heartbeats, exponential-backoff reconnection (`2 s`–`30 s`), and typed remote-control & SyncPlay dispatch (`Play`, `Playstate`, `GeneralCommand`, `SyncPlayCommand`, and `SyncPlayGroupUpdate`).
