@@ -1,5 +1,6 @@
-# Cloudflare Pages HTTP security and split-caching headers.
-# Copied automatically into dist/_headers by Vite; ignored harmlessly by GitHub Pages.
+# Canonical HTTP security and split-caching header specification.
+# Enforced live in production by AWS CloudFront Response Headers Policies + S3 Cache-Control,
+# and copied into dist/_headers for self-hosters using Cloudflare Pages (excluded from S3 sync).
 
 /*
   Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
