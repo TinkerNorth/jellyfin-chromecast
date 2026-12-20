@@ -8070,4 +8070,112 @@ describe('reduceReceiver FSM', () => {
         expect(staleDetailsLoaded.state.details).toBeNull();
         expect(staleDetailsLoaded.effects).toStrictEqual([]);
     });
+
+    test('promotes loading/buffering to playing on forward-ticking PlayerTimeUpdate without dismissing on initial seek jump, and suppresses pre-start rate progress', () => {
+        let ready = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            900
+        ).state;
+
+        ready = reduceReceiver(
+            ready,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            910
+        ).state;
+        ready = reduceReceiver(
+            ready,
+            {
+                generation: ready.loadGeneration,
+                items: [MOVIE_A],
+                options: { items: [MOVIE_A] },
+                type: 'PlayItemsResolved'
+            },
+            920
+        ).state;
+        ready = reduceReceiver(
+            ready,
+            {
+                currentMediaTimeSec: 0,
+                generation: ready.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-time-promote',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            950
+        ).state;
+
+        const buffering = reduceReceiver(
+            ready,
+            { type: 'PlayerBuffering' },
+            1_000
+        ).state;
+
+        expect(buffering.phase).toBe('buffering');
+        expect(buffering.hasRenderedFirstFrame).toBe(false);
+
+        // Rate change during Shaka startup before ReportStart does not spam ReportProgress
+        const preStartRate = reduceReceiver(
+            buffering,
+            {
+                currentMediaTimeSec: 0,
+                playbackRate: 1,
+                type: 'PlayerRateChanged'
+            },
+            1_050
+        );
+
+        expect(preStartRate.effects).toStrictEqual([]);
+
+        // Zero-delta tick stays in Stage 4 loading/buffering
+        const zeroTick = reduceReceiver(
+            buffering,
+            { currentMediaTimeSec: 0, type: 'PlayerTimeUpdate' },
+            1_100
+        );
+
+        expect(zeroTick.state.phase).toBe('buffering');
+        expect(zeroTick.state.hasRenderedFirstFrame).toBe(false);
+
+        // Large initial resume seek jump (0 -> 186.3s) stays in Stage 4 until playhead ticks forward
+        const seekJumpTick = reduceReceiver(
+            zeroTick.state,
+            { currentMediaTimeSec: 186.3, type: 'PlayerTimeUpdate' },
+            1_200
+        );
+
+        expect(seekJumpTick.state.phase).toBe('buffering');
+        expect(seekJumpTick.state.hasRenderedFirstFrame).toBe(false);
+        expect(seekJumpTick.state.currentMediaTimeSec).toBe(186.3);
+
+        // Forward real-time tick (186.3 -> 186.55s) immediately promotes to playing + ReportStart
+        const forwardTick = reduceReceiver(
+            seekJumpTick.state,
+            { currentMediaTimeSec: 186.55, type: 'PlayerTimeUpdate' },
+            1_450
+        );
+
+        expect(forwardTick.state.phase).toBe('playing');
+        expect(forwardTick.state.hasRenderedFirstFrame).toBe(true);
+        expect(forwardTick.state.session.hasReportedStart).toBe(true);
+        expect(forwardTick.effects).toContainEqual(
+            expect.objectContaining({ type: 'ReportStart' })
+        );
+    });
 });

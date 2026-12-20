@@ -322,6 +322,7 @@ interface MockCafHarness {
         info: { readonly customData?: unknown } | null | undefined
     ) => void;
     readonly setPlaybackRateValue: (rate: number) => void;
+    readonly setPlayerState: (state: string) => void;
     readonly setQueueManagerAvailable: (available: boolean) => void;
     readonly setSenders: (senders: readonly { readonly id: string }[]) => void;
     readonly setSendersProvider: (provider: (() => unknown) | null) => void;
@@ -374,6 +375,7 @@ function installMockCaf(): MockCafHarness {
     let mediaInfo: { readonly customData?: unknown } | null | undefined = null;
     let playbackInfoHandler: MockPlaybackInfoHandler | null = null;
     let playbackRateValue = 1;
+    let playerStateValue = 'PLAYING';
     let queueManagerAvailable = true;
     let senders: readonly { readonly id: string }[] = [];
     let sendersProvider: (() => unknown) | null = null;
@@ -515,6 +517,7 @@ function installMockCaf(): MockCafHarness {
         getMediaInformation: ():
             { readonly customData?: unknown } | null | undefined => mediaInfo,
         getPlaybackRate: (): number => playbackRateValue,
+        getPlayerState: (): string => playerStateValue,
         getQueueManager: (): typeof queueManager | null =>
             queueManagerAvailable ? queueManager : null,
         getStats: (): unknown => statsProvider(),
@@ -602,6 +605,7 @@ function installMockCaf(): MockCafHarness {
                 EventType: {
                     BUFFERING: 'BUFFERING',
                     ERROR: 'ERROR',
+                    LOADED_DATA: 'LOADED_DATA',
                     MEDIA_FINISHED: 'MEDIA_FINISHED',
                     PAUSE: 'PAUSE',
                     PLAYER_LOAD_COMPLETE: 'PLAYER_LOAD_COMPLETE',
@@ -789,6 +793,9 @@ function installMockCaf(): MockCafHarness {
         },
         setPlaybackRateValue: (rate): void => {
             playbackRateValue = rate;
+        },
+        setPlayerState: (state): void => {
+            playerStateValue = state;
         },
         setQueueManagerAvailable: (available): void => {
             queueManagerAvailable = available;
@@ -2301,6 +2308,7 @@ describe('createCafRuntime', () => {
         for (const eventType of [
             'BUFFERING',
             'PLAYER_LOADING',
+            'LOADED_DATA',
             'PLAYING',
             'PAUSE',
             'RATE_CHANGE',
@@ -2327,6 +2335,140 @@ describe('createCafRuntime', () => {
 
         env.dispatchPlayerEvent('RATE_CHANGE');
         unsubWithoutRate();
+    });
+
+    test('handles CAF BUFFERING isBuffering toggles, ignores zero-rate Shaka buffering blips, and syncs first decoded frame via requestVideoFrameCallback', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+        const onBuffering = vi.fn();
+        const onLoadComplete = vi.fn();
+        const onPlaying = vi.fn();
+        const onRateChange = vi.fn();
+
+        const unsubscribe = runtime.subscribePlayerEvents({
+            onBuffering,
+            onError: vi.fn(),
+            onLoadComplete,
+            onMediaFinished: vi.fn(),
+            onPaused: vi.fn(),
+            onPlaying,
+            onRateChange,
+            onTimeUpdate: vi.fn()
+        });
+
+        env.setCurrentTimeSec(1.25);
+
+        // isBuffering: true -> buffering; isBuffering: false while not paused/idle -> playing
+        env.setPlayerState('BUFFERING');
+        env.dispatchPlayerEvent('BUFFERING', { isBuffering: true });
+        expect(onBuffering).toHaveBeenCalledTimes(1);
+        expect(onPlaying).toHaveBeenCalledTimes(0);
+
+        env.dispatchPlayerEvent('BUFFERING', { isBuffering: false });
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+        expect(onPlaying).toHaveBeenLastCalledWith(1.25);
+
+        // isBuffering: false while PAUSED or IDLE does not spuriously emit onPlaying
+        env.setPlayerState('PAUSED');
+        env.dispatchPlayerEvent('BUFFERING', { isBuffering: false });
+        env.setPlayerState('IDLE');
+        env.dispatchPlayerEvent('BUFFERING', { isBuffering: false });
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+
+        // Shaka's internal playbackRate = 0 / NaN buffering pause is ignored on RATE_CHANGE
+        env.setPlaybackRateValue(0);
+        env.dispatchPlayerEvent('RATE_CHANGE');
+        env.setPlaybackRateValue(Number.NaN);
+        env.dispatchPlayerEvent('RATE_CHANGE');
+        expect(onRateChange).not.toHaveBeenCalled();
+
+        // Missing document, missing <cast-media-player>, missing getMediaElement, and missing rVFC degrade safely
+        env.dispatchPlayerEvent('LOADED_DATA');
+
+        let queriedPlayer: unknown = null;
+
+        vi.stubGlobal('document', {
+            querySelector: (): unknown => queriedPlayer
+        });
+
+        env.dispatchPlayerEvent('LOADED_DATA');
+
+        queriedPlayer = {};
+        env.dispatchPlayerEvent('LOADED_DATA');
+
+        queriedPlayer = {
+            getMediaElement: (): { paused: boolean } => ({ paused: false })
+        };
+        env.dispatchPlayerEvent('LOADED_DATA');
+
+        // <cast-media-player> with requestVideoFrameCallback fires onPlaying on Frame #1 vsync
+        let nextFrameId = 10;
+        const frameQueue: (() => void)[] = [];
+        const cancelVideoFrameCallback = vi.fn<(id: number) => void>(() => {
+            frameQueue.length = 0;
+        });
+        const requestVideoFrameCallback = vi.fn<
+            (listener: () => void) => number
+        >((listener) => {
+            frameQueue.push(listener);
+            nextFrameId += 1;
+
+            return nextFrameId;
+        });
+        const videoWithRvfc = {
+            cancelVideoFrameCallback,
+            paused: false,
+            requestVideoFrameCallback
+        };
+
+        queriedPlayer = {
+            getMediaElement: (): typeof videoWithRvfc => videoWithRvfc
+        };
+
+        env.setPlayerState('PLAYING');
+        env.setCurrentTimeSec(0.04);
+        env.dispatchPlayerEvent('LOADED_DATA');
+        expect(requestVideoFrameCallback).toHaveBeenCalledTimes(1);
+        frameQueue.pop()?.();
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+        expect(onPlaying).toHaveBeenLastCalledWith(0.04);
+
+        // When video is paused or CAF is PAUSED/IDLE when rVFC fires, ignore it
+        videoWithRvfc.paused = true;
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+        expect(onLoadComplete).toHaveBeenCalledTimes(1);
+        frameQueue.pop()?.();
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+
+        videoWithRvfc.paused = false;
+        env.setPlayerState('PAUSED');
+        env.dispatchPlayerEvent('LOADED_DATA');
+        frameQueue.pop()?.();
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+
+        // Re-arming or receiving PLAYING / unsubscribe cancels the prior pending rVFC handle
+        env.setPlayerState('PLAYING');
+        env.dispatchPlayerEvent('LOADED_DATA');
+
+        const firstHandle = nextFrameId;
+
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+
+        expect(cancelVideoFrameCallback).toHaveBeenCalledWith(firstHandle);
+
+        const secondHandle = nextFrameId;
+
+        env.dispatchPlayerEvent('PLAYING');
+
+        expect(cancelVideoFrameCallback).toHaveBeenCalledWith(secondHandle);
+
+        env.dispatchPlayerEvent('LOADED_DATA');
+
+        const thirdHandle = nextFrameId;
+
+        unsubscribe();
+
+        expect(cancelVideoFrameCallback).toHaveBeenCalledWith(thirdHandle);
     });
 
     test('subscribes to READY, SENDER_CONNECTED, SENDER_DISCONNECTED, SHUTDOWN, and SYSTEM_VOLUME_CHANGED system events and unsubscribes all 5', () => {

@@ -457,6 +457,7 @@ const CAF_BROWSER_STUB = `
                 EventType: {
                     BUFFERING: 'BUFFERING',
                     ERROR: 'ERROR',
+                    LOADED_DATA: 'LOADED_DATA',
                     MEDIA_FINISHED: 'MEDIA_FINISHED',
                     PAUSE: 'PAUSE',
                     PLAYER_LOAD_COMPLETE: 'PLAYER_LOAD_COMPLETE',
@@ -4102,7 +4103,7 @@ test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, play
     }
 });
 
-test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer ambient crossfade, Stage 4 hold + 0 ms hard drop, and Nord details', async ({
+test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer ambient crossfade, Stage 4 frame-synced 200 ms dissolve + unmount, and Nord details', async ({
     page
 }) => {
     const indexHtml = readFileSync(join(DIST_DIR, 'index.html'), 'utf8');
@@ -4532,8 +4533,45 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
             window.__testCast?.emitPlaying();
         });
 
-        const hardDrop = await page.evaluate(() => {
+        const dissolveStart = await page.evaluate(() => {
             const loadingOverlay = document.getElementById('loading-overlay');
+            const loadingBackdrop = document.getElementById('loading-backdrop');
+            const loadingStyle = loadingOverlay
+                ? getComputedStyle(loadingOverlay)
+                : null;
+
+            return {
+                backdropStillPresent: (
+                    loadingBackdrop?.style.backgroundImage ?? ''
+                ).includes('movie-stage4'),
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                isDissolving:
+                    loadingOverlay?.classList.contains('is-dissolving') ??
+                    false,
+                loadingAnimationName: loadingStyle?.animationName ?? '',
+                loadingDisplay: loadingStyle?.display ?? ''
+            };
+        });
+
+        expect(dissolveStart.bodyHasPlayback).toBe(true);
+        expect(dissolveStart.isDissolving).toBe(true);
+        expect(dissolveStart.loadingDisplay).toBe('block');
+        expect(dissolveStart.loadingAnimationName).toBe('stage4-dissolve-out');
+        expect(dissolveStart.backdropStillPresent).toBe(true);
+
+        await page.waitForFunction(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+
+            return (
+                loadingOverlay !== null &&
+                !loadingOverlay.classList.contains('is-dissolving') &&
+                getComputedStyle(loadingOverlay).display === 'none'
+            );
+        });
+
+        const afterDissolve = await page.evaluate(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+            const loadingBackdrop = document.getElementById('loading-backdrop');
             const cornerLockup = document.getElementById('corner-lockup');
             const loadingStyle = loadingOverlay
                 ? getComputedStyle(loadingOverlay)
@@ -4565,6 +4603,8 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
 
             return {
                 backdropBlurCount,
+                backdropCleared:
+                    (loadingBackdrop?.style.backgroundImage ?? '') === '',
                 blurCount,
                 bodyHasPlayback: document.body.classList.contains('playback'),
                 cornerDisplay: cornerLockup
@@ -4573,23 +4613,21 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                 fixedHidden,
                 loadingDisplay: loadingStyle?.display ?? '',
                 loadingOpacity: loadingStyle?.opacity ?? '',
-                loadingTransitionDuration:
-                    loadingStyle?.transitionDuration ?? '',
                 runningAnims: document
                     .getAnimations()
                     .filter((anim) => anim.playState === 'running').length
             };
         });
 
-        expect(hardDrop.bodyHasPlayback).toBe(true);
-        expect(hardDrop.loadingDisplay).toBe('none');
-        expect(hardDrop.loadingTransitionDuration).toBe('0s');
-        expect(hardDrop.loadingOpacity).toBe('0');
-        expect(hardDrop.runningAnims).toBe(0);
-        expect(hardDrop.blurCount).toBe(0);
-        expect(hardDrop.backdropBlurCount).toBe(0);
-        expect(hardDrop.fixedHidden).toBe(0);
-        expect(hardDrop.cornerDisplay).toBe('none');
+        expect(afterDissolve.bodyHasPlayback).toBe(true);
+        expect(afterDissolve.loadingDisplay).toBe('none');
+        expect(afterDissolve.loadingOpacity).toBe('0');
+        expect(afterDissolve.backdropCleared).toBe(true);
+        expect(afterDissolve.runningAnims).toBe(0);
+        expect(afterDissolve.blurCount).toBe(0);
+        expect(afterDissolve.backdropBlurCount).toBe(0);
+        expect(afterDissolve.fixedHidden).toBe(0);
+        expect(afterDissolve.cornerDisplay).toBe('none');
 
         await page.evaluate((apiBaseUrl: string) => {
             window.__testCast?.setHoldPlaying(false);

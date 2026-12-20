@@ -933,15 +933,58 @@ describe('createDomRenderer', () => {
         });
         expect(title.classList.contains('d-none')).toBe(true);
 
+        vi.useFakeTimers();
+
+        const loadingOverlay = getElement('#loading-overlay');
+
         renderer.render({
             ...BASE_VM,
             loading: null,
             mode: 'playback'
         });
+        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
+        expect(backdrop.style.backgroundImage).toContain('load-bd.jpg');
+        expect(posterImg.getAttribute('src')).toBe(
+            'https://jf.local/load-poster.jpg'
+        );
+
+        // Subsequent playback renders during the 200ms dissolve preserve textures until unmount
+        renderer.render({
+            ...BASE_VM,
+            loading: null,
+            mode: 'playback'
+        });
+        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
+        expect(backdrop.style.backgroundImage).toContain('load-bd.jpg');
+
+        vi.advanceTimersByTime(220);
+        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(false);
         expect(backdrop.style.backgroundImage).toBe('');
         expect(backdrop.classList.contains('is-pending')).toBe(true);
         expect(posterImg.getAttribute('src')).toBeNull();
         expect(posterImg.classList.contains('is-loaded')).toBe(false);
+
+        // Leaving playback before dissolve completes cancels the timer and clears immediately
+        renderer.render({
+            ...BASE_VM,
+            loading: BASE_LOADING,
+            mode: 'loading'
+        });
+        renderer.render({
+            ...BASE_VM,
+            loading: null,
+            mode: 'playback'
+        });
+        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
+        renderer.render({
+            ...BASE_VM,
+            loading: null,
+            mode: 'waiting'
+        });
+        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(false);
+        expect(backdrop.style.backgroundImage).toBe('');
+
+        vi.useRealTimers();
     });
 
     test('renders Details screen skeleton, refreshing state, dual-layer backdrops (550ms), aspects, ratings, and indicators', () => {
