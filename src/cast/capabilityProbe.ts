@@ -722,6 +722,11 @@ export function probeDeviceCapabilities(
             canDisplayType('video/webm', formatCodecString(codec))
         )
     );
+    // Keep VP9 DirectPlay-only (MP4/WebM): Jellyfin transcodes to the first advertised HLS codec,
+    // and targeting VP9 in fMP4 HLS crashes FFmpeg (exit code 222) when HEVC is disabled.
+    const hlsFmp4VideoCodecs = Object.freeze(
+        mp4VideoCodecs.filter((codec) => codec !== 'vp9')
+    );
     const hlsTsVideoCodecs = Object.freeze(
         mp4VideoCodecs.filter((codec) => codec === 'h264')
     );
@@ -803,7 +808,7 @@ export function probeDeviceCapabilities(
         hdrSupported: rawCaps.hdrSupported,
         hiResAudioSupported,
         hlsFmp4AudioCodecs,
-        hlsFmp4VideoCodecs: mp4VideoCodecs,
+        hlsFmp4VideoCodecs,
         hlsTsAudioCodecs,
         hlsTsVideoCodecs,
         isGroup,

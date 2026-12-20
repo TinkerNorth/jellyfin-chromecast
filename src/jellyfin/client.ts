@@ -1,8 +1,3 @@
-import {
-    extractHlsVariantUrl,
-    MIN_HLS_PREWARM_START_SEC,
-    selectHlsResumePrewarmSegment
-} from '../domain/hlsPrewarm';
 import type {
     ClientCapabilitiesPayload,
     DisplayPreferencesDto,
@@ -57,7 +52,6 @@ const FONT_EXTENSION_RE = /\.(?:otf|ttc|ttf|woff2?)$/i;
 const FONT_MIME_RE = /font|truetype|opentype/i;
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
-export const HLS_PREWARM_SEGMENT_TIMEOUT_MS = 25_000;
 export const OPTIONAL_REQUEST_TIMEOUT_MS = 3_000;
 
 export interface ImageUrlOptions {
@@ -917,11 +911,6 @@ export interface JellyfinClient {
         capabilities: ClientCapabilitiesPayload,
         signal?: AbortSignal
     ) => Promise<void>;
-    readonly prewarmHlsResume: (
-        masterUrl: string,
-        startPositionSec: number,
-        signal?: AbortSignal
-    ) => Promise<boolean>;
     readonly reportPlaybackProgress: (
         payload: PlaybackProgressPayload,
         signal?: AbortSignal
@@ -1254,119 +1243,6 @@ export function createJellyfinClient(
         }
 
         return detectBitrate(signal, maxBitrateCeiling, clampedBytes * 2);
-    }
-
-    /**
-     * Fetch a same-origin HLS playlist as text under the standard request timeout with Authorization attached.
-     * @param url - Verified same-origin HLS playlist URL.
-     * @param signal - Optional caller AbortSignal.
-     * @returns Raw playlist text.
-     */
-    async function fetchPrewarmPlaylist(
-        url: string,
-        signal: AbortSignal | undefined
-    ): Promise<string> {
-        return runWithTimeout(
-            url,
-            requestTimeoutMs,
-            signal,
-            false,
-            async (activeSignal): Promise<string> => {
-                const response = await sendAuthorizedRequest(
-                    'GET',
-                    url,
-                    undefined,
-                    activeSignal,
-                    false
-                );
-
-                return response.text();
-            }
-        );
-    }
-
-    /**
-     * Pre-warm Jellyfin's FFmpeg fMP4 HLS transcoder near a resume timestamp using a 1-byte Range request.
-     * Never throws so pre-warm failures fall through gracefully to normal CAF playback.
-     * @param masterUrl - Absolute HLS master playlist URL on the authenticated Jellyfin server.
-     * @param startPositionSec - Target resume position in seconds.
-     * @param signal - Optional caller AbortSignal.
-     * @returns True when the pre-warm segment request succeeded (HTTP 2xx), false otherwise.
-     */
-    async function prewarmHlsResume(
-        masterUrl: string,
-        startPositionSec: number,
-        signal?: AbortSignal
-    ): Promise<boolean> {
-        if (
-            signal?.aborted ||
-            !Number.isFinite(startPositionSec) ||
-            startPositionSec < MIN_HLS_PREWARM_START_SEC ||
-            !isSameServerOrigin(auth.serverAddress, masterUrl)
-        ) {
-            return false;
-        }
-
-        try {
-            const masterPlaylist = await fetchPrewarmPlaylist(
-                masterUrl,
-                signal
-            );
-            const variantUrl = extractHlsVariantUrl(masterPlaylist, masterUrl);
-
-            if (
-                !variantUrl ||
-                !isSameServerOrigin(auth.serverAddress, variantUrl)
-            ) {
-                return false;
-            }
-
-            const mediaPlaylist = await fetchPrewarmPlaylist(
-                variantUrl,
-                signal
-            );
-            const segmentUrl = selectHlsResumePrewarmSegment(
-                mediaPlaylist,
-                variantUrl,
-                startPositionSec
-            );
-
-            if (
-                !segmentUrl ||
-                !isSameServerOrigin(auth.serverAddress, segmentUrl)
-            ) {
-                return false;
-            }
-
-            return await runWithTimeout(
-                segmentUrl,
-                HLS_PREWARM_SEGMENT_TIMEOUT_MS,
-                signal,
-                false,
-                async (activeSignal): Promise<boolean> => {
-                    const response = await fetchFn(segmentUrl, {
-                        headers: {
-                            Authorization: authHeader,
-                            Range: 'bytes=0-0'
-                        },
-                        method: 'GET',
-                        signal: activeSignal
-                    });
-
-                    if (response.body) {
-                        try {
-                            await response.body.cancel();
-                        } catch {
-                            // Ignore body cancellation errors once headers have arrived.
-                        }
-                    }
-
-                    return response.ok;
-                }
-            );
-        } catch {
-            return false;
-        }
     }
 
     /**
@@ -1734,7 +1610,6 @@ export function createJellyfinClient(
                 signal
             );
         },
-        prewarmHlsResume,
         reportPlaybackProgress: async (
             payload: PlaybackProgressPayload,
             signal?: AbortSignal

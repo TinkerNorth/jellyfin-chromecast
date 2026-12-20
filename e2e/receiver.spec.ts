@@ -31,7 +31,6 @@ interface RecordedApiRequest {
     readonly authorization: string | undefined;
     readonly body: unknown;
     readonly method: string;
-    readonly range: string | undefined;
     readonly url: string;
 }
 
@@ -53,7 +52,6 @@ interface TestServerHandle {
     readonly close: () => Promise<void>;
     readonly playstateCommands: RecordedPlaystateCommand[];
     readonly receiverUrl: string;
-    readonly releasePrewarmSegment: () => void;
     readonly requests: RecordedApiRequest[];
     readonly rotateResumeItems: () => void;
     readonly savedPreferences: unknown[];
@@ -129,7 +127,6 @@ interface TestServerOptions {
     readonly customPrefs?: Readonly<Record<string, string>>;
     readonly delayMovieAMs?: number;
     readonly delayMovieStage4Ms?: number;
-    readonly holdPrewarmSegment?: boolean;
     readonly sessionsMode?: TestSessionsMode;
 }
 
@@ -1561,39 +1558,8 @@ function attachWebSocketHandler(
 }
 
 /**
- * Build a deterministic Jellyfin-style fMP4 HLS media playlist with an init map and fixed-duration segments.
- * @param segmentCount - Number of media segments to emit (0..segmentCount-1).
- * @param segmentDurationSec - Duration in seconds for each #EXTINF entry.
- * @param playSessionId - PlaySessionId query parameter appended to each segment URI.
- * @returns Raw M3U8 media playlist text.
- */
-function buildFmp4HlsMediaPlaylist(
-    segmentCount: number,
-    segmentDurationSec: number,
-    playSessionId: string
-): string {
-    const lines: string[] = [
-        '#EXTM3U',
-        '#EXT-X-VERSION:7',
-        `#EXT-X-TARGETDURATION:${Math.ceil(segmentDurationSec)}`,
-        '#EXT-X-MEDIA-SEQUENCE:0',
-        '#EXT-X-PLAYLIST-TYPE:VOD',
-        `#EXT-X-MAP:URI="seg_-1.mp4?PlaySessionId=${playSessionId}"`
-    ];
-
-    for (let i = 0; i < segmentCount; i += 1) {
-        lines.push(`#EXTINF:${segmentDurationSec.toFixed(1)},`);
-        lines.push(`seg_${i}.mp4?PlaySessionId=${playSessionId}`);
-    }
-
-    lines.push('#EXT-X-ENDLIST');
-
-    return lines.join('\n');
-}
-
-/**
  * Start a local HTTP server serving compiled dist/ assets and mock Jellyfin API routes.
- * @param options - Optional delays, pre-warm gate, session mode, and initial custom DisplayPreferences overrides.
+ * @param options - Optional delays, session mode, and initial custom DisplayPreferences overrides.
  * @returns Running TestServerHandle.
  */
 async function startTestServer(
@@ -1601,7 +1567,6 @@ async function startTestServer(
 ): Promise<TestServerHandle> {
     const delayMovieAMs = options.delayMovieAMs ?? 0;
     const delayMovieStage4Ms = options.delayMovieStage4Ms ?? 0;
-    const holdPrewarmSegment = options.holdPrewarmSegment ?? false;
     const playstateCommands: RecordedPlaystateCommand[] = [];
     const requests: RecordedApiRequest[] = [];
     const savedPreferences: unknown[] = [];
@@ -1618,25 +1583,6 @@ async function startTestServer(
         };
     let currentSessionsMode: TestSessionsMode =
         options.sessionsMode ?? 'default';
-    let prewarmSegmentReleased = !holdPrewarmSegment;
-    let resolvePrewarmSegmentGate: (() => void) | null = null;
-    const prewarmSegmentGate = new Promise<void>((resolve) => {
-        if (prewarmSegmentReleased) {
-            resolve();
-
-            return;
-        }
-
-        resolvePrewarmSegmentGate = resolve;
-    });
-    const releasePrewarmSegment = (): void => {
-        prewarmSegmentReleased = true;
-
-        if (resolvePrewarmSegmentGate) {
-            resolvePrewarmSegmentGate();
-            resolvePrewarmSegmentGate = null;
-        }
-    };
     let quickConnectPolls = 0;
     let resumeItemsReversed = false;
     const server: Server = createServer((req, res) => {
@@ -1732,7 +1678,6 @@ async function startTestServer(
                     authorization: req.headers.authorization,
                     body: null,
                     method,
-                    range: req.headers.range,
                     url
                 });
                 res.writeHead(200, {
@@ -1759,7 +1704,6 @@ async function startTestServer(
                 authorization: req.headers.authorization,
                 body: parsedBody,
                 method,
-                range: req.headers.range,
                 url
             });
 
@@ -3332,174 +3276,6 @@ async function startTestServer(
                 return;
             }
 
-            if (pathname === '/api/Items/movie-hls-prewarm/PlaybackInfo') {
-                sendJson(res, {
-                    MediaSources: [
-                        {
-                            Bitrate: 24_000_000,
-                            Container: 'mkv',
-                            DefaultAudioStreamIndex: 1,
-                            DefaultSubtitleStreamIndex: null,
-                            Id: 'src-hls-prewarm',
-                            MediaStreams: [
-                                {
-                                    Codec: 'hevc',
-                                    Height: 2160,
-                                    Index: 0,
-                                    Type: 'Video',
-                                    Width: 3840
-                                },
-                                {
-                                    Channels: 6,
-                                    Codec: 'truehd',
-                                    DisplayTitle: 'English TrueHD 5.1',
-                                    Index: 1,
-                                    Language: 'eng',
-                                    Type: 'Audio'
-                                }
-                            ],
-                            RunTimeTicks: 36_000_000_000,
-                            SupportsDirectPlay: false,
-                            SupportsDirectStream: false,
-                            SupportsTranscoding: true,
-                            TranscodingContainer: 'mp4',
-                            TranscodingSubProtocol: 'hls',
-                            TranscodingUrl:
-                                '/videos/movie-hls-prewarm/master.m3u8?PlaySessionId=ps-e2e-hls-prewarm&SegmentContainer=mp4'
-                        }
-                    ],
-                    PlaySessionId: 'ps-e2e-hls-prewarm'
-                });
-
-                return;
-            }
-
-            if (pathname === '/api/Items/movie-hls-prewarm') {
-                sendJson(res, {
-                    Id: 'movie-hls-prewarm',
-                    MediaType: 'Video',
-                    Name: 'HLS Resume Prewarm Feature',
-                    RunTimeTicks: 36_000_000_000,
-                    Type: 'Movie'
-                });
-
-                return;
-            }
-
-            if (
-                method === 'GET' &&
-                pathname === '/api/videos/movie-hls-prewarm/master.m3u8'
-            ) {
-                sendText(
-                    res,
-                    'application/vnd.apple.mpegurl; charset=utf-8',
-                    [
-                        '#EXTM3U',
-                        '#EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160',
-                        'main.m3u8?PlaySessionId=ps-e2e-hls-prewarm'
-                    ].join('\n')
-                );
-
-                return;
-            }
-
-            if (
-                method === 'GET' &&
-                pathname === '/api/videos/movie-hls-prewarm/main.m3u8'
-            ) {
-                sendText(
-                    res,
-                    'application/vnd.apple.mpegurl; charset=utf-8',
-                    buildFmp4HlsMediaPlaylist(410, 3, 'ps-e2e-hls-prewarm')
-                );
-
-                return;
-            }
-
-            if (
-                method === 'GET' &&
-                pathname === '/api/videos/movie-hls-prewarm/seg_397.mp4'
-            ) {
-                if (!prewarmSegmentReleased) {
-                    await prewarmSegmentGate;
-                }
-
-                res.writeHead(206, {
-                    'Access-Control-Allow-Origin': '*',
-                    'Content-Length': '1',
-                    'Content-Range': 'bytes 0-0/1024',
-                    'Content-Type': 'video/mp4'
-                });
-                res.end(Buffer.from([0x00]));
-
-                return;
-            }
-
-            if (pathname === '/api/Items/movie-hls-prewarm-500/PlaybackInfo') {
-                sendJson(res, {
-                    MediaSources: [
-                        {
-                            Bitrate: 22_000_000,
-                            Container: 'mkv',
-                            DefaultAudioStreamIndex: 1,
-                            DefaultSubtitleStreamIndex: null,
-                            Id: 'src-hls-prewarm-500',
-                            MediaStreams: [
-                                {
-                                    Codec: 'hevc',
-                                    Height: 2160,
-                                    Index: 0,
-                                    Type: 'Video',
-                                    Width: 3840
-                                },
-                                {
-                                    Channels: 6,
-                                    Codec: 'truehd',
-                                    DisplayTitle: 'English TrueHD 5.1',
-                                    Index: 1,
-                                    Language: 'eng',
-                                    Type: 'Audio'
-                                }
-                            ],
-                            RunTimeTicks: 36_000_000_000,
-                            SupportsDirectPlay: false,
-                            SupportsDirectStream: false,
-                            SupportsTranscoding: true,
-                            TranscodingContainer: 'mp4',
-                            TranscodingSubProtocol: 'hls',
-                            TranscodingUrl:
-                                '/videos/movie-hls-prewarm-500/master.m3u8?PlaySessionId=ps-e2e-hls-prewarm-500&SegmentContainer=mp4'
-                        }
-                    ],
-                    PlaySessionId: 'ps-e2e-hls-prewarm-500'
-                });
-
-                return;
-            }
-
-            if (pathname === '/api/Items/movie-hls-prewarm-500') {
-                sendJson(res, {
-                    Id: 'movie-hls-prewarm-500',
-                    MediaType: 'Video',
-                    Name: 'HLS Resume Prewarm Fallback Feature',
-                    RunTimeTicks: 36_000_000_000,
-                    Type: 'Movie'
-                });
-
-                return;
-            }
-
-            if (
-                method === 'GET' &&
-                pathname === '/api/videos/movie-hls-prewarm-500/master.m3u8'
-            ) {
-                sendStatusJson(res, 500, {
-                    error: 'Simulated FFmpeg master playlist failure'
-                });
-
-                return;
-            }
-
             if (pathname === '/api/Items/xss-item') {
                 sendJson(res, {
                     Id: 'xss-item',
@@ -3540,8 +3316,6 @@ async function startTestServer(
         apiBaseUrl: `${baseUrl}/api`,
         close: (): Promise<void> =>
             new Promise((resolve) => {
-                releasePrewarmSegment();
-
                 for (const wsSocket of wsSockets) {
                     wsSocket.destroy();
                 }
@@ -3554,7 +3328,6 @@ async function startTestServer(
             }),
         playstateCommands,
         receiverUrl: `${baseUrl}/receiver/`,
-        releasePrewarmSegment,
         requests,
         rotateResumeItems: (): void => {
             resumeItemsReversed = !resumeItemsReversed;
@@ -9322,217 +9095,6 @@ test('v4.5.1 WebSocket identity query parameters send percent-encoded ApiKey, de
             .toBe(true);
 
         await expectZeroBrowserErrors(diagnostics);
-    } finally {
-        await server.close();
-    }
-});
-
-test('v4.5.1 single-FFmpeg fMP4 HLS resume pre-warm fetches master → main → segment[exactIndex - 1] with Range: bytes=0-0 before CAF load and fails open on HTTP 500', async ({
-    page
-}) => {
-    const server = await startTestServer({ holdPrewarmSegment: true });
-    const diagnostics = await attachBrowserDiagnostics(page);
-
-    try {
-        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
-
-        // Start actively playing Movie B first to verify castRuntime.stop() silences prior audio and suppresses stale CAF events during pre-warm
-        await page.evaluate((apiBaseUrl: string) => {
-            window.__testCast?.sendLegacy({
-                accessToken: 'e2e-token',
-                command: 'PlayNow',
-                maxBitrate: 40_000_000,
-                options: { items: [{ Id: 'movie-b', Type: 'Movie' }] },
-                receiverName: 'Living Room TV',
-                serverAddress: apiBaseUrl
-            });
-        }, server.apiBaseUrl);
-
-        await page.waitForFunction(
-            () =>
-                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
-                window.__testCast?.getPlayerState() === 'PLAYING'
-        );
-
-        await page.evaluate((apiBaseUrl: string) => {
-            window.__testCast?.sendLegacy({
-                accessToken: 'e2e-token',
-                command: 'PlayNow',
-                maxBitrate: 40_000_000,
-                options: {
-                    items: [{ Id: 'movie-hls-prewarm', Type: 'Movie' }],
-                    startPositionTicks: 11_955_430_000
-                },
-                receiverName: 'Living Room TV',
-                serverAddress: apiBaseUrl
-            });
-        }, server.apiBaseUrl);
-
-        await expect
-            .poll(() =>
-                server.requests.some(
-                    (r) =>
-                        r.method === 'GET' &&
-                        r.url ===
-                            '/api/videos/movie-hls-prewarm/seg_397.mp4?PlaySessionId=ps-e2e-hls-prewarm'
-                )
-            )
-            .toBe(true);
-
-        const prewarmState = await page.evaluate(() => {
-            const playerStateBeforeStaleEvents =
-                window.__testCast?.getPlayerState() ?? '';
-
-            // Emit stale dying-stream CAF callbacks during in-flight pre-warm
-            window.__testCast?.emitError('STALE_PRIOR_STREAM');
-            window.__testCast?.emitTimeUpdate(999);
-            window.__testCast?.emitBuffering();
-            window.__testCast?.emitMediaFinished('STOPPED');
-
-            return {
-                bodyHasError: document.body.classList.contains('error'),
-                loadCount: window.__testCast?.getLoadCalls().length ?? -1,
-                playerStateBeforeStaleEvents
-            };
-        });
-
-        expect(prewarmState).toStrictEqual({
-            bodyHasError: false,
-            loadCount: 1,
-            playerStateBeforeStaleEvents: 'IDLE'
-        });
-
-        const masterIndex = server.requests.findIndex(
-            (r) =>
-                r.method === 'GET' &&
-                r.url ===
-                    '/api/videos/movie-hls-prewarm/master.m3u8?PlaySessionId=ps-e2e-hls-prewarm&SegmentContainer=mp4'
-        );
-        const variantIndex = server.requests.findIndex(
-            (r) =>
-                r.method === 'GET' &&
-                r.url ===
-                    '/api/videos/movie-hls-prewarm/main.m3u8?PlaySessionId=ps-e2e-hls-prewarm'
-        );
-        const segmentIndex = server.requests.findIndex(
-            (r) =>
-                r.method === 'GET' &&
-                r.url ===
-                    '/api/videos/movie-hls-prewarm/seg_397.mp4?PlaySessionId=ps-e2e-hls-prewarm'
-        );
-
-        expect(masterIndex).toBeGreaterThanOrEqual(0);
-        expect(variantIndex).toBeGreaterThan(masterIndex);
-        expect(segmentIndex).toBeGreaterThan(variantIndex);
-
-        const masterReq = server.requests[masterIndex];
-        const variantReq = server.requests[variantIndex];
-        const segmentReq = server.requests[segmentIndex];
-
-        expect(masterReq?.authorization).toMatch(/^MediaBrowser /);
-        expect(variantReq?.authorization).toMatch(/^MediaBrowser /);
-        expect(segmentReq?.authorization).toMatch(/^MediaBrowser /);
-        expect(segmentReq?.range).toBe('bytes=0-0');
-        expect(
-            server.requests.some(
-                (r) =>
-                    r.url.includes('/movie-hls-prewarm/seg_0.mp4') ||
-                    r.url.includes('/movie-hls-prewarm/seg_398.mp4')
-            )
-        ).toBe(false);
-
-        server.releasePrewarmSegment();
-
-        await page.waitForFunction(
-            () =>
-                (window.__testCast?.getLoadCalls().length ?? 0) === 2 &&
-                document.body.classList.contains('playback')
-        );
-
-        const firstLoad = await page.evaluate(() => {
-            const call = window.__testCast?.getLoadCalls()[1];
-
-            return {
-                currentTime: call?.currentTime ?? -1,
-                itemId: call?.media?.customData?.itemId ?? '',
-                playerState: window.__testCast?.getPlayerState() ?? ''
-            };
-        });
-
-        expect(firstLoad).toStrictEqual({
-            currentTime: 1195.543,
-            itemId: 'movie-hls-prewarm',
-            playerState: 'PLAYING'
-        });
-
-        await expectZeroBrowserErrors(diagnostics);
-
-        await page.evaluate((apiBaseUrl: string) => {
-            window.__testCast?.sendLegacy({
-                accessToken: 'e2e-token',
-                command: 'PlayNow',
-                maxBitrate: 40_000_000,
-                options: {
-                    items: [{ Id: 'movie-hls-prewarm-500', Type: 'Movie' }],
-                    startPositionTicks: 6_425_000_000
-                },
-                receiverName: 'Living Room TV',
-                serverAddress: apiBaseUrl
-            });
-        }, server.apiBaseUrl);
-
-        await page.waitForFunction(
-            () =>
-                (window.__testCast?.getLoadCalls().length ?? 0) === 3 &&
-                document.body.classList.contains('playback')
-        );
-
-        const fallbackMasterReq = server.requests.find(
-            (r) =>
-                r.method === 'GET' &&
-                r.url ===
-                    '/api/videos/movie-hls-prewarm-500/master.m3u8?PlaySessionId=ps-e2e-hls-prewarm-500&SegmentContainer=mp4'
-        );
-
-        expect(fallbackMasterReq?.authorization).toMatch(/^MediaBrowser /);
-        expect(
-            server.requests.some(
-                (r) =>
-                    r.url.includes('/movie-hls-prewarm-500/main.m3u8') ||
-                    r.url.includes('/movie-hls-prewarm-500/seg_')
-            )
-        ).toBe(false);
-
-        const secondLoad = await page.evaluate(() => {
-            const call = window.__testCast?.getLoadCalls()[2];
-            const errorScreen = document.getElementById('error-screen');
-
-            return {
-                bodyHasError: document.body.classList.contains('error'),
-                bodyHasPlayback: document.body.classList.contains('playback'),
-                currentTime: call?.currentTime ?? -1,
-                errorScreenDisplay: errorScreen
-                    ? getComputedStyle(errorScreen).display
-                    : '',
-                itemId: call?.media?.customData?.itemId ?? '',
-                playerState: window.__testCast?.getPlayerState() ?? ''
-            };
-        });
-
-        expect(secondLoad).toStrictEqual({
-            bodyHasError: false,
-            bodyHasPlayback: true,
-            currentTime: 642.5,
-            errorScreenDisplay: 'none',
-            itemId: 'movie-hls-prewarm-500',
-            playerState: 'PLAYING'
-        });
-
-        expect(await diagnostics.getCspViolations()).toStrictEqual([]);
-        expect(diagnostics.pageErrors).toStrictEqual([]);
-        expect(
-            diagnostics.consoleErrors.every((msg) => msg.includes('500'))
-        ).toBe(true);
     } finally {
         await server.close();
     }

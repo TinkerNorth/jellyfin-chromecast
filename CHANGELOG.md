@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.2] - 2026-12-20
+
+### Fixed
+
+- **Removed fMP4 HLS Resume Pre-Warm (`prewarmHlsResume`)**: CAF v3's Shaka Player unconditionally fetches segment `0.mp4` on initial fMP4 HLS load to probe `tfdt` before requesting the resume segment; pre-creating target segments ahead of `loadMedia` caused Jellyfin's `DynamicHlsController` to serve a stale pre-warmed segment via `File.Exists()` after restarting FFmpeg at segment `0`, stalling subsequent segment fetches until timeout. Resumed fMP4 HLS playback now hands off directly to CAF/Shaka so Jellyfin tracks segment seeks accurately.
+- **Excluded `vp9` from HLS fMP4 `TranscodingProfiles` (`src/cast/capabilityProbe.ts`, `src/domain/deviceProfile.ts`)**: Kept `vp9` enabled in `mp4VideoCodecs` and `webmVideoCodecs` so Chromecast Ultra and other Cast devices continue to DirectPlay VP9 MP4/WebM streams, while excluding `vp9` from `hlsFmp4VideoCodecs` and HLS fMP4 `TranscodingProfiles`. When playback recovery disables HEVC (`disableHevc: true`), Jellyfin now falls back cleanly to `h264` instead of attempting `-codec:v:0 vp9` in fMP4 HLS and crashing FFmpeg with exit code `222`.
+
 ## [4.5.1] - 2026-12-20
 
 ### Added

@@ -722,9 +722,13 @@ function buildTranscodingProfiles(
     }
 
     let hasHlsVideo = false;
+    // Keep VP9 DirectPlay-only even if a caller constructs a snapshot with vp9 in hlsFmp4VideoCodecs.
+    const hlsFmp4VideoCodecs = capabilities.hlsFmp4VideoCodecs.filter(
+        (codec) => codec !== 'vp9'
+    );
 
     if (
-        capabilities.hlsFmp4VideoCodecs.length > 0 &&
+        hlsFmp4VideoCodecs.length > 0 &&
         capabilities.hlsFmp4AudioCodecs.length > 0
     ) {
         profiles.push(
@@ -738,7 +742,7 @@ function buildTranscodingProfiles(
                 MinSegments: 1,
                 Protocol: 'hls',
                 Type: 'Video',
-                VideoCodec: capabilities.hlsFmp4VideoCodecs.join(',')
+                VideoCodec: hlsFmp4VideoCodecs.join(',')
             })
         );
         hasHlsVideo = true;
