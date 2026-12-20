@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'vitest';
 import type { JellyfinItem, MediaSourceInfo } from '../../jellyfin/types';
 import {
+    formatTranscodeReasonSummary,
+    parseTranscodeReasons,
     parseTranscodingQuery,
     resolveDeliveredStream,
     resolveHdrRangeLabel
@@ -999,5 +1001,315 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
             audioCodec: 'eac3',
             totalBitrateBps: 15_640_000
         });
+
+        const hdrVideoCopyWithoutRangeParam = patchPlaybackSession(
+            createEmptySession(),
+            {
+                item: MOVIE,
+                itemId: 'hdr-copy-no-range',
+                mediaSource: {
+                    Container: 'mkv',
+                    MediaStreams: [
+                        {
+                            Codec: 'hevc',
+                            Index: 0,
+                            Type: 'Video',
+                            VideoRangeType: 'HDR10'
+                        }
+                    ],
+                    TranscodingUrl:
+                        '/videos/hdr-copy/main.m3u8?VideoCodec=hevc&TranscodeReasons=ContainerNotSupported'
+                },
+                playMethod: 'Transcode'
+            }
+        );
+
+        expect(
+            resolveDeliveredStream(hdrVideoCopyWithoutRangeParam)
+        ).toMatchObject({
+            hdrLabel: 'HDR10',
+            isToneMapped: false,
+            isVideoTranscoded: false
+        });
+
+        const missingStreamsSession = patchPlaybackSession(
+            createEmptySession(),
+            {
+                item: MOVIE,
+                itemId: 'no-streams',
+                mediaSource: {
+                    Container: 'mp4'
+                },
+                playMethod: 'DirectPlay'
+            }
+        );
+
+        expect(resolveDeliveredStream(missingStreamsSession)).toMatchObject({
+            audioCodec: null,
+            container: 'mp4',
+            hdrLabel: 'N/A',
+            videoCodec: null
+        });
+    });
+
+    test('parses deduplicated TranscodeReasons and formats localized plain-English transcode reason summaries', () => {
+        expect(parseTranscodeReasons(null)).toStrictEqual([]);
+        expect(parseTranscodeReasons(undefined)).toStrictEqual([]);
+        expect(parseTranscodeReasons('/videos/1/main.m3u8')).toStrictEqual([]);
+        expect(
+            parseTranscodeReasons('/videos/1/main.m3u8?VideoCodec=hevc')
+        ).toStrictEqual([]);
+        expect(
+            parseTranscodeReasons(
+                '/videos/1/main.m3u8?TranscodeReasons=VideoCodecNotSupported'
+            )
+        ).toStrictEqual(['VideoCodecNotSupported']);
+
+        const deduped = parseTranscodeReasons(
+            '/videos/1/main.m3u8?TranscodeReasons= ContainerNotSupported , AudioCodecNotSupported , , audiocodecnotsupported , VideoBitrateNotSupported '
+        );
+
+        expect(Object.isFrozen(deduped)).toBe(true);
+        expect(deduped).toStrictEqual([
+            'ContainerNotSupported',
+            'AudioCodecNotSupported',
+            'VideoBitrateNotSupported'
+        ]);
+
+        // DirectPlay or missing PlayMethod returns null
+        expect(
+            formatTranscodeReasonSummary({
+                playMethod: 'DirectPlay',
+                transcodeReasons: ['AudioCodecNotSupported']
+            })
+        ).toBeNull();
+        expect(
+            formatTranscodeReasonSummary({
+                playMethod: null,
+                transcodeReasons: ['AudioCodecNotSupported']
+            })
+        ).toBeNull();
+        expect(
+            formatTranscodeReasonSummary({
+                playMethod: undefined,
+                transcodeReasons: ['AudioCodecNotSupported']
+            })
+        ).toBeNull();
+
+        // Empty or unrecognized reasons return null
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'Transcode',
+                    transcodeReasons: [],
+                    transcodingUrl: null
+                },
+                'en'
+            )
+        ).toBeNull();
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'Transcode',
+                    transcodeReasons: ['   ', 'CustomUnknownReason']
+                },
+                'en'
+            )
+        ).toBeNull();
+
+        // Pure ContainerNotSupported maps to Remuxing container on DirectStream or Transcode
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'DirectStream',
+                    transcodeReasons: ['ContainerNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Remuxing container');
+
+        // ContainerNotSupported is suppressed when any primary reason is present
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    deliveredAudioCodec: 'aac',
+                    playMethod: 'Transcode',
+                    sourceAudioCodec: 'truehd',
+                    transcodeReasons: [
+                        'ContainerNotSupported',
+                        'AudioCodecNotSupported',
+                        'AudioChannelsNotSupported'
+                    ]
+                },
+                'en'
+            )
+        ).toBe('Converting TrueHD → AAC');
+
+        // Unknown custom audio codec falls back to uppercase
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    deliveredAudioCodec: 'aac',
+                    playMethod: 'Transcode',
+                    sourceAudioCodec: 'mlp',
+                    transcodeReasons: ['AudioProfileNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Converting MLP → AAC');
+
+        // Missing or identical audio codecs fall back to generic Converting audio
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    deliveredAudioCodec: 'aac',
+                    playMethod: 'Transcode',
+                    sourceAudioCodec: 'AAC',
+                    transcodeReasons: ['AudioBitrateNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Converting audio');
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    deliveredAudioCodec: '   ',
+                    playMethod: 'Transcode',
+                    sourceAudioCodec: null,
+                    transcodeReasons: ['AudioSampleRateNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Converting audio');
+
+        // Parses TranscodeReasons from transcodingUrl when transcodeReasons omitted, caps at 2 phrases
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    deliveredAudioCodec: 'aac',
+                    playMethod: 'Transcode',
+                    sourceAudioCodec: 'truehd',
+                    transcodingUrl:
+                        '/videos/1/main.m3u8?TranscodeReasons=VideoRangeTypeNotSupported,SubtitleCodecNotSupported,AudioCodecNotSupported'
+                },
+                'en'
+            )
+        ).toBe('Tone-mapping HDR → SDR · Burning in subtitles');
+
+        // Video, BitDepth, VideoBitrate, and deduplicated video reasons
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'Transcode',
+                    transcodeReasons: [
+                        'AnamorphicVideoNotSupported',
+                        'InterlacedVideoNotSupported',
+                        'RefFramesNotSupported',
+                        'VideoCodecNotSupported',
+                        'VideoProfileNotSupported',
+                        'VideoLevelNotSupported',
+                        'VideoResolutionNotSupported',
+                        'VideoFramerateNotSupported',
+                        'VideoBitrateNotSupported'
+                    ]
+                },
+                'en'
+            )
+        ).toBe('Converting video · Lowering bitrate');
+
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'Transcode',
+                    transcodeReasons: ['AnamorphicVideoNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Converting video');
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'Transcode',
+                    transcodeReasons: ['InterlacedVideoNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Converting video');
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'Transcode',
+                    transcodeReasons: ['RefFramesNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Converting video');
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    deliveredAudioCodec: 'aac',
+                    playMethod: 'Transcode',
+                    sourceAudioCodec: 'truehd',
+                    transcodeReasons: ['SecondaryAudioNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Converting TrueHD → AAC');
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'Transcode',
+                    transcodeReasons: ['SecondaryAudioNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Converting audio');
+
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'Transcode',
+                    transcodeReasons: ['VideoBitDepthNotSupported']
+                },
+                'en'
+            )
+        ).toBe('Tone-mapping HDR → SDR');
+
+        // Localized output across de, es, fr
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    deliveredAudioCodec: 'aac',
+                    playMethod: 'Transcode',
+                    sourceAudioCodec: 'truehd',
+                    transcodeReasons: [
+                        'VideoRangeTypeNotSupported',
+                        'AudioCodecNotSupported'
+                    ]
+                },
+                'de'
+            )
+        ).toBe('HDR → SDR Tone-Mapping · Konvertiert TrueHD → AAC');
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'Transcode',
+                    transcodeReasons: [
+                        'SubtitleCodecNotSupported',
+                        'VideoBitrateNotSupported'
+                    ]
+                },
+                'es'
+            )
+        ).toBe('Incrustando subtítulos · Reduciendo tasa de bits');
+        expect(
+            formatTranscodeReasonSummary(
+                {
+                    playMethod: 'DirectStream',
+                    transcodeReasons: ['ContainerNotSupported']
+                },
+                'fr'
+            )
+        ).toBe('Remuxage du conteneur');
     });
 });

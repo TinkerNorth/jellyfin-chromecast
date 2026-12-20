@@ -1,10 +1,15 @@
 export interface InputControllerHandlers {
+    readonly onAdjustSubtitleOffset?: (deltaMs: number) => void;
     readonly onCycleCaptions: () => void;
     readonly onCycleSleepTimer: () => void;
+    readonly onNextChapter?: () => void;
     readonly onNextTrack: () => void;
     readonly onPlayBrowseItem: (itemId: string) => void;
     readonly onPlayPause: () => void;
+    readonly onPreviousChapter?: () => void;
     readonly onPrevTrack: () => void;
+    readonly onResetSubtitleOffset?: () => void;
+    readonly onScrubToFraction?: (fraction: number) => void;
     readonly onSeekBySec: (deltaSec: number) => void;
     readonly onStop: () => void;
     readonly onToggleStats: () => void;
@@ -19,10 +24,15 @@ type KeyAction =
     | 'arrowUp'
     | 'cycleCaptions'
     | 'cycleSleepTimer'
+    | 'nextChapter'
     | 'nextTrack'
     | 'playOrSelect'
+    | 'prevChapter'
     | 'prevTrack'
+    | 'resetSubtitleOffset'
     | 'stop'
+    | 'subtitleOffsetBack'
+    | 'subtitleOffsetForward'
     | 'toggleStats';
 
 interface FocusedShelfContext {
@@ -32,11 +42,15 @@ interface FocusedShelfContext {
 
 const BROWSE_CARD_SELECTOR = '[data-browse-item-id]';
 const SEEK_STEP_SEC = 30;
+const SUBTITLE_OFFSET_STEP_MS = 500;
 const TOUCH_BUTTON_SELECTOR =
-    '#touch-play-pause, #touch-prev, #touch-back, #touch-fwd, #touch-next, #touch-captions, #touch-sleep';
+    '#touch-play-pause, #touch-prev, #touch-prev-chapter, #touch-back, #touch-fwd, #touch-next-chapter, #touch-next, #touch-captions, #touch-sleep';
 
 const KEY_ACTIONS: ReadonlyMap<string, KeyAction> = new Map<string, KeyAction>([
     [' ', 'playOrSelect'],
+    ['[', 'subtitleOffsetBack'],
+    ['\\', 'resetSubtitleOffset'],
+    [']', 'subtitleOffsetForward'],
     ['ArrowDown', 'arrowDown'],
     ['ArrowLeft', 'arrowLeft'],
     ['ArrowRight', 'arrowRight'],
@@ -55,6 +69,8 @@ const KEY_ACTIONS: ReadonlyMap<string, KeyAction> = new Map<string, KeyAction>([
     ['MediaPlayPause', 'playOrSelect'],
     ['MediaTrackNext', 'nextTrack'],
     ['MediaTrackPrevious', 'prevTrack'],
+    ['PageDown', 'prevChapter'],
+    ['PageUp', 'nextChapter'],
     ['Space', 'playOrSelect'],
     ['z', 'cycleSleepTimer'],
     ['Z', 'cycleSleepTimer']
@@ -89,6 +105,12 @@ const TOUCH_CONTROL_ACTIONS: ReadonlyMap<
         }
     ],
     [
+        'touch-next-chapter',
+        (handlers): void => {
+            handlers.onNextChapter?.();
+        }
+    ],
+    [
         'touch-play-pause',
         (handlers): void => {
             handlers.onPlayPause();
@@ -98,6 +120,12 @@ const TOUCH_CONTROL_ACTIONS: ReadonlyMap<
         'touch-prev',
         (handlers): void => {
             handlers.onPrevTrack();
+        }
+    ],
+    [
+        'touch-prev-chapter',
+        (handlers): void => {
+            handlers.onPreviousChapter?.();
         }
     ],
     [
@@ -222,6 +250,12 @@ export function createInputController(
                 break;
             }
             case 'arrowLeft': {
+                if (event.shiftKey) {
+                    handlers.onPreviousChapter?.();
+
+                    break;
+                }
+
                 const focused = getFocusedShelfContext(doc);
 
                 if (focused) {
@@ -233,6 +267,12 @@ export function createInputController(
                 break;
             }
             case 'arrowRight': {
+                if (event.shiftKey) {
+                    handlers.onNextChapter?.();
+
+                    break;
+                }
+
                 const focused = getFocusedShelfContext(doc);
 
                 if (focused) {
@@ -262,6 +302,9 @@ export function createInputController(
             case 'cycleSleepTimer':
                 handlers.onCycleSleepTimer();
                 break;
+            case 'nextChapter':
+                handlers.onNextChapter?.();
+                break;
             case 'nextTrack':
                 handlers.onNextTrack();
                 break;
@@ -279,11 +322,23 @@ export function createInputController(
 
                 break;
             }
+            case 'prevChapter':
+                handlers.onPreviousChapter?.();
+                break;
             case 'prevTrack':
                 handlers.onPrevTrack();
                 break;
+            case 'resetSubtitleOffset':
+                handlers.onResetSubtitleOffset?.();
+                break;
             case 'stop':
                 handlers.onStop();
+                break;
+            case 'subtitleOffsetBack':
+                handlers.onAdjustSubtitleOffset?.(-SUBTITLE_OFFSET_STEP_MS);
+                break;
+            case 'subtitleOffsetForward':
+                handlers.onAdjustSubtitleOffset?.(SUBTITLE_OFFSET_STEP_MS);
                 break;
             case 'toggleStats':
                 handlers.onToggleStats();
@@ -313,6 +368,28 @@ export function createInputController(
 
         if (touchAction) {
             touchAction(handlers);
+
+            return;
+        }
+
+        const scrubTrack = target.closest<HTMLElement>('#pause-progress-track');
+
+        if (scrubTrack) {
+            if (
+                !doc.body.classList.contains('is-dimmed') &&
+                isElementVisible(scrubTrack)
+            ) {
+                const rect = scrubTrack.getBoundingClientRect();
+
+                if (rect.width > 0) {
+                    const fraction = Math.max(
+                        0,
+                        Math.min(1, (event.clientX - rect.left) / rect.width)
+                    );
+
+                    handlers.onScrubToFraction?.(fraction);
+                }
+            }
 
             return;
         }

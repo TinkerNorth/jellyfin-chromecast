@@ -11,6 +11,7 @@ import {
     AMBIENT_ROTATION_SECS,
     BUFFER_PROFILES,
     CODEC_BADGE_DURATION_SECS,
+    CURATED_ACCENT_PRESETS,
     DEFAULT_RECEIVER_PREFERENCES,
     DEVICE_PROFILES_PREF_KEY,
     LOADER_STYLE_IDS,
@@ -19,6 +20,7 @@ import {
     MAX_DEVICE_PROFILES,
     MAX_DEVICE_PROFILES_JSON_LENGTH,
     MAX_RESOLUTION_CAPS,
+    normalizeCustomAccentHex,
     normalizeDeviceProfileKey,
     parseCustomPrefsBundle,
     parseDeviceProfiles,
@@ -131,6 +133,7 @@ describe('preferences module', () => {
             autoSkipRecap: 'true',
             bufferProfile: 'balanced',
             codecBadgeDurationSec: '5',
+            customAccentHex: '',
             disableDolbyVision: 'false',
             disableHevc: 'false',
             enableAssSubtitles: 'true',
@@ -148,6 +151,7 @@ describe('preferences module', () => {
             pauseHudStyle: 'rich',
             photoKenBurns: 'false',
             photoSlideshowSec: '20',
+            showAmbientDate: 'false',
             showAmbientFanart: 'false',
             showCodecBadges: 'true',
             showMusicVisualizer: 'true',
@@ -329,6 +333,27 @@ describe('preferences module', () => {
         expect(UP_NEXT_WINDOW_SECS).toStrictEqual([15, 30, 45]);
         expect(DEVICE_PROFILES_PREF_KEY).toBe('deviceProfiles');
         expect(MAX_DEVICE_PROFILES).toBe(12);
+        expect(Object.isFrozen(CURATED_ACCENT_PRESETS)).toBe(true);
+        expect(CURATED_ACCENT_PRESETS).toStrictEqual([
+            { hex: '#88C0D0', id: 'nord-frost', label: 'Nord Frost' },
+            { hex: '#00A4DC', id: 'jellyfin-cyan', label: 'Jellyfin Cyan' },
+            { hex: '#D08770', id: 'aurora-amber', label: 'Aurora Amber' },
+            { hex: '#A3BE8C', id: 'aurora-green', label: 'Aurora Green' },
+            { hex: '#B48EAD', id: 'aurora-purple', label: 'Aurora Purple' },
+            { hex: '#BF616A', id: 'aurora-rose', label: 'Aurora Rose' }
+        ]);
+        expect(DEFAULT_RECEIVER_PREFERENCES.customAccentHex).toBe('');
+        expect(DEFAULT_RECEIVER_PREFERENCES.showAmbientDate).toBe(false);
+
+        expect(normalizeCustomAccentHex('#88c0d0')).toBe('#88C0D0');
+        expect(normalizeCustomAccentHex('  #00a4dc  ')).toBe('#00A4DC');
+        expect(normalizeCustomAccentHex('')).toBe('');
+        expect(normalizeCustomAccentHex('   ')).toBe('');
+        expect(normalizeCustomAccentHex('#FFF')).toBe('');
+        expect(normalizeCustomAccentHex('88C0D0')).toBe('');
+        expect(normalizeCustomAccentHex('#GGGGGG')).toBe('');
+        expect(normalizeCustomAccentHex(null)).toBe('');
+        expect(normalizeCustomAccentHex(123)).toBe('');
 
         const custom = parseReceiverPreferences({
             ambientFeedSource: '  FAVORITES ',
@@ -338,6 +363,7 @@ describe('preferences module', () => {
             autoSkipOutro: '1',
             bufferProfile: 'STABLE',
             codecBadgeDurationSec: 8,
+            customAccentHex: '  #b48ead ',
             disableDolbyVision: true,
             disableHevc: 'true',
             enableAssSubtitles: '0',
@@ -346,6 +372,7 @@ describe('preferences module', () => {
             lyricsFontSize: 'LARGE',
             maxResolutionCap: '1080P',
             pauseHudStyle: 'minimal',
+            showAmbientDate: 'true',
             showMusicVisualizer: 'false',
             subtitleBgOpacity: '75',
             subtitleEdgeStyle: 'UNIFORM',
@@ -366,6 +393,7 @@ describe('preferences module', () => {
         expect(custom.autoSkipOutro).toBe(true);
         expect(custom.bufferProfile).toBe('stable');
         expect(custom.codecBadgeDurationSec).toBe(8);
+        expect(custom.customAccentHex).toBe('#B48EAD');
         expect(custom.disableDolbyVision).toBe(true);
         expect(custom.disableHevc).toBe(true);
         expect(custom.enableAssSubtitles).toBe(false);
@@ -374,6 +402,7 @@ describe('preferences module', () => {
         expect(custom.lyricsFontSize).toBe('large');
         expect(custom.maxResolutionCap).toBe('1080p');
         expect(custom.pauseHudStyle).toBe('minimal');
+        expect(custom.showAmbientDate).toBe(true);
         expect(custom.showMusicVisualizer).toBe(false);
         expect(custom.subtitleBgOpacity).toBe(75);
         expect(custom.subtitleEdgeStyle).toBe('uniform');
@@ -389,6 +418,28 @@ describe('preferences module', () => {
         const serialized = serializeReceiverPreferences(custom);
 
         expect(parseReceiverPreferences(serialized)).toStrictEqual(custom);
+
+        // Custom accent hex & clear edge cases
+        expect(
+            parseReceiverPreferences({ customAccentHex: '' }, custom)
+                .customAccentHex
+        ).toBe('');
+        expect(
+            parseReceiverPreferences({ customAccentHex: '   ' }, custom)
+                .customAccentHex
+        ).toBe('');
+        expect(
+            parseReceiverPreferences({ customAccentHex: null }, custom)
+                .customAccentHex
+        ).toBe('');
+        expect(
+            parseReceiverPreferences({ customAccentHex: '#FFF' }, custom)
+                .customAccentHex
+        ).toBe('#B48EAD');
+        expect(
+            parseReceiverPreferences({ customAccentHex: 123 }, custom)
+                .customAccentHex
+        ).toBe('#B48EAD');
 
         // Hex color & clamped offset edge cases
         expect(
@@ -465,8 +516,10 @@ describe('preferences module', () => {
             'Bad Entry': 'not-an-object',
             'Bedroom   TV': {
                 ambientRotationSec: '15',
+                customAccentHex: '#d08770',
                 enableHdr: 'false',
                 maxBitrateCap: null,
+                showAmbientDate: '1',
                 subtitleTextColor: '#00ff88',
                 subtitleVerticalOffset: 15,
                 tvTheme: 'oled',
@@ -474,14 +527,17 @@ describe('preferences module', () => {
             },
             'Empty Entry': {
                 ambientRotationSec: 999,
+                customAccentHex: '#bad',
                 enableHdr: 'nope',
                 maxBitrateCap: 'invalid',
+                showAmbientDate: 'invalid',
                 subtitleTextColor: 'invalid',
                 subtitleVerticalOffset: 'bad',
                 tvTheme: 'invalid'
             },
             'Living Room': {
                 bufferProfile: 'fast',
+                customAccentHex: '',
                 maxBitrateCap: '12000000'
             }
         });
@@ -493,14 +549,17 @@ describe('preferences module', () => {
         expect(profiles).toStrictEqual({
             'bedroom tv': {
                 ambientRotationSec: 15,
+                customAccentHex: '#D08770',
                 enableHdr: false,
                 maxBitrateCap: null,
+                showAmbientDate: true,
                 subtitleTextColor: '#00FF88',
                 subtitleVerticalOffset: 10,
                 tvTheme: 'oled'
             },
             'living room': {
                 bufferProfile: 'fast',
+                customAccentHex: '',
                 maxBitrateCap: 12_000_000
             }
         });
@@ -620,8 +679,10 @@ describe('preferences module', () => {
         );
 
         expect(Object.isFrozen(bedroomResolved)).toBe(true);
+        expect(bedroomResolved.customAccentHex).toBe('#D08770');
         expect(bedroomResolved.enableHdr).toBe(false);
         expect(bedroomResolved.maxBitrateCap).toBeNull();
+        expect(bedroomResolved.showAmbientDate).toBe(true);
         expect(bedroomResolved.tvTheme).toBe('oled');
         expect(bedroomResolved.subtitleTextColor).toBe('#00FF88');
         expect(bedroomResolved.subtitleVerticalOffset).toBe(10);

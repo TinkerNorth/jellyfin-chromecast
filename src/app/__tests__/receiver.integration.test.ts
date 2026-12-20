@@ -193,6 +193,7 @@ describe('createReceiver end-to-end integration', () => {
     };
 
     beforeEach(() => {
+        localStorage.clear();
         sessionStorage.clear();
         mountReceiverDom(document);
         runtime = new FakeCastRuntime();
@@ -6826,7 +6827,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(runtime.pauseCalls).toHaveLength(1);
     });
 
-    test('handles WebSocket remote commands, sessionStorage breadcrumbs, browse shelf, ambient feed/rotation updates, and SetApplicationState deduplication', async () => {
+    test('handles WebSocket remote commands, persisted breadcrumbs, browse shelf, ambient feed/rotation updates, and SetApplicationState deduplication', async () => {
         vi.useFakeTimers();
 
         let prefsFetchCount = 0;
@@ -6875,6 +6876,7 @@ describe('createReceiver end-to-end integration', () => {
                 Promise.resolve(url)
         };
 
+        localStorage.clear();
         sessionStorage.clear();
 
         receiver = createReceiver({
@@ -6931,8 +6933,8 @@ describe('createReceiver end-to-end integration', () => {
         expect(ws).toBeDefined();
         ws?.emitOpen();
 
-        // SessionStorage breadcrumbs updated on WebSocket status change
-        expect(sessionStorage.getItem(BREADCRUMBS_STORAGE_KEY)).toContain(
+        // Persisted localStorage breadcrumbs updated on WebSocket status change
+        expect(localStorage.getItem(BREADCRUMBS_STORAGE_KEY)).toContain(
             '"kind":"ws"'
         );
 
@@ -7513,5 +7515,301 @@ describe('createReceiver end-to-end integration', () => {
         expect(
             runtimeMissingStream.appliedTextTracks[0]?.language
         ).toBeUndefined();
+    });
+
+    test('persists crash-surviving breadcrumbs to localStorage across fresh receiver instances and applies live subtitleOffsetMs via custom bus and WebSocket', async () => {
+        vi.useFakeTimers();
+
+        const startAnimationLoop = vi.fn<(provider: () => number) => void>();
+        const subtitleRenderer = {
+            clear: vi.fn(),
+            dispose: vi.fn(),
+            invalidateCache: vi.fn(),
+            loadVtt: vi.fn(),
+            renderAtTime: vi.fn(),
+            setAssTrack: vi.fn(),
+            setPgsTrack: vi.fn(),
+            setVerticalPosition: vi.fn(),
+            setVideoAspectRatio: vi.fn(),
+            setVttStyle: vi.fn(),
+            startAnimationLoop,
+            stopAnimationLoop: vi.fn()
+        };
+
+        const fetchFn = vi.fn((url: string) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                DefaultSubtitleStreamIndex: 2,
+                                Id: 'src-sub-sync',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'h264',
+                                        Height: 1080,
+                                        Index: 0,
+                                        Type: 'Video',
+                                        Width: 1920
+                                    },
+                                    {
+                                        Codec: 'aac',
+                                        Index: 1,
+                                        Language: 'eng',
+                                        Type: 'Audio'
+                                    },
+                                    {
+                                        Codec: 'vtt',
+                                        DeliveryMethod: 'External',
+                                        DeliveryUrl: '/subs/sync.vtt',
+                                        DisplayTitle: 'English',
+                                        Index: 2,
+                                        Language: 'en',
+                                        Type: 'Subtitle'
+                                    }
+                                ],
+                                Protocol: 'Http',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: true,
+                                SupportsDirectStream: true,
+                                SupportsTranscoding: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-sub-sync'
+                    })
+                );
+            }
+
+            if (url.includes('/subs/sync.vtt')) {
+                return Promise.resolve(
+                    new Response(
+                        'WEBVTT\n\n00:00:01.000 --> 00:00:30.000\nSync cue'
+                    )
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.5.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true),
+            subtitleRenderer
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        // While idle before playback starts, SetSubtitleOffset cleanly no-ops
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SetSubtitleOffset',
+            deltaMs: 500
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(0);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-sync',
+            command: 'PlayNow',
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        const capturedTimeProvider = startAnimationLoop.mock.calls[0]?.[0];
+
+        expect(capturedTimeProvider).toBeDefined();
+
+        runtime.emitTimeUpdate(10);
+        expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(10);
+        expect(capturedTimeProvider?.()).toBe(10);
+
+        // TinkerNorth custom namespace SetSubtitleOffset shifts render time immediately
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SetSubtitleOffset',
+            deltaMs: 1_500
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(1_500);
+        expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(11.5);
+        expect(capturedTimeProvider?.()).toBe(11.5);
+
+        // Subsequent PlayerTimeUpdate incorporates the active subtitleOffsetMs
+        runtime.emitTimeUpdate(12);
+        expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(13.5);
+
+        const ws = sockets[0];
+
+        expect(ws).toBeDefined();
+        ws?.emitOpen();
+
+        // Direct GeneralCommand SetSubtitleOffset with numeric offsetMs & deltaMs and numeric strings
+        runtime.emitTimeUpdate(3);
+        ws?.emitMessage({
+            Data: {
+                Arguments: { offsetMs: -15_000 },
+                Name: 'SetSubtitleOffset'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(-5_000);
+        // Clamped at 0 when effective time (3) + offset (-5) < 0
+        expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(0);
+        expect(capturedTimeProvider?.()).toBe(0);
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: { deltaMs: '500' },
+                Name: 'SetSubtitleOffset'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(-4_500);
+
+        // Invalid / empty direct SetSubtitleOffset arguments are cleanly ignored
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    deltaMs: Number.POSITIVE_INFINITY,
+                    offsetMs: Number.NaN
+                },
+                Name: 'SetSubtitleOffset'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { deltaMs: '   ', offsetMs: 'bad' },
+                Name: 'SetSubtitleOffset'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Arguments: {}, Name: 'SetSubtitleOffset' },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(-4_500);
+
+        // SendString tunneled SetSubtitleOffset supports deltaMs, offsetMs (number & numeric string), and ignores invalid payloads
+        runtime.emitTimeUpdate(12);
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        offsetMs: 0,
+                        tinkernorth: 'SetSubtitleOffset'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(0);
+        expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(12);
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        deltaMs: 750,
+                        tinkernorth: 'SetSubtitleOffset'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(750);
+        expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(12.75);
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        offsetMs: '2000',
+                        tinkernorth: 'SetSubtitleOffset'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(2_000);
+        expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(14);
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        deltaMs: 'NaN',
+                        offsetMs: null,
+                        tinkernorth: 'SetSubtitleOffset'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: '{"deltaMs":1e309,"offsetMs":-1e309,"tinkernorth":"SetSubtitleOffset"}'
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(2_000);
+
+        // Breadcrumbs written to localStorage survive a simulated tab crash/relaunch (sessionStorage wiped)
+        // and playback_ready omits media titles so viewing history is never persisted
+        const storedBeforeCrash = localStorage.getItem(BREADCRUMBS_STORAGE_KEY);
+
+        expect(storedBeforeCrash).toContain('"kind":"subtitle_sync"');
+        expect(storedBeforeCrash).toContain(
+            '"detail":"DirectPlay","kind":"playback_ready"'
+        );
+        expect(storedBeforeCrash).not.toContain(MOVIE_A.Name ?? 'Movie A');
+
+        // Turning subtitles off makes SetSubtitleOffset a clean no-op
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-sync',
+            command: 'SetSubtitleStreamIndex',
+            options: { index: -1 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        expect(receiver.getState().session.subtitleStreamIndex).toBe(-1);
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SetSubtitleOffset',
+            deltaMs: 500
+        });
+        expect(receiver.getState().subtitleOffsetMs).toBe(2_000);
+
+        receiver.dispose();
+        sessionStorage.clear();
+
+        const freshRuntime = new FakeCastRuntime();
+        const freshReceiver = createReceiver({
+            castRuntime: freshRuntime,
+            clientVersion: '4.5.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+
+        receiver = freshReceiver;
+        expect(
+            freshReceiver
+                .getState()
+                .breadcrumbs.some((entry) => entry.kind === 'subtitle_sync')
+        ).toBe(true);
     });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import {
+    formatAmbientDate,
     formatLocaleClock,
     resolveLocale,
     t,
@@ -18,6 +19,8 @@ const ALL_KEYS: readonly MessageKey[] = [
     'bufferingAudio',
     'bufferingVideo',
     'captionsLabel',
+    'chapterNext',
+    'chapterPrevious',
     'cinemaIntroUpNext',
     'continueWatchingShelf',
     'controllerDisconnected',
@@ -82,6 +85,8 @@ const ALL_KEYS: readonly MessageKey[] = [
     'statusSyncPlay',
     'statusViewing',
     'subtitlesOff',
+    'subtitleSyncLabel',
+    'subtitleSyncReset',
     'syncPlayActive',
     'syncPlayJoined',
     'syncPlayLeft',
@@ -91,6 +96,13 @@ const ALL_KEYS: readonly MessageKey[] = [
     'syncPlaySeekedByGroup',
     'syncPlayWaiting',
     'trackOf',
+    'transcodeReasonAudio',
+    'transcodeReasonAudioCodec',
+    'transcodeReasonBitrate',
+    'transcodeReasonHdr',
+    'transcodeReasonRemux',
+    'transcodeReasonSubtitles',
+    'transcodeReasonVideo',
     'upNextIn',
     'upNextQueueLabel',
     'volumeLabel'
@@ -175,6 +187,17 @@ describe('t', () => {
         expect(t('statusReadyToCast', 'fr')).toBe(
             'Prêt à diffuser • TinkerNorth'
         );
+        expect(t('chapterNext', 'en')).toBe('Next chapter');
+        expect(t('chapterPrevious', 'en')).toBe('Previous chapter');
+        expect(t('subtitleSyncReset', 'en')).toBe('Subtitle sync: 0.0s');
+        expect(t('transcodeReasonAudio', 'en')).toBe('Converting audio');
+        expect(t('transcodeReasonBitrate', 'en')).toBe('Lowering bitrate');
+        expect(t('transcodeReasonHdr', 'en')).toBe('Tone-mapping HDR → SDR');
+        expect(t('transcodeReasonRemux', 'en')).toBe('Remuxing container');
+        expect(t('transcodeReasonSubtitles', 'en')).toBe(
+            'Burning in subtitles'
+        );
+        expect(t('transcodeReasonVideo', 'en')).toBe('Converting video');
     });
 
     test('safely substitutes own-property parameters and preserves missing placeholders', () => {
@@ -237,6 +260,12 @@ describe('t', () => {
         expect(t('statusViewing', 'fr', { title: 'Alps' })).toBe(
             'Affichage : Alps'
         );
+        expect(t('subtitleSyncLabel', 'en', { offset: '+0.5s' })).toBe(
+            'Subtitle sync: +0.5s'
+        );
+        expect(
+            t('transcodeReasonAudioCodec', 'en', { from: 'TrueHD', to: 'AAC' })
+        ).toBe('Converting TrueHD → AAC');
         expect(t('upNextIn', 'en', { seconds: '$1' })).toBe('Up Next in $1s');
         expect(t('upNextIn', 'en', {})).toBe('Up Next in {seconds}s');
         expect(t('upNextIn', 'en', { other: 99 })).toBe(
@@ -273,5 +302,27 @@ describe('formatLocaleClock', () => {
         expect(
             formatLocaleClock(afternoonFive, true, 'not-a-valid-locale!!!')
         ).toBe('14:05');
+    });
+});
+
+describe('formatAmbientDate', () => {
+    test('returns empty string for non-finite or out-of-range timestamps', () => {
+        expect(formatAmbientDate(Number.NaN, 'en')).toBe('');
+        expect(formatAmbientDate(Number.POSITIVE_INFINITY, 'de')).toBe('');
+        expect(formatAmbientDate(Number.NEGATIVE_INFINITY, 'es')).toBe('');
+        expect(formatAmbientDate(1e20, 'fr')).toBe('');
+    });
+
+    test('formats localized short weekday, month, and day across all supported locales', () => {
+        const sampleMs = new Date(2026, 11, 20, 12, 0).getTime();
+
+        expect(formatAmbientDate(sampleMs)).toContain('20');
+
+        for (const locale of ALL_LOCALES) {
+            const formatted = formatAmbientDate(sampleMs, locale);
+
+            expect(formatted.length).toBeGreaterThan(0);
+            expect(formatted).toContain('20');
+        }
     });
 });

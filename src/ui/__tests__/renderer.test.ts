@@ -54,7 +54,7 @@ function mountIndexDom(doc: Document): void {
     doc.body.dataset['loader'] = 'shimmer-nord';
     doc.body.dataset['theme'] = 'nord';
     doc.body.dataset['scale'] = 'standard';
-    doc.body.style.display = '';
+    doc.body.removeAttribute('style');
     doc.body.innerHTML = match[1];
 }
 
@@ -89,7 +89,8 @@ const BASE_LOADING: LoadingViewModel = {
     statusLabel: 'Loading movie…',
     subtitle: '2024 • PG-13 • 2h 46m',
     tagline: 'Long live the fighters.',
-    title: 'Dune: Part Two'
+    title: 'Dune: Part Two',
+    transcodeReasonLabel: null
 };
 
 const BASE_STATS: PlaybackStatsSummary = {
@@ -194,7 +195,9 @@ const BASE_PAUSE_HUD: PauseHudViewModel = {
     sleepTimerLabel: null,
     style: 'rich',
     subtitle: '2024 • PG-13',
-    title: 'Dune: Part Two'
+    subtitleOffsetLabel: null,
+    title: 'Dune: Part Two',
+    transcodeReasonLabel: null
 };
 
 const BASE_BROWSE_SHELF: readonly BrowseShelfItem[] = [
@@ -282,6 +285,7 @@ const BASE_UP_NEXT: UpNextViewModel = {
 
 const BASE_VM: ReceiverViewModel = {
     ambientClock: '21:45',
+    ambientDate: null,
     ambientMinimalMode: false,
     audiobook: null,
     boot: null,
@@ -290,6 +294,7 @@ const BASE_VM: ReceiverViewModel = {
     castAppStatusText: 'Ready to cast • TinkerNorth',
     cinemaIntroBanner: null,
     connectedSenderCount: 1,
+    customAccentHex: '',
     details: null,
     detailsLoading: false,
     errorBanner: null,
@@ -315,6 +320,7 @@ const BASE_VM: ReceiverViewModel = {
     showMusicVisualizer: true,
     sleepTimerLabel: null,
     stats: null,
+    subtitleOffsetMs: 0,
     syncPlayLobby: null,
     trickplay: null,
     trickplayChapterName: null,
@@ -383,6 +389,7 @@ function getProgressElement(selector: string): HTMLProgressElement {
 function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
     return {
         ambientClock: vm.ambientClock,
+        ambientDate: vm.ambientDate,
         ambientMinimalMode: vm.ambientMinimalMode,
         audiobook: vm.audiobook ? { ...vm.audiobook } : null,
         boot: vm.boot ? { ...vm.boot } : null,
@@ -391,6 +398,7 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
         castAppStatusText: vm.castAppStatusText,
         cinemaIntroBanner: vm.cinemaIntroBanner,
         connectedSenderCount: vm.connectedSenderCount,
+        customAccentHex: vm.customAccentHex,
         details: vm.details
             ? {
                   ...vm.details,
@@ -444,6 +452,7 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
         showMusicVisualizer: vm.showMusicVisualizer,
         sleepTimerLabel: vm.sleepTimerLabel,
         stats: vm.stats ? { ...vm.stats } : null,
+        subtitleOffsetMs: vm.subtitleOffsetMs,
         syncPlayLobby: vm.syncPlayLobby
             ? {
                   ...vm.syncPlayLobby,
@@ -2236,9 +2245,11 @@ describe('createDomRenderer', () => {
 
         const touchIds = [
             'touch-prev',
+            'touch-prev-chapter',
             'touch-back',
             'touch-play-pause',
             'touch-fwd',
+            'touch-next-chapter',
             'touch-next',
             'touch-captions',
             'touch-sleep'
@@ -2248,9 +2259,409 @@ describe('createDomRenderer', () => {
             const btn = document.getElementById(id);
 
             expect(btn?.tagName).toBe('BUTTON');
+            expect(btn?.classList.contains('touchControlBtn')).toBe(true);
             expect(btn?.getAttribute('aria-label')).toBeTruthy();
             expect(btn?.querySelector('svg')).not.toBeNull();
         }
+
+        expect(
+            document
+                .getElementById('touch-prev-chapter')
+                ?.getAttribute('aria-label')
+        ).toBe('Previous chapter');
+        expect(
+            document
+                .getElementById('touch-next-chapter')
+                ?.getAttribute('aria-label')
+        ).toBe('Next chapter');
+    });
+
+    test('renders plain-English transcode reason chips in Stage 4 loading and Pause HUD and resets on dispose', () => {
+        const renderer = createDomRenderer(document, true);
+        const loadingChip = getElement('#loading-transcode-reason');
+        const pauseChip = getElement('#pause-transcode-reason');
+
+        expect(loadingChip.getAttribute('dir')).toBe('auto');
+        expect(pauseChip.getAttribute('dir')).toBe('auto');
+        expect(loadingChip.classList.contains('transcodeReasonChip')).toBe(
+            true
+        );
+        expect(pauseChip.classList.contains('transcodeReasonChip')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            loading: {
+                ...BASE_LOADING,
+                transcodeReasonLabel: 'Transcoding audio: DTS → AAC'
+            },
+            mode: 'loading'
+        });
+        expect(loadingChip.classList.contains('d-none')).toBe(false);
+        expect(loadingChip.textContent).toBe('Transcoding audio: DTS → AAC');
+
+        renderer.render({
+            ...BASE_VM,
+            loading: {
+                ...BASE_LOADING,
+                transcodeReasonLabel: null
+            },
+            mode: 'loading'
+        });
+        expect(loadingChip.classList.contains('d-none')).toBe(true);
+        expect(loadingChip.textContent).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            loading: {
+                ...BASE_LOADING,
+                transcodeReasonLabel: 'Remuxing container to HLS'
+            },
+            mode: 'loading'
+        });
+        expect(loadingChip.classList.contains('d-none')).toBe(false);
+
+        renderer.render({
+            ...BASE_VM,
+            loading: null,
+            mode: 'waiting'
+        });
+        expect(loadingChip.classList.contains('d-none')).toBe(true);
+        expect(loadingChip.textContent).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                transcodeReasonLabel: 'Transcoding video: unsupported codec'
+            }
+        });
+        expect(pauseChip.classList.contains('d-none')).toBe(false);
+        expect(pauseChip.textContent).toBe(
+            'Transcoding video: unsupported codec'
+        );
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                transcodeReasonLabel: null
+            }
+        });
+        expect(pauseChip.classList.contains('d-none')).toBe(true);
+        expect(pauseChip.textContent).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            loading: {
+                ...BASE_LOADING,
+                transcodeReasonLabel: 'Transcoding audio'
+            },
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                transcodeReasonLabel: 'Transcoding audio'
+            }
+        });
+        expect(pauseChip.classList.contains('d-none')).toBe(false);
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: null
+        });
+        expect(pauseChip.classList.contains('d-none')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            loading: {
+                ...BASE_LOADING,
+                transcodeReasonLabel: 'Transcoding audio'
+            },
+            mode: 'loading',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                transcodeReasonLabel: 'Transcoding audio'
+            }
+        });
+        renderer.dispose();
+        expect(loadingChip.classList.contains('d-none')).toBe(true);
+        expect(loadingChip.textContent).toBe('');
+        expect(pauseChip.classList.contains('d-none')).toBe(true);
+        expect(pauseChip.textContent).toBe('');
+    });
+
+    test('renders live subtitle sync offset badge in Pause HUD and Subtitle Sync row in Nerd Stats', () => {
+        const renderer = createDomRenderer(document, true);
+        const subOffset = getElement('#pause-sub-offset');
+        const statsBody = getElement('#stats-body');
+
+        expect(subOffset.getAttribute('dir')).toBe('auto');
+        expect(subOffset.classList.contains('pauseMetaBadge')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                subtitleOffsetLabel: 'Subtitles +0.5s'
+            },
+            stats: {
+                ...BASE_STATS,
+                subtitleSync: '+0.5s'
+            }
+        });
+        expect(subOffset.classList.contains('d-none')).toBe(false);
+        expect(subOffset.textContent).toBe('Subtitles +0.5s');
+
+        const getStatsRows = (): [string, string][] => {
+            const labels = Array.from(
+                statsBody.querySelectorAll('.statsLabel')
+            );
+            const values = Array.from(
+                statsBody.querySelectorAll('.statsValue')
+            );
+
+            return labels.map((label, idx) => [
+                label.textContent,
+                values[idx]?.textContent ?? ''
+            ]);
+        };
+
+        expect(getStatsRows()).toContainEqual(['Subtitle Sync', '+0.5s']);
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                subtitleOffsetLabel: 'Subtitles -1.2s'
+            },
+            stats: {
+                ...BASE_STATS,
+                subtitleSync: '-1.2s'
+            }
+        });
+        expect(subOffset.textContent).toBe('Subtitles -1.2s');
+        expect(getStatsRows()).toContainEqual(['Subtitle Sync', '-1.2s']);
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                subtitleOffsetLabel: null
+            },
+            stats: {
+                ...BASE_STATS
+            }
+        });
+        expect(subOffset.classList.contains('d-none')).toBe(true);
+        expect(subOffset.textContent).toBe('');
+        expect(
+            getStatsRows().some(([label]) => label === 'Subtitle Sync')
+        ).toBe(false);
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                subtitleOffsetLabel: 'Subtitles +0.2s'
+            }
+        });
+        expect(subOffset.classList.contains('d-none')).toBe(false);
+
+        renderer.dispose();
+        expect(subOffset.classList.contains('d-none')).toBe(true);
+        expect(subOffset.textContent).toBe('');
+    });
+
+    test('renders ambient date beneath ambient clock only when non-null in clock modes and resets on dispose', () => {
+        const renderer = createDomRenderer(document, true);
+        const waitingDate = getElement('#waiting-date');
+
+        expect(waitingDate.getAttribute('dir')).toBe('auto');
+        expect(waitingDate.classList.contains('waitingDate')).toBe(true);
+        expect(waitingDate.parentElement?.id).toBe('waiting-clock-wrap');
+
+        renderer.render({
+            ...BASE_VM,
+            ambientClock: '21:45',
+            ambientDate: 'Sun, Dec 20',
+            mode: 'waiting'
+        });
+        expect(waitingDate.classList.contains('d-none')).toBe(false);
+        expect(waitingDate.textContent).toBe('Sun, Dec 20');
+
+        renderer.render({
+            ...BASE_VM,
+            ambientClock: '21:46',
+            ambientDate: 'Sun, Dec 20',
+            mode: 'music',
+            music: BASE_MUSIC
+        });
+        expect(waitingDate.classList.contains('d-none')).toBe(false);
+        expect(waitingDate.textContent).toBe('Sun, Dec 20');
+
+        renderer.render({
+            ...BASE_VM,
+            ambientClock: '21:47',
+            ambientDate: 'Sun, Dec 20',
+            audiobook: BASE_AUDIOBOOK,
+            mode: 'audiobook'
+        });
+        expect(waitingDate.classList.contains('d-none')).toBe(false);
+        expect(waitingDate.textContent).toBe('Sun, Dec 20');
+
+        renderer.render({
+            ...BASE_VM,
+            ambientClock: '21:47',
+            ambientDate: 'Sun, Dec 20',
+            mode: 'playback'
+        });
+        expect(waitingDate.classList.contains('d-none')).toBe(true);
+        expect(waitingDate.textContent).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            ambientClock: '',
+            ambientDate: 'Sun, Dec 20',
+            mode: 'waiting'
+        });
+        expect(waitingDate.classList.contains('d-none')).toBe(true);
+        expect(waitingDate.textContent).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            ambientClock: '21:48',
+            ambientDate: null,
+            mode: 'waiting'
+        });
+        expect(waitingDate.classList.contains('d-none')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            ambientClock: '21:48',
+            ambientDate: 'Sun, Dec 20',
+            mode: 'waiting'
+        });
+        expect(waitingDate.classList.contains('d-none')).toBe(false);
+
+        renderer.dispose();
+        expect(waitingDate.classList.contains('d-none')).toBe(true);
+        expect(waitingDate.textContent).toBe('');
+    });
+
+    test('validates, deduplicates, applies, clears, and disposes customAccentHex cleanly', () => {
+        const renderer = createDomRenderer(document, true);
+        const setPropSpy = vi.spyOn(document.body.style, 'setProperty');
+        const removePropSpy = vi.spyOn(document.body.style, 'removeProperty');
+
+        renderer.render({
+            ...BASE_VM,
+            customAccentHex: ''
+        });
+        expect(setPropSpy).not.toHaveBeenCalled();
+        expect(removePropSpy).not.toHaveBeenCalled();
+        expect(document.body.style.getPropertyValue('--tn-accent')).toBe('');
+        expect(document.body.style.getPropertyValue('--tn-frost')).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            customAccentHex: '  #d08770  '
+        });
+        expect(document.body.style.getPropertyValue('--tn-accent')).toBe(
+            '#D08770'
+        );
+        expect(document.body.style.getPropertyValue('--tn-frost')).toBe(
+            '#D08770'
+        );
+        expect(document.body.style.getPropertyValue('--tn-frost-hi')).toBe(
+            '#D08770'
+        );
+        expect(document.body.style.getPropertyValue('--tn-progress-end')).toBe(
+            '#D08770'
+        );
+        expect(
+            document.body.style.getPropertyValue('--tn-progress-start')
+        ).toBe('rgb(150 97 81)');
+        expect(document.body.style.getPropertyValue('--tn-border')).toBe(
+            'rgb(208 135 112 / 32%)'
+        );
+        expect(document.body.style.getPropertyValue('--tn-border-strong')).toBe(
+            'rgb(208 135 112 / 58%)'
+        );
+        expect(document.body.style.getPropertyValue('--tn-accent-glow')).toBe(
+            'rgb(208 135 112 / 45%)'
+        );
+
+        setPropSpy.mockClear();
+        removePropSpy.mockClear();
+
+        renderer.render({
+            ...BASE_VM,
+            customAccentHex: '#D08770'
+        });
+        expect(setPropSpy).not.toHaveBeenCalled();
+        expect(removePropSpy).not.toHaveBeenCalled();
+
+        renderer.render({
+            ...BASE_VM,
+            customAccentHex: 'not-a-hex; background: red'
+        });
+        expect(document.body.style.getPropertyValue('--tn-accent')).toBe('');
+        expect(document.body.style.getPropertyValue('--tn-frost')).toBe('');
+        expect(document.body.style.getPropertyValue('--tn-border')).toBe('');
+        expect(document.body.style.getPropertyValue('--tn-border-strong')).toBe(
+            ''
+        );
+        expect(document.body.style.getPropertyValue('--tn-accent-glow')).toBe(
+            ''
+        );
+        expect(
+            document.body.style.getPropertyValue('--tn-progress-start')
+        ).toBe('');
+        expect(document.body.style.getPropertyValue('--tn-progress-end')).toBe(
+            ''
+        );
+
+        renderer.render({
+            ...BASE_VM,
+            customAccentHex: '#A3BE8C',
+            tvTheme: 'jellyfin'
+        });
+        expect(document.body.dataset['theme']).toBe('jellyfin');
+        expect(document.body.style.getPropertyValue('--tn-accent')).toBe(
+            '#A3BE8C'
+        );
+
+        renderer.render({
+            ...BASE_VM,
+            customAccentHex: '',
+            tvTheme: 'jellyfin'
+        });
+        expect(document.body.dataset['theme']).toBe('jellyfin');
+        expect(document.body.style.getPropertyValue('--tn-accent')).toBe('');
+        expect(document.body.style.getPropertyValue('--tn-frost')).toBe('');
+
+        renderer.render({
+            ...BASE_VM,
+            customAccentHex: '#B48EAD'
+        });
+        expect(document.body.style.getPropertyValue('--tn-accent')).toBe(
+            '#B48EAD'
+        );
+
+        renderer.dispose(true);
+        expect(document.body.style.getPropertyValue('--tn-accent')).toBe(
+            '#B48EAD'
+        );
+
+        renderer.dispose(false);
+        expect(document.body.style.getPropertyValue('--tn-accent')).toBe('');
+        expect(document.body.style.getPropertyValue('--tn-frost')).toBe('');
     });
 
     test('syncs all 4 TV themes, 3 UI scales, and ambient minimal mode with deduplication and dispose reset', () => {
@@ -2607,27 +3018,41 @@ describe('createDomRenderer', () => {
         const renderer = createDomRenderer(document, true);
         const fullVm: ReceiverViewModel = {
             ...BASE_VM,
+            ambientDate: 'Sun, Dec 20',
             ambientMinimalMode: true,
             audiobook: BASE_AUDIOBOOK,
             boot: { stage: 'starting', statusLabel: 'Starting up…' },
             breadcrumbs: ['12:00:00 ready', '12:00:01 play'],
             browseShelf: BASE_BROWSE_SHELF,
+            customAccentHex: '#D08770',
             details: BASE_DETAILS,
             errorBanner: 'Buffering slowly',
             liveTv: BASE_LIVE_TV,
-            loading: BASE_LOADING,
+            loading: {
+                ...BASE_LOADING,
+                transcodeReasonLabel: 'Transcoding audio: DTS → AAC'
+            },
             lyricsFontSize: 'large',
             mediaBadges: ['4K', 'HDR10'],
             mode: 'details',
             music: { ...BASE_MUSIC, lyrics: null },
             osdToast: BASE_OSD,
-            pauseHud: { ...BASE_PAUSE_HUD, sleepTimerLabel: 'Sleep in 15m' },
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                sleepTimerLabel: 'Sleep in 15m',
+                subtitleOffsetLabel: 'Subtitles +0.5s',
+                transcodeReasonLabel: 'Transcoding audio: DTS → AAC'
+            },
             photo: BASE_PHOTO,
             playerBackdropUrl: 'https://jf.local/player-bd.jpg',
             rebufferCapsule: BASE_REBUFFER,
             segmentToast: 'Skipped Intro',
             sleepTimerLabel: 'Sleep in 15m',
-            stats: BASE_STATS,
+            stats: {
+                ...BASE_STATS,
+                subtitleSync: '+0.5s'
+            },
+            subtitleOffsetMs: 500,
             syncPlayLobby: BASE_SYNCPLAY_LOBBY,
             trickplay: BASE_TRICKPLAY,
             trickplayChapterName: 'Prologue',
@@ -2641,6 +3066,11 @@ describe('createDomRenderer', () => {
         renderer.render(fullVm);
 
         const bodyToggleSpy = vi.spyOn(document.body.classList, 'toggle');
+        const bodyStyleSetSpy = vi.spyOn(document.body.style, 'setProperty');
+        const bodyStyleRemoveSpy = vi.spyOn(
+            document.body.style,
+            'removeProperty'
+        );
         const videoSetPropSpy = vi.spyOn(
             getElement('#video-player').style,
             'setProperty'
@@ -2693,6 +3123,8 @@ describe('createDomRenderer', () => {
         renderer.render(cloneViewModel(fullVm));
 
         expect(bodyToggleSpy).not.toHaveBeenCalled();
+        expect(bodyStyleSetSpy).not.toHaveBeenCalled();
+        expect(bodyStyleRemoveSpy).not.toHaveBeenCalled();
         expect(videoSetPropSpy).not.toHaveBeenCalled();
         expect(mediaBadgesSpy).not.toHaveBeenCalled();
         expect(musicQueueSpy).not.toHaveBeenCalled();

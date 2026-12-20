@@ -4,7 +4,9 @@ import type {
     ItemsQuery,
     JellyfinItem,
     JellyfinItemsResult,
+    JellyfinPlaystateCommand,
     JellyfinSessionSummary,
+    JellyfinSessionTrackOption,
     JellyfinUser,
     LiveStreamResponse,
     LyricResponseDto,
@@ -536,6 +538,203 @@ function isNotFoundOrMethodNotAllowed(error: unknown): boolean {
     );
 }
 
+/**
+ * Narrow an unknown value to a non-null, non-array object record.
+ * @param value - Unknown runtime value.
+ * @returns True when value is a plain object record.
+ */
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Read a trimmed non-empty string from an unknown value.
+ * @param value - Unknown runtime value.
+ * @returns Trimmed non-empty string, or null when absent or blank.
+ */
+function readNonEmptyString(value: unknown): string | null {
+    if (typeof value !== 'string') {
+        return null;
+    }
+
+    const trimmed = value.trim();
+
+    return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Read a finite numeric value from an unknown value.
+ * @param value - Unknown runtime value.
+ * @returns Finite number, or null when non-numeric or non-finite.
+ */
+function readFiniteNumber(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Parse Audio and Subtitle track options from a raw Jellyfin NowPlayingItem record.
+ * @param nowPlaying - Raw NowPlayingItem object or null.
+ * @returns Frozen pair of frozen audioStreams and subtitleStreams option lists.
+ */
+function parseSessionTracks(
+    nowPlaying: Record<string, unknown> | null
+): Readonly<{
+    audioStreams: readonly JellyfinSessionTrackOption[];
+    subtitleStreams: readonly JellyfinSessionTrackOption[];
+}> {
+    const rawStreams = nowPlaying?.['MediaStreams'];
+
+    if (!Array.isArray(rawStreams)) {
+        return Object.freeze({
+            audioStreams: Object.freeze([]),
+            subtitleStreams: Object.freeze([])
+        });
+    }
+
+    const audioStreams: JellyfinSessionTrackOption[] = [];
+    const subtitleStreams: JellyfinSessionTrackOption[] = [];
+
+    for (const rawStream of rawStreams) {
+        if (!isRecord(rawStream)) {
+            continue;
+        }
+
+        const type = rawStream['Type'];
+
+        if (type !== 'Audio' && type !== 'Subtitle') {
+            continue;
+        }
+
+        const index = readFiniteNumber(rawStream['Index']);
+
+        if (index === null) {
+            continue;
+        }
+
+        const language = readNonEmptyString(rawStream['Language']);
+        const displayTitle =
+            readNonEmptyString(rawStream['DisplayTitle']) ??
+            readNonEmptyString(rawStream['Title']) ??
+            language ??
+            readNonEmptyString(rawStream['Codec']) ??
+            `Track ${index}`;
+        const option: JellyfinSessionTrackOption = Object.freeze({
+            displayTitle,
+            index,
+            isDefault: Boolean(rawStream['IsDefault']),
+            language
+        });
+
+        if (type === 'Audio') {
+            audioStreams.push(option);
+        } else {
+            subtitleStreams.push(option);
+        }
+    }
+
+    return Object.freeze({
+        audioStreams: Object.freeze(audioStreams),
+        subtitleStreams: Object.freeze(subtitleStreams)
+    });
+}
+
+/**
+ * Parse non-empty TranscodeReasons strings from a raw Jellyfin TranscodingInfo record.
+ * @param transcodingInfo - Raw TranscodingInfo object or null.
+ * @returns Frozen array of non-empty transcode reason strings.
+ */
+function parseTranscodeReasons(
+    transcodingInfo: Record<string, unknown> | null
+): readonly string[] {
+    const rawReasons = transcodingInfo?.['TranscodeReasons'];
+
+    if (!Array.isArray(rawReasons)) {
+        return Object.freeze([]);
+    }
+
+    const reasons: string[] = [];
+
+    for (const rawReason of rawReasons) {
+        const reason = readNonEmptyString(rawReason);
+
+        if (reason) {
+            reasons.push(reason);
+        }
+    }
+
+    return Object.freeze(reasons);
+}
+
+/**
+ * Parse and enrich a raw Jellyfin /Sessions entry into an immutable JellyfinSessionSummary.
+ * @param entry - Raw session object from Jellyfin GET /Sessions.
+ * @param clientName - Verified non-empty Client name for the session.
+ * @returns Frozen enriched JellyfinSessionSummary.
+ */
+function parseCastSession(
+    entry: Record<string, unknown>,
+    clientName: string
+): JellyfinSessionSummary {
+    const playState = isRecord(entry['PlayState']) ? entry['PlayState'] : null;
+    const nowPlaying = isRecord(entry['NowPlayingItem'])
+        ? entry['NowPlayingItem']
+        : null;
+    const transcodingInfo = isRecord(entry['TranscodingInfo'])
+        ? entry['TranscodingInfo']
+        : null;
+    const audioStreamIndex = readFiniteNumber(playState?.['AudioStreamIndex']);
+    const subtitleStreamIndex = readFiniteNumber(
+        playState?.['SubtitleStreamIndex']
+    );
+    const playMethod = readNonEmptyString(playState?.['PlayMethod']);
+    const positionTicks = readFiniteNumber(playState?.['PositionTicks']);
+    const isPaused =
+        typeof playState?.['IsPaused'] === 'boolean'
+            ? playState['IsPaused']
+            : null;
+    const runtimeTicks = readFiniteNumber(nowPlaying?.['RunTimeTicks']);
+    const { audioStreams, subtitleStreams } = parseSessionTracks(nowPlaying);
+    const transcodeReasons = parseTranscodeReasons(transcodingInfo);
+    const supportsRemoteControl =
+        typeof entry['SupportsRemoteControl'] === 'boolean'
+            ? entry['SupportsRemoteControl']
+            : null;
+
+    return Object.freeze({
+        ApplicationVersion: readNonEmptyString(entry['ApplicationVersion']),
+        audioStreamIndex,
+        audioStreams,
+        Client: clientName,
+        DeviceId: readNonEmptyString(entry['DeviceId']),
+        DeviceName: readNonEmptyString(entry['DeviceName']),
+        Id: readNonEmptyString(entry['Id']),
+        NowPlayingItem: nowPlaying ? (nowPlaying as JellyfinItem) : null,
+        playMethod,
+        PlayState: playState
+            ? Object.freeze({
+                  AudioStreamIndex: audioStreamIndex,
+                  IsPaused: isPaused,
+                  PlayMethod: playMethod,
+                  PositionTicks: positionTicks,
+                  SubtitleStreamIndex: subtitleStreamIndex
+              })
+            : null,
+        positionTicks,
+        runtimeTicks,
+        subtitleStreamIndex,
+        subtitleStreams,
+        SupportsRemoteControl: supportsRemoteControl,
+        transcodeReasons,
+        TranscodingInfo: transcodingInfo
+            ? Object.freeze({
+                  Bitrate: readFiniteNumber(transcodingInfo['Bitrate']),
+                  TranscodeReasons: transcodeReasons,
+                  VideoCodec: readNonEmptyString(transcodingInfo['VideoCodec'])
+              })
+            : null
+    });
+}
+
 export interface JellyfinClient {
     readonly auth: JellyfinAuthContext;
     readonly closeLiveStream: (
@@ -629,6 +828,12 @@ export interface JellyfinClient {
         payload: PlaybackProgressPayload,
         signal?: AbortSignal,
         keepalive?: boolean
+    ) => Promise<void>;
+    readonly sendPlaystateCommand: (
+        sessionId: string,
+        command: JellyfinPlaystateCommand,
+        seekPositionTicks?: number,
+        signal?: AbortSignal
     ) => Promise<void>;
     readonly sendSessionCommand: (
         sessionId: string,
@@ -1003,22 +1208,38 @@ export function createJellyfinClient(
             const path = trimmedUserId
                 ? `Sessions?activeWithinSeconds=960&controllableByUserId=${encodeURIComponent(trimmedUserId)}`
                 : 'Sessions?activeWithinSeconds=960';
-            const sessions = await requestJson<
-                JellyfinSessionSummary[] | Record<string, unknown>
-            >('GET', path, undefined, signal);
+            const sessions = await requestJson<unknown>(
+                'GET',
+                path,
+                undefined,
+                signal
+            );
 
             if (!Array.isArray(sessions)) {
                 return Object.freeze([]);
             }
 
-            return Object.freeze(
-                sessions.filter(
-                    (session) =>
-                        Boolean(
-                            session.Client?.toLowerCase().includes('chromecast')
-                        ) && session.SupportsRemoteControl !== false
-                )
-            );
+            const parsed: JellyfinSessionSummary[] = [];
+
+            for (const entry of sessions) {
+                if (!isRecord(entry)) {
+                    continue;
+                }
+
+                const clientName = readNonEmptyString(entry['Client']);
+
+                if (
+                    !clientName ||
+                    !clientName.toLowerCase().includes('chromecast') ||
+                    entry['SupportsRemoteControl'] === false
+                ) {
+                    continue;
+                }
+
+                parsed.push(parseCastSession(entry, clientName));
+            }
+
+            return Object.freeze(parsed);
         },
         getAmbientItems: async (
             feedSource: AmbientFeedSource,
@@ -1313,19 +1534,55 @@ export function createJellyfinClient(
                 keepalive
             );
         },
+        sendPlaystateCommand: async (
+            sessionId: string,
+            command: JellyfinPlaystateCommand,
+            seekPositionTicks?: number,
+            signal?: AbortSignal
+        ): Promise<void> => {
+            const trimmedSessionId = sessionId.trim();
+
+            if (!trimmedSessionId) {
+                return;
+            }
+
+            const basePath = `Sessions/${encodeURIComponent(trimmedSessionId)}/Playing/${encodeURIComponent(command)}`;
+
+            if (command === 'Seek') {
+                if (
+                    typeof seekPositionTicks !== 'number' ||
+                    !Number.isFinite(seekPositionTicks)
+                ) {
+                    return;
+                }
+
+                await request(
+                    'POST',
+                    `${basePath}?seekPositionTicks=${Math.max(0, Math.round(seekPositionTicks))}`,
+                    undefined,
+                    signal
+                );
+
+                return;
+            }
+
+            await request('POST', basePath, undefined, signal);
+        },
         sendSessionCommand: async (
             sessionId: string,
             name: string,
             args?: Readonly<Record<string, string>>,
             signal?: AbortSignal
         ): Promise<void> => {
-            if (!sessionId) {
+            const trimmedSessionId = sessionId.trim();
+
+            if (!trimmedSessionId) {
                 return;
             }
 
             await request(
                 'POST',
-                `Sessions/${encodeURIComponent(sessionId)}/Command`,
+                `Sessions/${encodeURIComponent(trimmedSessionId)}/Command`,
                 {
                     Arguments: args ?? {},
                     Name: name

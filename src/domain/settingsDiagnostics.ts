@@ -256,10 +256,24 @@ export function formatRemoteSessionSummary(
     let playStateText: string;
 
     if (nowPlayingTitle) {
-        playStateText =
+        const basePlayState =
             session.PlayState?.IsPaused === true
                 ? `Paused: ${nowPlayingTitle}`
                 : `Playing: ${nowPlayingTitle}`;
+        const playMethod = session.playMethod?.trim() ?? '';
+
+        if (playMethod) {
+            const reasons = (session.transcodeReasons ?? [])
+                .map((reason) => reason.trim())
+                .filter((reason) => reason.length > 0);
+
+            playStateText =
+                reasons.length > 0
+                    ? `${basePlayState} [${playMethod}: ${reasons.join(', ')}]`
+                    : `${basePlayState} [${playMethod}]`;
+        } else {
+            playStateText = basePlayState;
+        }
     } else {
         playStateText = 'Idle / Ready';
     }

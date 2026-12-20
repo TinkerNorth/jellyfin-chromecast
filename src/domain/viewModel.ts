@@ -1,6 +1,10 @@
 import type { JellyfinItem } from '../jellyfin/types';
 import { formatBreadcrumbTrail } from './breadcrumbs';
 import {
+    formatTranscodeReasonSummary,
+    resolveDeliveredStream
+} from './deliveredStream';
+import {
     buildAudiobookViewModel,
     buildLiveTvViewModel,
     buildMediaBadges,
@@ -23,7 +27,7 @@ import {
     resolveProgressBarState,
     resolveThumbnailImageUrl
 } from './formatting';
-import { t, type SupportedLocale } from './i18n';
+import { formatAmbientDate, t, type SupportedLocale } from './i18n';
 import {
     isAudiobookItem,
     isLiveTvItem,
@@ -31,6 +35,7 @@ import {
     secondsToTicks
 } from './mediaSource';
 import { getNextQueueItem } from './queue';
+import { isSessionClientSubtitleActive } from './reducer/playerEvents';
 import type {
     BootStage,
     BootViewModel,
@@ -183,14 +188,41 @@ function buildDetailsViewModel(state: ReceiverState): DetailsViewModel | null {
 }
 
 /**
+ * Resolve a localized plain-English summary explaining why the active session is transcoding or remuxing.
+ * @param state - Current ReceiverState.
+ * @returns Localized transcode reason summary string, or null for DirectPlay or when no mediaSource is active.
+ */
+function resolveSessionTranscodeReasonLabel(
+    state: ReceiverState
+): string | null {
+    const delivered = resolveDeliveredStream(state.session, state.telemetry);
+
+    if (!delivered || !state.session.mediaSource) {
+        return null;
+    }
+
+    return formatTranscodeReasonSummary(
+        {
+            deliveredAudioCodec: delivered.audioCodec,
+            playMethod: state.session.playMethod,
+            sourceAudioCodec: delivered.sourceAudioCodec,
+            transcodingUrl: state.session.mediaSource.TranscodingUrl
+        },
+        state.locale
+    );
+}
+
+/**
  * Build the Stage 4 branded loading HUD model while resolving or buffering initial video frames.
  * @param state - Current ReceiverState.
  * @param serverAddress - Active Jellyfin server URL.
+ * @param transcodeReasonLabel - Optional localized transcode reason summary for the active session.
  * @returns Frozen LoadingViewModel.
  */
 function buildLoadingViewModel(
     state: ReceiverState,
-    serverAddress: string
+    serverAddress: string,
+    transcodeReasonLabel: string | null
 ): LoadingViewModel {
     const activeItem = state.pendingItem ?? state.session.item;
     const isCinemaIntro = state.cinemaIntroFeatureTitle !== null;
@@ -218,7 +250,8 @@ function buildLoadingViewModel(
         tagline: activeItem?.Taglines?.[0]?.trim() ?? '',
         title: activeItem
             ? formatDisplayName(activeItem)
-            : t('loadingVideo', state.locale)
+            : t('loadingVideo', state.locale),
+        transcodeReasonLabel
     });
 }
 
@@ -494,6 +527,17 @@ export function deriveViewModel(
         state.locale,
         nowMs
     );
+    const sessionTranscodeReasonLabel =
+        resolveSessionTranscodeReasonLabel(state);
+    const ambientDate =
+        state.preferences.showAmbientDate &&
+        state.ambientClock.length > 0 &&
+        nowMs > 0
+            ? formatAmbientDate(nowMs, state.locale) || null
+            : null;
+    const effectiveSubtitleOffsetMs = isSessionClientSubtitleActive(state)
+        ? state.subtitleOffsetMs
+        : 0;
     const pauseHud =
         mode === 'playback' && state.phase === 'paused'
             ? buildPauseHudViewModel(
@@ -509,7 +553,9 @@ export function deriveViewModel(
                       nowMs,
                       pauseHudStyle: state.preferences.pauseHudStyle,
                       playbackRate: state.playbackRate,
-                      sleepTimerLabel
+                      sleepTimerLabel,
+                      subtitleOffsetMs: effectiveSubtitleOffsetMs,
+                      transcodeReasonLabel: sessionTranscodeReasonLabel
                   }
               )
             : null;
@@ -536,6 +582,7 @@ export function deriveViewModel(
 
     return Object.freeze({
         ambientClock: state.ambientClock,
+        ambientDate,
         ambientMinimalMode: state.preferences.ambientMinimalMode,
         audiobook:
             mode === 'audiobook'
@@ -564,6 +611,7 @@ export function deriveViewModel(
         castAppStatusText,
         cinemaIntroBanner,
         connectedSenderCount: state.connectedSenderCount,
+        customAccentHex: state.preferences.customAccentHex,
         details: buildDetailsViewModel(state),
         detailsLoading:
             state.detailsLoadingItemId !== null && state.details === null,
@@ -575,7 +623,11 @@ export function deriveViewModel(
         loaderStyle: state.preferences.loaderStyle,
         loading:
             mode === 'loading'
-                ? buildLoadingViewModel(state, serverAddress)
+                ? buildLoadingViewModel(
+                      state,
+                      serverAddress,
+                      sessionTranscodeReasonLabel
+                  )
                 : null,
         locale: state.locale,
         lyricsFontSize: state.preferences.lyricsFontSize,
@@ -627,8 +679,13 @@ export function deriveViewModel(
         showMusicVisualizer: state.preferences.showMusicVisualizer,
         sleepTimerLabel,
         stats: state.statsVisible
-            ? buildPlaybackStats(state.session, state.telemetry)
+            ? buildPlaybackStats(
+                  state.session,
+                  state.telemetry,
+                  effectiveSubtitleOffsetMs
+              )
             : null,
+        subtitleOffsetMs: effectiveSubtitleOffsetMs,
         syncPlayLobby:
             mode === 'syncplay_lobby'
                 ? buildSyncPlayLobbyViewModel(state, activeItem, serverAddress)

@@ -142,6 +142,7 @@ interface RendererElements {
     readonly loadingSubtitle: HTMLElement;
     readonly loadingTagline: HTMLElement;
     readonly loadingTitle: HTMLElement;
+    readonly loadingTranscodeReason: HTMLElement;
     readonly mediaBadges: HTMLElement;
     readonly miscInfo: HTMLElement;
     readonly musicAlbum: HTMLElement;
@@ -192,9 +193,11 @@ interface RendererElements {
     readonly pauseRateBadge: HTMLElement;
     readonly pauseRemaining: HTMLElement;
     readonly pauseSleepBadge: HTMLElement;
+    readonly pauseSubOffset: HTMLElement;
     readonly pauseSubtitle: HTMLElement;
     readonly pauseTimingRow: HTMLElement;
     readonly pauseTitle: HTMLElement;
+    readonly pauseTranscodeReason: HTMLElement;
     readonly photoAlbum: HTMLElement;
     readonly photoBgA: HTMLElement;
     readonly photoBgB: HTMLElement;
@@ -243,6 +246,7 @@ interface RendererElements {
     readonly waitingBackdrop: HTMLElement;
     readonly waitingBackdropAlt: HTMLElement;
     readonly waitingClock: HTMLElement;
+    readonly waitingDate: HTMLElement;
     readonly waitingDescription: HTMLElement;
     readonly waitingLabel: HTMLElement;
     readonly waitingReadyText: HTMLElement;
@@ -281,7 +285,21 @@ interface RendererContext {
 
 const SAFE_BLOB_URL_RE = /^blob:(?:https?:\/\/|null\/|nodedata:[0-9a-f-]+$)/i;
 const ACCENT_BADGE_RE = /\b(?:4K|HDR|HDR10|HLG|DV|Dolby|Atmos|FLAC)\b|HDR10\+/i;
+const CUSTOM_ACCENT_HEX_RE = /^#[0-9A-Fa-f]{6}$/;
 const LEADING_INT_RE = /^(\d+)/;
+
+const CUSTOM_ACCENT_PROPS: readonly string[] = Object.freeze([
+    '--tn-accent',
+    '--tn-accent-glow',
+    '--tn-border',
+    '--tn-border-strong',
+    '--tn-frost',
+    '--tn-frost-deep',
+    '--tn-frost-hi',
+    '--tn-frost-mid',
+    '--tn-progress-end',
+    '--tn-progress-start'
+]);
 
 const WAITING_BACKDROP_CLEAR_DELAY_MS = 1300;
 const DETAILS_BACKDROP_CLEAR_DELAY_MS = 550;
@@ -1277,7 +1295,8 @@ function serializeStatsSignature(stats: PlaybackStatsSummary): string {
         stats.tvOutput,
         stats.droppedFrames,
         stats.stalls,
-        stats.subtitle
+        stats.subtitle,
+        stats.subtitleSync ?? ''
     ].join('\0');
 }
 
@@ -1307,7 +1326,7 @@ function buildStatsCardDom(
 
     grid.className = 'statsGrid';
 
-    const rows: readonly (readonly [string, string, string])[] = [
+    const rows: (readonly [string, string, string])[] = [
         [
             'Video',
             `${stats.videoCodec} • ${stats.hdrRange} • ${stats.resolution}`,
@@ -1336,6 +1355,10 @@ function buildStatsCardDom(
         ],
         ['Subtitle', stats.subtitle, '']
     ];
+
+    if (stats.subtitleSync) {
+        rows.push(['Subtitle Sync', stats.subtitleSync, '']);
+    }
 
     for (const [labelText, valueText, severityClass] of rows) {
         const labelEl = doc.createElement('span');
@@ -1593,6 +1616,66 @@ function renderPauseChapters(
 }
 
 /**
+ * Remove all inline custom accent CSS custom properties from document.body so the active data-theme preset applies.
+ * @param body - Target document.body element.
+ */
+function clearCustomAccentProperties(body: HTMLElement): void {
+    for (const prop of CUSTOM_ACCENT_PROPS) {
+        body.style.removeProperty(prop);
+    }
+}
+
+/**
+ * Validate, deduplicate, and apply or clear custom accent CSS custom properties on document.body.
+ * @param ctx - RendererContext.
+ * @param rawHex - Candidate `#RRGGBB` hex string or empty string to restore theme default.
+ */
+function applyCustomAccentHex(ctx: RendererContext, rawHex: string): void {
+    const trimmed = rawHex.trim();
+    const normalized = CUSTOM_ACCENT_HEX_RE.test(trimmed)
+        ? trimmed.toUpperCase()
+        : '';
+    const prev = ctx.cache.strings.get('customAccentHex');
+
+    if (prev === normalized) {
+        return;
+    }
+
+    if (normalized.length === 0) {
+        if (prev !== undefined) {
+            clearCustomAccentProperties(ctx.doc.body);
+        }
+
+        ctx.cache.strings.set('customAccentHex', '');
+
+        return;
+    }
+
+    const r = Number.parseInt(normalized.slice(1, 3), 16);
+    const g = Number.parseInt(normalized.slice(3, 5), 16);
+    const b = Number.parseInt(normalized.slice(5, 7), 16);
+    const midR = Math.round(r * 0.85);
+    const midG = Math.round(g * 0.85);
+    const midB = Math.round(b * 0.85);
+    const deepR = Math.round(r * 0.72);
+    const deepG = Math.round(g * 0.72);
+    const deepB = Math.round(b * 0.72);
+    const { style } = ctx.doc.body;
+
+    style.setProperty('--tn-accent', normalized);
+    style.setProperty('--tn-frost', normalized);
+    style.setProperty('--tn-frost-hi', normalized);
+    style.setProperty('--tn-frost-mid', `rgb(${midR} ${midG} ${midB})`);
+    style.setProperty('--tn-frost-deep', `rgb(${deepR} ${deepG} ${deepB})`);
+    style.setProperty('--tn-progress-start', `rgb(${deepR} ${deepG} ${deepB})`);
+    style.setProperty('--tn-progress-end', normalized);
+    style.setProperty('--tn-border', `rgb(${r} ${g} ${b} / 32%)`);
+    style.setProperty('--tn-border-strong', `rgb(${r} ${g} ${b} / 58%)`);
+    style.setProperty('--tn-accent-glow', `rgb(${r} ${g} ${b} / 45%)`);
+    ctx.cache.strings.set('customAccentHex', normalized);
+}
+
+/**
  * Project body mode, loader style, theme, UI scale, and modifier classes without clobbering device capability classes.
  * @param ctx - RendererContext.
  * @param viewModel - Active ReceiverViewModel.
@@ -1627,6 +1710,8 @@ function renderBodyState(
         ctx.doc.body.dataset['scale'] = viewModel.uiScale;
         ctx.cache.strings.set('uiScale', viewModel.uiScale);
     }
+
+    applyCustomAccentHex(ctx, viewModel.customAccentHex);
 
     setClassFlag(
         ctx,
@@ -1712,6 +1797,23 @@ function renderBootAndWaiting(
         viewModel.ambientClock
     );
 
+    const isClockMode =
+        viewModel.mode === 'waiting' ||
+        viewModel.mode === 'music' ||
+        viewModel.mode === 'audiobook';
+    const ambientDateText =
+        isClockMode && viewModel.ambientClock.length > 0
+            ? (viewModel.ambientDate ?? '')
+            : '';
+
+    setText(ctx, 'waitingDate', ctx.elements.waitingDate, ambientDateText);
+    setVisible(
+        ctx,
+        'waitingDateVisible',
+        ctx.elements.waitingDate,
+        ambientDateText.length > 0
+    );
+
     if (viewModel.mode === 'waiting') {
         ctx.faders.waitingBackdrop.setValue(waitingBackdropCss);
         setText(
@@ -1763,6 +1865,18 @@ function clearLoadingStageAssets(ctx: RendererContext): void {
         ctx,
         'loadingClearLogoVisible',
         ctx.elements.loadingClearLogo,
+        false
+    );
+    setText(
+        ctx,
+        'loadingTranscodeReason',
+        ctx.elements.loadingTranscodeReason,
+        ''
+    );
+    setVisible(
+        ctx,
+        'loadingTranscodeReasonVisible',
+        ctx.elements.loadingTranscodeReason,
         false
     );
 }
@@ -1975,6 +2089,21 @@ function renderLoading(
         'loadingRecoveryNoteVisible',
         ctx.elements.loadingRecoveryNote,
         recoveryNote.length > 0
+    );
+
+    const transcodeReason = loading.transcodeReasonLabel ?? '';
+
+    setText(
+        ctx,
+        'loadingTranscodeReason',
+        ctx.elements.loadingTranscodeReason,
+        transcodeReason
+    );
+    setVisible(
+        ctx,
+        'loadingTranscodeReasonVisible',
+        ctx.elements.loadingTranscodeReason,
+        transcodeReason.length > 0
     );
 }
 
@@ -2946,6 +3075,25 @@ function renderPauseHud(
             ctx.elements.pauseSleepBadge,
             false
         );
+        setText(ctx, 'pauseSubOffset', ctx.elements.pauseSubOffset, '');
+        setVisible(
+            ctx,
+            'pauseSubOffsetVisible',
+            ctx.elements.pauseSubOffset,
+            false
+        );
+        setText(
+            ctx,
+            'pauseTranscodeReason',
+            ctx.elements.pauseTranscodeReason,
+            ''
+        );
+        setVisible(
+            ctx,
+            'pauseTranscodeReasonVisible',
+            ctx.elements.pauseTranscodeReason,
+            false
+        );
 
         return;
     }
@@ -3008,6 +3156,31 @@ function renderPauseHud(
         'pauseSleepBadgeVisible',
         ctx.elements.pauseSleepBadge,
         sleepLabel.length > 0
+    );
+
+    const subOffsetLabel = pauseHud.subtitleOffsetLabel ?? '';
+
+    setText(ctx, 'pauseSubOffset', ctx.elements.pauseSubOffset, subOffsetLabel);
+    setVisible(
+        ctx,
+        'pauseSubOffsetVisible',
+        ctx.elements.pauseSubOffset,
+        subOffsetLabel.length > 0
+    );
+
+    const transcodeReason = pauseHud.transcodeReasonLabel ?? '';
+
+    setText(
+        ctx,
+        'pauseTranscodeReason',
+        ctx.elements.pauseTranscodeReason,
+        transcodeReason
+    );
+    setVisible(
+        ctx,
+        'pauseTranscodeReasonVisible',
+        ctx.elements.pauseTranscodeReason,
+        transcodeReason.length > 0
     );
     setText(
         ctx,
@@ -3588,11 +3761,14 @@ function disposeRendererContext(
     doc.body.dataset['loader'] = 'shimmer-nord';
     doc.body.dataset['theme'] = 'nord';
     doc.body.dataset['scale'] = 'standard';
+    clearCustomAccentProperties(doc.body);
 
     elements.bootStatus.textContent = '';
 
     elements.waitingReadyText.textContent = '';
     elements.waitingClock.textContent = '';
+    elements.waitingDate.textContent = '';
+    setElementVisible(elements.waitingDate, false);
     elements.waitingLabel.textContent = '';
     setElementVisible(elements.waitingLabel, false);
     elements.waitingDescription.textContent = '';
@@ -3625,6 +3801,8 @@ function disposeRendererContext(
     elements.loadingStatusLabel.textContent = '';
     elements.loadingRecoveryNote.textContent = '';
     setElementVisible(elements.loadingRecoveryNote, false);
+    elements.loadingTranscodeReason.textContent = '';
+    setElementVisible(elements.loadingTranscodeReason, false);
 
     elements.detailContent.classList.remove('is-skeleton', 'is-refreshing');
     setElementVisible(elements.detailsSkeleton, false);
@@ -3758,6 +3936,10 @@ function disposeRendererContext(
     setElementVisible(elements.pauseRateBadge, false);
     elements.pauseSleepBadge.textContent = '';
     setElementVisible(elements.pauseSleepBadge, false);
+    elements.pauseSubOffset.textContent = '';
+    setElementVisible(elements.pauseSubOffset, false);
+    elements.pauseTranscodeReason.textContent = '';
+    setElementVisible(elements.pauseTranscodeReason, false);
     elements.pausePosition.textContent = '';
     setElementVisible(elements.pauseProgressTrack, true);
     elements.pauseProgressFill.style.width = '';
@@ -3944,6 +4126,10 @@ function resolveRendererElements(doc: Document): RendererElements {
         loadingSubtitle: requireElement(doc, '#loading-subtitle'),
         loadingTagline: requireElement(doc, '#loading-tagline'),
         loadingTitle: requireElement(doc, '#loading-title'),
+        loadingTranscodeReason: requireElement(
+            doc,
+            '#loading-transcode-reason'
+        ),
         mediaBadges: requireElement(doc, '#media-badges'),
         miscInfo: requireElement(doc, '#miscInfo'),
         musicAlbum: requireElement(doc, '#music-album'),
@@ -3998,9 +4184,11 @@ function resolveRendererElements(doc: Document): RendererElements {
         pauseRateBadge: requireElement(doc, '#pause-rate-badge'),
         pauseRemaining: requireElement(doc, '#pause-remaining'),
         pauseSleepBadge: requireElement(doc, '#pause-sleep-badge'),
+        pauseSubOffset: requireElement(doc, '#pause-sub-offset'),
         pauseSubtitle: requireElement(doc, '#pause-subtitle'),
         pauseTimingRow: requireElement(doc, '#pause-timing-row'),
         pauseTitle: requireElement(doc, '#pause-title'),
+        pauseTranscodeReason: requireElement(doc, '#pause-transcode-reason'),
         photoAlbum: requireElement(doc, '#photo-album'),
         photoBgA: requireElement(doc, '#photo-bg-a'),
         photoBgB: requireElement(doc, '#photo-bg-b'),
@@ -4057,6 +4245,7 @@ function resolveRendererElements(doc: Document): RendererElements {
         waitingBackdrop: requireElement(doc, '#waiting-container-backdrop'),
         waitingBackdropAlt: requireElement(doc, '#waiting-backdrop-alt'),
         waitingClock: requireElement(doc, '#waiting-clock'),
+        waitingDate: requireElement(doc, '#waiting-date'),
         waitingDescription: requireElement(doc, '#waiting-description'),
         waitingLabel: requireElement(doc, '#waiting-label'),
         waitingReadyText: requireElement(doc, '#waiting-ready-text'),

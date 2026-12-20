@@ -10,6 +10,8 @@ export type MessageKey =
     | 'bufferingAudio'
     | 'bufferingVideo'
     | 'captionsLabel'
+    | 'chapterNext'
+    | 'chapterPrevious'
     | 'cinemaIntroUpNext'
     | 'continueWatchingShelf'
     | 'controllerDisconnected'
@@ -74,6 +76,8 @@ export type MessageKey =
     | 'statusSyncPlay'
     | 'statusViewing'
     | 'subtitlesOff'
+    | 'subtitleSyncLabel'
+    | 'subtitleSyncReset'
     | 'syncPlayActive'
     | 'syncPlayJoined'
     | 'syncPlayLeft'
@@ -83,6 +87,13 @@ export type MessageKey =
     | 'syncPlaySeekedByGroup'
     | 'syncPlayWaiting'
     | 'trackOf'
+    | 'transcodeReasonAudio'
+    | 'transcodeReasonAudioCodec'
+    | 'transcodeReasonBitrate'
+    | 'transcodeReasonHdr'
+    | 'transcodeReasonRemux'
+    | 'transcodeReasonSubtitles'
+    | 'transcodeReasonVideo'
     | 'upNextIn'
     | 'upNextQueueLabel'
     | 'volumeLabel';
@@ -101,6 +112,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             bufferingAudio: 'Audio wird gepuffert…',
             bufferingVideo: 'Wird gepuffert…',
             captionsLabel: 'Untertitel',
+            chapterNext: 'Nächstes Kapitel',
+            chapterPrevious: 'Vorheriges Kapitel',
             cinemaIntroUpNext: 'Kino-Intro · Als Nächstes: {title}',
             continueWatchingShelf: 'Weiterschauen',
             controllerDisconnected:
@@ -177,6 +190,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             statusSyncPlay: 'SyncPlay • {group}',
             statusViewing: 'Anzeige: {title}',
             subtitlesOff: 'Untertitel aus',
+            subtitleSyncLabel: 'Untertitel-Sync: {offset}',
+            subtitleSyncReset: 'Untertitel-Sync: 0.0s',
             syncPlayActive: 'SyncPlay aktiv',
             syncPlayJoined: 'SyncPlay beigetreten · {name}',
             syncPlayLeft: 'SyncPlay verlassen',
@@ -186,6 +201,13 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             syncPlaySeekedByGroup: 'Von der Watch Party gespult',
             syncPlayWaiting: 'Warten auf Watch Party…',
             trackOf: 'Titel {current} von {total}',
+            transcodeReasonAudio: 'Audio wird konvertiert',
+            transcodeReasonAudioCodec: 'Konvertiert {from} → {to}',
+            transcodeReasonBitrate: 'Bitrate wird reduziert',
+            transcodeReasonHdr: 'HDR → SDR Tone-Mapping',
+            transcodeReasonRemux: 'Container wird umgepackt',
+            transcodeReasonSubtitles: 'Untertitel werden eingebrannt',
+            transcodeReasonVideo: 'Video wird konvertiert',
             upNextIn: 'Als Nächstes in {seconds}s',
             upNextQueueLabel: 'Als Nächstes',
             volumeLabel: 'Lautstärke {percent}%'
@@ -200,6 +222,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             bufferingAudio: 'Buffering audio…',
             bufferingVideo: 'Buffering…',
             captionsLabel: 'Subtitles',
+            chapterNext: 'Next chapter',
+            chapterPrevious: 'Previous chapter',
             cinemaIntroUpNext: 'Cinema Intro · Up next: {title}',
             continueWatchingShelf: 'Continue Watching',
             controllerDisconnected:
@@ -271,6 +295,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             statusSyncPlay: 'SyncPlay • {group}',
             statusViewing: 'Viewing: {title}',
             subtitlesOff: 'Subtitles Off',
+            subtitleSyncLabel: 'Subtitle sync: {offset}',
+            subtitleSyncReset: 'Subtitle sync: 0.0s',
             syncPlayActive: 'SyncPlay Active',
             syncPlayJoined: 'Joined SyncPlay · {name}',
             syncPlayLeft: 'Left SyncPlay',
@@ -280,6 +306,13 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             syncPlaySeekedByGroup: 'Seeked by watch party',
             syncPlayWaiting: 'Waiting for watch party…',
             trackOf: 'Track {current} of {total}',
+            transcodeReasonAudio: 'Converting audio',
+            transcodeReasonAudioCodec: 'Converting {from} → {to}',
+            transcodeReasonBitrate: 'Lowering bitrate',
+            transcodeReasonHdr: 'Tone-mapping HDR → SDR',
+            transcodeReasonRemux: 'Remuxing container',
+            transcodeReasonSubtitles: 'Burning in subtitles',
+            transcodeReasonVideo: 'Converting video',
             upNextIn: 'Up Next in {seconds}s',
             upNextQueueLabel: 'Up Next',
             volumeLabel: 'Volume {percent}%'
@@ -294,6 +327,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             bufferingAudio: 'Cargando audio…',
             bufferingVideo: 'Cargando…',
             captionsLabel: 'Subtítulos',
+            chapterNext: 'Siguiente capítulo',
+            chapterPrevious: 'Capítulo anterior',
             cinemaIntroUpNext: 'Intro de cine · A continuación: {title}',
             continueWatchingShelf: 'Seguir viendo',
             controllerDisconnected:
@@ -369,6 +404,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             statusSyncPlay: 'SyncPlay • {group}',
             statusViewing: 'Viendo: {title}',
             subtitlesOff: 'Subtítulos desactivados',
+            subtitleSyncLabel: 'Sincronía de subtítulos: {offset}',
+            subtitleSyncReset: 'Sincronía de subtítulos: 0.0s',
             syncPlayActive: 'SyncPlay activo',
             syncPlayJoined: 'Unido a SyncPlay · {name}',
             syncPlayLeft: 'Saliste de SyncPlay',
@@ -378,6 +415,13 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             syncPlaySeekedByGroup: 'Posición cambiada por el grupo',
             syncPlayWaiting: 'Esperando al grupo…',
             trackOf: 'Pista {current} de {total}',
+            transcodeReasonAudio: 'Convirtiendo audio',
+            transcodeReasonAudioCodec: 'Convirtiendo {from} → {to}',
+            transcodeReasonBitrate: 'Reduciendo tasa de bits',
+            transcodeReasonHdr: 'Mapeo de tonos HDR → SDR',
+            transcodeReasonRemux: 'Remuxando contenedor',
+            transcodeReasonSubtitles: 'Incrustando subtítulos',
+            transcodeReasonVideo: 'Convirtiendo video',
             upNextIn: 'A continuación en {seconds}s',
             upNextQueueLabel: 'A continuación',
             volumeLabel: 'Volumen {percent}%'
@@ -392,6 +436,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             bufferingAudio: 'Mise en mémoire tampon audio…',
             bufferingVideo: 'Mise en mémoire tampon…',
             captionsLabel: 'Sous-titres',
+            chapterNext: 'Chapitre suivant',
+            chapterPrevious: 'Chapitre précédent',
             cinemaIntroUpNext: 'Intro cinéma · À suivre : {title}',
             continueWatchingShelf: 'Reprendre la lecture',
             controllerDisconnected:
@@ -463,6 +509,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             statusSyncPlay: 'SyncPlay • {group}',
             statusViewing: 'Affichage : {title}',
             subtitlesOff: 'Sous-titres désactivés',
+            subtitleSyncLabel: 'Synchro sous-titres : {offset}',
+            subtitleSyncReset: 'Synchro sous-titres : 0.0s',
             syncPlayActive: 'SyncPlay actif',
             syncPlayJoined: 'SyncPlay rejoint · {name}',
             syncPlayLeft: 'SyncPlay quitté',
@@ -472,6 +520,13 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             syncPlaySeekedByGroup: 'Position modifiée par le groupe',
             syncPlayWaiting: 'En attente du groupe…',
             trackOf: 'Piste {current} sur {total}',
+            transcodeReasonAudio: 'Conversion audio',
+            transcodeReasonAudioCodec: 'Conversion {from} → {to}',
+            transcodeReasonBitrate: 'Réduction du débit',
+            transcodeReasonHdr: 'Conversion HDR → SDR',
+            transcodeReasonRemux: 'Remuxage du conteneur',
+            transcodeReasonSubtitles: 'Incrustation des sous-titres',
+            transcodeReasonVideo: 'Conversion vidéo',
             upNextIn: 'À suivre dans {seconds}s',
             upNextQueueLabel: 'À suivre',
             volumeLabel: 'Volume {percent} %'
@@ -562,4 +617,27 @@ export function formatLocaleClock(
     }
 
     return new Intl.DateTimeFormat('en', options).format(date);
+}
+
+/**
+ * Format an epoch millisecond timestamp as a localized short ambient date label (e.g. 'Sun, Dec 20').
+ * @param nowMs - Epoch timestamp in milliseconds.
+ * @param locale - Supported locale code (defaults to 'en').
+ * @returns Formatted short date string, or empty string when nowMs is non-finite or out of Date range.
+ */
+export function formatAmbientDate(
+    nowMs: number,
+    locale: SupportedLocale = 'en'
+): string {
+    const date = new Date(nowMs);
+
+    if (!Number.isFinite(date.getTime())) {
+        return '';
+    }
+
+    return new Intl.DateTimeFormat(locale, {
+        day: 'numeric',
+        month: 'short',
+        weekday: 'short'
+    }).format(date);
 }

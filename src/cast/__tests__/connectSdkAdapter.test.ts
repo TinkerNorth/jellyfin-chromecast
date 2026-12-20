@@ -1133,5 +1133,83 @@ describe('connectSdkAdapter', () => {
                 kind: 'error'
             });
         }
+
+        const subOffsetAbsolute = translateTinkerNorthMessage(
+            { command: 'SetSubtitleOffset', offsetMs: 1_500 },
+            0
+        );
+
+        expect(subOffsetAbsolute).toStrictEqual({
+            events: [
+                {
+                    offsetMs: 1_500,
+                    type: 'SetSubtitleOffsetRequested'
+                }
+            ],
+            kind: 'events'
+        });
+        expect(Object.isFrozen(subOffsetAbsolute)).toBe(true);
+
+        if (subOffsetAbsolute.kind === 'events') {
+            expect(Object.isFrozen(subOffsetAbsolute.events)).toBe(true);
+            expect(Object.isFrozen(subOffsetAbsolute.events[0])).toBe(true);
+        }
+
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'SetSubtitleOffset', options: { offsetMs: 0 } },
+                0
+            )
+        ).toStrictEqual({
+            events: [{ offsetMs: 0, type: 'SetSubtitleOffsetRequested' }],
+            kind: 'events'
+        });
+
+        expect(
+            translateTinkerNorthMessage(
+                { command: 'SetSubtitleOffset', deltaMs: -500 },
+                0
+            )
+        ).toStrictEqual({
+            events: [{ deltaMs: -500, type: 'SetSubtitleOffsetRequested' }],
+            kind: 'events'
+        });
+
+        expect(
+            translateTinkerNorthMessage(
+                {
+                    command: 'SetSubtitleOffset',
+                    options: { deltaMs: ' 250 ', offsetMs: '-1000' }
+                },
+                0
+            )
+        ).toStrictEqual({
+            events: [
+                {
+                    deltaMs: 250,
+                    offsetMs: -1_000,
+                    type: 'SetSubtitleOffsetRequested'
+                }
+            ],
+            kind: 'events'
+        });
+
+        for (const invalidOffsetPayload of [
+            { command: 'SetSubtitleOffset' },
+            { command: 'SetSubtitleOffset', offsetMs: Number.NaN },
+            { command: 'SetSubtitleOffset', deltaMs: Number.POSITIVE_INFINITY },
+            { command: 'SetSubtitleOffset', offsetMs: '' },
+            { command: 'SetSubtitleOffset', deltaMs: '   ' },
+            { command: 'SetSubtitleOffset', offsetMs: 'not-a-number' },
+            { command: 'SetSubtitleOffset', deltaMs: 'Infinity' },
+            { command: 'SetSubtitleOffset', deltaMs: null, offsetMs: true }
+        ]) {
+            expect(
+                translateTinkerNorthMessage(invalidOffsetPayload, 0)
+            ).toStrictEqual({
+                error: 'SetSubtitleOffset requires a finite numeric offsetMs or deltaMs',
+                kind: 'error'
+            });
+        }
     });
 });

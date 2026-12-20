@@ -9,14 +9,23 @@ import {
 
 interface MockHandlers {
     readonly handlers: InputControllerHandlers;
+    readonly onAdjustSubtitleOffset: ReturnType<
+        typeof vi.fn<(deltaMs: number) => void>
+    >;
     readonly onCycleCaptions: ReturnType<typeof vi.fn<() => void>>;
     readonly onCycleSleepTimer: ReturnType<typeof vi.fn<() => void>>;
+    readonly onNextChapter: ReturnType<typeof vi.fn<() => void>>;
     readonly onNextTrack: ReturnType<typeof vi.fn<() => void>>;
     readonly onPlayBrowseItem: ReturnType<
         typeof vi.fn<(itemId: string) => void>
     >;
     readonly onPlayPause: ReturnType<typeof vi.fn<() => void>>;
+    readonly onPreviousChapter: ReturnType<typeof vi.fn<() => void>>;
     readonly onPrevTrack: ReturnType<typeof vi.fn<() => void>>;
+    readonly onResetSubtitleOffset: ReturnType<typeof vi.fn<() => void>>;
+    readonly onScrubToFraction: ReturnType<
+        typeof vi.fn<(fraction: number) => void>
+    >;
     readonly onSeekBySec: ReturnType<typeof vi.fn<(deltaSec: number) => void>>;
     readonly onStop: ReturnType<typeof vi.fn<() => void>>;
     readonly onToggleStats: ReturnType<typeof vi.fn<() => void>>;
@@ -27,34 +36,49 @@ interface MockHandlers {
  * @returns MockHandlers bundle with individual spies and frozen handlers object.
  */
 function createMockHandlers(): MockHandlers {
+    const onAdjustSubtitleOffset = vi.fn<(deltaMs: number) => void>();
     const onCycleCaptions = vi.fn<() => void>();
     const onCycleSleepTimer = vi.fn<() => void>();
+    const onNextChapter = vi.fn<() => void>();
     const onNextTrack = vi.fn<() => void>();
     const onPlayBrowseItem = vi.fn<(itemId: string) => void>();
     const onPlayPause = vi.fn<() => void>();
+    const onPreviousChapter = vi.fn<() => void>();
     const onPrevTrack = vi.fn<() => void>();
+    const onResetSubtitleOffset = vi.fn<() => void>();
+    const onScrubToFraction = vi.fn<(fraction: number) => void>();
     const onSeekBySec = vi.fn<(deltaSec: number) => void>();
     const onStop = vi.fn<() => void>();
     const onToggleStats = vi.fn<() => void>();
 
     return {
         handlers: {
+            onAdjustSubtitleOffset,
             onCycleCaptions,
             onCycleSleepTimer,
+            onNextChapter,
             onNextTrack,
             onPlayBrowseItem,
             onPlayPause,
+            onPreviousChapter,
             onPrevTrack,
+            onResetSubtitleOffset,
+            onScrubToFraction,
             onSeekBySec,
             onStop,
             onToggleStats
         },
+        onAdjustSubtitleOffset,
         onCycleCaptions,
         onCycleSleepTimer,
+        onNextChapter,
         onNextTrack,
         onPlayBrowseItem,
         onPlayPause,
+        onPreviousChapter,
         onPrevTrack,
+        onResetSubtitleOffset,
+        onScrubToFraction,
         onSeekBySec,
         onStop,
         onToggleStats
@@ -62,17 +86,22 @@ function createMockHandlers(): MockHandlers {
 }
 
 /**
- * Mount the pure `<video>`, touch controls, and browse shelf fixture DOM.
+ * Mount the pure `<video>`, touch controls, pause scrub bar, and browse shelf fixture DOM.
  */
 function mountTestDom(): void {
     document.body.className = 'playback';
     document.body.innerHTML = `
         <video id="video-player"></video>
+        <div id="pause-progress-track">
+            <div id="pause-progress-fill"></div>
+        </div>
         <div id="touch-controls">
             <button id="touch-prev" type="button"><span class="icon">Prev</span></button>
+            <button id="touch-prev-chapter" type="button"><span class="icon">Prev Ch</span></button>
             <button id="touch-back" type="button">Back</button>
             <button id="touch-play-pause" type="button"><span class="icon">Play</span></button>
             <button id="touch-fwd" type="button">Fwd</button>
+            <button id="touch-next-chapter" type="button"><span class="icon">Next Ch</span></button>
             <button id="touch-next" type="button">Next</button>
             <button id="touch-captions" type="button">CC</button>
             <button id="touch-sleep" type="button">Sleep</button>
@@ -420,5 +449,163 @@ describe('createInputController', () => {
 
         expect(spies.onPlayPause).not.toHaveBeenCalled();
         expect(spies.onPlayBrowseItem).not.toHaveBeenCalled();
+    });
+
+    test('handles chapter skip keys, subtitle sync hotkeys, touch chapter buttons, and pause progress scrubbing', () => {
+        const spies = createMockHandlers();
+
+        controller = createInputController(document, spies.handlers);
+
+        // Chapter skip via PageUp/PageDown and Shift+ArrowRight/ArrowLeft
+        expect(pressKey({ key: 'PageUp' }).defaultPrevented).toBe(true);
+        expect(
+            pressKey({ key: 'ArrowRight', shiftKey: true }).defaultPrevented
+        ).toBe(true);
+        expect(spies.onNextChapter).toHaveBeenCalledTimes(2);
+
+        expect(pressKey({ key: 'PageDown' }).defaultPrevented).toBe(true);
+        expect(
+            pressKey({ key: 'ArrowLeft', shiftKey: true }).defaultPrevented
+        ).toBe(true);
+        expect(spies.onPreviousChapter).toHaveBeenCalledTimes(2);
+        expect(spies.onSeekBySec).not.toHaveBeenCalled();
+
+        // Subtitle sync hotkeys: [, ], \
+        expect(pressKey({ key: '[' }).defaultPrevented).toBe(true);
+        expect(pressKey({ key: ']' }).defaultPrevented).toBe(true);
+        expect(pressKey({ key: '\\' }).defaultPrevented).toBe(true);
+        expect(spies.onAdjustSubtitleOffset).toHaveBeenNthCalledWith(1, -500);
+        expect(spies.onAdjustSubtitleOffset).toHaveBeenNthCalledWith(2, 500);
+        expect(spies.onResetSubtitleOffset).toHaveBeenCalledTimes(1);
+
+        // Touch chapter buttons (including nested icon spans)
+        document
+            .querySelector('#touch-prev-chapter .icon')
+            ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        document
+            .querySelector('#touch-next-chapter .icon')
+            ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        expect(spies.onPreviousChapter).toHaveBeenCalledTimes(3);
+        expect(spies.onNextChapter).toHaveBeenCalledTimes(3);
+
+        // Pause progress track scrubbing computes clamped fraction [0, 1]
+        const track = document.getElementById('pause-progress-track');
+        const fill = document.getElementById('pause-progress-fill');
+
+        expect(track).not.toBeNull();
+        expect(fill).not.toBeNull();
+
+        if (track && fill) {
+            const rectSpy = vi
+                .spyOn(track, 'getBoundingClientRect')
+                .mockReturnValue(new DOMRect(100, 0, 200, 12));
+
+            track.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 150 })
+            );
+            fill.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 200 })
+            );
+            track.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 40 })
+            );
+            track.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 500 })
+            );
+
+            expect(spies.onScrubToFraction).toHaveBeenNthCalledWith(1, 0.25);
+            expect(spies.onScrubToFraction).toHaveBeenNthCalledWith(2, 0.5);
+            expect(spies.onScrubToFraction).toHaveBeenNthCalledWith(3, 0);
+            expect(spies.onScrubToFraction).toHaveBeenNthCalledWith(4, 1);
+
+            // Zero-width track click is safely ignored
+            rectSpy.mockReturnValue(new DOMRect(0, 0, 0, 0));
+            track.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 100 })
+            );
+            expect(spies.onScrubToFraction).toHaveBeenCalledTimes(4);
+
+            // Dimmed body and hidden scrub track clicks are ignored
+            rectSpy.mockReturnValue(new DOMRect(100, 0, 200, 12));
+            document.body.classList.add('is-dimmed');
+            track.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 150 })
+            );
+            fill.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 200 })
+            );
+            expect(spies.onScrubToFraction).toHaveBeenCalledTimes(4);
+
+            document.body.classList.remove('is-dimmed');
+            track.classList.add('d-none');
+            track.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 150 })
+            );
+            expect(spies.onScrubToFraction).toHaveBeenCalledTimes(4);
+
+            track.classList.remove('d-none');
+            track.hidden = true;
+            track.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 150 })
+            );
+            expect(spies.onScrubToFraction).toHaveBeenCalledTimes(4);
+
+            track.hidden = false;
+            track.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 250 })
+            );
+            expect(spies.onScrubToFraction).toHaveBeenCalledTimes(5);
+            expect(spies.onScrubToFraction).toHaveBeenLastCalledWith(0.75);
+        }
+    });
+
+    test('safely handles omitted optional chapter, subtitle sync, and scrub handlers', () => {
+        const spies = createMockHandlers();
+        const minimalHandlers: InputControllerHandlers = {
+            onCycleCaptions: spies.onCycleCaptions,
+            onCycleSleepTimer: spies.onCycleSleepTimer,
+            onNextTrack: spies.onNextTrack,
+            onPlayBrowseItem: spies.onPlayBrowseItem,
+            onPlayPause: spies.onPlayPause,
+            onPrevTrack: spies.onPrevTrack,
+            onSeekBySec: spies.onSeekBySec,
+            onStop: spies.onStop,
+            onToggleStats: spies.onToggleStats
+        };
+
+        controller = createInputController(document, minimalHandlers);
+
+        expect(pressKey({ key: 'PageUp' }).defaultPrevented).toBe(true);
+        expect(pressKey({ key: 'PageDown' }).defaultPrevented).toBe(true);
+        expect(
+            pressKey({ key: 'ArrowRight', shiftKey: true }).defaultPrevented
+        ).toBe(true);
+        expect(
+            pressKey({ key: 'ArrowLeft', shiftKey: true }).defaultPrevented
+        ).toBe(true);
+        expect(pressKey({ key: '[' }).defaultPrevented).toBe(true);
+        expect(pressKey({ key: ']' }).defaultPrevented).toBe(true);
+        expect(pressKey({ key: '\\' }).defaultPrevented).toBe(true);
+
+        document
+            .getElementById('touch-prev-chapter')
+            ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        document
+            .getElementById('touch-next-chapter')
+            ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+        const track = document.getElementById('pause-progress-track');
+
+        if (track) {
+            vi.spyOn(track, 'getBoundingClientRect').mockReturnValue(
+                new DOMRect(0, 0, 400, 10)
+            );
+            track.dispatchEvent(
+                new MouseEvent('click', { bubbles: true, clientX: 200 })
+            );
+        }
+
+        expect(spies.onSeekBySec).not.toHaveBeenCalled();
+        expect(spies.onPlayPause).not.toHaveBeenCalled();
     });
 });

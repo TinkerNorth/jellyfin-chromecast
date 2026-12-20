@@ -241,6 +241,7 @@ export interface ReceiverState {
     readonly sleepTimer: SleepTimerState | null;
     readonly statsVisible: boolean;
     readonly subtitleAppearance: SubtitleAppearance | null;
+    readonly subtitleOffsetMs: number;
     readonly syncPlay: SyncPlayUiState;
     readonly syncPlayGroupId: string | null;
     readonly telemetry: PlaybackTelemetry | null;
@@ -458,6 +459,11 @@ export type ReceiverEvent =
           currentMediaTimeSec: number;
           repeatMode: RepeatMode;
           type: 'SetRepeatModeRequested';
+      }>
+    | Readonly<{
+          deltaMs?: number;
+          offsetMs?: number;
+          type: 'SetSubtitleOffsetRequested';
       }>
     | Readonly<{
           currentMediaTimeSec: number;
@@ -723,6 +729,7 @@ export interface LoadingViewModel {
     readonly subtitle: string;
     readonly tagline: string;
     readonly title: string;
+    readonly transcodeReasonLabel: string | null;
 }
 
 export interface UpNextViewModel {
@@ -769,6 +776,7 @@ export interface SyncPlayLobbyViewModel {
 
 export interface ReceiverViewModel {
     readonly ambientClock: string;
+    readonly ambientDate: string | null;
     readonly ambientMinimalMode: boolean;
     readonly audiobook: AudiobookViewModel | null;
     readonly boot: BootViewModel | null;
@@ -777,6 +785,7 @@ export interface ReceiverViewModel {
     readonly castAppStatusText: string;
     readonly cinemaIntroBanner: string | null;
     readonly connectedSenderCount: number;
+    readonly customAccentHex: string;
     readonly details: DetailsViewModel | null;
     readonly detailsLoading: boolean;
     readonly errorBanner: string | null;
@@ -812,6 +821,7 @@ export interface ReceiverViewModel {
     readonly showMusicVisualizer: boolean;
     readonly sleepTimerLabel: string | null;
     readonly stats: PlaybackStatsSummary | null;
+    readonly subtitleOffsetMs: number;
     readonly syncPlayLobby: SyncPlayLobbyViewModel | null;
     readonly trickplay: TrickplayTilePreview | null;
     readonly trickplayChapterName: string | null;
@@ -884,6 +894,7 @@ export function createInitialState(
         sleepTimer: null,
         statsVisible: false,
         subtitleAppearance: null,
+        subtitleOffsetMs: 0,
         syncPlay: INITIAL_SYNC_PLAY_STATE,
         syncPlayGroupId: null,
         telemetry: null,

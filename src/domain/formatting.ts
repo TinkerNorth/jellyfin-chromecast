@@ -53,6 +53,7 @@ export interface PlaybackStatsSummary {
     readonly resolution: string;
     readonly stalls: string;
     readonly subtitle: string;
+    readonly subtitleSync?: string;
     readonly tvOutput: string;
     readonly videoCodec: string;
 }
@@ -144,7 +145,9 @@ export interface PauseHudViewModel {
     readonly sleepTimerLabel: string | null;
     readonly style: 'minimal' | 'rich';
     readonly subtitle: string;
+    readonly subtitleOffsetLabel: string | null;
     readonly title: string;
+    readonly transcodeReasonLabel: string | null;
 }
 
 export interface PauseHudOptions {
@@ -157,6 +160,8 @@ export interface PauseHudOptions {
     readonly pauseHudStyle?: 'minimal' | 'rich';
     readonly playbackRate: number;
     readonly sleepTimerLabel?: string | null;
+    readonly subtitleOffsetMs?: number;
+    readonly transcodeReasonLabel?: string | null;
 }
 
 export interface MusicViewModelOptions {
@@ -1003,6 +1008,28 @@ export function formatClockTime(
 }
 
 /**
+ * Format a subtitle sync offset in milliseconds as a concise signed seconds label (e.g. '+0.5s', '-1.25s', or '0.0s').
+ * @param offsetMs - Subtitle timing offset in milliseconds.
+ * @returns Signed seconds string with 1 decimal digit, or 2 when non-zero hundredths exist.
+ */
+export function formatSubtitleOffsetLabel(offsetMs: number): string {
+    if (!Number.isFinite(offsetMs)) {
+        return '0.0s';
+    }
+
+    const hundredths = Math.round(Math.abs(offsetMs) / 10);
+
+    if (hundredths === 0) {
+        return '0.0s';
+    }
+
+    const sign = offsetMs > 0 ? '+' : '-';
+    const decimals = hundredths % 10 === 0 ? 1 : 2;
+
+    return `${sign}${(hundredths / 100).toFixed(decimals)}s`;
+}
+
+/**
  * Format a media timestamp in seconds as M:SS or H:MM:SS without leading zero on minutes under an hour.
  * @param seconds - Media time in seconds.
  * @returns Concise timestamp label (e.g. '4:12' or '1:04:12').
@@ -1740,6 +1767,15 @@ export function buildPauseHudViewModel(
         ? Object.freeze([])
         : buildPauseChapterMarkers(item, effectivePosSec, durationSec);
     const trimmedSleepLabel = options.sleepTimerLabel?.trim() ?? '';
+    const offsetLabel =
+        typeof options.subtitleOffsetMs === 'number'
+            ? formatSubtitleOffsetLabel(options.subtitleOffsetMs)
+            : '0.0s';
+    const subtitleOffsetLabel =
+        offsetLabel !== '0.0s'
+            ? t('subtitleSyncLabel', locale, { offset: offsetLabel })
+            : null;
+    const trimmedTranscodeReason = options.transcodeReasonLabel?.trim() ?? '';
 
     return Object.freeze({
         chapterName: resolveCurrentChapterName(item, positionTicks),
@@ -1758,7 +1794,9 @@ export function buildPauseHudViewModel(
         sleepTimerLabel: trimmedSleepLabel || null,
         style: options.pauseHudStyle ?? 'rich',
         subtitle,
-        title: formatDisplayName(item)
+        subtitleOffsetLabel,
+        title: formatDisplayName(item),
+        transcodeReasonLabel: trimmedTranscodeReason || null
     });
 }
 
@@ -1787,11 +1825,13 @@ export function formatDurationMmSs(seconds: number): string {
  * Derive an on-screen diagnostic summary comparing source, delivered stream, and TV output telemetry.
  * @param session - Active PlaybackSession.
  * @param telemetry - Optional live CAF/Shaka playback telemetry sample.
+ * @param subtitleOffsetMs - Optional subtitle timing offset in milliseconds.
  * @returns Frozen PlaybackStatsSummary or null when idle.
  */
 export function buildPlaybackStats(
     session: PlaybackSession,
-    telemetry?: PlaybackTelemetryInput | null
+    telemetry?: PlaybackTelemetryInput | null,
+    subtitleOffsetMs?: number
 ): PlaybackStatsSummary | null {
     const delivered = resolveDeliveredStream(session, telemetry);
 
@@ -1894,6 +1934,12 @@ export function buildPlaybackStats(
         subtitleStream?.DeliveryMethod === 'Encode'
             ? `${subtitleLabel} (Burn-in)`
             : subtitleLabel;
+    const rawSubtitleSync =
+        typeof subtitleOffsetMs === 'number'
+            ? formatSubtitleOffsetLabel(subtitleOffsetMs)
+            : '0.0s';
+    const subtitleSync =
+        rawSubtitleSync !== '0.0s' ? rawSubtitleSync : undefined;
 
     return Object.freeze({
         audioCodec,
@@ -1910,6 +1956,7 @@ export function buildPlaybackStats(
                 ? String(telemetry.stallsDetected)
                 : 'N/A',
         subtitle,
+        ...(subtitleSync ? { subtitleSync } : {}),
         tvOutput: formatTvOutput(session.outputCapabilities, telemetry),
         videoCodec
     });

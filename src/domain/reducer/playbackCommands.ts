@@ -1,8 +1,13 @@
 import type { ChapterInfo, MediaStream } from '../../jellyfin/types';
-import { formatTimestampLabel, resolveCurrentChapterName } from '../formatting';
+import {
+    formatSubtitleOffsetLabel,
+    formatTimestampLabel,
+    resolveCurrentChapterName
+} from '../formatting';
 import { t } from '../i18n';
 import {
     getStreamByIndex,
+    isAudiobookItem,
     isPhotoItem,
     secondsToTicks,
     ticksToSeconds
@@ -40,6 +45,7 @@ import {
     buildReloadOptions,
     cancelErrorTimers,
     clampPlaybackRate,
+    clampSubtitleOffsetMs,
     commitPlaybackLoad,
     createClearedPlaybackFields,
     createOsdToast,
@@ -57,6 +63,7 @@ import {
     transition,
     TRICKPLAY_VISIBLE_DURATION_MS
 } from './helpers';
+import { isSessionClientSubtitleActive } from './playerEvents';
 
 const PREVIOUS_CHAPTER_RESTART_THRESHOLD_TICKS = secondsToTicks(3);
 
@@ -876,7 +883,52 @@ export function handleSetMediaSourceIdRequested(
 }
 
 /**
- * Jump to the next chapter whose start timestamp strictly follows the current position and emit a chapter OSD toast.
+ * Jump to a resolved chapter timestamp with localized chapter OSD feedback and optional Trickplay preview during video playback.
+ * @param state - Current ReceiverState.
+ * @param targetTicks - Target chapter start timestamp in Jellyfin ticks.
+ * @param fallbackKey - Localized MessageKey used when the target chapter has no title.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+function seekToChapter(
+    state: ReceiverState,
+    targetTicks: number,
+    fallbackKey: 'chapterNext' | 'chapterPrevious',
+    nowMs: number
+): ReduceResult {
+    const positionSec = ticksToSeconds(targetTicks);
+    const label =
+        resolveCurrentChapterName(state.session.item, targetTicks) ??
+        t(fallbackKey, state.locale);
+    const osd = createOsdToast(
+        'chapter',
+        'frost',
+        label,
+        nowMs,
+        OSD_TOAST_DURATION_MS,
+        formatTimestampLabel(positionSec)
+    );
+    const item = state.session.item;
+    const isVideo =
+        !isAudiobookItem(item) &&
+        !isPhotoItem(item) &&
+        item?.MediaType?.toLowerCase() !== 'audio';
+    const { nextState, trickplayEffects } = isVideo
+        ? resolveSeekTrickplayUpdate(state, positionSec, nowMs)
+        : { nextState: state, trickplayEffects: [] };
+
+    return seekOrReloadTicks(
+        {
+            ...nextState,
+            osdToast: osd.toast
+        },
+        targetTicks,
+        [osd.effect, ...trickplayEffects]
+    );
+}
+
+/**
+ * Jump to the next chapter whose start timestamp strictly follows the current position, showing chapter OSD and optional Trickplay preview.
  * @param state - Current ReceiverState.
  * @param event - Incoming NextChapterRequested event.
  * @param nowMs - Current timestamp in milliseconds.
@@ -902,29 +954,11 @@ export function handleNextChapterRequested(
         return transition(state);
     }
 
-    const label =
-        resolveCurrentChapterName(state.session.item, targetTicks) ??
-        formatTimestampLabel(ticksToSeconds(targetTicks));
-    const osd = createOsdToast(
-        'chapter',
-        'frost',
-        label,
-        nowMs,
-        OSD_TOAST_DURATION_MS
-    );
-
-    return seekOrReloadTicks(
-        {
-            ...state,
-            osdToast: osd.toast
-        },
-        targetTicks,
-        [osd.effect]
-    );
+    return seekToChapter(state, targetTicks, 'chapterNext', nowMs);
 }
 
 /**
- * Jump to the previous chapter (going one chapter earlier when within 3 seconds of current chapter start, else restarting current chapter) and emit a chapter OSD toast.
+ * Jump to the previous chapter (going one chapter earlier when within 3 seconds of current chapter start, else restarting current chapter), showing chapter OSD and optional Trickplay preview.
  * @param state - Current ReceiverState.
  * @param event - Incoming PreviousChapterRequested event.
  * @param nowMs - Current timestamp in milliseconds.
@@ -968,25 +1002,8 @@ export function handlePreviousChapterRequested(
         currentTicks - currentStart <= PREVIOUS_CHAPTER_RESTART_THRESHOLD_TICKS
             ? previousStart
             : currentStart;
-    const label =
-        resolveCurrentChapterName(state.session.item, targetTicks) ??
-        formatTimestampLabel(ticksToSeconds(targetTicks));
-    const osd = createOsdToast(
-        'chapter',
-        'frost',
-        label,
-        nowMs,
-        OSD_TOAST_DURATION_MS
-    );
 
-    return seekOrReloadTicks(
-        {
-            ...state,
-            osdToast: osd.toast
-        },
-        targetTicks,
-        [osd.effect]
-    );
+    return seekToChapter(state, targetTicks, 'chapterPrevious', nowMs);
 }
 
 /**
@@ -1166,6 +1183,76 @@ export function handleSetAudioStreamIndexRequested(
     );
 
     return transition(reload.state, [...reload.effects, osd.effect]);
+}
+
+/**
+ * Adjust or set the client subtitle timing offset in milliseconds, record a diagnostic breadcrumb, and emit a localized subtitle OSD toast.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SetSubtitleOffsetRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSetSubtitleOffsetRequested(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SetSubtitleOffsetRequested' }>,
+    nowMs: number
+): ReduceResult {
+    const item = state.session.item;
+
+    if (
+        !state.session.itemId ||
+        isPhotoItem(item) ||
+        isAudiobookItem(item) ||
+        item?.MediaType?.toLowerCase() === 'audio' ||
+        !isSessionClientSubtitleActive(state)
+    ) {
+        return transition(state);
+    }
+
+    let nextOffsetMs: number;
+
+    if (typeof event.offsetMs === 'number' && Number.isFinite(event.offsetMs)) {
+        nextOffsetMs = clampSubtitleOffsetMs(event.offsetMs);
+    } else if (
+        typeof event.deltaMs === 'number' &&
+        Number.isFinite(event.deltaMs)
+    ) {
+        nextOffsetMs = clampSubtitleOffsetMs(
+            state.subtitleOffsetMs + event.deltaMs
+        );
+    } else {
+        return transition(state);
+    }
+
+    const formattedOffset = formatSubtitleOffsetLabel(nextOffsetMs);
+    const label =
+        nextOffsetMs === 0
+            ? t('subtitleSyncReset', state.locale)
+            : t('subtitleSyncLabel', state.locale, {
+                  offset: formattedOffset
+              });
+    const osd = createOsdToast(
+        'subtitle',
+        'frost',
+        label,
+        nowMs,
+        OSD_TOAST_DURATION_MS
+    );
+
+    return transition(
+        {
+            ...state,
+            breadcrumbs: recordBreadcrumb(
+                state,
+                'subtitle_sync',
+                formattedOffset,
+                nowMs
+            ),
+            osdToast: osd.toast,
+            subtitleOffsetMs: nextOffsetMs
+        },
+        [osd.effect]
+    );
 }
 
 /**

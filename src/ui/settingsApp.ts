@@ -1,8 +1,10 @@
+import type { SupportedLocale } from '../domain/i18n';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
     DEVICE_PROFILES_PREF_KEY,
     LOADER_STYLE_IDS,
     MAX_DEVICE_PROFILES,
+    normalizeCustomAccentHex,
     normalizeDeviceProfileKey,
     parseCustomPrefsBundle,
     parseDeviceProfiles,
@@ -29,6 +31,13 @@ import {
     type RemoteSessionDisplay
 } from '../domain/settingsDiagnostics';
 import {
+    normalizeSettingsLocalePreference,
+    resolveSettingsLocale,
+    ts,
+    type SettingsLocalePreference,
+    type SettingsMessageKey
+} from '../domain/settingsI18n';
+import {
     buildServerUrl,
     createJellyfinClient,
     createTimeoutSignal,
@@ -40,13 +49,16 @@ import {
 } from '../jellyfin/client';
 import type {
     DisplayPreferencesDto,
+    JellyfinPlaystateCommand,
     JellyfinSessionSummary,
+    JellyfinSessionTrackOption,
     PublicSystemInfo,
     QuickConnectAuthRequest
 } from '../jellyfin/types';
 
 export const TINKERNORTH_CAST_APP_ID = 'B6A716E6';
 export const TINKERNORTH_CAST_APP_NAME = 'TinkerNorth';
+export const LOCALE_STORAGE_KEY = 'tinkernorth-settings-locale';
 export const THEME_STORAGE_KEY = 'tinkernorth-settings-theme';
 
 export type AuthMode = 'password' | 'quickconnect' | 'token';
@@ -71,6 +83,11 @@ export type TinkerNorthSendStringPayload =
     | Readonly<{
           mode: 'end_of_item' | 'off';
           tinkernorth: 'SetSleepTimer';
+      }>
+    | Readonly<{
+          deltaMs?: number;
+          offsetMs?: number;
+          tinkernorth: 'SetSubtitleOffset';
       }>;
 
 export interface CastReceiverAppEntry {
@@ -110,8 +127,19 @@ interface ConnectedSession {
     readonly userName: string;
 }
 
-interface ActiveRemoteSession {
+interface LiveRemoteHandle {
+    readonly client: JellyfinClient;
+    readonly userId: string;
+}
+
+export interface ActiveRemoteSession {
+    readonly audioStreamIndex: number | null;
+    readonly audioStreams: readonly JellyfinSessionTrackOption[];
     readonly id: string;
+    readonly positionTicks: number | null;
+    readonly runtimeTicks: number | null;
+    readonly subtitleStreamIndex: number | null;
+    readonly subtitleStreams: readonly JellyfinSessionTrackOption[];
     readonly summary: RemoteSessionDisplay;
 }
 
@@ -119,9 +147,13 @@ type MutablePartialReceiverPreferences = {
     -readonly [K in keyof ReceiverPreferences]?: ReceiverPreferences[K];
 };
 
+const DEFAULT_ACCENT_PICKER_HEX = '#88c0d0';
 const DEFAULT_POLL_INTERVAL_MS = 3_000;
 const DEFAULT_QUICK_CONNECT_TIMEOUT_MS = 300_000;
+const EMPTY_TRACK_OPTIONS: readonly JellyfinSessionTrackOption[] =
+    Object.freeze([]);
 const SETTINGS_CLIENT_DEVICE_ID = 'tinkernorth-cast-settings';
+const SUBTITLE_OFFSET_STEP_MS = 500;
 const BLOCKED_PROFILE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const MIXED_CONTENT_ERROR_MESSAGE =
@@ -149,6 +181,83 @@ const PRESET_SUBTITLE_COLORS = new Set([
     '#D8DEE9'
 ]);
 
+const SETTINGS_MESSAGE_KEYS: ReadonlySet<string> = new Set<SettingsMessageKey>([
+    'ambientDateDesc',
+    'ambientDateTitle',
+    'apiTokenLabel',
+    'authModeLabel',
+    'authModePassword',
+    'authModeQuickConnect',
+    'authModeToken',
+    'checkReachabilityButton',
+    'connectButton',
+    'connectHeading',
+    'customAccentDefault',
+    'customAccentDesc',
+    'customAccentHexLabel',
+    'customAccentLabel',
+    'disconnectButton',
+    'heroSubtitle',
+    'heroTitle',
+    'installReceiverButton',
+    'languageAuto',
+    'languageLabel',
+    'liveRemoteBadge',
+    'liveRemoteHeading',
+    'liveRemoteOptInDesc',
+    'liveRemoteOptInTitle',
+    'liveRemoteSubtitle',
+    'passwordLabel',
+    'preferencesHeading',
+    'privacyNote',
+    'profileAddButton',
+    'profileAddLabel',
+    'profileAddPlaceholder',
+    'profileGlobalDefault',
+    'profileLabel',
+    'profileRemoveButton',
+    'profileScopeDeviceNote',
+    'profileScopeGlobalNote',
+    'quickConnectCancel',
+    'quickConnectCodeLabel',
+    'quickConnectHint',
+    'remoteActiveTvLabel',
+    'remoteApplySavedButton',
+    'remoteAudioTrackLabel',
+    'remoteCreateProfileButton',
+    'remoteDisconnectButton',
+    'remoteNextButton',
+    'remoteNoTvsOption',
+    'remotePlayPauseButton',
+    'remotePreviewButton',
+    'remotePreviousButton',
+    'remoteRefreshButton',
+    'remoteRevertPreviewButton',
+    'remoteSleepApplyButton',
+    'remoteSleepTimerLabel',
+    'remoteStopButton',
+    'remoteSubtitleOffOption',
+    'remoteSubtitleSyncLabel',
+    'remoteSubtitleSyncResetButton',
+    'remoteSubtitleTrackLabel',
+    'remoteToggleStatsButton',
+    'removeReceiverButton',
+    'resetDefaultsButton',
+    'saveButton',
+    'sectionAmbient',
+    'sectionAppearance',
+    'sectionBinge',
+    'sectionPlayback',
+    'sectionSubtitles',
+    'serverSetupHeading',
+    'serverUrlLabel',
+    'themeDark',
+    'themeGroupLabel',
+    'themeLight',
+    'themeSystem',
+    'usernameLabel'
+]);
+
 const RECEIVER_PREF_KEYS: readonly (keyof ReceiverPreferences)[] =
     Object.freeze([
         'ambientClock24h',
@@ -161,6 +270,7 @@ const RECEIVER_PREF_KEYS: readonly (keyof ReceiverPreferences)[] =
         'autoSkipRecap',
         'bufferProfile',
         'codecBadgeDurationSec',
+        'customAccentHex',
         'disableDolbyVision',
         'disableHevc',
         'enableAssSubtitles',
@@ -178,6 +288,7 @@ const RECEIVER_PREF_KEYS: readonly (keyof ReceiverPreferences)[] =
         'pauseHudStyle',
         'photoKenBurns',
         'photoSlideshowSec',
+        'showAmbientDate',
         'showAmbientFanart',
         'showCodecBadges',
         'showMusicVisualizer',
@@ -362,6 +473,104 @@ function writeStoredTheme(doc: Document, theme: ThemeMode): void {
 }
 
 /**
+ * Read the persisted settings UI language preference from localStorage safely.
+ * @param doc - Hosting Document instance.
+ * @returns Valid SettingsLocalePreference, defaulting to 'auto'.
+ */
+function readStoredLocale(doc: Document): SettingsLocalePreference {
+    try {
+        return normalizeSettingsLocalePreference(
+            doc.defaultView?.localStorage.getItem(LOCALE_STORAGE_KEY)
+        );
+    } catch {
+        return 'auto';
+    }
+}
+
+/**
+ * Persist the selected settings UI language preference to localStorage safely.
+ * @param doc - Hosting Document instance.
+ * @param locale - SettingsLocalePreference value to store.
+ */
+function writeStoredLocale(
+    doc: Document,
+    locale: SettingsLocalePreference
+): void {
+    try {
+        doc.defaultView?.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    } catch {
+        return;
+    }
+}
+
+/**
+ * Narrow an arbitrary attribute value to a valid SettingsMessageKey.
+ * @param key - Candidate i18n message key string.
+ * @returns True when key exists in the settings localization catalog.
+ */
+function isSettingsMessageKey(key: string): key is SettingsMessageKey {
+    return SETTINGS_MESSAGE_KEYS.has(key);
+}
+
+/**
+ * Apply translated strings for a specific data-i18n* attribute across a Document.
+ * @param doc - Target Document instance.
+ * @param attribute - Data attribute name (e.g. 'data-i18n').
+ * @param applyValue - Callback applying the translated string to each matched element.
+ * @param locale - Effective SupportedLocale.
+ */
+function applyI18nAttribute(
+    doc: Document,
+    attribute: string,
+    applyValue: (element: Element, text: string) => void,
+    locale: SupportedLocale
+): void {
+    for (const element of doc.querySelectorAll(`[${attribute}]`)) {
+        const key = element.getAttribute(attribute);
+
+        if (key && isSettingsMessageKey(key)) {
+            applyValue(element, ts(key, locale));
+        }
+    }
+}
+
+/**
+ * Apply companion settings translations and document language attribute for the active locale.
+ * @param doc - Target Document instance.
+ * @param locale - Effective SupportedLocale ('de' | 'en' | 'es' | 'fr').
+ */
+export function applySettingsLocaleToDocument(
+    doc: Document,
+    locale: SupportedLocale
+): void {
+    doc.documentElement.lang = locale;
+    applyI18nAttribute(
+        doc,
+        'data-i18n',
+        (element, text) => {
+            element.textContent = text;
+        },
+        locale
+    );
+    applyI18nAttribute(
+        doc,
+        'data-i18n-aria-label',
+        (element, text) => {
+            element.setAttribute('aria-label', text);
+        },
+        locale
+    );
+    applyI18nAttribute(
+        doc,
+        'data-i18n-placeholder',
+        (element, text) => {
+            element.setAttribute('placeholder', text);
+        },
+        locale
+    );
+}
+
+/**
  * Resolve a required HTMLElement by selector or throw a descriptive ReferenceError.
  * @param doc - Target Document.
  * @param selector - CSS selector string.
@@ -480,9 +689,9 @@ export function buildSleepTimerCommandArgs(
 /**
  * Normalize and filter active Jellyfin Cast session summaries to controllable remote receivers.
  * @param sessions - Raw JellyfinSessionSummary list returned by JellyfinClient.getActiveCastSessions.
- * @returns Frozen array of ActiveRemoteSession items with valid non-empty IDs.
+ * @returns Frozen array of ActiveRemoteSession items with valid non-empty IDs and track metadata.
  */
-function normalizeRemoteSessions(
+export function normalizeRemoteSessions(
     sessions: readonly JellyfinSessionSummary[]
 ): readonly ActiveRemoteSession[] {
     const items: ActiveRemoteSession[] = [];
@@ -496,7 +705,25 @@ function normalizeRemoteSessions(
 
         items.push(
             Object.freeze({
+                audioStreamIndex:
+                    entry.audioStreamIndex ??
+                    entry.PlayState?.AudioStreamIndex ??
+                    null,
+                audioStreams: entry.audioStreams ?? EMPTY_TRACK_OPTIONS,
                 id,
+                positionTicks:
+                    entry.positionTicks ??
+                    entry.PlayState?.PositionTicks ??
+                    null,
+                runtimeTicks:
+                    entry.runtimeTicks ??
+                    entry.NowPlayingItem?.RunTimeTicks ??
+                    null,
+                subtitleStreamIndex:
+                    entry.subtitleStreamIndex ??
+                    entry.PlayState?.SubtitleStreamIndex ??
+                    null,
+                subtitleStreams: entry.subtitleStreams ?? EMPTY_TRACK_OPTIONS,
                 summary: formatRemoteSessionSummary(entry)
             })
         );
@@ -892,6 +1119,11 @@ export function mountSettingsApp(
     );
 
     const elements = {
+        accentSwatchButtons: Object.freeze(
+            Array.from(
+                doc.querySelectorAll<HTMLButtonElement>('.accentSwatchBtn')
+            )
+        ),
         ambientClock24h: requireTypedElement(
             doc,
             '#pref-ambient-clock-24h',
@@ -979,6 +1211,21 @@ export function mountSettingsApp(
             doc,
             '#copy-snippet-button',
             HTMLButtonElement
+        ),
+        customAccentClearButton: requireTypedElement(
+            doc,
+            '#pref-custom-accent-clear',
+            HTMLButtonElement
+        ),
+        customAccentHexInput: requireTypedElement(
+            doc,
+            '#pref-custom-accent-hex',
+            HTMLInputElement
+        ),
+        customAccentPicker: requireTypedElement(
+            doc,
+            '#pref-custom-accent-picker',
+            HTMLInputElement
         ),
         customBitrateInput: requireTypedElement(
             doc,
@@ -1164,6 +1411,16 @@ export function mountSettingsApp(
             '#reachability-results',
             HTMLUListElement
         ),
+        remoteAudioSelect: requireTypedElement(
+            doc,
+            '#remote-audio-select',
+            HTMLSelectElement
+        ),
+        remoteBackButton: requireTypedElement(
+            doc,
+            '#remote-back-btn',
+            HTMLButtonElement
+        ),
         remoteCreateProfileButton: requireTypedElement(
             doc,
             '#remote-create-profile-btn',
@@ -1172,6 +1429,26 @@ export function mountSettingsApp(
         remoteDisconnectButton: requireTypedElement(
             doc,
             '#remote-disconnect-btn',
+            HTMLButtonElement
+        ),
+        remoteFwdButton: requireTypedElement(
+            doc,
+            '#remote-fwd-btn',
+            HTMLButtonElement
+        ),
+        remoteNextButton: requireTypedElement(
+            doc,
+            '#remote-next-btn',
+            HTMLButtonElement
+        ),
+        remotePlayPauseButton: requireTypedElement(
+            doc,
+            '#remote-play-pause-btn',
+            HTMLButtonElement
+        ),
+        remotePrevButton: requireTypedElement(
+            doc,
+            '#remote-prev-btn',
             HTMLButtonElement
         ),
         remotePreviewButton: requireTypedElement(
@@ -1187,6 +1464,11 @@ export function mountSettingsApp(
         remoteReloadButton: requireTypedElement(
             doc,
             '#remote-reload-btn',
+            HTMLButtonElement
+        ),
+        remoteRevertPreviewButton: requireTypedElement(
+            doc,
+            '#remote-revert-preview-btn',
             HTMLButtonElement
         ),
         remoteSessionInfo: requireElement(doc, '#remote-session-info'),
@@ -1210,6 +1492,31 @@ export function mountSettingsApp(
             '#remote-stats-btn',
             HTMLButtonElement
         ),
+        remoteStopButton: requireTypedElement(
+            doc,
+            '#remote-stop-btn',
+            HTMLButtonElement
+        ),
+        remoteSubOffsetBackButton: requireTypedElement(
+            doc,
+            '#remote-sub-offset-back-btn',
+            HTMLButtonElement
+        ),
+        remoteSubOffsetFwdButton: requireTypedElement(
+            doc,
+            '#remote-sub-offset-fwd-btn',
+            HTMLButtonElement
+        ),
+        remoteSubOffsetResetButton: requireTypedElement(
+            doc,
+            '#remote-sub-offset-reset-btn',
+            HTMLButtonElement
+        ),
+        remoteSubtitleSelect: requireTypedElement(
+            doc,
+            '#remote-subtitle-select',
+            HTMLSelectElement
+        ),
         removeReceiverButton: requireTypedElement(
             doc,
             '#remove-receiver-button',
@@ -1225,6 +1532,16 @@ export function mountSettingsApp(
         serverSetupSection: requireElement(doc, '#server-setup-section'),
         serverSetupStatus: requireElement(doc, '#server-setup-status'),
         serverUrl: requireTypedElement(doc, '#server-url', HTMLInputElement),
+        settingsLocaleSelect: requireTypedElement(
+            doc,
+            '#settings-locale-select',
+            HTMLSelectElement
+        ),
+        showAmbientDate: requireTypedElement(
+            doc,
+            '#pref-show-ambient-date',
+            HTMLInputElement
+        ),
         showAmbientFanart: requireTypedElement(
             doc,
             '#pref-show-ambient-fanart',
@@ -1347,17 +1664,20 @@ export function mountSettingsApp(
     };
 
     let activeAbort: AbortController | null = null;
+    let activeLocale: SupportedLocale = 'en';
     let authMode: AuthMode = 'password';
     let busy = false;
     let deviceProfiles: Record<string, Partial<ReceiverPreferences>> = {};
     let disposed = false;
     let globalPrefs: ReceiverPreferences = DEFAULT_RECEIVER_PREFERENCES;
-    let liveClient: JellyfinClient | null = null;
+    let liveRemote: LiveRemoteHandle | null = null;
     let liveRemoteActive = false;
     let loadedDto: DisplayPreferencesDto | null = null;
     let loadedServerConfig: Readonly<Record<string, unknown>> | null = null;
     let pageHideAttached = false;
     let remoteSessions: readonly ActiveRemoteSession[] = Object.freeze([]);
+    let savedDeviceProfiles: DeviceProfileMap = Object.freeze({});
+    let savedGlobalPrefs: ReceiverPreferences = DEFAULT_RECEIVER_PREFERENCES;
     let selectedProfile = '';
     let session: ConnectedSession | null = null;
 
@@ -1520,6 +1840,9 @@ export function mountSettingsApp(
     const syncInteractiveControls = (): void => {
         const selectedRemote = getSelectedRemoteSession();
         const hasRemoteSelection = selectedRemote !== null;
+        const hasAudioStreams = (selectedRemote?.audioStreams.length ?? 0) > 0;
+        const hasSubtitleStreams =
+            (selectedRemote?.subtitleStreams.length ?? 0) > 0;
 
         elements.authModePassword.disabled = busy;
         elements.authModeQuickConnect.disabled = busy;
@@ -1530,6 +1853,7 @@ export function mountSettingsApp(
         elements.saveButton.disabled = busy;
         elements.disconnectButton.disabled = busy;
         elements.resetDefaultsButton.disabled = busy;
+        elements.customAccentClearButton.disabled = busy;
         elements.installReceiverButton.disabled = busy;
         elements.removeReceiverButton.disabled = busy;
         elements.profileSelect.disabled = busy;
@@ -1542,7 +1866,23 @@ export function mountSettingsApp(
         elements.remoteDisconnectButton.disabled = busy;
         elements.remoteCreateProfileButton.disabled =
             busy || !(selectedRemote?.summary.hasDeviceName ?? false);
+        elements.remotePrevButton.disabled = busy || !hasRemoteSelection;
+        elements.remoteBackButton.disabled = busy || !hasRemoteSelection;
+        elements.remotePlayPauseButton.disabled = busy || !hasRemoteSelection;
+        elements.remoteStopButton.disabled = busy || !hasRemoteSelection;
+        elements.remoteFwdButton.disabled = busy || !hasRemoteSelection;
+        elements.remoteNextButton.disabled = busy || !hasRemoteSelection;
+        elements.remoteAudioSelect.disabled = busy || !hasAudioStreams;
+        elements.remoteSubtitleSelect.disabled = busy || !hasSubtitleStreams;
+        elements.remoteSubOffsetBackButton.disabled =
+            busy || !hasRemoteSelection;
+        elements.remoteSubOffsetResetButton.disabled =
+            busy || !hasRemoteSelection;
+        elements.remoteSubOffsetFwdButton.disabled =
+            busy || !hasRemoteSelection;
         elements.remotePreviewButton.disabled = busy || !hasRemoteSelection;
+        elements.remoteRevertPreviewButton.disabled =
+            busy || !hasRemoteSelection;
         elements.remoteReloadButton.disabled = busy || !hasRemoteSelection;
         elements.remoteStatsButton.disabled = busy || !hasRemoteSelection;
         elements.remoteSleepSelect.disabled = busy || !hasRemoteSelection;
@@ -1612,7 +1952,10 @@ export function mountSettingsApp(
 
         if (!isInstalled) {
             elements.serverSetupStatus.textContent = `TinkerNorth (${TINKERNORTH_CAST_APP_ID}) is not registered on this server yet.`;
-            elements.installReceiverButton.textContent = `Install Receiver (${TINKERNORTH_CAST_APP_ID})`;
+            elements.installReceiverButton.textContent = ts(
+                'installReceiverButton',
+                activeLocale
+            );
             elements.installReceiverButton.classList.remove('d-none');
             elements.removeReceiverButton.classList.add('d-none');
         } else if (!isDefault) {
@@ -1634,6 +1977,74 @@ export function mountSettingsApp(
         elements.serverSetupSection.classList.remove('d-none');
     };
 
+    const renderRemoteTrackPickers = (): void => {
+        const selectedRemote = getSelectedRemoteSession();
+        const audioStreams =
+            selectedRemote?.audioStreams ?? EMPTY_TRACK_OPTIONS;
+        const subtitleStreams =
+            selectedRemote?.subtitleStreams ?? EMPTY_TRACK_OPTIONS;
+        const [firstAudio] = audioStreams;
+
+        if (!selectedRemote || !firstAudio) {
+            const emptyAudio = doc.createElement('option');
+
+            emptyAudio.value = '';
+            emptyAudio.textContent = '—';
+            elements.remoteAudioSelect.replaceChildren(emptyAudio);
+            elements.remoteAudioSelect.value = '';
+        } else {
+            const audioOptions = audioStreams.map((track) => {
+                const option = doc.createElement('option');
+
+                option.value = String(track.index);
+                option.textContent = track.displayTitle;
+
+                return option;
+            });
+
+            elements.remoteAudioSelect.replaceChildren(...audioOptions);
+
+            const activeAudio =
+                audioStreams.find(
+                    (track) => track.index === selectedRemote.audioStreamIndex
+                ) ??
+                audioStreams.find((track) => track.isDefault) ??
+                firstAudio;
+
+            elements.remoteAudioSelect.value = String(activeAudio.index);
+        }
+
+        const offOption = doc.createElement('option');
+
+        offOption.value = '-1';
+        offOption.setAttribute('data-i18n', 'remoteSubtitleOffOption');
+        offOption.textContent = ts('remoteSubtitleOffOption', activeLocale);
+
+        const subtitleOptions = subtitleStreams.map((track) => {
+            const option = doc.createElement('option');
+
+            option.value = String(track.index);
+            option.textContent = track.displayTitle;
+
+            return option;
+        });
+
+        elements.remoteSubtitleSelect.replaceChildren(
+            offOption,
+            ...subtitleOptions
+        );
+
+        const activeSubtitle = selectedRemote
+            ? subtitleStreams.find(
+                  (track) => track.index === selectedRemote.subtitleStreamIndex
+              )
+            : undefined;
+
+        elements.remoteSubtitleSelect.value = activeSubtitle
+            ? String(activeSubtitle.index)
+            : '-1';
+    };
+
     const renderRemoteSessionInfo = (errorNote?: string): void => {
         const selectedRemote = getSelectedRemoteSession();
 
@@ -1646,6 +2057,7 @@ export function mountSettingsApp(
                 'Start casting with the TinkerNorth receiver on a Chromecast, then click Refresh TVs.';
         }
 
+        renderRemoteTrackPickers();
         syncInteractiveControls();
     };
 
@@ -1663,7 +2075,8 @@ export function mountSettingsApp(
             const emptyOption = doc.createElement('option');
 
             emptyOption.value = '';
-            emptyOption.textContent = 'No active Chromecast TVs found';
+            emptyOption.setAttribute('data-i18n', 'remoteNoTvsOption');
+            emptyOption.textContent = ts('remoteNoTvsOption', activeLocale);
             elements.remoteSessionSelect.replaceChildren(emptyOption);
             elements.remoteSessionSelect.value = '';
         } else {
@@ -1694,7 +2107,8 @@ export function mountSettingsApp(
         const globalOption = doc.createElement('option');
 
         globalOption.value = '';
-        globalOption.textContent = 'All TVs (Global Default)';
+        globalOption.setAttribute('data-i18n', 'profileGlobalDefault');
+        globalOption.textContent = ts('profileGlobalDefault', activeLocale);
 
         const sortedNames = Object.keys(deviceProfiles).sort((a, b) =>
             a < b ? -1 : 1
@@ -1711,20 +2125,24 @@ export function mountSettingsApp(
         elements.profileSelect.replaceChildren(globalOption, ...profileOptions);
         elements.profileSelect.value = selectedProfile;
         elements.profileScopeNote.textContent = selectedProfile
-            ? `Editing overrides for "${selectedProfile}". Unchanged settings inherit from Global Defaults.`
-            : 'Editing global defaults shared across all Chromecast devices.';
+            ? ts('profileScopeDeviceNote', activeLocale, {
+                  device: selectedProfile
+              })
+            : ts('profileScopeGlobalNote', activeLocale);
         syncInteractiveControls();
     };
 
     const clearConnectedSessionState = (): void => {
         detachPageHideListener();
         session = null;
-        liveClient = null;
+        liveRemote = null;
         liveRemoteActive = false;
         loadedDto = null;
         loadedServerConfig = null;
         globalPrefs = DEFAULT_RECEIVER_PREFERENCES;
+        savedGlobalPrefs = DEFAULT_RECEIVER_PREFERENCES;
         deviceProfiles = {};
+        savedDeviceProfiles = Object.freeze({});
         selectedProfile = '';
         remoteSessions = Object.freeze([]);
         renderServerSetup(null);
@@ -1789,6 +2207,48 @@ export function mountSettingsApp(
         if (persist) {
             writeStoredTheme(doc, nextTheme);
         }
+    };
+
+    const applyLocale = (
+        nextPref: SettingsLocalePreference,
+        persist: boolean
+    ): void => {
+        const normalizedPref = normalizeSettingsLocalePreference(nextPref);
+
+        activeLocale = resolveSettingsLocale(
+            normalizedPref,
+            doc.defaultView?.navigator.language
+        );
+        elements.settingsLocaleSelect.value = normalizedPref;
+        applySettingsLocaleToDocument(doc, activeLocale);
+        renderProfileSelector();
+        renderServerSetup(loadedServerConfig);
+
+        if (persist) {
+            writeStoredLocale(doc, normalizedPref);
+        }
+    };
+
+    const syncAccentSwatches = (activeHex: string): void => {
+        for (const button of elements.accentSwatchButtons) {
+            const swatchHex = normalizeCustomAccentHex(
+                button.getAttribute('data-accent-hex')
+            );
+            const isActive = swatchHex === activeHex;
+
+            button.classList.toggle('isActive', isActive);
+            button.setAttribute('aria-pressed', String(isActive));
+        }
+    };
+
+    const syncAccentControls = (rawHex: string): void => {
+        const normalized = normalizeCustomAccentHex(rawHex);
+
+        elements.customAccentHexInput.value = normalized;
+        elements.customAccentPicker.value = (
+            normalized || DEFAULT_ACCENT_PICKER_HEX
+        ).toLowerCase();
+        syncAccentSwatches(normalized);
     };
 
     const syncCustomBitrateVisibility = (): void => {
@@ -1887,6 +2347,9 @@ export function mountSettingsApp(
             autoSkipRecap: elements.autoSkipRecap.checked,
             bufferProfile: parsedSelectPrefs.bufferProfile,
             codecBadgeDurationSec: parsedSelectPrefs.codecBadgeDurationSec,
+            customAccentHex: normalizeCustomAccentHex(
+                elements.customAccentHexInput.value
+            ),
             disableDolbyVision: elements.disableDolbyVision.checked,
             disableHevc: elements.disableHevc.checked,
             enableAssSubtitles: elements.enableAssSubtitles.checked,
@@ -1904,6 +2367,7 @@ export function mountSettingsApp(
             pauseHudStyle: parsedSelectPrefs.pauseHudStyle,
             photoKenBurns: elements.photoKenBurns.checked,
             photoSlideshowSec: parsedSelectPrefs.photoSlideshowSec,
+            showAmbientDate: elements.showAmbientDate.checked,
             showAmbientFanart: elements.showAmbientFanart.checked,
             showCodecBadges: elements.showCodecBadges.checked,
             showMusicVisualizer: elements.showMusicVisualizer.checked,
@@ -1947,6 +2411,7 @@ export function mountSettingsApp(
         elements.codecBadgeDurationSelect.value = String(
             prefs.codecBadgeDurationSec
         );
+        syncAccentControls(prefs.customAccentHex);
         elements.disableDolbyVision.checked = prefs.disableDolbyVision;
         elements.disableHevc.checked = prefs.disableHevc;
         elements.enableAssSubtitles.checked = prefs.enableAssSubtitles;
@@ -1964,6 +2429,7 @@ export function mountSettingsApp(
         elements.photoSlideshowSecSelect.value = String(
             prefs.photoSlideshowSec
         );
+        elements.showAmbientDate.checked = prefs.showAmbientDate;
         elements.showAmbientFanart.checked = prefs.showAmbientFanart;
         elements.showCodecBadges.checked = prefs.showCodecBadges;
         elements.showMusicVisualizer.checked = prefs.showMusicVisualizer;
@@ -2416,24 +2882,27 @@ export function mountSettingsApp(
         return parseDisplayPreferencesDto(payload);
     };
 
-    const createSessionLiveClient = (
+    const createSessionLiveRemote = (
         activeSession: ConnectedSession
-    ): JellyfinClient =>
-        createJellyfinClient(
-            {
-                accessToken: activeSession.accessToken,
-                clientVersion,
-                deviceId: SETTINGS_CLIENT_DEVICE_ID,
-                deviceName: 'Web Companion',
-                serverAddress: activeSession.serverUrl
-            },
-            fetchFn,
-            nowMs,
-            { requestTimeoutMs }
-        );
+    ): LiveRemoteHandle =>
+        Object.freeze({
+            client: createJellyfinClient(
+                {
+                    accessToken: activeSession.accessToken,
+                    clientVersion,
+                    deviceId: SETTINGS_CLIENT_DEVICE_ID,
+                    deviceName: 'Web Companion',
+                    serverAddress: activeSession.serverUrl
+                },
+                fetchFn,
+                nowMs,
+                { requestTimeoutMs }
+            ),
+            userId: activeSession.userId
+        });
 
     const fetchInitialRemoteSessions = async (
-        client: JellyfinClient | null,
+        remote: LiveRemoteHandle | null,
         signal: AbortSignal
     ): Promise<
         Readonly<{
@@ -2441,12 +2910,15 @@ export function mountSettingsApp(
             sessions: readonly JellyfinSessionSummary[];
         }>
     > => {
-        if (!client) {
+        if (!remote) {
             return Object.freeze({ sessions: Object.freeze([]) });
         }
 
         try {
-            const sessions = await client.getActiveCastSessions(signal);
+            const sessions = await remote.client.getActiveCastSessions(
+                signal,
+                remote.userId
+            );
 
             return Object.freeze({ sessions });
         } catch {
@@ -2545,13 +3017,13 @@ export function mountSettingsApp(
 
                 elements.password.value = '';
 
-                const nextLiveClient = wantsLiveRemote
-                    ? createSessionLiveClient(nextSession)
+                const nextLiveRemote = wantsLiveRemote
+                    ? createSessionLiveRemote(nextSession)
                     : null;
                 const [dto, serverConfig, remoteProbe] = await Promise.all([
                     fetchDisplayPreferences(nextSession, signal),
                     fetchServerConfigIfAdmin(nextSession, signal),
-                    fetchInitialRemoteSessions(nextLiveClient, signal)
+                    fetchInitialRemoteSessions(nextLiveRemote, signal)
                 ]);
 
                 if (isCancelled(signal)) {
@@ -2562,12 +3034,14 @@ export function mountSettingsApp(
 
                 session = nextSession;
                 createdSession = null;
-                liveClient = nextLiveClient;
+                liveRemote = nextLiveRemote;
                 liveRemoteActive = wantsLiveRemote;
                 loadedDto = dto;
                 loadedServerConfig = serverConfig;
                 globalPrefs = bundle.preferences;
+                savedGlobalPrefs = bundle.preferences;
                 deviceProfiles = { ...bundle.deviceProfiles };
+                savedDeviceProfiles = bundle.deviceProfiles;
                 selectedProfile = '';
                 attachPageHideListener();
 
@@ -2780,7 +3254,7 @@ export function mountSettingsApp(
         }
 
         const activeSession = session;
-        const activeLiveClient = liveClient;
+        const activeLiveRemote = liveRemote;
         const keepLiveOpen = liveRemoteActive;
         const selectedRemote = keepLiveOpen ? getSelectedRemoteSession() : null;
         const nextGlobalPrefs = selectedProfile ? globalPrefs : formPrefs;
@@ -2854,10 +3328,12 @@ export function mountSettingsApp(
 
                 loadedDto = payload;
                 globalPrefs = nextGlobalPrefs;
+                savedGlobalPrefs = nextGlobalPrefs;
 
                 const persistedProfiles = parseDeviceProfiles(nextProfiles);
 
                 deviceProfiles = { ...persistedProfiles };
+                savedDeviceProfiles = persistedProfiles;
 
                 if (
                     selectedProfile &&
@@ -2871,11 +3347,11 @@ export function mountSettingsApp(
 
                 renderProfileSelector();
 
-                if (activeLiveClient && selectedRemote) {
+                if (activeLiveRemote && selectedRemote) {
                     let reloadPushed = false;
 
                     try {
-                        await activeLiveClient.sendSessionCommand(
+                        await activeLiveRemote.client.sendSessionCommand(
                             selectedRemote.id,
                             'SendString',
                             buildTinkerNorthSendStringArgs({
@@ -2977,19 +3453,36 @@ export function mountSettingsApp(
         })();
     };
 
+    const updateRemoteSession = (
+        sessionId: string,
+        updater: (entry: ActiveRemoteSession) => ActiveRemoteSession
+    ): void => {
+        remoteSessions = Object.freeze(
+            remoteSessions.map((entry) =>
+                entry.id === sessionId ? updater(entry) : entry
+            )
+        );
+    };
+
     const runRemoteCommand = (
         name: string,
         args: Readonly<Record<string, string>>,
         pendingMessage: string,
-        successMessage: (deviceName: string) => string
+        successMessage: (deviceName: string) => string,
+        callbacks?: Readonly<{
+            onError?: () => void;
+            onSuccess?: (selectedRemote: ActiveRemoteSession) => void;
+        }>
     ): void => {
         const selectedRemote = getSelectedRemoteSession();
 
-        if (busy || !liveClient || !selectedRemote) {
+        if (busy || !liveRemote || !selectedRemote) {
+            callbacks?.onError?.();
+
             return;
         }
 
-        const activeClient = liveClient;
+        const activeRemote = liveRemote;
         const controller = new AbortController();
 
         activeAbort = controller;
@@ -3001,10 +3494,61 @@ export function mountSettingsApp(
 
         void (async (): Promise<void> => {
             try {
-                await activeClient.sendSessionCommand(
+                await activeRemote.client.sendSessionCommand(
                     selectedRemote.id,
                     name,
                     args,
+                    signal
+                );
+
+                if (isCancelled(signal)) {
+                    return;
+                }
+
+                callbacks?.onSuccess?.(selectedRemote);
+                showStatus(
+                    'success',
+                    successMessage(selectedRemote.summary.deviceName)
+                );
+            } catch (error) {
+                if (!isDisposed()) {
+                    callbacks?.onError?.();
+                }
+
+                reportAsyncError(error);
+            } finally {
+                releaseAbortController(controller);
+            }
+        })();
+    };
+
+    const runRemotePlaystateCommand = (
+        command: JellyfinPlaystateCommand,
+        pendingMessage: string,
+        successMessage: (deviceName: string) => string
+    ): void => {
+        const selectedRemote = getSelectedRemoteSession();
+
+        if (busy || !liveRemote || !selectedRemote) {
+            return;
+        }
+
+        const activeRemote = liveRemote;
+        const controller = new AbortController();
+
+        activeAbort = controller;
+
+        const { signal } = controller;
+
+        setBusy(true);
+        showStatus('info', pendingMessage);
+
+        void (async (): Promise<void> => {
+            try {
+                await activeRemote.client.sendPlaystateCommand(
+                    selectedRemote.id,
+                    command,
+                    undefined,
                     signal
                 );
 
@@ -3025,11 +3569,11 @@ export function mountSettingsApp(
     };
 
     const handleRemoteRefreshClick = (): void => {
-        if (busy || !liveClient) {
+        if (busy || !liveRemote) {
             return;
         }
 
-        const activeClient = liveClient;
+        const activeRemote = liveRemote;
         const controller = new AbortController();
 
         activeAbort = controller;
@@ -3042,7 +3586,10 @@ export function mountSettingsApp(
         void (async (): Promise<void> => {
             try {
                 const sessions =
-                    await activeClient.getActiveCastSessions(signal);
+                    await activeRemote.client.getActiveCastSessions(
+                        signal,
+                        activeRemote.userId
+                    );
 
                 if (isCancelled(signal)) {
                     return;
@@ -3066,8 +3613,158 @@ export function mountSettingsApp(
         })();
     };
 
+    const handleRemotePrevClick = (): void => {
+        runRemotePlaystateCommand(
+            'PreviousTrack',
+            'Skipping to previous track on Chromecast…',
+            (deviceName) => `Skipped to previous track on ${deviceName}.`
+        );
+    };
+
+    const handleRemoteBackClick = (): void => {
+        runRemotePlaystateCommand(
+            'Rewind',
+            'Rewinding 30s on Chromecast…',
+            (deviceName) => `Rewound 30s on ${deviceName}.`
+        );
+    };
+
+    const handleRemoteFwdClick = (): void => {
+        runRemotePlaystateCommand(
+            'FastForward',
+            'Fast-forwarding 30s on Chromecast…',
+            (deviceName) => `Fast-forwarded 30s on ${deviceName}.`
+        );
+    };
+
+    const handleRemotePlayPauseClick = (): void => {
+        runRemotePlaystateCommand(
+            'PlayPause',
+            'Toggling playback on Chromecast…',
+            (deviceName) => `Toggled Play / Pause on ${deviceName}.`
+        );
+    };
+
+    const handleRemoteStopClick = (): void => {
+        runRemotePlaystateCommand(
+            'Stop',
+            'Stopping playback on Chromecast…',
+            (deviceName) => `Stopped playback on ${deviceName}.`
+        );
+    };
+
+    const handleRemoteNextClick = (): void => {
+        runRemotePlaystateCommand(
+            'NextTrack',
+            'Skipping to next track on Chromecast…',
+            (deviceName) => `Skipped to next track on ${deviceName}.`
+        );
+    };
+
+    const runRemoteTrackSwitch = (
+        kind: 'audio' | 'subtitle',
+        rawValue: string
+    ): void => {
+        const index = Number(rawValue);
+        const minIndex = kind === 'subtitle' ? -1 : 0;
+
+        if (!rawValue || !Number.isInteger(index) || index < minIndex) {
+            renderRemoteTrackPickers();
+
+            return;
+        }
+
+        const commandName =
+            kind === 'audio' ? 'SetAudioStreamIndex' : 'SetSubtitleStreamIndex';
+
+        runRemoteCommand(
+            commandName,
+            Object.freeze({ Index: String(index) }),
+            kind === 'audio'
+                ? 'Switching audio track on Chromecast…'
+                : 'Switching subtitle track on Chromecast…',
+            (deviceName) => {
+                if (kind === 'audio') {
+                    return `Switched audio track on ${deviceName}.`;
+                }
+
+                return index === -1
+                    ? `Disabled subtitles on ${deviceName}.`
+                    : `Switched subtitle track on ${deviceName}.`;
+            },
+            {
+                onError: (): void => {
+                    renderRemoteTrackPickers();
+                },
+                onSuccess: (selectedRemote): void => {
+                    updateRemoteSession(selectedRemote.id, (entry) =>
+                        Object.freeze(
+                            kind === 'audio'
+                                ? { ...entry, audioStreamIndex: index }
+                                : { ...entry, subtitleStreamIndex: index }
+                        )
+                    );
+                    renderRemoteTrackPickers();
+                }
+            }
+        );
+    };
+
+    const handleRemoteAudioChange = (): void => {
+        runRemoteTrackSwitch('audio', elements.remoteAudioSelect.value);
+    };
+
+    const handleRemoteSubtitleChange = (): void => {
+        runRemoteTrackSwitch('subtitle', elements.remoteSubtitleSelect.value);
+    };
+
+    const handleRemoteSubOffsetBackClick = (): void => {
+        runRemoteCommand(
+            'SendString',
+            buildTinkerNorthSendStringArgs({
+                deltaMs: -SUBTITLE_OFFSET_STEP_MS,
+                tinkernorth: 'SetSubtitleOffset'
+            }),
+            'Adjusting subtitle sync (-0.5s) on Chromecast…',
+            (deviceName) => `Shifted subtitle sync by -0.5s on ${deviceName}.`
+        );
+    };
+
+    const handleRemoteSubOffsetResetClick = (): void => {
+        runRemoteCommand(
+            'SendString',
+            buildTinkerNorthSendStringArgs({
+                offsetMs: 0,
+                tinkernorth: 'SetSubtitleOffset'
+            }),
+            'Resetting subtitle sync (0.0s) on Chromecast…',
+            (deviceName) => `Reset subtitle sync to 0.0s on ${deviceName}.`
+        );
+    };
+
+    const handleRemoteSubOffsetFwdClick = (): void => {
+        runRemoteCommand(
+            'SendString',
+            buildTinkerNorthSendStringArgs({
+                deltaMs: SUBTITLE_OFFSET_STEP_MS,
+                tinkernorth: 'SetSubtitleOffset'
+            }),
+            'Adjusting subtitle sync (+0.5s) on Chromecast…',
+            (deviceName) => `Shifted subtitle sync by +0.5s on ${deviceName}.`
+        );
+    };
+
+    const getSavedPreferencesForActiveProfile = (): ReceiverPreferences =>
+        selectedProfile
+            ? resolveDevicePreferences(
+                  savedGlobalPrefs,
+                  savedDeviceProfiles,
+                  selectedProfile
+              )
+            : savedGlobalPrefs;
+
     const handleRemotePreviewClick = (): void => {
-        if (busy || !liveClient || !getSelectedRemoteSession()) {
+        if (busy || !liveRemote || !getSelectedRemoteSession()) {
             return;
         }
 
@@ -3085,6 +3782,39 @@ export function mountSettingsApp(
             }),
             'Pushing live preview to Chromecast…',
             (deviceName) => `Pushed live preview to ${deviceName}.`
+        );
+    };
+
+    const handleRemoteRevertPreviewClick = (): void => {
+        runRemoteCommand(
+            'SendString',
+            buildTinkerNorthSendStringArgs({
+                tinkernorth: 'ReloadPreferences'
+            }),
+            'Reverting preview and reloading saved preferences on Chromecast…',
+            (deviceName) =>
+                `Reverted preview and reloaded saved preferences on ${deviceName}.`,
+            {
+                onSuccess: (): void => {
+                    globalPrefs = savedGlobalPrefs;
+                    deviceProfiles = { ...savedDeviceProfiles };
+
+                    if (
+                        selectedProfile &&
+                        !Object.prototype.hasOwnProperty.call(
+                            deviceProfiles,
+                            selectedProfile
+                        )
+                    ) {
+                        selectedProfile = '';
+                    }
+
+                    renderProfileSelector();
+                    applyPreferencesToForm(
+                        getSavedPreferencesForActiveProfile()
+                    );
+                }
+            }
         );
     };
 
@@ -3277,10 +4007,64 @@ export function mountSettingsApp(
         applyTheme('light', true);
     };
 
+    const handleLocaleSelectChange = (): void => {
+        applyLocale(
+            normalizeSettingsLocalePreference(
+                elements.settingsLocaleSelect.value
+            ),
+            true
+        );
+    };
+
+    const handleCustomAccentPickerInput = (): void => {
+        syncAccentControls(elements.customAccentPicker.value);
+    };
+
+    const handleCustomAccentHexInput = (): void => {
+        const raw = elements.customAccentHexInput.value.trim();
+        const normalized = normalizeCustomAccentHex(raw);
+
+        if (normalized) {
+            elements.customAccentPicker.value = normalized.toLowerCase();
+            syncAccentSwatches(normalized);
+
+            return;
+        }
+
+        if (!raw) {
+            elements.customAccentPicker.value = DEFAULT_ACCENT_PICKER_HEX;
+            syncAccentSwatches('');
+
+            return;
+        }
+
+        syncAccentSwatches('__none__');
+    };
+
+    const handleCustomAccentHexChange = (): void => {
+        syncAccentControls(elements.customAccentHexInput.value);
+    };
+
+    const handleCustomAccentClearClick = (): void => {
+        syncAccentControls('');
+    };
+
+    const accentSwatchListeners = elements.accentSwatchButtons.map((button) => {
+        const swatchHex = normalizeCustomAccentHex(
+            button.getAttribute('data-accent-hex')
+        );
+        const listener = (): void => {
+            syncAccentControls(swatchHex);
+        };
+
+        return Object.freeze([button, listener] as const);
+    });
+
     elements.consoleSnippetCode.textContent = consoleSnippet;
     applyTheme(readStoredTheme(doc), false);
     renderProfileSelector();
     renderRemoteSessions([]);
+    applyLocale(readStoredLocale(doc), false);
     applyPreferencesToForm(DEFAULT_RECEIVER_PREFERENCES);
     setAuthMode('password');
 
@@ -3293,6 +4077,35 @@ export function mountSettingsApp(
     elements.themeModeSystem.addEventListener('click', onThemeSystemClick);
     elements.themeModeDark.addEventListener('click', onThemeDarkClick);
     elements.themeModeLight.addEventListener('click', onThemeLightClick);
+    elements.settingsLocaleSelect.addEventListener(
+        'change',
+        handleLocaleSelectChange
+    );
+
+    for (const [button, listener] of accentSwatchListeners) {
+        button.addEventListener('click', listener);
+    }
+
+    elements.customAccentPicker.addEventListener(
+        'input',
+        handleCustomAccentPickerInput
+    );
+    elements.customAccentPicker.addEventListener(
+        'change',
+        handleCustomAccentPickerInput
+    );
+    elements.customAccentHexInput.addEventListener(
+        'input',
+        handleCustomAccentHexInput
+    );
+    elements.customAccentHexInput.addEventListener(
+        'change',
+        handleCustomAccentHexChange
+    );
+    elements.customAccentClearButton.addEventListener(
+        'click',
+        handleCustomAccentClearClick
+    );
     elements.checkReachabilityButton.addEventListener(
         'click',
         handleCheckReachabilityClick
@@ -3357,9 +4170,42 @@ export function mountSettingsApp(
         'click',
         handleRemoteCreateProfileClick
     );
+    elements.remotePrevButton.addEventListener('click', handleRemotePrevClick);
+    elements.remoteBackButton.addEventListener('click', handleRemoteBackClick);
+    elements.remotePlayPauseButton.addEventListener(
+        'click',
+        handleRemotePlayPauseClick
+    );
+    elements.remoteStopButton.addEventListener('click', handleRemoteStopClick);
+    elements.remoteFwdButton.addEventListener('click', handleRemoteFwdClick);
+    elements.remoteNextButton.addEventListener('click', handleRemoteNextClick);
+    elements.remoteAudioSelect.addEventListener(
+        'change',
+        handleRemoteAudioChange
+    );
+    elements.remoteSubtitleSelect.addEventListener(
+        'change',
+        handleRemoteSubtitleChange
+    );
+    elements.remoteSubOffsetBackButton.addEventListener(
+        'click',
+        handleRemoteSubOffsetBackClick
+    );
+    elements.remoteSubOffsetResetButton.addEventListener(
+        'click',
+        handleRemoteSubOffsetResetClick
+    );
+    elements.remoteSubOffsetFwdButton.addEventListener(
+        'click',
+        handleRemoteSubOffsetFwdClick
+    );
     elements.remotePreviewButton.addEventListener(
         'click',
         handleRemotePreviewClick
+    );
+    elements.remoteRevertPreviewButton.addEventListener(
+        'click',
+        handleRemoteRevertPreviewClick
     );
     elements.remoteReloadButton.addEventListener(
         'click',
@@ -3381,10 +4227,12 @@ export function mountSettingsApp(
             activeAbort?.abort();
             activeAbort = null;
             session = null;
-            liveClient = null;
+            liveRemote = null;
             liveRemoteActive = false;
             loadedDto = null;
             loadedServerConfig = null;
+            savedGlobalPrefs = DEFAULT_RECEIVER_PREFERENCES;
+            savedDeviceProfiles = Object.freeze({});
             remoteSessions = Object.freeze([]);
             hideQuickConnectCodeBox();
             renderDiagnosticList(elements.reachabilityResults, []);
@@ -3414,6 +4262,35 @@ export function mountSettingsApp(
             elements.themeModeLight.removeEventListener(
                 'click',
                 onThemeLightClick
+            );
+            elements.settingsLocaleSelect.removeEventListener(
+                'change',
+                handleLocaleSelectChange
+            );
+
+            for (const [button, listener] of accentSwatchListeners) {
+                button.removeEventListener('click', listener);
+            }
+
+            elements.customAccentPicker.removeEventListener(
+                'input',
+                handleCustomAccentPickerInput
+            );
+            elements.customAccentPicker.removeEventListener(
+                'change',
+                handleCustomAccentPickerInput
+            );
+            elements.customAccentHexInput.removeEventListener(
+                'input',
+                handleCustomAccentHexInput
+            );
+            elements.customAccentHexInput.removeEventListener(
+                'change',
+                handleCustomAccentHexChange
+            );
+            elements.customAccentClearButton.removeEventListener(
+                'click',
+                handleCustomAccentClearClick
             );
             elements.checkReachabilityButton.removeEventListener(
                 'click',
@@ -3491,9 +4368,57 @@ export function mountSettingsApp(
                 'click',
                 handleRemoteCreateProfileClick
             );
+            elements.remotePrevButton.removeEventListener(
+                'click',
+                handleRemotePrevClick
+            );
+            elements.remoteBackButton.removeEventListener(
+                'click',
+                handleRemoteBackClick
+            );
+            elements.remotePlayPauseButton.removeEventListener(
+                'click',
+                handleRemotePlayPauseClick
+            );
+            elements.remoteStopButton.removeEventListener(
+                'click',
+                handleRemoteStopClick
+            );
+            elements.remoteFwdButton.removeEventListener(
+                'click',
+                handleRemoteFwdClick
+            );
+            elements.remoteNextButton.removeEventListener(
+                'click',
+                handleRemoteNextClick
+            );
+            elements.remoteAudioSelect.removeEventListener(
+                'change',
+                handleRemoteAudioChange
+            );
+            elements.remoteSubtitleSelect.removeEventListener(
+                'change',
+                handleRemoteSubtitleChange
+            );
+            elements.remoteSubOffsetBackButton.removeEventListener(
+                'click',
+                handleRemoteSubOffsetBackClick
+            );
+            elements.remoteSubOffsetResetButton.removeEventListener(
+                'click',
+                handleRemoteSubOffsetResetClick
+            );
+            elements.remoteSubOffsetFwdButton.removeEventListener(
+                'click',
+                handleRemoteSubOffsetFwdClick
+            );
             elements.remotePreviewButton.removeEventListener(
                 'click',
                 handleRemotePreviewClick
+            );
+            elements.remoteRevertPreviewButton.removeEventListener(
+                'click',
+                handleRemoteRevertPreviewClick
             );
             elements.remoteReloadButton.removeEventListener(
                 'click',

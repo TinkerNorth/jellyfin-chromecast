@@ -20,6 +20,7 @@ import {
 import type {
     ClientCapabilitiesPayload,
     DisplayPreferencesDto,
+    JellyfinPlaystateCommand,
     JellyfinSessionSummary,
     LyricResponseDto,
     MediaAttachment,
@@ -2352,10 +2353,11 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
         );
 
         await client.sendSessionCommand('', 'ReloadPreferences');
+        await client.sendSessionCommand('   ', 'ReloadPreferences');
         expect(calls).toHaveLength(3);
 
         await client.sendSessionCommand(
-            'sess/1',
+            ' sess/1 ',
             'SetSleepTimer',
             { Minutes: '30' },
             controller.signal
@@ -2398,6 +2400,386 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
                 'sess-abort',
                 'ReloadPreferences',
                 undefined,
+                signal
+            )
+        );
+    });
+
+    test('enriches active Chromecast sessions with PlayState, MediaStreams, TranscodingInfo, and safely handles malformed fields', async () => {
+        const rawSessions: readonly unknown[] = [
+            null,
+            'not-an-object',
+            ['array-entry'],
+            {
+                Client: 123,
+                Id: 'sess-bad-client'
+            },
+            {
+                ApplicationVersion: '4.5.0',
+                Client: 'Chromecast',
+                DeviceId: 'dev-living',
+                DeviceName: 'Living Room TV',
+                Id: 'sess-rich',
+                NowPlayingItem: {
+                    Id: 'ep-1',
+                    MediaStreams: [
+                        null,
+                        'bad-stream',
+                        {
+                            Codec: 'hevc',
+                            DisplayTitle: '4K HEVC',
+                            Index: 0,
+                            Type: 'Video'
+                        },
+                        {
+                            Codec: 'eac3',
+                            DisplayTitle: 'English 5.1 (EAC3)',
+                            Index: 1,
+                            IsDefault: true,
+                            Language: 'eng',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'aac',
+                            DisplayTitle: '   ',
+                            Index: 2,
+                            IsDefault: false,
+                            Language: 'jpn',
+                            Title: 'Japanese Stereo',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'opus',
+                            Index: 3,
+                            Language: 'fra',
+                            Title: '',
+                            Type: 'Audio'
+                        },
+                        {
+                            Codec: 'flac',
+                            Index: 4,
+                            Language: '   ',
+                            Type: 'Audio'
+                        },
+                        {
+                            Index: 5,
+                            Type: 'Audio'
+                        },
+                        {
+                            DisplayTitle: 'Missing Index Audio',
+                            Index: 'bad',
+                            Type: 'Audio'
+                        },
+                        {
+                            DisplayTitle: 'NaN Index Subtitle',
+                            Index: Number.NaN,
+                            Type: 'Subtitle'
+                        },
+                        {
+                            Codec: 'subrip',
+                            DisplayTitle: 'English (SRT)',
+                            Index: 6,
+                            IsDefault: true,
+                            Language: 'eng',
+                            Type: 'Subtitle'
+                        },
+                        {
+                            Index: 7,
+                            IsDefault: null,
+                            Type: 'Subtitle'
+                        }
+                    ],
+                    Name: 'Pilot',
+                    RunTimeTicks: 34_200_000_000,
+                    SeriesName: 'Severance'
+                },
+                PlayState: {
+                    AudioStreamIndex: 1,
+                    IsPaused: true,
+                    PlayMethod: 'Transcode',
+                    PositionTicks: 6_000_000_000,
+                    SubtitleStreamIndex: 6
+                },
+                SupportsRemoteControl: true,
+                TranscodingInfo: {
+                    Bitrate: 12_000_000,
+                    TranscodeReasons: [
+                        'VideoRangeTypeNotSupported',
+                        '   ',
+                        42,
+                        null,
+                        ' AudioCodecNotSupported '
+                    ],
+                    VideoCodec: 'h264'
+                }
+            },
+            {
+                ApplicationVersion: '   ',
+                Client: '  Chromecast  ',
+                DeviceId: 999,
+                DeviceName: null,
+                Id: 'sess-malformed',
+                NowPlayingItem: 'not-an-object',
+                PlayState: 'not-an-object',
+                SupportsRemoteControl: 'yes',
+                TranscodingInfo: ['not-an-object']
+            },
+            {
+                Client: 'Chromecast',
+                Id: 'sess-empty-nested',
+                NowPlayingItem: {
+                    MediaStreams: 'not-an-array',
+                    Name: 'Clip',
+                    RunTimeTicks: Number.POSITIVE_INFINITY
+                },
+                PlayState: {
+                    AudioStreamIndex: 0,
+                    IsPaused: 'nope',
+                    PlayMethod: '   ',
+                    PositionTicks: 0,
+                    SubtitleStreamIndex: -1
+                },
+                TranscodingInfo: {
+                    Bitrate: 'bad',
+                    TranscodeReasons: 'not-an-array',
+                    VideoCodec: ''
+                }
+            }
+        ];
+        const mockFetch = vi.fn(() =>
+            Promise.resolve(jsonResponse(rawSessions))
+        );
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const sessions = await client.getActiveCastSessions();
+
+        expect(Object.isFrozen(sessions)).toBe(true);
+        expect(sessions).toHaveLength(3);
+
+        const rich = sessions[0];
+
+        expect(Object.isFrozen(rich)).toBe(true);
+        expect(rich?.ApplicationVersion).toBe('4.5.0');
+        expect(rich?.Client).toBe('Chromecast');
+        expect(rich?.DeviceId).toBe('dev-living');
+        expect(rich?.DeviceName).toBe('Living Room TV');
+        expect(rich?.Id).toBe('sess-rich');
+        expect(rich?.SupportsRemoteControl).toBe(true);
+        expect(rich?.audioStreamIndex).toBe(1);
+        expect(rich?.subtitleStreamIndex).toBe(6);
+        expect(rich?.playMethod).toBe('Transcode');
+        expect(rich?.positionTicks).toBe(6_000_000_000);
+        expect(rich?.runtimeTicks).toBe(34_200_000_000);
+        expect(rich?.PlayState).toStrictEqual({
+            AudioStreamIndex: 1,
+            IsPaused: true,
+            PlayMethod: 'Transcode',
+            PositionTicks: 6_000_000_000,
+            SubtitleStreamIndex: 6
+        });
+        expect(Object.isFrozen(rich?.PlayState)).toBe(true);
+        expect(rich?.audioStreams).toStrictEqual([
+            {
+                displayTitle: 'English 5.1 (EAC3)',
+                index: 1,
+                isDefault: true,
+                language: 'eng'
+            },
+            {
+                displayTitle: 'Japanese Stereo',
+                index: 2,
+                isDefault: false,
+                language: 'jpn'
+            },
+            {
+                displayTitle: 'fra',
+                index: 3,
+                isDefault: false,
+                language: 'fra'
+            },
+            {
+                displayTitle: 'flac',
+                index: 4,
+                isDefault: false,
+                language: null
+            },
+            {
+                displayTitle: 'Track 5',
+                index: 5,
+                isDefault: false,
+                language: null
+            }
+        ]);
+        expect(Object.isFrozen(rich?.audioStreams)).toBe(true);
+        expect(Object.isFrozen(rich?.audioStreams?.[0])).toBe(true);
+        expect(rich?.subtitleStreams).toStrictEqual([
+            {
+                displayTitle: 'English (SRT)',
+                index: 6,
+                isDefault: true,
+                language: 'eng'
+            },
+            {
+                displayTitle: 'Track 7',
+                index: 7,
+                isDefault: false,
+                language: null
+            }
+        ]);
+        expect(Object.isFrozen(rich?.subtitleStreams)).toBe(true);
+        expect(Object.isFrozen(rich?.subtitleStreams?.[0])).toBe(true);
+        expect(rich?.transcodeReasons).toStrictEqual([
+            'VideoRangeTypeNotSupported',
+            'AudioCodecNotSupported'
+        ]);
+        expect(Object.isFrozen(rich?.transcodeReasons)).toBe(true);
+        expect(rich?.TranscodingInfo).toStrictEqual({
+            Bitrate: 12_000_000,
+            TranscodeReasons: [
+                'VideoRangeTypeNotSupported',
+                'AudioCodecNotSupported'
+            ],
+            VideoCodec: 'h264'
+        });
+        expect(Object.isFrozen(rich?.TranscodingInfo)).toBe(true);
+
+        const malformed = sessions[1];
+
+        expect(malformed).toStrictEqual({
+            ApplicationVersion: null,
+            audioStreamIndex: null,
+            audioStreams: [],
+            Client: 'Chromecast',
+            DeviceId: null,
+            DeviceName: null,
+            Id: 'sess-malformed',
+            NowPlayingItem: null,
+            playMethod: null,
+            PlayState: null,
+            positionTicks: null,
+            runtimeTicks: null,
+            subtitleStreamIndex: null,
+            subtitleStreams: [],
+            SupportsRemoteControl: null,
+            transcodeReasons: [],
+            TranscodingInfo: null
+        });
+        expect(Object.isFrozen(malformed?.audioStreams)).toBe(true);
+        expect(Object.isFrozen(malformed?.subtitleStreams)).toBe(true);
+        expect(Object.isFrozen(malformed?.transcodeReasons)).toBe(true);
+
+        const emptyNested = sessions[2];
+
+        expect(emptyNested?.audioStreamIndex).toBe(0);
+        expect(emptyNested?.subtitleStreamIndex).toBe(-1);
+        expect(emptyNested?.positionTicks).toBe(0);
+        expect(emptyNested?.runtimeTicks).toBeNull();
+        expect(emptyNested?.playMethod).toBeNull();
+        expect(emptyNested?.PlayState?.IsPaused).toBeNull();
+        expect(emptyNested?.audioStreams).toStrictEqual([]);
+        expect(emptyNested?.subtitleStreams).toStrictEqual([]);
+        expect(emptyNested?.transcodeReasons).toStrictEqual([]);
+        expect(emptyNested?.TranscodingInfo).toStrictEqual({
+            Bitrate: null,
+            TranscodeReasons: [],
+            VideoCodec: null
+        });
+    });
+
+    test('dispatches playstate commands including Seek clamping, empty sessionId no-op, errors, and AbortSignal', async () => {
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const mockFetch = vi.fn((url: string, init?: RequestInit) => {
+            calls.push({ init, url });
+
+            if (url.includes('sess-err')) {
+                return Promise.resolve(
+                    new Response('Not Found', {
+                        status: 404,
+                        statusText: 'Not Found'
+                    })
+                );
+            }
+
+            return Promise.resolve(new Response(null, { status: 204 }));
+        });
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        await client.sendPlaystateCommand('', 'Pause');
+        await client.sendPlaystateCommand('   ', 'Pause');
+        await client.sendPlaystateCommand('', 'Seek', 50_000_000);
+        await client.sendPlaystateCommand(' \t ', 'Seek', 50_000_000);
+        expect(calls).toHaveLength(0);
+
+        const simpleCommands: readonly JellyfinPlaystateCommand[] = [
+            'FastForward',
+            'NextTrack',
+            'Pause',
+            'PlayPause',
+            'PreviousTrack',
+            'Rewind',
+            'Stop',
+            'Unpause'
+        ];
+
+        for (const command of simpleCommands) {
+            await client.sendPlaystateCommand(
+                ' sess/1 ',
+                command,
+                99_000_000,
+                controller.signal
+            );
+        }
+
+        await client.sendPlaystateCommand(
+            ' sess/1 ',
+            'Seek',
+            123_456_789.6,
+            controller.signal
+        );
+        await client.sendPlaystateCommand('sess/1', 'Seek', -500);
+        await client.sendPlaystateCommand('sess/1', 'Seek', 0);
+        // Seek without finite ticks is a clean no-op
+        await client.sendPlaystateCommand('sess/1', 'Seek');
+        await client.sendPlaystateCommand('sess/1', 'Seek', Number.NaN);
+        await client.sendPlaystateCommand(
+            'sess/1',
+            'Seek',
+            Number.POSITIVE_INFINITY
+        );
+
+        expect(calls.map((c) => c.url)).toStrictEqual([
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/FastForward',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/NextTrack',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/Pause',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/PlayPause',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/PreviousTrack',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/Rewind',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/Stop',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/Unpause',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/Seek?seekPositionTicks=123456790',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/Seek?seekPositionTicks=0',
+            'https://jellyfin.example/Sessions/sess%2F1/Playing/Seek?seekPositionTicks=0'
+        ]);
+
+        for (const call of calls) {
+            expect(call.init?.method).toBe('POST');
+            expect(call.init?.body).toBeUndefined();
+            expect(getRequestHeader(call.init, 'Content-Type')).toBeUndefined();
+            expect(getRequestHeader(call.init, 'Authorization')).toContain(
+                'MediaBrowser '
+            );
+        }
+
+        await expect(
+            client.sendPlaystateCommand('sess-err', 'Stop')
+        ).rejects.toThrow(JellyfinHttpError);
+
+        await assertLinkedAbortSignal((linkedClient, signal) =>
+            linkedClient.sendPlaystateCommand(
+                'sess-abort',
+                'Seek',
+                10_000_000,
                 signal
             )
         );

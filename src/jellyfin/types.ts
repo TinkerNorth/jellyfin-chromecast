@@ -100,9 +100,11 @@ export interface MediaStream {
     readonly DisplayTitle?: string | null;
     readonly Height?: number | null;
     readonly Index?: number | null;
+    readonly IsDefault?: boolean | null;
     readonly IsExternalUrl?: boolean | null;
     readonly Language?: string | null;
     readonly SampleRate?: number | null;
+    readonly Title?: string | null;
     readonly Type?: string | null;
     readonly VideoRange?: string | null;
     readonly VideoRangeType?: VideoRangeType | null;
@@ -216,6 +218,7 @@ export interface JellyfinItem {
     readonly IndexNumberEnd?: number | null;
     readonly IsFolder?: boolean | null;
     readonly MediaSources?: readonly MediaSourceInfo[] | null;
+    readonly MediaStreams?: readonly MediaStream[] | null;
     readonly MediaType?: string | null;
     readonly Name?: string | null;
     readonly OfficialRating?: string | null;
@@ -252,21 +255,50 @@ export interface JellyfinUser {
     readonly Id?: string;
 }
 
+export type JellyfinPlaystateCommand =
+    | 'FastForward'
+    | 'NextTrack'
+    | 'Pause'
+    | 'PlayPause'
+    | 'PreviousTrack'
+    | 'Rewind'
+    | 'Seek'
+    | 'Stop'
+    | 'Unpause';
+
+export interface JellyfinSessionTrackOption {
+    readonly displayTitle: string;
+    readonly index: number;
+    readonly isDefault: boolean;
+    readonly language: string | null;
+}
+
 export interface JellyfinSessionSummary {
     readonly ApplicationVersion?: string | null;
+    readonly audioStreamIndex?: number | null;
+    readonly audioStreams?: readonly JellyfinSessionTrackOption[];
     readonly Client?: string | null;
     readonly DeviceId?: string | null;
     readonly DeviceName?: string | null;
     readonly Id?: string | null;
     readonly NowPlayingItem?: JellyfinItem | null;
+    readonly playMethod?: string | null;
     readonly PlayState?: {
+        readonly AudioStreamIndex?: number | null;
         readonly IsPaused?: boolean | null;
-        readonly PlayMethod?: PlayMethod | null;
+        readonly PlayMethod?: string | null;
         readonly PositionTicks?: number | null;
+        readonly SubtitleStreamIndex?: number | null;
     } | null;
+    readonly positionTicks?: number | null;
+    readonly runtimeTicks?: number | null;
+    readonly subtitleStreamIndex?: number | null;
+    readonly subtitleStreams?: readonly JellyfinSessionTrackOption[];
     readonly SupportsRemoteControl?: boolean | null;
+    readonly transcodeReasons?: readonly string[];
     readonly TranscodingInfo?: {
         readonly Bitrate?: number | null;
+        readonly TranscodeReasons?: readonly string[] | null;
         readonly VideoCodec?: string | null;
     } | null;
 }

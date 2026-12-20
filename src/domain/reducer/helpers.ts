@@ -53,6 +53,8 @@ export interface PlaybackCommitPayload {
 export const BUFFERING_DEBOUNCE_MS = 300;
 export const ERROR_AUTO_RETURN_MS = 60_000;
 export const ERROR_SKIP_NEXT_MS = 5_000;
+export const MAX_SUBTITLE_OFFSET_MS = 5_000;
+export const MIN_SUBTITLE_OFFSET_MS = -5_000;
 export const NETWORK_RETRY_DELAYS_MS: readonly number[] = Object.freeze([
     3_000, 6_000, 12_000, 20_000
 ]);
@@ -91,6 +93,24 @@ export function clampPlaybackRate(rate: number): number {
     }
 
     return Math.max(MIN_PLAYBACK_RATE, Math.min(MAX_PLAYBACK_RATE, rate));
+}
+
+/**
+ * Clamp a subtitle timing offset in milliseconds to the supported [-5000, 5000] integer range.
+ * @param value - Candidate subtitle offset in milliseconds.
+ * @returns Clamped finite integer offset in milliseconds, defaulting to 0 when non-finite.
+ */
+export function clampSubtitleOffsetMs(value: number): number {
+    if (!Number.isFinite(value)) {
+        return 0;
+    }
+
+    return (
+        Math.max(
+            MIN_SUBTITLE_OFFSET_MS,
+            Math.min(MAX_SUBTITLE_OFFSET_MS, Math.round(value))
+        ) + 0
+    );
 }
 
 /**
@@ -370,6 +390,7 @@ export function createClearedPlaybackFields(): Pick<
     | 'segments'
     | 'segmentToast'
     | 'skippedSegmentIds'
+    | 'subtitleOffsetMs'
     | 'telemetry'
     | 'trickplayBlobUrl'
     | 'trickplayPreview'
@@ -396,6 +417,7 @@ export function createClearedPlaybackFields(): Pick<
         segments: Object.freeze([]),
         segmentToast: null,
         skippedSegmentIds: Object.freeze([]),
+        subtitleOffsetMs: 0,
         telemetry: null,
         trickplayBlobUrl: null,
         trickplayPreview: null,
@@ -620,6 +642,7 @@ export function commitPlaybackLoad(
             segmentToast: null,
             session: nextSession,
             skippedSegmentIds: Object.freeze([]),
+            subtitleOffsetMs: 0,
             telemetry: null,
             trickplayBlobUrl: null,
             trickplayPreview: null,
@@ -759,6 +782,7 @@ export function commitPlaybackLoad(
             skippedSegmentIds: isSameItem
                 ? state.skippedSegmentIds
                 : Object.freeze([]),
+            subtitleOffsetMs: isSameItem ? state.subtitleOffsetMs : 0,
             telemetry: null,
             trickplayBlobUrl: isSameItem ? state.trickplayBlobUrl : null,
             trickplayPreview: isSameItem ? state.trickplayPreview : null,

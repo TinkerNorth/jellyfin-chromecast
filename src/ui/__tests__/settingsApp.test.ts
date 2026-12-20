@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
+    CURATED_ACCENT_PRESETS,
     DEFAULT_RECEIVER_PREFERENCES,
     DEVICE_PROFILES_PREF_KEY,
     LOADER_STYLE_IDS,
@@ -15,13 +16,16 @@ import {
 import { buildConsoleInstallSnippet } from '../../domain/settingsDiagnostics';
 import type { FetchFn } from '../../jellyfin/client';
 import {
+    applySettingsLocaleToDocument,
     buildSettingsAuthHeader,
     buildSleepTimerCommandArgs,
     buildTinkerNorthSendStringArgs,
     buildUpdatedServerConfig,
     diffReceiverPreferences,
+    LOCALE_STORAGE_KEY,
     mergeDisplayPreferencesDto,
     mountSettingsApp,
+    normalizeRemoteSessions,
     normalizeServerUrl,
     parseCastReceiverApplications,
     parseDisplayPreferencesDto,
@@ -30,6 +34,10 @@ import {
     TINKERNORTH_CAST_APP_NAME
 } from '../settingsApp';
 
+const SETTINGS_APP_SOURCE = readFileSync(
+    resolve(import.meta.dirname, '../settingsApp.ts'),
+    'utf8'
+);
 const SETTINGS_CSS = readFileSync(
     resolve(import.meta.dirname, '../../css/settings.css'),
     'utf8'
@@ -318,20 +326,153 @@ describe('settingsApp pure helpers', () => {
         expect(buildSleepTimerCommandArgs('30')).toStrictEqual({
             String: '{"minutes":30,"mode":"minutes","tinkernorth":"SetSleepTimer"}'
         });
+
+        expect(
+            buildTinkerNorthSendStringArgs({
+                deltaMs: -500,
+                tinkernorth: 'SetSubtitleOffset'
+            })
+        ).toStrictEqual({
+            String: '{"deltaMs":-500,"tinkernorth":"SetSubtitleOffset"}'
+        });
+        expect(
+            buildTinkerNorthSendStringArgs({
+                offsetMs: 0,
+                tinkernorth: 'SetSubtitleOffset'
+            })
+        ).toStrictEqual({
+            String: '{"offsetMs":0,"tinkernorth":"SetSubtitleOffset"}'
+        });
+        expect(
+            buildTinkerNorthSendStringArgs({
+                deltaMs: 500,
+                tinkernorth: 'SetSubtitleOffset'
+            })
+        ).toStrictEqual({
+            String: '{"deltaMs":500,"tinkernorth":"SetSubtitleOffset"}'
+        });
+
+        expect(
+            diffReceiverPreferences(DEFAULT_RECEIVER_PREFERENCES, {
+                ...DEFAULT_RECEIVER_PREFERENCES,
+                customAccentHex: '#A3BE8C',
+                showAmbientDate: true
+            })
+        ).toStrictEqual({
+            customAccentHex: '#A3BE8C',
+            showAmbientDate: true
+        });
+    });
+
+    test('normalizeRemoteSessions and applySettingsLocaleToDocument handle all edge cases cleanly', () => {
+        const normalized = normalizeRemoteSessions([
+            {
+                audioStreamIndex: 2,
+                audioStreams: [
+                    {
+                        displayTitle: 'English 5.1',
+                        index: 2,
+                        isDefault: true,
+                        language: 'eng'
+                    }
+                ],
+                DeviceId: 'tv-1',
+                DeviceName: 'Enriched TV',
+                Id: 'sess-enriched',
+                positionTicks: 400_000_000,
+                runtimeTicks: 1_200_000_000,
+                subtitleStreamIndex: 4,
+                subtitleStreams: [
+                    {
+                        displayTitle: 'English SDH',
+                        index: 4,
+                        isDefault: false,
+                        language: 'eng'
+                    }
+                ]
+            },
+            {
+                DeviceId: 'tv-2',
+                DeviceName: 'Legacy TV',
+                Id: 'sess-legacy',
+                NowPlayingItem: { Name: 'Movie', RunTimeTicks: 900_000_000 },
+                PlayState: {
+                    AudioStreamIndex: 1,
+                    PositionTicks: 250_000_000,
+                    SubtitleStreamIndex: 3
+                }
+            },
+            {
+                DeviceId: 'tv-3',
+                Id: 'sess-minimal'
+            },
+            {
+                DeviceId: 'tinkernorth-cast-settings',
+                Id: 'sess-self'
+            },
+            {
+                DeviceId: 'tv-blank',
+                Id: '   '
+            }
+        ]);
+
+        expect(normalized).toHaveLength(3);
+        expect(normalized[0]?.audioStreamIndex).toBe(2);
+        expect(normalized[0]?.audioStreams).toHaveLength(1);
+        expect(normalized[0]?.subtitleStreamIndex).toBe(4);
+        expect(normalized[0]?.subtitleStreams).toHaveLength(1);
+        expect(normalized[0]?.positionTicks).toBe(400_000_000);
+        expect(normalized[0]?.runtimeTicks).toBe(1_200_000_000);
+        expect(normalized[1]?.audioStreamIndex).toBe(1);
+        expect(normalized[1]?.positionTicks).toBe(250_000_000);
+        expect(normalized[1]?.runtimeTicks).toBe(900_000_000);
+        expect(normalized[1]?.subtitleStreamIndex).toBe(3);
+        expect(normalized[1]?.audioStreams).toStrictEqual([]);
+        expect(normalized[2]?.audioStreamIndex).toBeNull();
+        expect(normalized[2]?.positionTicks).toBeNull();
+        expect(normalized[2]?.runtimeTicks).toBeNull();
+        expect(normalized[2]?.subtitleStreamIndex).toBeNull();
+
+        const testDoc = new DOMParser().parseFromString(
+            '<html lang="en"><body><h1 data-i18n="heroTitle">Title</h1><span data-i18n="unknownKey">Keep</span><span data-i18n="">Blank</span><input data-i18n-placeholder="profileAddPlaceholder" /><div data-i18n-aria-label="themeGroupLabel"></div></body></html>',
+            'text/html'
+        );
+
+        applySettingsLocaleToDocument(testDoc, 'de');
+        expect(testDoc.documentElement.lang).toBe('de');
+        expect(testDoc.querySelector('h1')?.textContent).toBe(
+            'Cast-Receiver-Einstellungen'
+        );
+        expect(
+            testDoc.querySelector('[data-i18n="unknownKey"]')?.textContent
+        ).toBe('Keep');
+        expect(testDoc.querySelector('[data-i18n=""]')?.textContent).toBe(
+            'Blank'
+        );
+        expect(
+            testDoc.querySelector('input')?.getAttribute('placeholder')
+        ).toBe('z. B. Wohnzimmer-TV');
+        expect(testDoc.querySelector('div')?.getAttribute('aria-label')).toBe(
+            'Farbschema'
+        );
     });
 });
 
 describe('mountSettingsApp', () => {
     beforeEach(() => {
         document.documentElement.removeAttribute('data-theme');
+        document.documentElement.lang = 'en';
         window.localStorage.removeItem(THEME_STORAGE_KEY);
+        window.localStorage.removeItem(LOCALE_STORAGE_KEY);
         mountSettingsDom();
     });
 
     afterEach(() => {
         vi.restoreAllMocks();
         document.documentElement.removeAttribute('data-theme');
+        document.documentElement.lang = 'en';
         window.localStorage.removeItem(THEME_STORAGE_KEY);
+        window.localStorage.removeItem(LOCALE_STORAGE_KEY);
     });
 
     test('throws ReferenceError when a required settings DOM element or typed element is missing', () => {
@@ -3950,6 +4091,9 @@ describe('mountSettingsApp', () => {
         expect(SETTINGS_CSS).toMatch(
             /\.loaderRadio:focus-visible\s*\+\s*\.loaderCardSurface/
         );
+        expect(SETTINGS_CSS).toMatch(
+            /\.themePickerGrid\s+\.loaderCardTitle\s*\{[\s\S]*?white-space:\s*nowrap;/
+        );
         expect(SETTINGS_CSS).not.toContain('color-mix(');
         expect(SETTINGS_CSS).not.toContain(':has(');
         expect(SETTINGS_CSS).not.toMatch(/\bcq[wh]\b/);
@@ -5134,5 +5278,946 @@ describe('mountSettingsApp', () => {
             true
         );
         app.dispose();
+    });
+
+    test('scopes Live TV Remote sessions to active userId and runs transport, track pickers, subtitle sync offset, and revert preview', async () => {
+        const sessionUrls: string[] = [];
+        const playstateUrls: string[] = [];
+        const commandCalls: {
+            body: Record<string, unknown>;
+            url: string;
+        }[] = [];
+        const savedPrefPayloads: Record<string, string>[] = [];
+        let failPlaystate = false;
+        let failCommand = false;
+        let deferPlaystate: ReturnType<typeof createDeferredResponse> | null =
+            null;
+        let deferCommand: ReturnType<typeof createDeferredResponse> | null =
+            null;
+
+        const richSessions = [
+            {
+                ApplicationVersion: '4.5.0',
+                Client: 'Chromecast',
+                DeviceId: 'tv-living-1',
+                DeviceName: 'Living Room TV',
+                Id: 'sess-tv-1',
+                NowPlayingItem: {
+                    MediaStreams: [
+                        {
+                            DisplayTitle: 'English 5.1',
+                            Index: 1,
+                            IsDefault: true,
+                            Language: 'eng',
+                            Type: 'Audio'
+                        },
+                        {
+                            DisplayTitle: 'German Stereo',
+                            Index: 2,
+                            IsDefault: false,
+                            Language: 'ger',
+                            Type: 'Audio'
+                        },
+                        {
+                            DisplayTitle: 'English SDH',
+                            Index: 3,
+                            IsDefault: false,
+                            Language: 'eng',
+                            Type: 'Subtitle'
+                        },
+                        {
+                            DisplayTitle: 'Deutsch',
+                            Index: 4,
+                            IsDefault: false,
+                            Language: 'ger',
+                            Type: 'Subtitle'
+                        }
+                    ],
+                    Name: 'Pilot',
+                    RunTimeTicks: 700_000_000,
+                    SeriesName: 'Severance'
+                },
+                PlayState: {
+                    AudioStreamIndex: 1,
+                    IsPaused: false,
+                    PlayMethod: 'DirectPlay',
+                    PositionTicks: 500_000_000,
+                    SubtitleStreamIndex: 3
+                },
+                SupportsRemoteControl: true
+            },
+            {
+                ApplicationVersion: '4.5.0',
+                Client: 'Chromecast',
+                DeviceId: 'tv-bed-2',
+                DeviceName: 'Bedroom TV',
+                Id: 'sess-tv-2',
+                NowPlayingItem: {
+                    MediaStreams: [
+                        {
+                            DisplayTitle: 'Japanese 2.0',
+                            Index: 5,
+                            IsDefault: false,
+                            Language: 'jpn',
+                            Type: 'Audio'
+                        },
+                        {
+                            DisplayTitle: 'French 5.1',
+                            Index: 6,
+                            IsDefault: true,
+                            Language: 'fre',
+                            Type: 'Audio'
+                        }
+                    ],
+                    Name: 'Episode 2'
+                },
+                PlayState: {
+                    AudioStreamIndex: null,
+                    IsPaused: true,
+                    PositionTicks: 100_000_000,
+                    SubtitleStreamIndex: -1
+                },
+                SupportsRemoteControl: true
+            },
+            {
+                ApplicationVersion: '4.5.0',
+                Client: 'Chromecast',
+                DeviceId: 'tv-office-3',
+                DeviceName: 'Office TV',
+                Id: 'sess-tv-3',
+                NowPlayingItem: {
+                    MediaStreams: [
+                        {
+                            DisplayTitle: 'Spanish Stereo',
+                            Index: 8,
+                            IsDefault: false,
+                            Language: 'spa',
+                            Type: 'Audio'
+                        }
+                    ],
+                    Name: 'Episode 3'
+                },
+                PlayState: {
+                    AudioStreamIndex: 99,
+                    IsPaused: false
+                },
+                SupportsRemoteControl: true
+            },
+            {
+                Client: 'Chromecast',
+                DeviceId: 'tv-idle-4',
+                DeviceName: 'Idle TV',
+                Id: 'sess-tv-4',
+                SupportsRemoteControl: true
+            }
+        ];
+
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/Me')) {
+                return Promise.resolve(
+                    jsonResponse({ Id: 'user/multi-1', Name: 'MultiUser' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(
+                    jsonResponse({
+                        Client: RECEIVER_PREFERENCES_CLIENT,
+                        CustomPrefs: {
+                            customAccentHex: '#00A4DC',
+                            [DEVICE_PROFILES_PREF_KEY]:
+                                '{"living room tv":{"customAccentHex":"#A3BE8C","showAmbientDate":true,"tvTheme":"oled"}}',
+                            showAmbientDate: 'false',
+                            tvTheme: 'nord'
+                        },
+                        Id: RECEIVER_PREFERENCES_ID
+                    })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'POST'
+            ) {
+                const parsed = JSON.parse(
+                    typeof init.body === 'string' ? init.body : '{}'
+                ) as { CustomPrefs: Record<string, string> };
+
+                savedPrefPayloads.push(parsed.CustomPrefs);
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            if (url.includes('/Sessions?activeWithinSeconds=960')) {
+                sessionUrls.push(url);
+
+                return Promise.resolve(jsonResponse(richSessions));
+            }
+
+            if (url.includes('/Sessions/') && url.includes('/Playing/')) {
+                if (deferPlaystate) {
+                    return deferPlaystate.promise;
+                }
+
+                if (failPlaystate) {
+                    return Promise.resolve(new Response(null, { status: 500 }));
+                }
+
+                playstateUrls.push(url);
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            if (url.includes('/Sessions/') && url.endsWith('/Command')) {
+                if (deferCommand) {
+                    return deferCommand.promise;
+                }
+
+                if (failCommand) {
+                    return Promise.resolve(new Response(null, { status: 500 }));
+                }
+
+                commandCalls.push({
+                    body: JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as Record<string, unknown>,
+                    url
+                });
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.5.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        // Disconnected guards: synthetic events do not fire network requests
+        getTypedEl('#remote-prev-btn', HTMLButtonElement).dispatchEvent(
+            new Event('click')
+        );
+        getTypedEl('#remote-back-btn', HTMLButtonElement).dispatchEvent(
+            new Event('click')
+        );
+        getTypedEl('#remote-fwd-btn', HTMLButtonElement).dispatchEvent(
+            new Event('click')
+        );
+        getTypedEl(
+            '#remote-revert-preview-btn',
+            HTMLButtonElement
+        ).dispatchEvent(new Event('click'));
+        getTypedEl('#remote-audio-select', HTMLSelectElement).dispatchEvent(
+            new Event('change')
+        );
+        getTypedEl('#remote-subtitle-select', HTMLSelectElement).dispatchEvent(
+            new Event('change')
+        );
+        expect(playstateUrls).toHaveLength(0);
+        expect(commandCalls).toHaveLength(0);
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#live-remote-toggle', HTMLInputElement).checked = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-multi';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        // Multi-user scoping on initial connect
+        expect(sessionUrls).toStrictEqual([
+            'https://jf.local/Sessions?activeWithinSeconds=960&controllableByUserId=user%2Fmulti-1'
+        ]);
+
+        // Manual refresh also passes activeSession.userId
+        getTypedEl('#remote-refresh-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(sessionUrls).toHaveLength(2);
+        expect(sessionUrls[1]).toBe(
+            'https://jf.local/Sessions?activeWithinSeconds=960&controllableByUserId=user%2Fmulti-1'
+        );
+
+        const sessionSelect = getTypedEl(
+            '#remote-session-select',
+            HTMLSelectElement
+        );
+        const audioSelect = getTypedEl(
+            '#remote-audio-select',
+            HTMLSelectElement
+        );
+        const subtitleSelect = getTypedEl(
+            '#remote-subtitle-select',
+            HTMLSelectElement
+        );
+
+        expect(audioSelect.disabled).toBe(false);
+        expect(subtitleSelect.disabled).toBe(false);
+        expect(audioSelect.value).toBe('1');
+        expect(subtitleSelect.value).toBe('3');
+        expect(
+            Array.from(subtitleSelect.options).map((opt) => opt.value)
+        ).toStrictEqual(['-1', '3', '4']);
+
+        // Transport commands: PreviousTrack, relative Rewind (-30s), PlayPause, Stop, relative FastForward (+30s), NextTrack
+        getTypedEl('#remote-prev-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(playstateUrls[0]).toBe(
+            'https://jf.local/Sessions/sess-tv-1/Playing/PreviousTrack'
+        );
+
+        getTypedEl('#remote-back-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(playstateUrls[1]).toBe(
+            'https://jf.local/Sessions/sess-tv-1/Playing/Rewind'
+        );
+        expect(getEl('#status-banner').textContent).toBe(
+            'Rewound 30s on Living Room TV.'
+        );
+
+        getTypedEl('#remote-fwd-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(playstateUrls[2]).toBe(
+            'https://jf.local/Sessions/sess-tv-1/Playing/FastForward'
+        );
+        expect(getEl('#status-banner').textContent).toBe(
+            'Fast-forwarded 30s on Living Room TV.'
+        );
+
+        getTypedEl('#remote-play-pause-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(playstateUrls[3]).toBe(
+            'https://jf.local/Sessions/sess-tv-1/Playing/PlayPause'
+        );
+
+        getTypedEl('#remote-stop-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(playstateUrls[4]).toBe(
+            'https://jf.local/Sessions/sess-tv-1/Playing/Stop'
+        );
+
+        getTypedEl('#remote-next-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(playstateUrls[5]).toBe(
+            'https://jf.local/Sessions/sess-tv-1/Playing/NextTrack'
+        );
+
+        // Playstate failure surfaces HTTP error
+        failPlaystate = true;
+        getTypedEl('#remote-play-pause-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Jellyfin server returned HTTP 500.'
+        );
+        failPlaystate = false;
+
+        // Audio & Subtitle track pickers
+        audioSelect.value = '2';
+        audioSelect.dispatchEvent(new Event('change'));
+        await flushAsync();
+        expect(commandCalls[0]?.body).toStrictEqual({
+            Arguments: { Index: '2' },
+            Name: 'SetAudioStreamIndex'
+        });
+        expect(audioSelect.value).toBe('2');
+
+        subtitleSelect.value = '4';
+        subtitleSelect.dispatchEvent(new Event('change'));
+        await flushAsync();
+        expect(commandCalls[1]?.body).toStrictEqual({
+            Arguments: { Index: '4' },
+            Name: 'SetSubtitleStreamIndex'
+        });
+        expect(subtitleSelect.value).toBe('4');
+
+        subtitleSelect.value = '-1';
+        subtitleSelect.dispatchEvent(new Event('change'));
+        await flushAsync();
+        expect(commandCalls[2]?.body).toStrictEqual({
+            Arguments: { Index: '-1' },
+            Name: 'SetSubtitleStreamIndex'
+        });
+        expect(getEl('#status-banner').textContent).toContain(
+            'Disabled subtitles on Living Room TV'
+        );
+
+        // Invalid synthetic value resets picker without network call
+        const commandCountBeforeInvalid = commandCalls.length;
+        const badOption = document.createElement('option');
+
+        badOption.value = '-2';
+        badOption.textContent = 'Invalid';
+        subtitleSelect.appendChild(badOption);
+        subtitleSelect.value = '-2';
+        subtitleSelect.dispatchEvent(new Event('change'));
+        expect(commandCalls).toHaveLength(commandCountBeforeInvalid);
+        expect(subtitleSelect.value).toBe('-1');
+
+        // Track switch failure reverts picker back to last confirmed index
+        failCommand = true;
+        audioSelect.value = '1';
+        audioSelect.dispatchEvent(new Event('change'));
+        await flushAsync();
+        expect(audioSelect.value).toBe('2');
+        expect(getEl('#status-banner').textContent).toBe(
+            'Jellyfin server returned HTTP 500.'
+        );
+        failCommand = false;
+
+        // Live Subtitle Sync Offset buttons
+        getTypedEl('#remote-sub-offset-back-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(commandCalls[3]?.body).toStrictEqual({
+            Arguments: {
+                String: '{"deltaMs":-500,"tinkernorth":"SetSubtitleOffset"}'
+            },
+            Name: 'SendString'
+        });
+
+        getTypedEl('#remote-sub-offset-reset-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(commandCalls[4]?.body).toStrictEqual({
+            Arguments: {
+                String: '{"offsetMs":0,"tinkernorth":"SetSubtitleOffset"}'
+            },
+            Name: 'SendString'
+        });
+
+        getTypedEl('#remote-sub-offset-fwd-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(commandCalls[5]?.body).toStrictEqual({
+            Arguments: {
+                String: '{"deltaMs":500,"tinkernorth":"SetSubtitleOffset"}'
+            },
+            Name: 'SendString'
+        });
+
+        // Failed Revert Preview must preserve unsaved local edits
+        getTypedEl('#pref-tv-theme-cinema', HTMLInputElement).checked = true;
+        getTypedEl('#pref-tv-theme-nord', HTMLInputElement).checked = false;
+        getTypedEl('#pref-custom-accent-hex', HTMLInputElement).value =
+            '#BF616A';
+        getTypedEl('#pref-show-ambient-date', HTMLInputElement).checked = true;
+
+        failCommand = true;
+        getTypedEl('#remote-revert-preview-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(getEl('#status-banner').textContent).toBe(
+            'Jellyfin server returned HTTP 500.'
+        );
+        expect(
+            getTypedEl('#pref-tv-theme-cinema', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-custom-accent-hex', HTMLInputElement).value
+        ).toBe('#BF616A');
+        expect(
+            getTypedEl('#pref-show-ambient-date', HTMLInputElement).checked
+        ).toBe(true);
+        failCommand = false;
+
+        // Successful Revert Preview on global profile re-hydrates form from last saved prefs AND sends ReloadPreferences
+        getTypedEl('#remote-revert-preview-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(
+            getTypedEl('#pref-tv-theme-nord', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-custom-accent-hex', HTMLInputElement).value
+        ).toBe('#00A4DC');
+        expect(
+            getTypedEl('#pref-show-ambient-date', HTMLInputElement).checked
+        ).toBe(false);
+        expect(commandCalls[6]?.body).toStrictEqual({
+            Arguments: { String: '{"tinkernorth":"ReloadPreferences"}' },
+            Name: 'SendString'
+        });
+
+        // Dirty global draft -> switch to per-TV profile -> edit per-TV -> Revert Preview cleanly restores BOTH globalPrefs and deviceProfiles in memory
+        getTypedEl('#pref-tv-theme-cinema', HTMLInputElement).checked = true;
+        getTypedEl('#pref-tv-theme-nord', HTMLInputElement).checked = false;
+        getTypedEl('#pref-show-ambient-date', HTMLInputElement).checked = true;
+
+        const profileSelect = getTypedEl('#profile-select', HTMLSelectElement);
+
+        profileSelect.value = 'living room tv';
+        profileSelect.dispatchEvent(new Event('change'));
+        expect(
+            getTypedEl('#pref-tv-theme-oled', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-custom-accent-hex', HTMLInputElement).value
+        ).toBe('#A3BE8C');
+        expect(
+            getTypedEl('#pref-show-ambient-date', HTMLInputElement).checked
+        ).toBe(true);
+
+        getTypedEl('#pref-tv-theme-jellyfin', HTMLInputElement).checked = true;
+        getTypedEl('#pref-tv-theme-oled', HTMLInputElement).checked = false;
+        getTypedEl('#pref-custom-accent-clear', HTMLButtonElement).click();
+        getTypedEl('#pref-show-ambient-date', HTMLInputElement).checked = false;
+
+        getTypedEl('#remote-revert-preview-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(
+            getTypedEl('#pref-tv-theme-oled', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-custom-accent-hex', HTMLInputElement).value
+        ).toBe('#A3BE8C');
+        expect(
+            getTypedEl('#pref-show-ambient-date', HTMLInputElement).checked
+        ).toBe(true);
+        expect(commandCalls[7]?.body).toStrictEqual({
+            Arguments: { String: '{"tinkernorth":"ReloadPreferences"}' },
+            Name: 'SendString'
+        });
+
+        // Verify dirty global draft was discarded in memory and cannot leak into a subsequent Save
+        profileSelect.value = '';
+        profileSelect.dispatchEvent(new Event('change'));
+        expect(
+            getTypedEl('#pref-tv-theme-nord', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-custom-accent-hex', HTMLInputElement).value
+        ).toBe('#00A4DC');
+        expect(
+            getTypedEl('#pref-show-ambient-date', HTMLInputElement).checked
+        ).toBe(false);
+
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(savedPrefPayloads).toHaveLength(1);
+        expect(savedPrefPayloads[0]).toMatchObject({
+            customAccentHex: '#00A4DC',
+            [DEVICE_PROFILES_PREF_KEY]:
+                '{"living room tv":{"customAccentHex":"#A3BE8C","showAmbientDate":true,"tvTheme":"oled"}}',
+            showAmbientDate: 'false',
+            tvTheme: 'nord'
+        });
+
+        // Revert Preview while editing an unsaved new TV profile discards the unsaved profile and falls back to Global Default
+        getTypedEl('#profile-name-input', HTMLInputElement).value =
+            'Bedroom TV';
+        getTypedEl('#profile-add-btn', HTMLButtonElement).click();
+        expect(profileSelect.value).toBe('bedroom tv');
+        getTypedEl('#pref-tv-theme-cinema', HTMLInputElement).checked = true;
+        getTypedEl('#pref-tv-theme-nord', HTMLInputElement).checked = false;
+
+        getTypedEl('#remote-revert-preview-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(profileSelect.value).toBe('');
+        expect(
+            Array.from(profileSelect.options).map((option) => option.value)
+        ).toStrictEqual(['', 'living room tv']);
+        expect(
+            getTypedEl('#pref-tv-theme-nord', HTMLInputElement).checked
+        ).toBe(true);
+
+        // Switching sessions updates track pickers (IsDefault fallback, firstAudio fallback, empty tracks disabled)
+        sessionSelect.value = 'sess-tv-2';
+        sessionSelect.dispatchEvent(new Event('change'));
+        expect(audioSelect.disabled).toBe(false);
+        expect(audioSelect.value).toBe('6');
+        expect(subtitleSelect.disabled).toBe(true);
+        expect(subtitleSelect.value).toBe('-1');
+
+        sessionSelect.value = 'sess-tv-3';
+        sessionSelect.dispatchEvent(new Event('change'));
+        expect(audioSelect.value).toBe('8');
+
+        sessionSelect.value = 'sess-tv-4';
+        sessionSelect.dispatchEvent(new Event('change'));
+        expect(audioSelect.disabled).toBe(true);
+        expect(audioSelect.value).toBe('');
+        expect(subtitleSelect.disabled).toBe(true);
+
+        // Busy guard while playstate command is in flight, plus disposal mid-flight
+        sessionSelect.value = 'sess-tv-1';
+        sessionSelect.dispatchEvent(new Event('change'));
+        deferPlaystate = createDeferredResponse();
+        getTypedEl('#remote-play-pause-btn', HTMLButtonElement).click();
+        audioSelect.value = '1';
+        audioSelect.dispatchEvent(new Event('change'));
+        expect(audioSelect.value).toBe('2');
+        app.dispose();
+        deferPlaystate.resolve(new Response(null, { status: 204 }));
+        await flushAsync();
+        deferPlaystate = null;
+
+        // Disposal mid-flight during track switch error does not touch DOM
+        mountSettingsDom();
+
+        const appTrackErrorDispose = mountSettingsApp({
+            clientVersion: '4.5.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#live-remote-toggle', HTMLInputElement).checked = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-multi-2';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        deferCommand = createDeferredResponse();
+
+        const audioSelect2 = getTypedEl(
+            '#remote-audio-select',
+            HTMLSelectElement
+        );
+
+        audioSelect2.value = '2';
+        audioSelect2.dispatchEvent(new Event('change'));
+        appTrackErrorDispose.dispose();
+        deferCommand.reject(new TypeError('network down'));
+        await flushAsync();
+        deferCommand = null;
+    });
+
+    test('wires custom accent swatches/picker/hex/clear and ambient date end-to-end with strict CSP compliance', async () => {
+        const savedPayloads: Record<string, string>[] = [];
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/Me')) {
+                return Promise.resolve(
+                    jsonResponse({ Id: 'u-accent', Name: 'AccentUser' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(
+                    jsonResponse({
+                        Client: RECEIVER_PREFERENCES_CLIENT,
+                        CustomPrefs: {
+                            customAccentHex: '#D08770',
+                            showAmbientDate: 'true'
+                        },
+                        Id: RECEIVER_PREFERENCES_ID
+                    })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'POST'
+            ) {
+                const parsed = JSON.parse(
+                    typeof init.body === 'string' ? init.body : '{}'
+                ) as { CustomPrefs: Record<string, string> };
+
+                savedPayloads.push(parsed.CustomPrefs);
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.5.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        // Verify all 6 curated accent presets + Theme Default swatch exist with zero inline styles
+        const parsedDoc = new DOMParser().parseFromString(
+            SETTINGS_HTML,
+            'text/html'
+        );
+        const swatchButtons = Array.from(
+            parsedDoc.querySelectorAll('.accentSwatchBtn')
+        );
+
+        expect(swatchButtons).toHaveLength(CURATED_ACCENT_PRESETS.length + 1);
+        expect(swatchButtons[0]?.getAttribute('data-accent-hex')).toBe('');
+
+        for (const preset of CURATED_ACCENT_PRESETS) {
+            const btn = parsedDoc.querySelector(
+                `.accentSwatchBtn[data-accent-swatch="${preset.id}"]`
+            );
+
+            expect(btn?.getAttribute('data-accent-hex')).toBe(preset.hex);
+            expect(SETTINGS_CSS).toContain(
+                `[data-accent-swatch='${preset.id}']`
+            );
+        }
+
+        // Strict CSP & code hygiene checks across settings.html and settingsApp.ts
+        expect(parsedDoc.querySelectorAll('[style]')).toHaveLength(0);
+        expect(SETTINGS_APP_SOURCE).not.toMatch(/\.style\./);
+        expect(SETTINGS_APP_SOURCE).not.toContain('innerHTML');
+        expect(SETTINGS_APP_SOURCE).not.toContain('Object.hasOwn');
+        expect(SETTINGS_APP_SOURCE).not.toContain('.at(');
+
+        const picker = getTypedEl(
+            '#pref-custom-accent-picker',
+            HTMLInputElement
+        );
+        const hexInput = getTypedEl(
+            '#pref-custom-accent-hex',
+            HTMLInputElement
+        );
+        const clearBtn = getTypedEl(
+            '#pref-custom-accent-clear',
+            HTMLButtonElement
+        );
+        const dateToggle = getTypedEl(
+            '#pref-show-ambient-date',
+            HTMLInputElement
+        );
+
+        expect(hexInput.value).toBe('');
+        expect(picker.value).toBe('#88c0d0');
+        expect(dateToggle.checked).toBe(false);
+        expect(
+            getEl('#pref-accent-swatch-default').getAttribute('aria-pressed')
+        ).toBe('true');
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-accent';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(hexInput.value).toBe('#D08770');
+        expect(picker.value).toBe('#d08770');
+        expect(dateToggle.checked).toBe(true);
+        expect(
+            getEl('#pref-accent-swatch-aurora-amber').getAttribute(
+                'aria-pressed'
+            )
+        ).toBe('true');
+
+        // Swatch click updates hex & picker
+        getTypedEl(
+            '#pref-accent-swatch-aurora-green',
+            HTMLButtonElement
+        ).click();
+        expect(hexInput.value).toBe('#A3BE8C');
+        expect(picker.value).toBe('#a3be8c');
+        expect(
+            getEl('#pref-accent-swatch-aurora-green').getAttribute(
+                'aria-pressed'
+            )
+        ).toBe('true');
+
+        // Color picker input syncs hex input and deactivates preset swatches for custom colors
+        picker.value = '#ff5500';
+        picker.dispatchEvent(new Event('input'));
+        expect(hexInput.value).toBe('#FF5500');
+        expect(
+            getEl('#pref-accent-swatch-aurora-green').getAttribute(
+                'aria-pressed'
+            )
+        ).toBe('false');
+
+        // Hex input handles partial input, valid hex, blank input, and change normalization
+        hexInput.value = '#12';
+        hexInput.dispatchEvent(new Event('input'));
+        expect(hexInput.value).toBe('#12');
+
+        hexInput.value = '#b48ead';
+        hexInput.dispatchEvent(new Event('input'));
+        expect(picker.value).toBe('#b48ead');
+        expect(
+            getEl('#pref-accent-swatch-aurora-purple').getAttribute(
+                'aria-pressed'
+            )
+        ).toBe('true');
+
+        hexInput.value = '';
+        hexInput.dispatchEvent(new Event('input'));
+        expect(picker.value).toBe('#88c0d0');
+        expect(
+            getEl('#pref-accent-swatch-default').getAttribute('aria-pressed')
+        ).toBe('true');
+
+        hexInput.value = '#bf616a';
+        hexInput.dispatchEvent(new Event('change'));
+        expect(hexInput.value).toBe('#BF616A');
+        expect(
+            getEl('#pref-accent-swatch-aurora-rose').getAttribute(
+                'aria-pressed'
+            )
+        ).toBe('true');
+
+        // Save persists customAccentHex and showAmbientDate
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(savedPayloads[0]).toMatchObject({
+            customAccentHex: '#BF616A',
+            showAmbientDate: 'true'
+        });
+
+        // Clear button sets customAccentHex back to ''
+        clearBtn.click();
+        expect(hexInput.value).toBe('');
+        expect(picker.value).toBe('#88c0d0');
+        expect(
+            getEl('#pref-accent-swatch-default').getAttribute('aria-pressed')
+        ).toBe('true');
+
+        // Reset to Defaults restores customAccentHex='' and showAmbientDate=false
+        getTypedEl('#pref-accent-swatch-nord-frost', HTMLButtonElement).click();
+        dateToggle.checked = true;
+        getTypedEl('#reset-defaults-button', HTMLButtonElement).click();
+        expect(hexInput.value).toBe('');
+        expect(dateToggle.checked).toBe(false);
+
+        app.dispose();
+    });
+
+    test('localizes settings.html across en/de/es/fr, persists locale to localStorage, resolves auto, and degrades cleanly without storage', () => {
+        const app = mountSettingsApp({
+            clientVersion: '4.5.0',
+            doc: document
+        });
+        const localeSelect = getTypedEl(
+            '#settings-locale-select',
+            HTMLSelectElement
+        );
+
+        expect(localeSelect.value).toBe('auto');
+        expect(document.documentElement.lang).toBe('en');
+        expect(getEl('h1').textContent).toBe('Cast Receiver Settings');
+
+        localeSelect.value = 'de';
+        localeSelect.dispatchEvent(new Event('change'));
+        expect(document.documentElement.lang).toBe('de');
+        expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('de');
+        expect(getEl('h1').textContent).toBe('Cast-Receiver-Einstellungen');
+        expect(getEl('#connect-button').textContent).toBe(
+            'Verbinden & Einstellungen laden'
+        );
+        expect(getEl('#save-button').textContent).toBe('In Jellyfin speichern');
+        expect(getEl('#profile-scope-note').textContent).toContain(
+            'globale Standardwerte'
+        );
+        expect(
+            getTypedEl('#remote-subtitle-select', HTMLSelectElement).options[0]
+                ?.textContent
+        ).toBe('Aus');
+
+        localeSelect.value = 'es';
+        localeSelect.dispatchEvent(new Event('change'));
+        expect(document.documentElement.lang).toBe('es');
+        expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('es');
+        expect(getEl('h1').textContent).toBe('Ajustes del receptor Cast');
+
+        localeSelect.value = 'fr';
+        localeSelect.dispatchEvent(new Event('change'));
+        expect(document.documentElement.lang).toBe('fr');
+        expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('fr');
+        expect(getEl('h1').textContent).toBe('Réglages du récepteur Cast');
+
+        app.dispose();
+
+        // After dispose, changing localeSelect does nothing
+        localeSelect.value = 'en';
+        localeSelect.dispatchEvent(new Event('change'));
+        expect(document.documentElement.lang).toBe('fr');
+
+        // Restores stored locale on mount & resolves 'auto' via navigator.language
+        mountSettingsDom();
+        window.localStorage.setItem(LOCALE_STORAGE_KEY, 'de');
+
+        const restoredDe = mountSettingsApp({
+            clientVersion: '4.5.0',
+            doc: document
+        });
+
+        expect(document.documentElement.lang).toBe('de');
+        expect(
+            getTypedEl('#settings-locale-select', HTMLSelectElement).value
+        ).toBe('de');
+        restoredDe.dispose();
+
+        mountSettingsDom();
+        window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+
+        const navLangSpy = vi
+            .spyOn(window.navigator, 'language', 'get')
+            .mockReturnValue('fr-CA');
+        const autoFrApp = mountSettingsApp({
+            clientVersion: '4.5.0',
+            doc: document
+        });
+
+        expect(document.documentElement.lang).toBe('fr');
+        expect(
+            getTypedEl('#settings-locale-select', HTMLSelectElement).value
+        ).toBe('auto');
+        autoFrApp.dispose();
+        navLangSpy.mockRestore();
+
+        // Degrades cleanly when localStorage throws SecurityError
+        mountSettingsDom();
+
+        const getItemSpy = vi
+            .spyOn(window.localStorage, 'getItem')
+            .mockImplementation(() => {
+                throw new DOMException('Blocked', 'SecurityError');
+            });
+        const setItemSpy = vi
+            .spyOn(window.localStorage, 'setItem')
+            .mockImplementation(() => {
+                throw new DOMException('Blocked', 'SecurityError');
+            });
+        const noStorageApp = mountSettingsApp({
+            clientVersion: '4.5.0',
+            doc: document
+        });
+        const noStorageSelect = getTypedEl(
+            '#settings-locale-select',
+            HTMLSelectElement
+        );
+
+        expect(document.documentElement.lang).toBe('en');
+        noStorageSelect.value = 'es';
+        noStorageSelect.dispatchEvent(new Event('change'));
+        expect(document.documentElement.lang).toBe('es');
+        noStorageApp.dispose();
+        getItemSpy.mockRestore();
+        setItemSpy.mockRestore();
+
+        // Degrades cleanly when document.defaultView is null
+        mountSettingsDom();
+
+        const defaultViewSpy = vi
+            .spyOn(document, 'defaultView', 'get')
+            .mockReturnValue(null);
+        const detachedApp = mountSettingsApp({
+            clientVersion: '4.5.0',
+            doc: document
+        });
+        const detachedSelect = getTypedEl(
+            '#settings-locale-select',
+            HTMLSelectElement
+        );
+
+        detachedSelect.value = 'de';
+        detachedSelect.dispatchEvent(new Event('change'));
+        expect(document.documentElement.lang).toBe('de');
+        detachedApp.dispose();
+        defaultViewSpy.mockRestore();
     });
 });
