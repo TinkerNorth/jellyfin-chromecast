@@ -27,8 +27,8 @@ const DEFAULT_SEGMENT_RETRY_LIMIT = 3;
 const HIGH_BITRATE_BUFFER_BEHIND_SEC = 6;
 const HIGH_BITRATE_BUFFERING_GOAL_SEC = 12;
 const HIGH_BITRATE_THRESHOLD_BPS = 30_000_000;
-const MAX_PLAYBACK_RATE = 4;
-const MIN_PLAYBACK_RATE = 0.25;
+const MAX_PLAYBACK_RATE = 2;
+const MIN_PLAYBACK_RATE = 0.5;
 
 type CastMetadataInstance =
     | framework.messages.AudiobookChapterMediaMetadata

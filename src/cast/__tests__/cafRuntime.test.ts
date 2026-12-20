@@ -1657,9 +1657,9 @@ describe('createCafRuntime', () => {
 
         expect(sent).toHaveLength(3);
         expect(sent[0]).toBeInstanceOf(MockSetPlaybackRateRequestData);
-        expect(sent[0]).toMatchObject({ playbackRate: 0.25 });
+        expect(sent[0]).toMatchObject({ playbackRate: 0.5 });
         expect(sent[1]).toMatchObject({ playbackRate: 1.5 });
-        expect(sent[2]).toMatchObject({ playbackRate: 4 });
+        expect(sent[2]).toMatchObject({ playbackRate: 2 });
 
         // Regression test: sendLocalMediaRequest re-entering SET_PLAYBACK_RATE must NEVER recurse
         const onSetPlaybackRate = vi.fn((rate: number): boolean => {

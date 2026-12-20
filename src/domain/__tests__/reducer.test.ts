@@ -4352,10 +4352,10 @@ describe('reduceReceiver FSM', () => {
             7_000
         );
 
-        expect(clampedSlow.state.playbackRate).toBe(0.25);
-        expect(clampedSlow.state.session.playbackRate).toBe(0.25);
+        expect(clampedSlow.state.playbackRate).toBe(0.5);
+        expect(clampedSlow.state.session.playbackRate).toBe(0.5);
         expect(clampedSlow.effects).toStrictEqual([
-            { playbackRate: 0.25, type: 'SetPlayerPlaybackRate' }
+            { playbackRate: 0.5, type: 'SetPlayerPlaybackRate' }
         ]);
 
         const clampedFast = reduceReceiver(
@@ -4364,7 +4364,7 @@ describe('reduceReceiver FSM', () => {
             7_010
         );
 
-        expect(clampedFast.state.playbackRate).toBe(4);
+        expect(clampedFast.state.playbackRate).toBe(2);
 
         const nanRate = reduceReceiver(
             clampedFast.state,

@@ -3506,7 +3506,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(runtime.streamingBandwidthHintBps).toBe(18_500_000);
         expect(sockets).toHaveLength(1);
         expect(sockets[0]?.url).toContain(
-            'wss://jellyfin.example/socket?api_key=token-queue-1'
+            'wss://jellyfin.example/socket?ApiKey=token-queue-1'
         );
 
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
