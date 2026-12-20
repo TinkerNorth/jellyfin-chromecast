@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.3.3] - 2026-12-20
+
+### Fixed
+
+- Fixed a 1–2 second audio-before-video lag at video start by properly reading CAF `EventType.BUFFERING`'s `isBuffering` flag (`false` immediately transitions out of buffering instead of re-entering buffering), syncing Stage 4 dismissal to `<cast-media-player>`'s `<video>` `requestVideoFrameCallback` on decoded Frame #1 (`EventType.LOADED_DATA` / `EventType.PLAYER_LOAD_COMPLETE`), adding a forward-ticking `PlayerTimeUpdate` first-frame safeguard, and filtering Shaka's internal `playbackRate = 0` startup buffering blips (`src/cast/cafRuntime.ts`, `src/domain/reducer/playerEvents.ts`).
+- Replaced the Stage 4 → video exit cut with a smooth 200 ms opacity dissolve (`stage4-dissolve-out`, pausing the shimmer loader and retaining poster/backdrop textures during exit) followed immediately by full `display: none` unmount and texture cleanup after 220 ms to preserve zero hidden layers/animations/blurs during 4K Chromecast Ultra playback (`src/ui/renderer.ts`, `src/css/receiver.css`).
+
 ## [4.3.2] - 2026-12-20
 
 ### Changed

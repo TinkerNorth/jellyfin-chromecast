@@ -127,6 +127,7 @@ interface RendererElements {
     readonly loadingBadges: HTMLElement;
     readonly loadingClearLogo: HTMLImageElement;
     readonly loadingMediaNoun: HTMLElement;
+    readonly loadingOverlay: HTMLElement;
     readonly loadingPosterCard: HTMLElement;
     readonly loadingPosterImg: HTMLImageElement;
     readonly loadingRecoveryNote: HTMLElement;
@@ -248,12 +249,17 @@ interface RendererImages {
     readonly pauseLogo: ManagedLogoImage;
 }
 
+interface LoadingDissolveState {
+    timer: ReturnType<typeof setTimeout> | null;
+}
+
 interface RendererContext {
     readonly cache: RenderCache;
     readonly doc: Document;
     readonly elements: RendererElements;
     readonly faders: RendererFaders;
     readonly images: RendererImages;
+    readonly loadingDissolve: LoadingDissolveState;
 }
 
 const SAFE_BLOB_URL_RE = /^blob:(?:https?:\/\/|null\/|nodedata:[0-9a-f-]+$)/i;
@@ -262,6 +268,7 @@ const LEADING_INT_RE = /^(\d+)/;
 
 const WAITING_BACKDROP_CLEAR_DELAY_MS = 1300;
 const DETAILS_BACKDROP_CLEAR_DELAY_MS = 550;
+const LOADING_DISSOLVE_CLEAR_DELAY_MS = 220;
 const MUSIC_BACKDROP_CLEAR_DELAY_MS = 650;
 const MUSIC_COVER_CLEAR_DELAY_MS = 450;
 const PHOTO_LAYER_CLEAR_DELAY_MS = 950;
@@ -1510,41 +1517,105 @@ function renderBootAndWaiting(
 }
 
 /**
+ * Release Stage 4 backdrop, poster, and ClearLogo textures so no high-res images stay resident during playback.
+ * @param ctx - RendererContext.
+ */
+function clearLoadingStageAssets(ctx: RendererContext): void {
+    setBackground(
+        ctx,
+        'loadingBackdropCss',
+        ctx.elements.loadingBackdrop,
+        null
+    );
+    setClassFlag(
+        ctx,
+        'loadingBackdropPending',
+        ctx.elements.loadingBackdrop,
+        'is-pending',
+        true
+    );
+    ctx.images.loadingPoster.setSource(null, '');
+    ctx.images.loadingClearLogo.setSource(null, '');
+    setVisible(
+        ctx,
+        'loadingClearLogoVisible',
+        ctx.elements.loadingClearLogo,
+        false
+    );
+}
+
+/**
+ * Cancel any in-flight Stage 4 dissolve timer and clear the dissolving modifier class.
+ * @param ctx - RendererContext.
+ */
+function cancelLoadingDissolve(ctx: RendererContext): void {
+    if (ctx.loadingDissolve.timer !== null) {
+        clearTimeout(ctx.loadingDissolve.timer);
+        ctx.loadingDissolve.timer = null;
+    }
+
+    setClassFlag(
+        ctx,
+        'loadingDissolving',
+        ctx.elements.loadingOverlay,
+        'is-dissolving',
+        false
+    );
+}
+
+/**
  * Project the Stage 4 loading overlay (backdrop, aspect-adaptive poster card, badges, clearlogo, status).
+ * Keeps textures intact during the 200ms loading -> playback dissolve, then unmounts and clears them.
  * @param ctx - RendererContext.
  * @param viewModel - Active ReceiverViewModel.
+ * @param prevMode - Body mode active prior to this render pass.
  */
 function renderLoading(
     ctx: RendererContext,
-    viewModel: ReceiverViewModel
+    viewModel: ReceiverViewModel,
+    prevMode: string | undefined
 ): void {
     const { loading } = viewModel;
 
     if (!loading) {
-        setBackground(
-            ctx,
-            'loadingBackdropCss',
-            ctx.elements.loadingBackdrop,
-            null
-        );
-        setClassFlag(
-            ctx,
-            'loadingBackdropPending',
-            ctx.elements.loadingBackdrop,
-            'is-pending',
-            true
-        );
-        ctx.images.loadingPoster.setSource(null, '');
-        ctx.images.loadingClearLogo.setSource(null, '');
-        setVisible(
-            ctx,
-            'loadingClearLogoVisible',
-            ctx.elements.loadingClearLogo,
-            false
-        );
+        if (prevMode === 'loading' && viewModel.mode === 'playback') {
+            cancelLoadingDissolve(ctx);
+            setClassFlag(
+                ctx,
+                'loadingDissolving',
+                ctx.elements.loadingOverlay,
+                'is-dissolving',
+                true
+            );
+            ctx.loadingDissolve.timer = setTimeout(() => {
+                ctx.loadingDissolve.timer = null;
+                setClassFlag(
+                    ctx,
+                    'loadingDissolving',
+                    ctx.elements.loadingOverlay,
+                    'is-dissolving',
+                    false
+                );
+                clearLoadingStageAssets(ctx);
+            }, LOADING_DISSOLVE_CLEAR_DELAY_MS);
+
+            return;
+        }
+
+        if (
+            viewModel.mode === 'playback' &&
+            ctx.loadingDissolve.timer !== null
+        ) {
+            return;
+        }
+
+        cancelLoadingDissolve(ctx);
+        clearLoadingStageAssets(ctx);
 
         return;
     }
+
+    cancelLoadingDissolve(ctx);
 
     const backdropCss = setBackground(
         ctx,
@@ -3069,6 +3140,7 @@ function disposeRendererContext(
     faders.musicCover.dispose(preserveShutdownCurtain);
     faders.photoBg.dispose(preserveShutdownCurtain);
     faders.photoFg.dispose(preserveShutdownCurtain);
+    cancelLoadingDissolve(ctx);
 
     images.loadingPoster.reset();
     images.loadingClearLogo.reset();
@@ -3399,6 +3471,7 @@ function resolveRendererElements(doc: Document): RendererElements {
             HTMLImageElement
         ),
         loadingMediaNoun: requireElement(doc, '#loading-media-noun'),
+        loadingOverlay: requireElement(doc, '#loading-overlay'),
         loadingPosterCard: requireElement(doc, '#loading-poster-card'),
         loadingPosterImg: requireTypedElement(
             doc,
@@ -3610,7 +3683,8 @@ export function createDomRenderer(
         doc,
         elements,
         faders,
-        images
+        images,
+        loadingDissolve: { timer: null }
     };
 
     return Object.freeze({
@@ -3650,6 +3724,8 @@ export function createDomRenderer(
                     segmentToastText.length > 0 ||
                     viewModel.upNext !== null);
 
+            const prevMode = ctx.cache.strings.get('bodyMode');
+
             renderBodyState(ctx, viewModel, isBrandedIdle, hudBottomActive);
 
             const playerBackdropCss = formatSafeCssUrl(
@@ -3672,7 +3748,7 @@ export function createDomRenderer(
             }
 
             renderBootAndWaiting(ctx, viewModel, waitingBackdropCss);
-            renderLoading(ctx, viewModel);
+            renderLoading(ctx, viewModel, prevMode);
             renderDetails(ctx, viewModel);
             renderMusic(ctx, viewModel);
             renderAudiobook(ctx, viewModel);

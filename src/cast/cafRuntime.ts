@@ -45,6 +45,30 @@ type PartialSessionStatePayload<
     sessionState?: framework.messages.SessionState | null;
 };
 
+interface VideoFrameElement extends HTMLMediaElement {
+    cancelVideoFrameCallback?: (handle: number) => void;
+    requestVideoFrameCallback?: (callback: () => void) => number;
+}
+
+interface CastMediaPlayerElement extends HTMLElement {
+    getMediaElement?: () => VideoFrameElement | null;
+}
+
+/**
+ * Locate the inner media element hosted by `<cast-media-player>` when available in the DOM.
+ * @returns VideoFrameElement or null when no media element is attached.
+ */
+function resolveCastMediaElement(): VideoFrameElement | null {
+    if (typeof document === 'undefined') {
+        return null;
+    }
+
+    const playerEl =
+        document.querySelector<CastMediaPlayerElement>('cast-media-player');
+
+    return playerEl?.getMediaElement?.() ?? null;
+}
+
 /**
  * Convert a pure MediaMetadataSpec into a CAF MediaMetadata class instance.
  * @param spec - Pure metadata specification.
@@ -1133,18 +1157,89 @@ export function createCafRuntime(): CastRuntimePort {
             callbacks: CastPlayerEventCallbacks
         ): (() => void) => {
             const { ErrorSeverity, EventType } = cast.framework.events;
-            const onBuffering = (): void => {
+            let pendingFrameElement: VideoFrameElement | null = null;
+            let pendingFrameHandle: number | null = null;
+
+            const cancelPendingVideoFrame = (): void => {
+                if (
+                    pendingFrameElement !== null &&
+                    pendingFrameHandle !== null
+                ) {
+                    pendingFrameElement.cancelVideoFrameCallback?.(
+                        pendingFrameHandle
+                    );
+                }
+
+                pendingFrameElement = null;
+                pendingFrameHandle = null;
+            };
+            const isPlayerPausedOrIdle = (): boolean => {
+                const playerState = playerManager.getPlayerState();
+
+                return playerState === 'PAUSED' || playerState === 'IDLE';
+            };
+            const armFirstVideoFrame = (): void => {
+                cancelPendingVideoFrame();
+
+                const video = resolveCastMediaElement();
+
+                if (!video?.requestVideoFrameCallback) {
+                    return;
+                }
+
+                pendingFrameElement = video;
+                pendingFrameHandle = video.requestVideoFrameCallback(() => {
+                    pendingFrameElement = null;
+                    pendingFrameHandle = null;
+
+                    if (!video.paused && !isPlayerPausedOrIdle()) {
+                        callbacks.onPlaying(playerManager.getCurrentTimeSec());
+                    }
+                });
+            };
+            const onPlayerLoading = (): void => {
+                cancelPendingVideoFrame();
                 callbacks.onBuffering();
             };
+            const onBuffering = (event: framework.events.Event): void => {
+                const record: unknown = event;
+                const isBuffering =
+                    isRecord(record) &&
+                    typeof record['isBuffering'] === 'boolean'
+                        ? record['isBuffering']
+                        : true;
+
+                if (isBuffering) {
+                    callbacks.onBuffering();
+
+                    return;
+                }
+
+                if (!isPlayerPausedOrIdle()) {
+                    cancelPendingVideoFrame();
+                    callbacks.onPlaying(playerManager.getCurrentTimeSec());
+                }
+            };
+            const onLoadedData = (): void => {
+                armFirstVideoFrame();
+            };
             const onPlaying = (): void => {
+                cancelPendingVideoFrame();
                 callbacks.onPlaying(playerManager.getCurrentTimeSec());
             };
             const onPaused = (): void => {
+                cancelPendingVideoFrame();
                 callbacks.onPaused(playerManager.getCurrentTimeSec());
             };
             const onRateChange = (): void => {
+                const rawRate = playerManager.getPlaybackRate();
+
+                if (!Number.isFinite(rawRate) || rawRate <= 0) {
+                    return;
+                }
+
                 callbacks.onRateChange?.(
-                    readNormalizedPlaybackRate(),
+                    rawRate,
                     playerManager.getCurrentTimeSec()
                 );
             };
@@ -1152,9 +1247,12 @@ export function createCafRuntime(): CastRuntimePort {
                 callbacks.onTimeUpdate(playerManager.getCurrentTimeSec());
             };
             const onLoadComplete = (): void => {
+                armFirstVideoFrame();
                 callbacks.onLoadComplete();
             };
             const onError = (event: framework.events.Event): void => {
+                cancelPendingVideoFrame();
+
                 const record: unknown = event;
                 const detailedCode = isRecord(record)
                     ? (record['detailedErrorCode'] ?? record['reason'])
@@ -1175,6 +1273,8 @@ export function createCafRuntime(): CastRuntimePort {
                 });
             };
             const onMediaFinished = (event: framework.events.Event): void => {
+                cancelPendingVideoFrame();
+
                 const record: unknown = event;
                 const mediaTime =
                     isRecord(record) &&
@@ -1199,8 +1299,9 @@ export function createCafRuntime(): CastRuntimePort {
             playerManager.addEventListener(EventType.BUFFERING, onBuffering);
             playerManager.addEventListener(
                 EventType.PLAYER_LOADING,
-                onBuffering
+                onPlayerLoading
             );
+            playerManager.addEventListener(EventType.LOADED_DATA, onLoadedData);
             playerManager.addEventListener(EventType.PLAYING, onPlaying);
             playerManager.addEventListener(EventType.PAUSE, onPaused);
             playerManager.addEventListener(EventType.RATE_CHANGE, onRateChange);
@@ -1216,13 +1317,18 @@ export function createCafRuntime(): CastRuntimePort {
             );
 
             return (): void => {
+                cancelPendingVideoFrame();
                 playerManager.removeEventListener(
                     EventType.BUFFERING,
                     onBuffering
                 );
                 playerManager.removeEventListener(
                     EventType.PLAYER_LOADING,
-                    onBuffering
+                    onPlayerLoading
+                );
+                playerManager.removeEventListener(
+                    EventType.LOADED_DATA,
+                    onLoadedData
                 );
                 playerManager.removeEventListener(EventType.PLAYING, onPlaying);
                 playerManager.removeEventListener(EventType.PAUSE, onPaused);

@@ -65,6 +65,7 @@ import {
     transition
 } from './helpers';
 
+const FIRST_FRAME_TIME_ADVANCE_MAX_SEC = 2.5;
 const STALL_NUDGE_OFFSET_SEC = 0.1;
 const UP_NEXT_MIN_DURATION_SEC = 60;
 const UP_NEXT_WINDOW_SEC = 30;
@@ -1108,7 +1109,9 @@ export function handlePlayerRateChanged(
 ): ReduceResult {
     const playbackRate = clampPlaybackRate(event.playbackRate);
     const isActive =
-        !state.session.isChangingStream && Boolean(state.session.itemId);
+        !state.session.isChangingStream &&
+        Boolean(state.session.itemId) &&
+        state.session.hasReportedStart;
     const osd =
         isActive && playbackRate !== state.playbackRate
             ? createOsdToast(
@@ -1170,8 +1173,27 @@ export function handlePlayerTimeUpdate(
         return transition(state);
     }
 
-    const effects: ReceiverEffect[] = [];
     const currentMediaTimeSec = event.currentMediaTimeSec;
+
+    if (
+        !state.hasRenderedFirstFrame &&
+        (state.phase === 'loading' || state.phase === 'buffering') &&
+        currentMediaTimeSec > 0 &&
+        currentMediaTimeSec > state.currentMediaTimeSec &&
+        currentMediaTimeSec - state.currentMediaTimeSec <=
+            FIRST_FRAME_TIME_ADVANCE_MAX_SEC
+    ) {
+        return handlePlayerPlaying(
+            state,
+            {
+                currentMediaTimeSec,
+                type: 'PlayerPlaying'
+            },
+            nowMs
+        );
+    }
+
+    const effects: ReceiverEffect[] = [];
     const effectiveTimeSec = ticksToSeconds(
         computePositionTicks(state.session, currentMediaTimeSec)
     );

@@ -358,6 +358,16 @@ body.is-shutting-down::after {
     }
 }
 
+@keyframes stage4-dissolve-out {
+    from {
+        opacity: 1;
+    }
+
+    to {
+        opacity: 0;
+    }
+}
+
 /* =========================================================================
    2. Video Player, Cast Theme & Subtitle Safe-Area Lift
    ========================================================================= */
@@ -3523,7 +3533,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
 }
 
 /* =========================================================================
-   17. Mode Visibility Matrix (Zero-Idle-Layer Unmount + 0 ms Video Hard Drop)
+   17. Mode Visibility Matrix (Zero-Idle-Layer Unmount + 200 ms Stage 4 Dissolve)
    ========================================================================= */
 
 body:not(.boot, .waiting) > #boot-stage,
@@ -3581,13 +3591,14 @@ body.error > #error-screen {
         visibility 0s linear 0s;
 }
 
-/* CRITICAL 0 ms HARD DROP when video playback starts */
-body.playback > #loading-overlay {
-    display: none;
+/* Frame-synced 200 ms Stage 4 dissolve into live video, then unmounted by display: none */
+body.playback > #loading-overlay.is-dissolving {
+    display: block;
     opacity: 0;
-    visibility: hidden;
+    visibility: visible;
     pointer-events: none;
     transition: none;
+    animation: stage4-dissolve-out 200ms var(--tn-ease-out) forwards;
 }
 
 body.waiting > #waiting-container-backdrop.backdropActive,
@@ -3614,7 +3625,8 @@ body.waiting.is-branded-idle .tn-boot-indicator-slot {
     opacity: 0;
 }
 
-body.waiting #boot-loader * {
+body.waiting #boot-loader *,
+#loading-overlay.is-dissolving .tn-loader * {
     animation-play-state: paused;
 }
 
@@ -3794,5 +3806,10 @@ body.is-dpad .upNextOverlay {
         width: 100%;
         opacity: 0.62;
         transform: none;
+    }
+
+    body.playback > #loading-overlay.is-dissolving {
+        display: none;
+        animation: none;
     }
 }
