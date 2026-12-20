@@ -459,7 +459,11 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             const bitrate = await baseBitrateResolver.resolve(params);
 
             if (!disposed) {
-                deps.castRuntime.setStreamingBandwidthHint(bitrate);
+                const activeCap = getEffectiveMaxBitrateOverride();
+                const hint =
+                    activeCap !== null ? Math.min(bitrate, activeCap) : bitrate;
+
+                deps.castRuntime.setStreamingBandwidthHint(hint);
             }
 
             return bitrate;
@@ -1781,22 +1785,18 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                     const signal = resetLoadAbort();
 
                     void (async (): Promise<void> => {
-                        try {
-                            await mediaEnricher.waitForPreferences(signal);
-                        } catch {
-                            return;
-                        }
-
                         const resolvedEvent = await resolvePlaybackForItem({
                             allowBitrateRefresh: state.session.itemId === null,
                             bitrateResolver,
                             capabilities,
-                            capabilityOverrides:
-                                getEffectiveCapabilityOverrides(),
                             client,
                             generation: effect.generation,
+                            getCapabilityOverrides:
+                                getEffectiveCapabilityOverrides,
                             getCurrentTimeSec: (): number =>
                                 deps.castRuntime.getCurrentTimeSec(),
+                            getMaxBitrateOverride:
+                                getEffectiveMaxBitrateOverride,
                             isCurrentGeneration: (): boolean =>
                                 !disposed &&
                                 state.loadGeneration === effect.generation,
@@ -1806,7 +1806,9 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                             options: effect.options,
                             playbackRate: state.playbackRate,
                             signal,
-                            skipItemLookup: effect.skipItemLookup
+                            skipItemLookup: effect.skipItemLookup,
+                            waitForPreferences: (sig): Promise<void> =>
+                                mediaEnricher.waitForPreferences(sig)
                         });
 
                         if (resolvedEvent && !disposed) {

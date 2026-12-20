@@ -52,6 +52,9 @@ interface TestServerHandle {
     readonly close: () => Promise<void>;
     readonly playstateCommands: RecordedPlaystateCommand[];
     readonly receiverUrl: string;
+    readonly releaseDisplayPreferences: (
+        overridePrefs?: Readonly<Record<string, string | null>>
+    ) => void;
     readonly requests: RecordedApiRequest[];
     readonly rotateResumeItems: () => void;
     readonly savedPreferences: unknown[];
@@ -127,6 +130,7 @@ interface TestServerOptions {
     readonly customPrefs?: Readonly<Record<string, string>>;
     readonly delayMovieAMs?: number;
     readonly delayMovieStage4Ms?: number;
+    readonly holdDisplayPreferences?: boolean;
     readonly sessionsMode?: TestSessionsMode;
 }
 
@@ -163,6 +167,7 @@ interface E2eBridge {
     readonly releaseReady: () => void;
     readonly sendLegacy: (payload: Record<string, unknown>) => void;
     readonly sendTinkerNorth: (payload: Record<string, unknown>) => void;
+    readonly setHoldIdleOnLoad: (hold: boolean) => void;
     readonly setHoldPlaying: (hold: boolean) => void;
 }
 
@@ -170,6 +175,7 @@ declare global {
     interface Window {
         __cspViolations?: CspViolationEntry[];
         __deviceCapsOverride?: Readonly<Record<string, boolean>>;
+        __enableHevcCapability?: boolean;
         __holdCafReady?: boolean;
         __testCast?: E2eBridge;
         __xss?: boolean;
@@ -254,6 +260,7 @@ const CAF_BROWSER_STUB = `
     let loadedTracks = [];
     let activeAudioTrackId = null;
     let activeTrackIds = [];
+    let holdIdleOnLoad = false;
     let holdPlaying = false;
     let startOptions = null;
 
@@ -404,6 +411,10 @@ const CAF_BROWSER_STUB = `
             loadedAudioTracks = allTracks.filter((t) => t.type === 'AUDIO');
             activeAudioTrackId = loadedAudioTracks[0]?.trackId ?? null;
             activeTrackIds = req.activeTrackIds ? [...req.activeTrackIds] : [];
+            if (holdIdleOnLoad) {
+                playerState = 'IDLE';
+                return;
+            }
             playerState = 'BUFFERING';
             emitPlayer('PLAYER_LOADING', { media: mediaInfo });
             emitPlayer('BUFFERING', { isBuffering: true });
@@ -475,7 +486,11 @@ const CAF_BROWSER_STUB = `
             }
         },
         canDisplayType: (mime, codec) =>
-            (mime === 'video/mp4' && (!codec || codec.startsWith('avc1'))) ||
+            (mime === 'video/mp4' &&
+                (!codec ||
+                    codec.startsWith('avc1') ||
+                    (Boolean(window.__enableHevcCapability) &&
+                        codec.startsWith('hev1')))) ||
             (mime === 'audio/mp4' && (codec === 'ec-3' || codec === 'ac-3')),
         getDeviceCapabilities: () => ({
             cast_lite_only: false,
@@ -748,6 +763,9 @@ const CAF_BROWSER_STUB = `
             for (const fn of listeners) {
                 fn({ data: payload, senderId: 'phone-sender', type: 'message' });
             }
+        },
+        setHoldIdleOnLoad: (hold) => {
+            holdIdleOnLoad = Boolean(hold);
         },
         setHoldPlaying: (hold) => {
             holdPlaying = Boolean(hold);
@@ -1584,7 +1602,13 @@ async function startTestServer(
     let currentSessionsMode: TestSessionsMode =
         options.sessionsMode ?? 'default';
     let quickConnectPolls = 0;
+    let releaseDisplayPreferencesGate: (() => void) | null = null;
     let resumeItemsReversed = false;
+    const displayPreferencesGate = options.holdDisplayPreferences
+        ? new Promise<void>((resolve) => {
+              releaseDisplayPreferencesGate = resolve;
+          })
+        : Promise.resolve();
     const server: Server = createServer((req, res) => {
         void (async (): Promise<void> => {
             const url = req.url ?? '/';
@@ -1711,10 +1735,21 @@ async function startTestServer(
                 method === 'GET' &&
                 pathname === '/api/DisplayPreferences/usersettings'
             ) {
+                await displayPreferencesGate;
                 sendJson(res, {
                     CustomPrefs: currentCustomPrefs,
                     Id: 'usersettings'
                 });
+
+                return;
+            }
+
+            if (method === 'GET' && pathname === '/api/Playback/BitrateTest') {
+                res.writeHead(200, {
+                    'Access-Control-Allow-Origin': '*',
+                    'Content-Type': 'application/octet-stream'
+                });
+                res.end(Buffer.alloc(1024));
 
                 return;
             }
@@ -3316,6 +3351,8 @@ async function startTestServer(
         apiBaseUrl: `${baseUrl}/api`,
         close: (): Promise<void> =>
             new Promise((resolve) => {
+                releaseDisplayPreferencesGate?.();
+
                 for (const wsSocket of wsSockets) {
                     wsSocket.destroy();
                 }
@@ -3328,6 +3365,15 @@ async function startTestServer(
             }),
         playstateCommands,
         receiverUrl: `${baseUrl}/receiver/`,
+        releaseDisplayPreferences: (
+            overridePrefs?: Readonly<Record<string, string | null>>
+        ): void => {
+            if (overridePrefs) {
+                currentCustomPrefs = overridePrefs;
+            }
+
+            releaseDisplayPreferencesGate?.();
+        },
         requests,
         rotateResumeItems: (): void => {
             resumeItemsReversed = !resumeItemsReversed;
@@ -9302,6 +9348,693 @@ test('v4.5.1 companion /settings.html read-only Chromecast session fallback unde
         }
 
         await expectZeroStoredAuthTokens(page);
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage 4 while CAF stays IDLE, clears after 200 ms, and deduplicates delayed CAF PLAYING', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.setHoldIdleOnLoad(true);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-stage4',
+                            Name: 'Interstellar',
+                            Type: 'Movie'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+
+            return (
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                window.__testCast?.getPlayerState() === 'IDLE' &&
+                document.body.classList.contains('loading') &&
+                loadingOverlay !== null &&
+                !loadingOverlay.classList.contains('is-dissolving') &&
+                getComputedStyle(loadingOverlay).opacity === '1'
+            );
+        });
+
+        expect(
+            server.requests.filter(
+                (r) => r.method === 'POST' && r.url === '/api/Sessions/Playing'
+            )
+        ).toHaveLength(0);
+        expect(
+            server.requests.filter(
+                (r) =>
+                    r.method === 'POST' &&
+                    r.url === '/api/Sessions/Playing/Progress'
+            )
+        ).toHaveLength(0);
+
+        const lifecycle = await page.evaluate(
+            () =>
+                new Promise<{
+                    readonly cleared: {
+                        readonly backdropBg: string;
+                        readonly dissolveDurationMs: number;
+                        readonly display: string;
+                        readonly isDissolving: boolean;
+                        readonly willChange: string;
+                    };
+                    readonly reveal: {
+                        readonly animationDuration: string;
+                        readonly animationName: string;
+                        readonly bodyHasLoading: boolean;
+                        readonly bodyHasPlayback: boolean;
+                        readonly cafPlayerState: string;
+                        readonly contain: string;
+                        readonly display: string;
+                        readonly elapsedMs: number;
+                        readonly isDissolving: boolean;
+                        readonly willChange: string;
+                    };
+                }>((resolve, reject) => {
+                    const video = document.getElementById('video-player');
+                    const loadingOverlay =
+                        document.getElementById('loading-overlay');
+                    const loadingBackdrop =
+                        document.getElementById('loading-backdrop');
+
+                    if (
+                        !(video instanceof HTMLVideoElement) ||
+                        !loadingOverlay ||
+                        !loadingBackdrop
+                    ) {
+                        reject(new Error('Missing video or loading overlay'));
+
+                        return;
+                    }
+
+                    Object.defineProperty(video, 'readyState', {
+                        configurable: true,
+                        value: 3
+                    });
+                    Object.defineProperty(video, 'paused', {
+                        configurable: true,
+                        value: false
+                    });
+                    Object.defineProperty(video, 'ended', {
+                        configurable: true,
+                        value: false
+                    });
+                    Object.defineProperty(video, 'videoWidth', {
+                        configurable: true,
+                        value: 1920
+                    });
+                    Object.defineProperty(video, 'currentTime', {
+                        configurable: true,
+                        value: 0.04,
+                        writable: true
+                    });
+
+                    const dispatchedAt = performance.now();
+                    let revealedAt = 0;
+                    let revealSnapshot: {
+                        readonly animationDuration: string;
+                        readonly animationName: string;
+                        readonly bodyHasLoading: boolean;
+                        readonly bodyHasPlayback: boolean;
+                        readonly cafPlayerState: string;
+                        readonly contain: string;
+                        readonly display: string;
+                        readonly elapsedMs: number;
+                        readonly isDissolving: boolean;
+                        readonly willChange: string;
+                    } | null = null;
+
+                    const observer = new MutationObserver(() => {
+                        if (
+                            !revealSnapshot &&
+                            loadingOverlay.classList.contains('is-dissolving')
+                        ) {
+                            revealedAt = performance.now();
+
+                            const cs = getComputedStyle(loadingOverlay);
+
+                            revealSnapshot = {
+                                animationDuration: cs.animationDuration,
+                                animationName: cs.animationName,
+                                bodyHasLoading:
+                                    document.body.classList.contains('loading'),
+                                bodyHasPlayback:
+                                    document.body.classList.contains(
+                                        'playback'
+                                    ),
+                                cafPlayerState:
+                                    window.__testCast?.getPlayerState() ?? '',
+                                contain: cs.contain,
+                                display: cs.display,
+                                elapsedMs: revealedAt - dispatchedAt,
+                                isDissolving: true,
+                                willChange: cs.willChange
+                            };
+
+                            return;
+                        }
+
+                        if (
+                            revealSnapshot &&
+                            !loadingOverlay.classList.contains('is-dissolving')
+                        ) {
+                            const clearedAt = performance.now();
+                            const cs = getComputedStyle(loadingOverlay);
+
+                            clearTimeout(safetyTimer);
+                            observer.disconnect();
+                            resolve({
+                                cleared: {
+                                    backdropBg:
+                                        loadingBackdrop.style.backgroundImage,
+                                    display: cs.display,
+                                    dissolveDurationMs: clearedAt - revealedAt,
+                                    isDissolving: false,
+                                    willChange: cs.willChange
+                                },
+                                reveal: revealSnapshot
+                            });
+                        }
+                    });
+
+                    const safetyTimer = setTimeout(() => {
+                        observer.disconnect();
+                        reject(
+                            new Error(
+                                'Timed out waiting for Stage 4 dissolve lifecycle'
+                            )
+                        );
+                    }, 4_000);
+
+                    observer.observe(loadingOverlay, {
+                        attributeFilter: ['class'],
+                        attributes: true
+                    });
+                    video.dispatchEvent(new Event('playing'));
+                })
+        );
+
+        expect(lifecycle.reveal.bodyHasLoading).toBe(false);
+        expect(lifecycle.reveal.bodyHasPlayback).toBe(true);
+        expect(lifecycle.reveal.isDissolving).toBe(true);
+        expect(lifecycle.reveal.cafPlayerState).toBe('IDLE');
+        expect(lifecycle.reveal.display).toBe('block');
+        expect(lifecycle.reveal.animationName).toBe('stage4-dissolve-out');
+        expect(lifecycle.reveal.animationDuration).toBe('0.18s');
+        expect(lifecycle.reveal.willChange).toBe('opacity');
+        expect(lifecycle.reveal.contain).toBe('content');
+        expect(lifecycle.reveal.elapsedMs).toBeLessThan(400);
+
+        expect(lifecycle.cleared.isDissolving).toBe(false);
+        expect(lifecycle.cleared.display).toBe('none');
+        expect(lifecycle.cleared.willChange).toBe('auto');
+        expect(lifecycle.cleared.backdropBg).toBe('');
+        expect(lifecycle.cleared.dissolveDurationMs).toBeGreaterThanOrEqual(
+            180
+        );
+
+        await expect
+            .poll(
+                () =>
+                    server.requests.filter(
+                        (r) =>
+                            r.method === 'POST' &&
+                            r.url === '/api/Sessions/Playing'
+                    ).length
+            )
+            .toBe(1);
+
+        const startReport = server.requests.find(
+            (r) => r.method === 'POST' && r.url === '/api/Sessions/Playing'
+        );
+        const startBody = isRecord(startReport?.body) ? startReport.body : null;
+
+        expect(startBody?.['ItemId']).toBe('movie-stage4');
+        expect(startBody?.['PositionTicks']).toBe(400_000);
+        expect(
+            server.requests.filter(
+                (r) =>
+                    r.method === 'POST' &&
+                    r.url === '/api/Sessions/Playing/Progress'
+            )
+        ).toHaveLength(0);
+
+        const remainingDelayMs = Math.max(
+            0,
+            Math.ceil(500 - lifecycle.cleared.dissolveDurationMs)
+        );
+
+        if (remainingDelayMs > 0) {
+            await page.waitForTimeout(remainingDelayMs);
+        }
+
+        await page.evaluate(() => {
+            window.__testCast?.emitPlaying();
+        });
+        await page.waitForTimeout(100);
+
+        expect(
+            await page.evaluate(() => window.__testCast?.getPlayerState() ?? '')
+        ).toBe('PLAYING');
+        expect(
+            server.requests.filter(
+                (r) => r.method === 'POST' && r.url === '/api/Sessions/Playing'
+            )
+        ).toHaveLength(1);
+        expect(
+            server.requests.filter(
+                (r) =>
+                    r.method === 'POST' &&
+                    r.url === '/api/Sessions/Playing/Progress'
+            )
+        ).toHaveLength(0);
+
+        await expectSteadyStatePlaybackGpuAudit(page);
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.5.3 parallel cold-start overlaps DisplayPreferences with getItem and BitrateTest, then applies freshly loaded disableHevc and bitrate overrides to PlaybackInfo', async ({
+    page
+}) => {
+    const server = await startTestServer({ holdDisplayPreferences: true });
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.addInitScript(() => {
+            window.__deviceCapsOverride = { is_hdr_supported: true };
+            window.__enableHevcCapability = true;
+        });
+
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-stage4',
+                            Name: 'Interstellar',
+                            Type: 'Movie'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await expect
+            .poll(() => ({
+                bitrateTestArrived: server.requests.some(
+                    (r) =>
+                        r.method === 'GET' &&
+                        r.url.startsWith('/api/Playback/BitrateTest?')
+                ),
+                displayPrefsArrived: server.requests.some(
+                    (r) =>
+                        r.method === 'GET' &&
+                        r.url.startsWith(
+                            '/api/DisplayPreferences/usersettings?'
+                        )
+                ),
+                getItemArrived: server.requests.some(
+                    (r) =>
+                        r.method === 'GET' &&
+                        r.url === '/api/Items/movie-stage4'
+                )
+            }))
+            .toStrictEqual({
+                bitrateTestArrived: true,
+                displayPrefsArrived: true,
+                getItemArrived: true
+            });
+
+        await page.waitForTimeout(50);
+
+        expect(
+            server.requests.filter((r) => r.url.includes('/PlaybackInfo'))
+        ).toHaveLength(0);
+
+        server.releaseDisplayPreferences({
+            disableHevc: 'true',
+            maxBitrateCap: '12000000'
+        });
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                document.body.classList.contains('playback')
+        );
+
+        const firstPlaybackReq = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url === '/api/Items/movie-stage4/PlaybackInfo'
+        );
+        const firstBody = isRecord(firstPlaybackReq?.body)
+            ? firstPlaybackReq.body
+            : null;
+        const firstProfile =
+            firstBody && isRecord(firstBody['DeviceProfile'])
+                ? firstBody['DeviceProfile']
+                : null;
+        const firstCodecProfiles = firstProfile
+            ? readRecordArray(firstProfile, 'CodecProfiles')
+            : [];
+        const firstDirectPlayProfiles = firstProfile
+            ? readRecordArray(firstProfile, 'DirectPlayProfiles')
+            : [];
+        const firstTranscodingProfiles = firstProfile
+            ? readRecordArray(firstProfile, 'TranscodingProfiles')
+            : [];
+
+        expect(firstBody?.['MaxStreamingBitrate']).toBe(12_000_000);
+        expect(
+            firstCodecProfiles.some(
+                (cp) => cp['Type'] === 'Video' && cp['Codec'] === 'hevc'
+            )
+        ).toBe(false);
+        expect(
+            firstCodecProfiles.some(
+                (cp) => cp['Type'] === 'Video' && cp['Codec'] === 'h264'
+            )
+        ).toBe(true);
+        expect(
+            firstDirectPlayProfiles.some(
+                (dp) =>
+                    dp['Type'] === 'Video' &&
+                    typeof dp['VideoCodec'] === 'string' &&
+                    dp['VideoCodec'].includes('hevc')
+            )
+        ).toBe(false);
+        expect(
+            firstTranscodingProfiles.some(
+                (tp) =>
+                    tp['Type'] === 'Video' &&
+                    typeof tp['VideoCodec'] === 'string' &&
+                    tp['VideoCodec'].includes('hevc')
+            )
+        ).toBe(false);
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendTinkerNorth({
+                command: 'PreviewPreferences',
+                options: { disableHevc: false, maxBitrateCap: null }
+            });
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                options: {
+                    items: [{ Id: 'movie-b', Name: 'Movie B', Type: 'Movie' }]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 2
+        );
+
+        const secondPlaybackReq = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url === '/api/Items/movie-b/PlaybackInfo'
+        );
+        const secondBody = isRecord(secondPlaybackReq?.body)
+            ? secondPlaybackReq.body
+            : null;
+        const secondProfile =
+            secondBody && isRecord(secondBody['DeviceProfile'])
+                ? secondBody['DeviceProfile']
+                : null;
+        const secondCodecProfiles = secondProfile
+            ? readRecordArray(secondProfile, 'CodecProfiles')
+            : [];
+
+        expect(
+            secondCodecProfiles.some(
+                (cp) => cp['Type'] === 'Video' && cp['Codec'] === 'hevc'
+            )
+        ).toBe(true);
+        expect(secondBody?.['MaxStreamingBitrate']).toBeGreaterThan(12_000_000);
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('v4.5.3 hot-switch teardown barrier suppresses outgoing native video events until emptied and pause-to-resume accelerates while CAF is still PAUSED', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        // Start Movie A actively playing (CAF PLAYING + <video> populated at 600 s)
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-stage4',
+                            Name: 'Interstellar',
+                            Type: 'Movie'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                document.body.classList.contains('playback')
+        );
+
+        await expect
+            .poll(
+                () =>
+                    server.requests.filter(
+                        (r) =>
+                            r.method === 'POST' &&
+                            r.url === '/api/Sessions/Playing'
+                    ).length
+            )
+            .toBe(1);
+
+        // Hot-switch from active playing Movie A (readyState: 4, paused: false, currentTime: 600) to Movie B with CAF holding IDLE
+        await page.evaluate((apiBaseUrl: string) => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 4,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: false,
+                writable: true
+            });
+            Object.defineProperty(video, 'ended', {
+                configurable: true,
+                value: false,
+                writable: true
+            });
+            Object.defineProperty(video, 'videoWidth', {
+                configurable: true,
+                value: 1920,
+                writable: true
+            });
+            Object.defineProperty(video, 'currentTime', {
+                configurable: true,
+                value: 600,
+                writable: true
+            });
+
+            window.__testCast?.setHoldIdleOnLoad(true);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [{ Id: 'movie-b', Name: 'Movie B', Type: 'Movie' }]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 2 &&
+                document.body.classList.contains('loading')
+        );
+
+        // Dispatch stale Movie A native events BEFORE emptied/loadstart -> MUST remain blocked in loading!
+        await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            video.dispatchEvent(new Event('timeupdate'));
+            video.dispatchEvent(new Event('loadeddata'));
+            video.dispatchEvent(new Event('playing'));
+        });
+        await page.waitForTimeout(160);
+
+        expect(
+            await page.evaluate(() => ({
+                bodyHasLoading: document.body.classList.contains('loading'),
+                bodyHasPlayback: document.body.classList.contains('playback')
+            }))
+        ).toStrictEqual({
+            bodyHasLoading: true,
+            bodyHasPlayback: false
+        });
+        expect(
+            server.requests.filter(
+                (r) =>
+                    r.method === 'POST' &&
+                    r.url === '/api/Sessions/Playing' &&
+                    isRecord(r.body) &&
+                    r.body['ItemId'] === 'movie-b'
+            )
+        ).toHaveLength(0);
+
+        // Now Movie A detaches (emptied) and Movie B decodes Frame #1 (currentTime: 0.05) -> Stage 4 reveals cleanly!
+        await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            video.dispatchEvent(new Event('emptied'));
+            video.currentTime = 0.05;
+            video.dispatchEvent(new Event('playing'));
+        });
+
+        await page.waitForFunction(() =>
+            document.body.classList.contains('playback')
+        );
+
+        await expect
+            .poll(
+                () =>
+                    server.requests.filter(
+                        (r) =>
+                            r.method === 'POST' &&
+                            r.url === '/api/Sessions/Playing' &&
+                            isRecord(r.body) &&
+                            r.body['ItemId'] === 'movie-b'
+                    ).length
+            )
+            .toBe(1);
+
+        const movieBStart = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url === '/api/Sessions/Playing' &&
+                isRecord(r.body) &&
+                r.body['ItemId'] === 'movie-b'
+        );
+        const movieBBody = isRecord(movieBStart?.body)
+            ? movieBStart.body
+            : null;
+
+        expect(movieBBody?.['PositionTicks']).toBe(500_000);
+
+        // Pause playback (CAF PAUSED + video.paused = true), then resume via native playing while CAF is STILL PAUSED (listener FIFO order!)
+        await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: true,
+                writable: true
+            });
+            window.__testCast?.emitPause();
+        });
+
+        await page.waitForFunction(
+            () =>
+                window.__testCast?.getPlayerState() === 'PAUSED' &&
+                document
+                    .getElementById('pause-hud')
+                    ?.classList.contains('d-none') === false
+        );
+
+        await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: false,
+                writable: true
+            });
+            video.currentTime = 12.5;
+            video.dispatchEvent(new Event('playing'));
+        });
+
+        // Pause HUD clears immediately via native resume acceleration even while CAF still reports PAUSED
+        await page.waitForFunction(
+            () =>
+                window.__testCast?.getPlayerState() === 'PAUSED' &&
+                document
+                    .getElementById('pause-hud')
+                    ?.classList.contains('d-none') === true
+        );
+
         await expectZeroBrowserErrors(diagnostics);
     } finally {
         await server.close();

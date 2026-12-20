@@ -1248,6 +1248,7 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     position: fixed;
     inset: 0;
     z-index: 22;
+    contain: layout style paint;
     overflow: hidden;
     background-color: var(--tn-bg-0);
     opacity: 0;
@@ -4215,7 +4216,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
 }
 
 /* =========================================================================
-   17. Mode Visibility Matrix (Zero-Idle-Layer Unmount + 200 ms Stage 4 Dissolve)
+   17. Mode Visibility Matrix (Zero-Idle-Layer Unmount + 180 ms Stage 4 Dissolve)
    ========================================================================= */
 
 body:not(.boot, .waiting) > #boot-stage,
@@ -4301,14 +4302,15 @@ body.error > #error-screen {
         visibility 0s linear 0s;
 }
 
-/* Frame-synced 200 ms Stage 4 dissolve into live video, then unmounted by display: none */
+/* Frame-synced 180 ms GPU-composited Stage 4 dissolve into live video, then unmounted by display: none */
 body.playback > #loading-overlay.is-dissolving {
     display: block;
     opacity: 0;
     visibility: visible;
     pointer-events: none;
+    will-change: opacity;
     transition: none;
-    animation: stage4-dissolve-out 200ms var(--tn-ease-out) forwards;
+    animation: stage4-dissolve-out 180ms var(--tn-ease-out) forwards;
 }
 
 body.waiting > #waiting-container-backdrop.backdropActive,

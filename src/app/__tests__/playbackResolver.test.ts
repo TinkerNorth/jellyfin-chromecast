@@ -1,6 +1,9 @@
 import { describe, expect, test, vi } from 'vitest';
 import { probeDeviceCapabilities } from '../../cast/capabilityProbe';
-import type { CapabilityOverrides } from '../../domain/recovery';
+import {
+    EMPTY_CAPABILITY_OVERRIDES,
+    type CapabilityOverrides
+} from '../../domain/recovery';
 import {
     createJellyfinClient,
     JellyfinHttpError,
@@ -1134,5 +1137,370 @@ describe('resolvePlaybackForItem', () => {
             expect(defaultRate.mediaSource.Id).toBe('src-theatrical');
             expect(defaultRate.loadSpec.playbackRate).toBeUndefined();
         }
+    });
+
+    test('overlaps waitForPreferences with getItem and bitrateResolver, then reads fresh capability and bitrate overrides before PlaybackInfo', async () => {
+        const hdrCaps = probeDeviceCapabilities(
+            (mimeType, codecs) =>
+                mimeType === 'video/mp4' &&
+                (!codecs ||
+                    codecs.startsWith('avc1') ||
+                    codecs.startsWith('hvc1') ||
+                    codecs.startsWith('ac-3')),
+            { displaySupported: true, dvSupported: true, hdrSupported: true }
+        );
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        let resolvePrefs: (() => void) | undefined;
+        let prefsLoaded = false;
+        let currentOverrides: CapabilityOverrides = EMPTY_CAPABILITY_OVERRIDES;
+        let currentMaxBitrate: number | null = null;
+        const recordedRequests: PlaybackInfoRequest[] = [];
+        const liveRequests: OpenLiveStreamRequest[] = [];
+        const getItem = vi.fn(() => Promise.resolve(MOVIE));
+        const detectBitrate = vi.fn(() => Promise.resolve(28_000_000));
+        const getPlaybackInfo = vi.fn(
+            (_id: string, req: PlaybackInfoRequest) => {
+                recordedRequests.push(req);
+
+                return Promise.resolve({
+                    MediaSources: [
+                        {
+                            Container: 'ts',
+                            Id: 'live-parallel',
+                            OpenToken: 'tok-parallel',
+                            RequiresOpening: true,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl: '/videos/movie-1/live.m3u8'
+                        }
+                    ],
+                    PlaySessionId: 'ps-parallel'
+                });
+            }
+        );
+        const openLiveStream = vi.fn((req: OpenLiveStreamRequest) => {
+            liveRequests.push(req);
+
+            return Promise.resolve({});
+        });
+        const client = createMockClient({
+            detectBitrate,
+            getItem,
+            getPlaybackInfo,
+            openLiveStream
+        });
+        const waitForPreferences = vi.fn(
+            (signal?: AbortSignal) =>
+                new Promise<void>((resolve) => {
+                    expect(signal).toBe(abort.signal);
+                    resolvePrefs = (): void => {
+                        prefsLoaded = true;
+                        currentOverrides = {
+                            ...EMPTY_CAPABILITY_OVERRIDES,
+                            disableHdr: true,
+                            disableHevc: true,
+                            disableSurround: true
+                        };
+                        currentMaxBitrate = 12_000_000;
+                        resolve();
+                    };
+                })
+        );
+        const getCapabilityOverrides = vi.fn(() => {
+            expect(prefsLoaded).toBe(true);
+
+            return currentOverrides;
+        });
+        const getMaxBitrateOverride = vi.fn(() => {
+            expect(prefsLoaded).toBe(true);
+
+            return currentMaxBitrate;
+        });
+        const abort = new AbortController();
+
+        const pending = resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: hdrCaps,
+            client,
+            generation: 1,
+            getCapabilityOverrides,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: null,
+            options: { items: [] },
+            signal: abort.signal,
+            skipItemLookup: false,
+            waitForPreferences
+        });
+
+        await Promise.resolve();
+        expect(waitForPreferences).toHaveBeenCalledTimes(1);
+        expect(getItem).toHaveBeenCalledTimes(1);
+        expect(detectBitrate).toHaveBeenCalledTimes(1);
+        expect(getPlaybackInfo).not.toHaveBeenCalled();
+        expect(getCapabilityOverrides).not.toHaveBeenCalled();
+        expect(getMaxBitrateOverride).not.toHaveBeenCalled();
+
+        resolvePrefs?.();
+
+        const resolved = await pending;
+
+        expect(resolved?.type).toBe('PlaybackReady');
+        expect(getCapabilityOverrides).toHaveBeenCalledTimes(1);
+        expect(getMaxBitrateOverride).toHaveBeenCalledTimes(1);
+        expect(recordedRequests[0]?.MaxStreamingBitrate).toBe(12_000_000);
+        expect(liveRequests[0]?.MaxStreamingBitrate).toBe(12_000_000);
+        expect(
+            recordedRequests[0]?.DeviceProfile.CodecProfiles.some(
+                (c) => c.Type === 'Video' && c.Codec === 'hevc'
+            )
+        ).toBe(false);
+        expect(
+            recordedRequests[0]?.DeviceProfile.DirectPlayProfiles.some(
+                (p) => p.Type === 'Audio' && p.AudioCodec === 'ac3'
+            )
+        ).toBe(false);
+
+        // Non-positive override (0) and null both fall back to measured bitrate (28 Mbps)
+        currentMaxBitrate = 0;
+
+        const zeroOverride = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: hdrCaps,
+            client,
+            generation: 2,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => currentMaxBitrate,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: 0,
+            options: { items: [] },
+            signal: abort.signal,
+            skipItemLookup: true,
+            waitForPreferences: () => Promise.resolve()
+        });
+
+        expect(zeroOverride?.type).toBe('PlaybackReady');
+        expect(recordedRequests[1]?.MaxStreamingBitrate).toBe(28_000_000);
+
+        // Explicit positive override higher than measured bitrate is honored verbatim
+        const higherOverride = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: hdrCaps,
+            client,
+            generation: 3,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => 50_000_000,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: null,
+            options: { items: [] },
+            signal: abort.signal,
+            skipItemLookup: true,
+            waitForPreferences: () => Promise.resolve()
+        });
+
+        expect(higherOverride?.type).toBe('PlaybackReady');
+        expect(recordedRequests[2]?.MaxStreamingBitrate).toBe(50_000_000);
+    });
+
+    test('returns null cleanly when waitForPreferences aborts or generation turns stale mid-wait', async () => {
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        const getPlaybackInfo = vi.fn(() => Promise.resolve(DIRECT_PLAY_INFO));
+        const client = createMockClient({ getPlaybackInfo });
+        const abort = new AbortController();
+        const abortErr = new Error('Aborted');
+
+        abortErr.name = 'AbortError';
+
+        const abortedEvent = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 1,
+            getCurrentTimeSec: () => 0,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: 20_000_000,
+            options: { items: [] },
+            signal: abort.signal,
+            skipItemLookup: true,
+            waitForPreferences: () => Promise.reject(abortErr)
+        });
+
+        expect(abortedEvent).toBeNull();
+        expect(getPlaybackInfo).not.toHaveBeenCalled();
+
+        let isCurrent = true;
+        const getCapabilityOverrides = vi.fn(() => EMPTY_CAPABILITY_OVERRIDES);
+        const getMaxBitrateOverride = vi.fn(() => 10_000_000);
+
+        const staleEvent = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 2,
+            getCapabilityOverrides,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride,
+            isCurrentGeneration: () => isCurrent,
+            item: MOVIE,
+            maxBitrateOverride: null,
+            options: { items: [] },
+            signal: abort.signal,
+            skipItemLookup: true,
+            waitForPreferences: () => {
+                isCurrent = false;
+
+                return Promise.resolve();
+            }
+        });
+
+        expect(staleEvent).toBeNull();
+        expect(getCapabilityOverrides).not.toHaveBeenCalled();
+        expect(getMaxBitrateOverride).not.toHaveBeenCalled();
+        expect(getPlaybackInfo).not.toHaveBeenCalled();
+    });
+
+    test('never blocks on a slow BitrateTest when DisplayPreferences provides maxBitrateCap, suppresses background rejections, and re-probes when a saved cap is cleared back to Auto', async () => {
+        // Case A: slow hanging BitrateTest must NOT block PlaybackInfo once DisplayPreferences delivers maxBitrateCap
+        let rejectSlowProbe: ((err: Error) => void) | undefined;
+        const slowBitrateResolver = {
+            resolve: vi.fn(
+                () =>
+                    new Promise<number>((_resolve, reject) => {
+                        rejectSlowProbe = reject;
+                    })
+            )
+        };
+        const recordedRequests: PlaybackInfoRequest[] = [];
+        const getPlaybackInfo = vi.fn(
+            (_id: string, req: PlaybackInfoRequest) => {
+                recordedRequests.push(req);
+
+                return Promise.resolve(DIRECT_PLAY_INFO);
+            }
+        );
+        const client = createMockClient({ getPlaybackInfo });
+        let loadedCap: number | null = null;
+        const caseA = await resolvePlaybackForItem({
+            bitrateResolver: slowBitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 1,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => loadedCap,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: null,
+            options: { items: [] },
+            signal: new AbortController().signal,
+            skipItemLookup: true,
+            waitForPreferences: () => {
+                loadedCap = 12_000_000;
+
+                return Promise.resolve();
+            }
+        });
+
+        expect(caseA?.type).toBe('PlaybackReady');
+        expect(slowBitrateResolver.resolve).toHaveBeenCalledTimes(1);
+        expect(recordedRequests[0]?.MaxStreamingBitrate).toBe(12_000_000);
+
+        // Background rejection of the detached BitrateTest promise must NEVER surface as an unhandled rejection
+        rejectSlowProbe?.(new Error('background probe aborted'));
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Case B: initial maxBitrateOverride was 12 Mbps, then ReloadPreferences clears it to null (Auto) -> resolves fresh bitrate
+        let resolveReloadPrefs: (() => void) | undefined;
+        let currentCap: number | null = 12_000_000;
+        const freshBitrateResolver = {
+            resolve: vi.fn(() => Promise.resolve(28_000_000))
+        };
+        const pendingCaseB = resolvePlaybackForItem({
+            allowBitrateRefresh: true,
+            bitrateResolver: freshBitrateResolver,
+            capabilities: CAPS,
+            client,
+            generation: 2,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => currentCap,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: 12_000_000,
+            options: { items: [] },
+            signal: new AbortController().signal,
+            skipItemLookup: true,
+            waitForPreferences: () =>
+                new Promise<void>((resolve) => {
+                    resolveReloadPrefs = (): void => {
+                        currentCap = null;
+                        resolve();
+                    };
+                })
+        });
+
+        await Promise.resolve();
+        expect(freshBitrateResolver.resolve).not.toHaveBeenCalled();
+
+        resolveReloadPrefs?.();
+
+        const caseB = await pendingCaseB;
+
+        expect(caseB?.type).toBe('PlaybackReady');
+        expect(freshBitrateResolver.resolve).toHaveBeenCalledTimes(1);
+        expect(freshBitrateResolver.resolve).toHaveBeenCalledWith(
+            expect.objectContaining({
+                allowRefresh: true,
+                maxBitrateOverride: null
+            })
+        );
+        expect(recordedRequests[1]?.MaxStreamingBitrate).toBe(28_000_000);
+
+        // Stale generation after waitForPreferences resolves while itemPromise is still in flight returns null cleanly
+        let resolveSlowItem: ((item: JellyfinItem) => void) | undefined;
+        let currentGen = true;
+        const slowItemClient = createMockClient({
+            getItem: vi.fn(
+                () =>
+                    new Promise<JellyfinItem>((resolve) => {
+                        resolveSlowItem = resolve;
+                    })
+            ),
+            getPlaybackInfo
+        });
+        const pendingStale = resolvePlaybackForItem({
+            bitrateResolver: freshBitrateResolver,
+            capabilities: CAPS,
+            client: slowItemClient,
+            generation: 3,
+            getCurrentTimeSec: () => 0,
+            isCurrentGeneration: () => currentGen,
+            item: MOVIE,
+            maxBitrateOverride: 15_000_000,
+            options: { items: [] },
+            signal: new AbortController().signal,
+            skipItemLookup: false,
+            waitForPreferences: () => Promise.resolve()
+        });
+
+        await Promise.resolve();
+        await Promise.resolve();
+        currentGen = false;
+        resolveSlowItem?.(MOVIE);
+
+        expect(await pendingStale).toBeNull();
     });
 });

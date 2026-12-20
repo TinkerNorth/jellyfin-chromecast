@@ -2509,7 +2509,7 @@ describe('createReceiver end-to-end integration', () => {
         runtime.emitReady();
         expect(document.body.style.display).toBe('');
 
-        // First PlayNow waits for in-flight DisplayPreferences before requesting PlaybackInfo
+        // First PlayNow overlaps getItem + BitrateTest with in-flight DisplayPreferences, holding PlaybackInfo
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
             accessToken: 'tok-ready',
             command: 'PlayNow',
@@ -2518,6 +2518,14 @@ describe('createReceiver end-to-end integration', () => {
         });
         await flushAsync();
         expect(playbackRequests).toHaveLength(0);
+        expect(
+            fetchFn.mock.calls.some(([u]) => u.endsWith('/Items/movie-a'))
+        ).toBe(true);
+        expect(
+            fetchFn.mock.calls.some(([u]) =>
+                u.includes('/Playback/BitrateTest')
+            )
+        ).toBe(true);
 
         // Aborting first PlayNow with Stop while preferences are still in flight never calls PlaybackInfo
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
@@ -7889,5 +7897,251 @@ describe('createReceiver end-to-end integration', () => {
         expect(sockets[0]?.url).toBe(
             'wss://jellyfin.example/socket?ApiKey=tok-direct-hls&deviceId=TGl2aW5nIFJvb20gVFY%3D&client=Chromecast&device=Living%20Room%20TV&version=4.5.2'
         );
+    });
+
+    test('overlaps DisplayPreferences with getItem and bitrate probing on cold start while applying saved capability and bitrate overrides', async () => {
+        runtime.rawCaps = {
+            displaySupported: true,
+            dolbyAtmosSupported: true,
+            dvSupported: true,
+            hdrSupported: true,
+            hiResAudioSupported: true
+        };
+        runtime.canDisplayType = (
+            mimeType: string,
+            codec?: string
+        ): boolean => {
+            const codecName = codec ?? '';
+
+            if (mimeType === 'audio/mp4') {
+                return codecName === 'ec-3' || codecName === 'ac-3';
+            }
+
+            return (
+                mimeType === 'video/mp4' &&
+                (codecName.startsWith('hev1') || codecName.startsWith('avc1'))
+            );
+        };
+
+        let resolvePrefs: ((response: Response) => void) | undefined;
+        const requestedUrls: string[] = [];
+        const playbackRequests: PlaybackInfoRequest[] = [];
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            requestedUrls.push(url);
+
+            if (url.includes('/DisplayPreferences/')) {
+                return new Promise<Response>((resolve) => {
+                    resolvePrefs = resolve;
+                });
+            }
+
+            if (url.includes('/Playback/BitrateTest')) {
+                return Promise.resolve(new Response(new Uint8Array(1_000_000)));
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                playbackRequests.push(
+                    JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as PlaybackInfoRequest
+                );
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-cold-start',
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-cold-start'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.5.3',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-parallel',
+            command: 'PlayNow',
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        // getItem and BitrateTest overlap concurrently while DisplayPreferences is still in flight
+        expect(
+            requestedUrls.some((url) => url.includes('/DisplayPreferences/'))
+        ).toBe(true);
+        expect(
+            requestedUrls.some((url) => url.endsWith('/Items/movie-a'))
+        ).toBe(true);
+        expect(
+            requestedUrls.some((url) => url.includes('/Playback/BitrateTest'))
+        ).toBe(true);
+        expect(playbackRequests).toHaveLength(0);
+
+        resolvePrefs?.(
+            jsonOk({
+                CustomPrefs: {
+                    disableHevc: 'true',
+                    maxBitrateCap: '12000000'
+                }
+            })
+        );
+        await flushAsync();
+
+        expect(playbackRequests).toHaveLength(1);
+        expect(playbackRequests[0]?.MaxStreamingBitrate).toBe(12_000_000);
+        expect(
+            playbackRequests[0]?.DeviceProfile.CodecProfiles.some(
+                (cp) => cp.Type === 'Video' && cp.Codec === 'hevc'
+            )
+        ).toBe(false);
+        expect(document.body.className).toBe('playback');
+    });
+
+    test('does not block cold start on slow BitrateTest when DisplayPreferences sets maxBitrateCap, clamps late bandwidth hint, and re-probes when cap is cleared via ReloadPreferences', async () => {
+        let resolvePrefs: ((response: Response) => void) | undefined;
+        let resolveBitrateTest: ((response: Response) => void) | undefined;
+        let bitrateTestCalls = 0;
+        const playbackRequests: PlaybackInfoRequest[] = [];
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.includes('/DisplayPreferences/')) {
+                return new Promise<Response>((resolve) => {
+                    resolvePrefs = resolve;
+                });
+            }
+
+            if (url.includes('/Playback/BitrateTest')) {
+                bitrateTestCalls += 1;
+
+                if (bitrateTestCalls === 1) {
+                    return new Promise<Response>((resolve) => {
+                        resolveBitrateTest = resolve;
+                    });
+                }
+
+                return Promise.resolve(new Response(new Uint8Array(1_000_000)));
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                playbackRequests.push(
+                    JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as PlaybackInfoRequest
+                );
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: `src-cap-${playbackRequests.length}`,
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: `ps-cap-${playbackRequests.length}`
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.5.3',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-hint',
+            command: 'PlayNow',
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        // DisplayPreferences arrives with 12 Mbps cap while BitrateTest is still hanging!
+        resolvePrefs?.(
+            jsonOk({
+                CustomPrefs: {
+                    maxBitrateCap: '12000000'
+                }
+            })
+        );
+        await flushAsync();
+
+        // Playback starts IMMEDIATELY without waiting for the hanging BitrateTest
+        expect(playbackRequests).toHaveLength(1);
+        expect(playbackRequests[0]?.MaxStreamingBitrate).toBe(12_000_000);
+        expect(document.body.className).toBe('playback');
+
+        // Late BitrateTest resolves at high speed (> 12 Mbps) -> streamingBandwidthHintBps stays clamped to active 12 Mbps cap
+        resolveBitrateTest?.(new Response(new Uint8Array(1_000_000)));
+        await flushAsync();
+        expect(runtime.streamingBandwidthHintBps).toBe(12_000_000);
+
+        // User clears maxBitrateCap back to Auto via ReloadPreferences and immediately switches to MOVIE_B
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'ReloadPreferences'
+        });
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-hint',
+            command: 'PlayNow',
+            options: { items: [MOVIE_B] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        resolvePrefs?.(
+            jsonOk({
+                CustomPrefs: {
+                    maxBitrateCap: ''
+                }
+            })
+        );
+        await flushAsync();
+
+        expect(playbackRequests).toHaveLength(2);
+        expect(playbackRequests[1]?.MaxStreamingBitrate).toBeGreaterThan(
+            12_000_000
+        );
+        expect(runtime.streamingBandwidthHintBps).toBeGreaterThan(12_000_000);
     });
 });

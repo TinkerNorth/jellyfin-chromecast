@@ -904,7 +904,122 @@ function createTransferState(): SessionTransferState {
     });
 }
 
+interface MockNativeVideoOptions {
+    readonly currentTime?: number;
+    readonly ended?: boolean;
+    readonly paused?: boolean;
+    readonly readyState?: number;
+    readonly supportRvfc?: boolean;
+    readonly videoWidth?: number;
+}
+
+interface MockNativeVideoHandle {
+    readonly cancelVideoFrameCallback: ReturnType<
+        typeof vi.fn<(handle: number) => void>
+    >;
+    readonly dispatch: (type: string) => void;
+    readonly element: {
+        readonly addEventListener: (type: string, listener: () => void) => void;
+        readonly cancelVideoFrameCallback?: (handle: number) => void;
+        currentTime: number;
+        ended: boolean;
+        paused: boolean;
+        readyState?: number;
+        readonly removeEventListener: (
+            type: string,
+            listener: () => void
+        ) => void;
+        readonly requestVideoFrameCallback?: (listener: () => void) => number;
+        readonly tagName: 'VIDEO';
+        videoWidth?: number;
+    };
+    readonly flushNextVideoFrame: () => void;
+    readonly getLastFrameHandle: () => number;
+    readonly getListenerCount: (type: string) => number;
+    readonly requestVideoFrameCallback: ReturnType<
+        typeof vi.fn<(listener: () => void) => number>
+    >;
+}
+
+/**
+ * Create a lightweight DOM `<video id="video-player">` stub with EventTarget and optional rVFC support.
+ * @param options - Initial video element property overrides.
+ * @returns MockNativeVideoHandle installed on global `document.getElementById('video-player')`.
+ */
+function installMockNativeVideo(
+    options: MockNativeVideoOptions = {}
+): MockNativeVideoHandle {
+    const listeners = new Map<string, Set<() => void>>();
+    const frameQueue: (() => void)[] = [];
+    let lastFrameHandle = 0;
+
+    const cancelVideoFrameCallback = vi.fn<(handle: number) => void>(() => {
+        frameQueue.length = 0;
+    });
+    const requestVideoFrameCallback = vi.fn<(listener: () => void) => number>(
+        (listener) => {
+            frameQueue.push(listener);
+            lastFrameHandle += 1;
+
+            return lastFrameHandle;
+        }
+    );
+
+    const element: MockNativeVideoHandle['element'] = {
+        addEventListener: (type: string, listener: () => void): void => {
+            let bucket = listeners.get(type);
+
+            if (!bucket) {
+                bucket = new Set();
+                listeners.set(type, bucket);
+            }
+
+            bucket.add(listener);
+        },
+        ...(options.supportRvfc !== false
+            ? { cancelVideoFrameCallback, requestVideoFrameCallback }
+            : {}),
+        currentTime: options.currentTime ?? 0,
+        ended: options.ended ?? false,
+        paused: options.paused ?? false,
+        ...(options.readyState !== undefined
+            ? { readyState: options.readyState }
+            : {}),
+        removeEventListener: (type: string, listener: () => void): void => {
+            listeners.get(type)?.delete(listener);
+        },
+        tagName: 'VIDEO',
+        ...(options.videoWidth !== undefined
+            ? { videoWidth: options.videoWidth }
+            : {})
+    };
+
+    vi.stubGlobal('document', {
+        getElementById: (id: string): unknown =>
+            id === 'video-player' ? element : null,
+        querySelector: (): unknown => null
+    });
+
+    return {
+        cancelVideoFrameCallback,
+        dispatch: (type: string): void => {
+            for (const listener of [...(listeners.get(type) ?? [])]) {
+                listener();
+            }
+        },
+        element,
+        flushNextVideoFrame: (): void => {
+            frameQueue.shift()?.();
+        },
+        getLastFrameHandle: (): number => lastFrameHandle,
+        getListenerCount: (type: string): number =>
+            listeners.get(type)?.size ?? 0,
+        requestVideoFrameCallback
+    };
+}
+
 afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
 });
@@ -2581,6 +2696,9 @@ describe('createCafRuntime', () => {
         env.dispatchPlayerEvent('RATE_CHANGE');
         expect(onRateChange).not.toHaveBeenCalled();
 
+        // Start a fresh media load transition before testing CAF LOADED_DATA -> rVFC paths
+        env.dispatchPlayerEvent('PLAYER_LOADING');
+
         // Missing document, missing <cast-media-player>, missing getMediaElement, and missing rVFC degrade safely
         env.dispatchPlayerEvent('LOADED_DATA');
 
@@ -2633,7 +2751,13 @@ describe('createCafRuntime', () => {
         expect(onPlaying).toHaveBeenCalledTimes(2);
         expect(onPlaying).toHaveBeenLastCalledWith(0.04);
 
-        // When video is paused or CAF is PAUSED/IDLE when rVFC fires, ignore it
+        // Once already notified playing, delayed CAF LOADED_DATA does not needlessly re-arm rVFC
+        env.dispatchPlayerEvent('LOADED_DATA');
+        expect(requestVideoFrameCallback).toHaveBeenCalledTimes(1);
+
+        // Start a new load transition to verify paused/ended video ignore rVFC while active <video> accelerates resume even if CAF is still PAUSED
+        env.dispatchPlayerEvent('PLAYER_LOADING');
+
         videoWithRvfc.paused = true;
         env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
         expect(onLoadComplete).toHaveBeenCalledTimes(1);
@@ -2644,9 +2768,10 @@ describe('createCafRuntime', () => {
         env.setPlayerState('PAUSED');
         env.dispatchPlayerEvent('LOADED_DATA');
         frameQueue.pop()?.();
-        expect(onPlaying).toHaveBeenCalledTimes(2);
+        expect(onPlaying).toHaveBeenCalledTimes(3);
 
-        // Re-arming or receiving PLAYING / unsubscribe cancels the prior pending rVFC handle
+        // Once armed by LOADED_DATA, delayed PLAYER_LOAD_COMPLETE preserves the armed rVFC handle while PLAYING and unsubscribe cancel it
+        env.dispatchPlayerEvent('PAUSE');
         env.setPlayerState('PLAYING');
         env.dispatchPlayerEvent('LOADED_DATA');
 
@@ -2654,21 +2779,654 @@ describe('createCafRuntime', () => {
 
         env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
 
-        expect(cancelVideoFrameCallback).toHaveBeenCalledWith(firstHandle);
-
-        const secondHandle = nextFrameId;
+        expect(cancelVideoFrameCallback).not.toHaveBeenCalledWith(firstHandle);
 
         env.dispatchPlayerEvent('PLAYING');
 
-        expect(cancelVideoFrameCallback).toHaveBeenCalledWith(secondHandle);
+        expect(cancelVideoFrameCallback).toHaveBeenCalledWith(firstHandle);
 
+        env.dispatchPlayerEvent('PAUSE');
         env.dispatchPlayerEvent('LOADED_DATA');
 
-        const thirdHandle = nextFrameId;
+        const secondHandle = nextFrameId;
 
         unsubscribe();
 
-        expect(cancelVideoFrameCallback).toHaveBeenCalledWith(thirdHandle);
+        expect(cancelVideoFrameCallback).toHaveBeenCalledWith(secondHandle);
+    });
+
+    test('reveals native <video> first frame while CAF state is still IDLE and deduplicates delayed CAF PLAYING', async () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+        const video = installMockNativeVideo({
+            currentTime: 0.16,
+            readyState: 3,
+            videoWidth: 1920
+        });
+        const onLoadComplete = vi.fn();
+        const onPlaying = vi.fn();
+        const onTimeUpdate = vi.fn();
+
+        const unsubscribe = runtime.subscribePlayerEvents({
+            onBuffering: vi.fn(),
+            onError: vi.fn(),
+            onLoadComplete,
+            onMediaFinished: vi.fn(),
+            onPaused: vi.fn(),
+            onPlaying,
+            onTimeUpdate
+        });
+
+        // CAF lags in IDLE with getCurrentTimeSec() === 0 while <video> has decoded Frame #1
+        env.setPlayerState('IDLE');
+        env.setCurrentTimeSec(0);
+
+        video.dispatch('loadeddata');
+        expect(video.requestVideoFrameCallback).toHaveBeenCalledTimes(1);
+
+        video.flushNextVideoFrame();
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+        expect(onPlaying).toHaveBeenLastCalledWith(0.16);
+
+        // Late CAF PLAYING / LOADED_DATA / PLAYER_LOAD_COMPLETE do not emit duplicate onPlaying or re-arm rVFC
+        env.setPlayerState('PLAYING');
+        env.setCurrentTimeSec(1.2);
+        env.dispatchPlayerEvent('LOADED_DATA');
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+        env.dispatchPlayerEvent('PLAYING');
+        video.dispatch('playing');
+
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+        expect(onLoadComplete).toHaveBeenCalledTimes(1);
+        expect(video.requestVideoFrameCallback).toHaveBeenCalledTimes(1);
+
+        // Starting a new loadMedia() while outgoing media is active arms the stale-teardown barrier until emptied/loadstart
+        video.element.currentTime = 0.08;
+        env.setPlayerState('IDLE');
+        env.setCurrentTimeSec(0);
+
+        await runtime.loadMedia(createLoadSpec());
+
+        video.dispatch('timeupdate');
+        video.dispatch('loadeddata');
+        video.dispatch('playing');
+        expect(onTimeUpdate).not.toHaveBeenCalled();
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+
+        // Once outgoing media detaches (emptied), incoming media's timeupdate and rVFC accelerate playback immediately
+        video.dispatch('emptied');
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(1);
+        expect(onTimeUpdate).toHaveBeenLastCalledWith(0.08);
+
+        video.dispatch('loadeddata');
+        video.flushNextVideoFrame();
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+        expect(onPlaying).toHaveBeenLastCalledWith(0.08);
+
+        // Ended video is never treated as actively playing even after loadstart clears the teardown barrier
+        await runtime.loadMedia(createLoadSpec());
+        video.dispatch('loadstart');
+        video.element.ended = true;
+        video.dispatch('loadeddata');
+        video.flushNextVideoFrame();
+        video.dispatch('playing');
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+
+        unsubscribe();
+    });
+
+    test('falls back after 80 ms on stalled video rVFC, reveals immediately for audio-only or missing rVFC, and cancels fallback when rVFC wins', () => {
+        vi.useFakeTimers();
+
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+        const video = installMockNativeVideo({
+            currentTime: 0.25,
+            readyState: 3,
+            videoWidth: 3840
+        });
+        const onPlaying = vi.fn();
+
+        const unsubscribe = runtime.subscribePlayerEvents({
+            onBuffering: vi.fn(),
+            onError: vi.fn(),
+            onLoadComplete: vi.fn(),
+            onMediaFinished: vi.fn(),
+            onPaused: vi.fn(),
+            onPlaying,
+            onTimeUpdate: vi.fn()
+        });
+
+        // 4K video track where CastOS hardware punch-through stalls rVFC -> 80 ms fallback fires onPlaying
+        env.setPlayerState('IDLE');
+        env.setCurrentTimeSec(0);
+        video.dispatch('playing');
+
+        const stalledHandle = video.getLastFrameHandle();
+
+        vi.advanceTimersByTime(79);
+        expect(onPlaying).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(1);
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+        expect(onPlaying).toHaveBeenLastCalledWith(0.25);
+        expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(
+            stalledHandle
+        );
+
+        // Late CAF PLAYING is deduplicated
+        env.setPlayerState('PLAYING');
+        env.setCurrentTimeSec(1.5);
+        env.dispatchPlayerEvent('PLAYING');
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+
+        // When rVFC fires before 80 ms (after outgoing media empties), the fallback timer is cancelled cleanly
+        env.dispatchPlayerEvent('PLAYER_LOADING');
+        video.dispatch('emptied');
+        env.setCurrentTimeSec(2.4);
+        video.dispatch('playing');
+        vi.advanceTimersByTime(16);
+        video.flushNextVideoFrame();
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+        expect(onPlaying).toHaveBeenLastCalledWith(2.4);
+
+        vi.advanceTimersByTime(100);
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+
+        // Fallback timer suppresses emit if video pauses or drops below HAVE_CURRENT_DATA before 80 ms
+        env.dispatchPlayerEvent('PLAYER_LOADING');
+        video.dispatch('loadstart');
+        video.dispatch('playing');
+        video.element.paused = true;
+        vi.advanceTimersByTime(80);
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+
+        video.element.paused = false;
+        video.element.readyState = 1;
+        video.dispatch('playing');
+        vi.advanceTimersByTime(80);
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+
+        // Audio-only track (videoWidth: 0, readyState: 3) emits immediately at 0 ms without waiting 80 ms
+        video.element.videoWidth = 0;
+        video.element.readyState = 3;
+        video.element.currentTime = 0.05;
+        env.setCurrentTimeSec(0);
+        video.requestVideoFrameCallback.mockClear();
+        video.dispatch('playing');
+        expect(onPlaying).toHaveBeenCalledTimes(3);
+        expect(onPlaying).toHaveBeenLastCalledWith(0.05);
+        expect(video.requestVideoFrameCallback).not.toHaveBeenCalled();
+
+        // Audio-only track with undefined videoWidth also emits immediately at 0 ms
+        env.dispatchPlayerEvent('PLAYER_LOADING');
+        video.dispatch('emptied');
+        delete video.element.videoWidth;
+        video.element.readyState = 3;
+        video.element.currentTime = Number.NaN;
+        env.setCurrentTimeSec(0);
+        video.dispatch('playing');
+        expect(onPlaying).toHaveBeenCalledTimes(4);
+        expect(onPlaying).toHaveBeenLastCalledWith(0);
+
+        unsubscribe();
+
+        // Environment without requestVideoFrameCallback emits immediately when readyState >= 2 or unavailable
+        const legacyVideo = installMockNativeVideo({
+            currentTime: 0.4,
+            supportRvfc: false,
+            videoWidth: 1920
+        });
+        const onLegacyPlaying = vi.fn();
+        const unsubLegacy = runtime.subscribePlayerEvents({
+            onBuffering: vi.fn(),
+            onError: vi.fn(),
+            onLoadComplete: vi.fn(),
+            onMediaFinished: vi.fn(),
+            onPaused: vi.fn(),
+            onPlaying: onLegacyPlaying,
+            onTimeUpdate: vi.fn()
+        });
+
+        env.setPlayerState('IDLE');
+        env.setCurrentTimeSec(0);
+
+        // When readyState < 2 without rVFC, waits for the 80 ms fallback check and delayed CAF LOADED_DATA must not cancel it
+        legacyVideo.element.readyState = 1;
+        legacyVideo.dispatch('playing');
+        env.dispatchPlayerEvent('LOADED_DATA');
+        expect(onLegacyPlaying).not.toHaveBeenCalled();
+        legacyVideo.element.readyState = 2;
+        vi.advanceTimersByTime(80);
+        expect(onLegacyPlaying).toHaveBeenCalledTimes(1);
+        expect(onLegacyPlaying).toHaveBeenLastCalledWith(0.4);
+
+        // When readyState is unavailable (undefined) without rVFC, emits immediately at 0 ms
+        env.dispatchPlayerEvent('PLAYER_LOADING');
+        legacyVideo.dispatch('emptied');
+        delete legacyVideo.element.readyState;
+        legacyVideo.element.currentTime = 0.9;
+        legacyVideo.dispatch('playing');
+        expect(onLegacyPlaying).toHaveBeenCalledTimes(2);
+        expect(onLegacyPlaying).toHaveBeenLastCalledWith(0.9);
+
+        unsubLegacy();
+    });
+
+    test('forwards early native timeupdate only while awaitingFirstFrame and handles pause/resume, rebuffering, and unsubscribe cleanup', () => {
+        vi.useFakeTimers();
+
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+        const video = installMockNativeVideo({
+            currentTime: 0,
+            readyState: 1,
+            videoWidth: 1920
+        });
+        const onBuffering = vi.fn();
+        const onPaused = vi.fn();
+        const onPlaying = vi.fn();
+        const onTimeUpdate = vi.fn();
+
+        const unsubscribe = runtime.subscribePlayerEvents({
+            onBuffering,
+            onError: vi.fn(),
+            onLoadComplete: vi.fn(),
+            onMediaFinished: vi.fn(),
+            onPaused,
+            onPlaying,
+            onTimeUpdate
+        });
+
+        env.setPlayerState('IDLE');
+        env.setCurrentTimeSec(0);
+
+        // Ignored when readyState < 2, currentTime <= 0, NaN, or paused
+        video.dispatch('timeupdate');
+        video.element.readyState = 3;
+        video.dispatch('timeupdate');
+        video.element.currentTime = Number.NaN;
+        video.dispatch('timeupdate');
+        video.element.currentTime = 0.5;
+        video.element.paused = true;
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).not.toHaveBeenCalled();
+
+        // Forwards early DOM currentTime while awaitingFirstFrame is true
+        video.element.paused = false;
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(1);
+        expect(onTimeUpdate).toHaveBeenLastCalledWith(0.5);
+
+        // Once playing is emitted, awaitingFirstFrame becomes false and native timeupdate stops forwarding
+        video.dispatch('loadeddata');
+        video.flushNextVideoFrame();
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+
+        video.element.currentTime = 1.5;
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(1);
+
+        // Pause -> Resume resets notifiedPlaying and uses best current time when CAF time is 0
+        env.setPlayerState('PAUSED');
+        env.setCurrentTimeSec(0);
+        video.element.paused = true;
+        video.element.currentTime = 4.25;
+        env.dispatchPlayerEvent('PAUSE');
+        expect(onPaused).toHaveBeenCalledWith(4.25);
+
+        // Spurious native playing while <video>.paused is still true is ignored
+        video.dispatch('playing');
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+
+        // Pause -> Resume acceleration fires immediately when <video>.paused flips false even while CAF state is still PAUSED (listener FIFO order)
+        video.element.paused = false;
+        video.element.currentTime = 4.3;
+        video.dispatch('playing');
+        video.flushNextVideoFrame();
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+        expect(onPlaying).toHaveBeenLastCalledWith(4.3);
+
+        // Mid-playback Buffering(true) -> native playing resets notifiedPlaying and deduplicates Buffering(false)
+        env.setPlayerState('BUFFERING');
+        env.dispatchPlayerEvent('BUFFERING', { isBuffering: true });
+        expect(onBuffering).toHaveBeenCalledTimes(1);
+
+        video.element.currentTime = 6.1;
+        video.dispatch('playing');
+        video.flushNextVideoFrame();
+        expect(onPlaying).toHaveBeenCalledTimes(3);
+        expect(onPlaying).toHaveBeenLastCalledWith(6.1);
+
+        env.setPlayerState('PLAYING');
+        env.dispatchPlayerEvent('BUFFERING', { isBuffering: false });
+        expect(onPlaying).toHaveBeenCalledTimes(3);
+
+        // Buffering(true) -> Buffering(false) also emits onPlaying cleanly
+        env.setPlayerState('BUFFERING');
+        env.dispatchPlayerEvent('BUFFERING', { isBuffering: true });
+        env.setCurrentTimeSec(7.5);
+        env.dispatchPlayerEvent('BUFFERING', { isBuffering: false });
+        expect(onPlaying).toHaveBeenCalledTimes(4);
+        expect(onPlaying).toHaveBeenLastCalledWith(7.5);
+
+        // Arm pending rVFC + 80 ms fallback timer, then unsubscribe() removes all 5 native listeners and cancels both
+        env.dispatchPlayerEvent('PAUSE');
+        env.setPlayerState('PLAYING');
+        video.dispatch('playing');
+
+        const pendingHandle = video.getLastFrameHandle();
+
+        expect(video.getListenerCount('emptied')).toBe(1);
+        expect(video.getListenerCount('loadstart')).toBe(1);
+        expect(video.getListenerCount('loadeddata')).toBe(1);
+        expect(video.getListenerCount('playing')).toBe(1);
+        expect(video.getListenerCount('timeupdate')).toBe(1);
+
+        unsubscribe();
+
+        expect(video.getListenerCount('emptied')).toBe(0);
+        expect(video.getListenerCount('loadstart')).toBe(0);
+        expect(video.getListenerCount('loadeddata')).toBe(0);
+        expect(video.getListenerCount('playing')).toBe(0);
+        expect(video.getListenerCount('timeupdate')).toBe(0);
+        expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(
+            pendingHandle
+        );
+
+        vi.advanceTimersByTime(100);
+        video.dispatch('playing');
+        video.dispatch('loadeddata');
+        video.dispatch('timeupdate');
+        expect(onPlaying).toHaveBeenCalledTimes(4);
+        expect(onTimeUpdate).toHaveBeenCalledTimes(1);
+
+        // Media element stub exposing addEventListener without removeEventListener degrades safely
+        const addOnlyVideo = {
+            addEventListener: vi.fn(),
+            tagName: 'VIDEO'
+        };
+
+        vi.stubGlobal('document', {
+            getElementById: (id: string): unknown =>
+                id === 'video-player' ? addOnlyVideo : null,
+            querySelector: (): unknown => null
+        });
+
+        const unsubAddOnly = runtime.subscribePlayerEvents({
+            onBuffering: vi.fn(),
+            onError: vi.fn(),
+            onLoadComplete: vi.fn(),
+            onMediaFinished: vi.fn(),
+            onPaused: vi.fn(),
+            onPlaying: vi.fn(),
+            onTimeUpdate: vi.fn()
+        });
+
+        expect(addOnlyVideo.addEventListener).not.toHaveBeenCalled();
+        unsubAddOnly();
+    });
+
+    test('enforces stale teardown barrier across hot switches, protects armed 80 ms fallback from weaker CAF events, preserves timers on recoverable errors, cleans up stop/load rejection, and guards audio-only/live streams', async () => {
+        vi.useFakeTimers();
+
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+        const video = installMockNativeVideo({
+            currentTime: 0,
+            paused: true,
+            readyState: 0,
+            videoWidth: 1920
+        });
+        const onError = vi.fn();
+        const onPaused = vi.fn();
+        const onPlaying = vi.fn();
+        const onTimeUpdate = vi.fn();
+
+        const unsubscribe = runtime.subscribePlayerEvents({
+            onBuffering: vi.fn(),
+            onError,
+            onLoadComplete: vi.fn(),
+            onMediaFinished: vi.fn(),
+            onPaused,
+            onPlaying,
+            onTimeUpdate
+        });
+
+        // 1. Cold start from idle <video> (readyState: 0, currentTime: 0, paused: true) does NOT arm teardown barrier
+        env.setPlayerState('IDLE');
+        env.setCurrentTimeSec(0);
+        await runtime.loadMedia(createLoadSpec());
+
+        video.element.readyState = 3;
+        video.element.paused = false;
+        video.element.currentTime = 0.04;
+        video.dispatch('playing');
+
+        // 2. Delayed CAF LOADED_DATA, PLAYER_LOAD_COMPLETE, and native loadeddata MUST NOT cancel the armed rVFC or 80 ms fallback timer
+        const armedHandle = video.getLastFrameHandle();
+
+        env.dispatchPlayerEvent('LOADED_DATA');
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+        video.dispatch('loadeddata');
+        expect(video.cancelVideoFrameCallback).not.toHaveBeenCalledWith(
+            armedHandle
+        );
+
+        // 3. Recoverable CAF ERROR mid-startup MUST NOT wipe out the armed 80 ms fallback timer
+        env.dispatchPlayerEvent('ERROR', {
+            detailedErrorCode: 104,
+            severity: 1
+        });
+        expect(onError).toHaveBeenLastCalledWith({
+            currentMediaTimeSec: 0,
+            detailedErrorCode: '104',
+            recoverable: true
+        });
+        expect(video.cancelVideoFrameCallback).not.toHaveBeenCalledWith(
+            armedHandle
+        );
+
+        vi.advanceTimersByTime(80);
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+        expect(onPlaying).toHaveBeenLastCalledWith(0.04);
+
+        // Recoverable CAF ERROR mid-playback MUST NOT re-arm awaitingFirstFrame or wake up native timeupdate
+        env.dispatchPlayerEvent('ERROR', {
+            detailedErrorCode: 105,
+            severity: 1
+        });
+        video.element.currentTime = 30;
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).not.toHaveBeenCalled();
+
+        // Delayed CAF PLAYING after recoverable error stays deduplicated
+        env.dispatchPlayerEvent('PLAYING');
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+
+        // 4. Hot switch from active playing Movie A (readyState: 4, paused: false, currentTime: 600) to Movie B blocks stale Movie A events & domTime
+        // Even when playerManager.load() synchronously emits CAF MEDIA_FINISHED('INTERRUPTED') for outgoing Movie A!
+        video.element.readyState = 4;
+        video.element.paused = false;
+        video.element.currentTime = 600;
+        env.setPlayerState('IDLE');
+        env.setCurrentTimeSec(0);
+        env.mocks.load.mockImplementationOnce(() => {
+            env.dispatchPlayerEvent('MEDIA_FINISHED', {
+                currentMediaTime: 600,
+                endedReason: 'INTERRUPTED'
+            });
+
+            return Promise.resolve();
+        });
+        await runtime.loadMedia(createLoadSpec());
+
+        // Subsequent PLAYER_LOADING while awaitingMediaReset is already true keeps barrier armed
+        env.dispatchPlayerEvent('PLAYER_LOADING');
+        video.dispatch('timeupdate');
+        video.dispatch('loadeddata');
+        video.dispatch('playing');
+        expect(onTimeUpdate).not.toHaveBeenCalled();
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+
+        // readBestCurrentTimeSec skips Movie A's stale domTime (600s) while awaitingMediaReset is true
+        env.dispatchPlayerEvent('PAUSE');
+        expect(onPaused).toHaveBeenLastCalledWith(0);
+
+        // Even if CAF PLAYING arrives before emptied/loadstart, stale domTime (600s) is skipped and barrier clears cleanly
+        env.dispatchPlayerEvent('PLAYING');
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+        expect(onPlaying).toHaveBeenLastCalledWith(0);
+
+        // Check each independent condition of hasActiveOutgoingMedia:
+        // (a) undefined readyState + NaN currentTime + paused: true -> no barrier
+        delete video.element.readyState;
+        video.element.currentTime = Number.NaN;
+        video.element.paused = true;
+        await runtime.loadMedia(createLoadSpec());
+        video.element.readyState = 3;
+        video.element.paused = false;
+        video.element.currentTime = 1.1;
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(1);
+        expect(onTimeUpdate).toHaveBeenLastCalledWith(1.1);
+
+        // (b) readyState: 1 with currentTime: 0, paused: true -> arms barrier; CAF PLAYER_LOAD_COMPLETE clears it
+        video.element.readyState = 1;
+        video.element.currentTime = 0;
+        video.element.paused = true;
+        await runtime.loadMedia(createLoadSpec());
+        video.element.readyState = 3;
+        video.element.paused = false;
+        video.element.currentTime = 2.2;
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(1);
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(2);
+        expect(onTimeUpdate).toHaveBeenLastCalledWith(2.2);
+
+        // (c) readyState: 0 with currentTime: 12, paused: true -> arms barrier; CAF LOADED_DATA clears it
+        video.element.readyState = 0;
+        video.element.currentTime = 12;
+        video.element.paused = true;
+        await runtime.loadMedia(createLoadSpec());
+        video.element.readyState = 3;
+        video.element.paused = false;
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(2);
+        env.dispatchPlayerEvent('LOADED_DATA');
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(3);
+
+        // (d) readyState: 0, currentTime: 0, paused: false -> arms barrier; native loadstart clears it
+        video.element.readyState = 0;
+        video.element.currentTime = 0;
+        video.element.paused = false;
+        await runtime.loadMedia(createLoadSpec());
+        video.element.readyState = 3;
+        video.element.currentTime = 3.3;
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(3);
+        video.dispatch('loadstart');
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(4);
+        expect(onTimeUpdate).toHaveBeenLastCalledWith(3.3);
+
+        // 5. stop() cancels armed rVFC + 80 ms fallback timer and disarms awaitingFirstFrame
+        video.dispatch('playing');
+
+        const stopHandle = video.getLastFrameHandle();
+
+        runtime.stop();
+        expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(stopHandle);
+        vi.advanceTimersByTime(100);
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(4);
+
+        // 6. loadMedia() rejection triggers stopHooks, disarms awaitingFirstFrame & awaitingMediaReset, and rethrows
+        video.element.readyState = 4;
+        video.element.paused = false;
+        video.element.currentTime = 50;
+        env.mocks.load.mockRejectedValueOnce(new Error('CAF load rejected'));
+        await expect(runtime.loadMedia(createLoadSpec())).rejects.toThrow(
+            'CAF load rejected'
+        );
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(4);
+
+        // 7. Non-recoverable CAF ERROR cancels armed timers and disarms awaitingFirstFrame
+        video.element.readyState = 0;
+        video.element.currentTime = 0;
+        video.element.paused = true;
+        await runtime.loadMedia(createLoadSpec());
+        video.element.readyState = 3;
+        video.element.paused = false;
+        video.element.currentTime = 0.5;
+        video.dispatch('playing');
+
+        const fatalErrHandle = video.getLastFrameHandle();
+
+        env.dispatchPlayerEvent('ERROR', {
+            detailedErrorCode: 901,
+            severity: 2
+        });
+        expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(
+            fatalErrHandle
+        );
+        vi.advanceTimersByTime(100);
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+        video.dispatch('timeupdate');
+        expect(onTimeUpdate).toHaveBeenCalledTimes(4);
+
+        // 8. Audio-only MediaLoadSpec (contentType audio/*) triggers instant 0 ms reveal even with non-zero videoWidth / low readyState
+        video.element.readyState = 0;
+        video.element.currentTime = 0;
+        video.element.paused = true;
+        await runtime.loadMedia(
+            createLoadSpec({
+                contentType: 'AUDIO/FLAC',
+                streamType: 'BUFFERED'
+            })
+        );
+        video.element.readyState = 1;
+        video.element.videoWidth = 1920;
+        video.element.paused = false;
+        video.element.currentTime = 0.12;
+        video.requestVideoFrameCallback.mockClear();
+        video.dispatch('playing');
+        expect(onPlaying).toHaveBeenCalledTimes(3);
+        expect(onPlaying).toHaveBeenLastCalledWith(0.12);
+        expect(video.requestVideoFrameCallback).not.toHaveBeenCalled();
+
+        // 9. LIVE MediaLoadSpec does NOT prematurely reveal at 0 ms when videoWidth === 0 and skips raw domTime fallback
+        video.element.readyState = 0;
+        video.element.currentTime = 0;
+        video.element.paused = true;
+        await runtime.loadMedia(
+            createLoadSpec({
+                contentType: 'application/x-mpegurl',
+                streamType: 'LIVE'
+            })
+        );
+        video.element.readyState = 3;
+        video.element.videoWidth = 0;
+        video.element.paused = false;
+        video.element.currentTime = 3600;
+        env.setCurrentTimeSec(0);
+        video.requestVideoFrameCallback.mockClear();
+        video.dispatch('playing');
+        expect(onPlaying).toHaveBeenCalledTimes(3);
+        expect(video.requestVideoFrameCallback).toHaveBeenCalledTimes(1);
+
+        video.flushNextVideoFrame();
+        expect(onPlaying).toHaveBeenCalledTimes(4);
+        // Raw Shaka live DVR domTime (3600s) is skipped when cafTime === 0
+        expect(onPlaying).toHaveBeenLastCalledWith(0);
+
+        unsubscribe();
     });
 
     test('subscribes to READY, SENDER_CONNECTED, SENDER_DISCONNECTED, SHUTDOWN, and SYSTEM_VOLUME_CHANGED system events and unsubscribes all 5', () => {
