@@ -11,25 +11,75 @@ import type { JellyfinItem, RepeatMode } from '../jellyfin/types';
 import type { RawDeviceCapabilities } from './capabilityProbe';
 import type {
     CastAuthHeaderProvider,
+    CastBufferProfile,
     CastCustomMessageEvent,
     CastDeviceUiCapabilities,
     CastInterceptorHandlers,
     CastPlayerEventCallbacks,
     CastQueueSyncItem,
     CastRuntimePort,
-    CastSystemEventCallbacks
+    CastSystemEventCallbacks,
+    CastTextTrackInfo
 } from './types';
 
 const DEFAULT_AUTO_PAUSE_DURATION_SEC = 1;
 const DEFAULT_AUTO_RESUME_DURATION_SEC = 5;
-const DEFAULT_BUFFER_BEHIND_SEC = 10;
-const DEFAULT_BUFFERING_GOAL_SEC = 20;
 const DEFAULT_SEGMENT_RETRY_LIMIT = 3;
-const HIGH_BITRATE_BUFFER_BEHIND_SEC = 6;
-const HIGH_BITRATE_BUFFERING_GOAL_SEC = 12;
 const HIGH_BITRATE_THRESHOLD_BPS = 15_000_000;
 const MAX_PLAYBACK_RATE = 2;
 const MIN_PLAYBACK_RATE = 0.5;
+
+interface ShakaBufferBounds {
+    readonly bufferBehind: number;
+    readonly bufferingGoal: number;
+    readonly rebufferingGoal: number;
+}
+
+interface ShakaBufferProfileSpec {
+    readonly highBitrate: ShakaBufferBounds;
+    readonly standard: ShakaBufferBounds;
+}
+
+const SHAKA_BUFFER_PROFILES: Readonly<
+    Record<CastBufferProfile, ShakaBufferProfileSpec>
+> = Object.freeze({
+    balanced: Object.freeze({
+        highBitrate: Object.freeze({
+            bufferBehind: 4,
+            bufferingGoal: 8,
+            rebufferingGoal: 2
+        }),
+        standard: Object.freeze({
+            bufferBehind: 10,
+            bufferingGoal: 20,
+            rebufferingGoal: 2
+        })
+    }),
+    fast: Object.freeze({
+        highBitrate: Object.freeze({
+            bufferBehind: 3,
+            bufferingGoal: 6,
+            rebufferingGoal: 1
+        }),
+        standard: Object.freeze({
+            bufferBehind: 6,
+            bufferingGoal: 12,
+            rebufferingGoal: 1
+        })
+    }),
+    stable: Object.freeze({
+        highBitrate: Object.freeze({
+            bufferBehind: 4,
+            bufferingGoal: 10,
+            rebufferingGoal: 3
+        }),
+        standard: Object.freeze({
+            bufferBehind: 12,
+            bufferingGoal: 24,
+            rebufferingGoal: 3
+        })
+    })
+});
 
 type CastMetadataInstance =
     | framework.messages.AudiobookChapterMediaMetadata
@@ -55,12 +105,40 @@ interface CastMediaPlayerElement extends HTMLElement {
 }
 
 /**
- * Locate the inner media element hosted by `<cast-media-player>` when available in the DOM.
+ * Check whether a DOM element is a directly playable HTMLMediaElement (e.g. pure `<video>`).
+ * @param element - Candidate DOM node or test stub.
+ * @returns True when the element is an HTMLMediaElement or video-like node.
+ */
+function isDirectMediaElement(element: unknown): element is VideoFrameElement {
+    if (!isRecord(element)) {
+        return false;
+    }
+
+    if (
+        typeof HTMLMediaElement !== 'undefined' &&
+        element instanceof HTMLMediaElement
+    ) {
+        return true;
+    }
+
+    return (
+        typeof element['play'] === 'function' || element['tagName'] === 'VIDEO'
+    );
+}
+
+/**
+ * Locate the pure `<video id="video-player">` element or fall back to `<cast-media-player>`.
  * @returns VideoFrameElement or null when no media element is attached.
  */
 function resolveCastMediaElement(): VideoFrameElement | null {
     if (typeof document === 'undefined') {
         return null;
+    }
+
+    const byId: unknown = document.getElementById('video-player');
+
+    if (isDirectMediaElement(byId)) {
+        return byId;
     }
 
     const playerEl =
@@ -414,22 +492,21 @@ function resolveEstimatedBitrateBps(
  * @param highBitrate - True for high-bitrate 4K/HD streams (>= 15 Mbps) requiring tighter MSE memory bounds.
  * @param autoResumeDurationSec - Active auto-resume threshold in seconds.
  * @param bandwidthHintBps - Positive measured bandwidth estimate in bps, or null.
+ * @param bufferProfile - Active Shaka buffer profile ('fast', 'balanced', or 'stable').
  * @returns Read-only Shaka configuration record.
  */
 function buildShakaConfig(
     highBitrate: boolean,
     autoResumeDurationSec: number,
-    bandwidthHintBps: number | null
+    bandwidthHintBps: number | null,
+    bufferProfile: CastBufferProfile
 ): Readonly<Record<string, unknown>> {
-    const baseBufferingGoal = highBitrate
-        ? HIGH_BITRATE_BUFFERING_GOAL_SEC
-        : DEFAULT_BUFFERING_GOAL_SEC;
+    const profileSpec = SHAKA_BUFFER_PROFILES[bufferProfile];
+    const bounds = highBitrate ? profileSpec.highBitrate : profileSpec.standard;
     const streaming = {
-        bufferBehind: highBitrate
-            ? HIGH_BITRATE_BUFFER_BEHIND_SEC
-            : DEFAULT_BUFFER_BEHIND_SEC,
-        bufferingGoal: Math.max(baseBufferingGoal, autoResumeDurationSec),
-        rebufferingGoal: 2,
+        bufferBehind: bounds.bufferBehind,
+        bufferingGoal: Math.max(bounds.bufferingGoal, autoResumeDurationSec),
+        rebufferingGoal: bounds.rebufferingGoal,
         retryParameters: {
             backoffFactor: 2,
             baseDelay: 500,
@@ -460,6 +537,7 @@ function buildShakaConfig(
 export function createCafRuntime(): CastRuntimePort {
     const context = cast.framework.CastReceiverContext.getInstance();
     const playerManager = context.getPlayerManager();
+    let activeBufferProfile: CastBufferProfile = 'balanced';
     let activePlaybackConfig: framework.PlaybackConfig | null = null;
     let authProvider: CastAuthHeaderProvider | null = null;
     let handlingLocalRateRequest = false;
@@ -747,6 +825,25 @@ export function createCafRuntime(): CastRuntimePort {
         },
         getRawDeviceCapabilities: (): RawDeviceCapabilities =>
             readRawDeviceCapabilities(),
+        getTextTracks: (): readonly CastTextTrackInfo[] => {
+            try {
+                return Object.freeze(
+                    playerManager
+                        .getTextTracksManager()
+                        .getTracks()
+                        .map((track) =>
+                            Object.freeze({
+                                ...(track.language !== undefined
+                                    ? { language: track.language }
+                                    : {}),
+                                trackId: track.trackId
+                            })
+                        )
+                );
+            } catch {
+                return Object.freeze([]);
+            }
+        },
         installInterceptors: (
             handlers: CastInterceptorHandlers
         ): (() => void) => {
@@ -1006,6 +1103,19 @@ export function createCafRuntime(): CastRuntimePort {
         sendCustomMessage: (namespace: string, message: BusMessage): void => {
             context.sendCustomMessage(namespace, undefined, message);
         },
+        setApplicationState: (statusText: string): void => {
+            const trimmed = statusText.trim();
+
+            if (!trimmed) {
+                return;
+            }
+
+            try {
+                context.setApplicationState(trimmed);
+            } catch {
+                return;
+            }
+        },
         setAuthHeaderProvider: (
             provider: CastAuthHeaderProvider | null
         ): void => {
@@ -1020,6 +1130,18 @@ export function createCafRuntime(): CastRuntimePort {
 
             if (activePlaybackConfig) {
                 activePlaybackConfig.autoResumeDuration = seconds;
+            }
+        },
+        setBufferProfile: (profile: CastBufferProfile): void => {
+            activeBufferProfile = profile;
+
+            if (activePlaybackConfig) {
+                activePlaybackConfig.shakaConfig = buildShakaConfig(
+                    false,
+                    pendingAutoResumeDurationSec,
+                    streamingBandwidthHintBps,
+                    activeBufferProfile
+                );
             }
         },
         setPlaybackRate: (rate: number): void => {
@@ -1056,8 +1178,6 @@ export function createCafRuntime(): CastRuntimePort {
         },
         start: (): void => {
             const { Command } = cast.framework.messages;
-            const { Controls, ControlsButton, ControlsSlot } =
-                cast.framework.ui;
             const playbackConfig = new cast.framework.PlaybackConfig();
 
             playbackConfig.autoPauseDuration = DEFAULT_AUTO_PAUSE_DURATION_SEC;
@@ -1073,7 +1193,8 @@ export function createCafRuntime(): CastRuntimePort {
             playbackConfig.shakaConfig = buildShakaConfig(
                 false,
                 pendingAutoResumeDurationSec,
-                streamingBandwidthHintBps
+                streamingBandwidthHintBps,
+                activeBufferProfile
             );
             playbackConfig.manifestRequestHandler = applyAuthHeader;
             playbackConfig.segmentRequestHandler = applyAuthHeader;
@@ -1100,7 +1221,8 @@ export function createCafRuntime(): CastRuntimePort {
                             shakaConfig: buildShakaConfig(
                                 isHighBitrate,
                                 pendingAutoResumeDurationSec,
-                                streamingBandwidthHintBps
+                                streamingBandwidthHintBps,
+                                activeBufferProfile
                             )
                         }
                     );
@@ -1117,6 +1239,7 @@ export function createCafRuntime(): CastRuntimePort {
 
             options.disableIdleTimeout = false;
             options.playbackConfig = playbackConfig;
+            options.skipMplLoad = true;
             options.supportedCommands =
                 Command.ALL_BASIC_MEDIA |
                 Command.QUEUE_NEXT |
@@ -1124,31 +1247,15 @@ export function createCafRuntime(): CastRuntimePort {
                 Command.STREAM_TRANSFER |
                 Command.EDIT_TRACKS |
                 Command.PLAYBACK_RATE;
+            options.useShakaForHls = true;
+
+            const mediaEl = resolveCastMediaElement();
+
+            if (mediaEl) {
+                options.mediaElement = mediaEl;
+            }
 
             context.start(options);
-
-            const caps = readRawDeviceCapabilities();
-            const controls = Controls.getInstance();
-
-            controls.clearDefaultSlotAssignments();
-            controls.assignButton(
-                ControlsSlot.SLOT_SECONDARY_1,
-                caps.touchInputSupported
-                    ? ControlsButton.CAPTIONS
-                    : ControlsButton.QUEUE_PREV
-            );
-            controls.assignButton(
-                ControlsSlot.SLOT_PRIMARY_1,
-                ControlsButton.SEEK_BACKWARD_30
-            );
-            controls.assignButton(
-                ControlsSlot.SLOT_PRIMARY_2,
-                ControlsButton.SEEK_FORWARD_30
-            );
-            controls.assignButton(
-                ControlsSlot.SLOT_SECONDARY_2,
-                ControlsButton.QUEUE_NEXT
-            );
         },
         stop: (): void => {
             playerManager.stop();
@@ -1210,7 +1317,9 @@ export function createCafRuntime(): CastRuntimePort {
                         : true;
 
                 if (isBuffering) {
-                    callbacks.onBuffering();
+                    if (playerManager.getPlayerState() !== 'PAUSED') {
+                        callbacks.onBuffering();
+                    }
 
                     return;
                 }

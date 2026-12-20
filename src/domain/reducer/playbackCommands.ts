@@ -27,7 +27,10 @@ import {
 } from '../reporting';
 import { evaluateMediaSegments, formatSegmentSkipLabel } from '../segments';
 import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
-import { resolveSubtitleSwitchAction } from '../subtitles';
+import {
+    resolveSubtitleSwitchAction,
+    type SubtitleSwitchAction
+} from '../subtitles';
 import { resolveTrickplayPreview } from '../trickplay';
 import {
     beginQueueStep,
@@ -41,9 +44,13 @@ import {
     createClearedPlaybackFields,
     createOsdToast,
     createStartLoadingFields,
+    getClientSubtitleOptions,
     maybeCloseLiveStreamEffect,
+    OSD_STATUS_TOAST_DURATION_MS,
     OSD_TOAST_DURATION_MS,
+    pausePhoto,
     PHOTO_CAPTION_DURATION_MS,
+    recordBreadcrumb,
     type ReduceResult,
     resolveNextCinemaIntroFeatureTitle,
     SEGMENT_TOAST_DURATION_MS,
@@ -78,43 +85,6 @@ function formatStreamTrackLabel(
     }
 
     return `${fallbackPrefix} ${index}`;
-}
-
-/**
- * Pause an active photo slideshow directly in the reducer without invoking CAF video playback controls.
- * @param state - Current ReceiverState displaying a photo.
- * @param nowMs - Current timestamp in milliseconds.
- * @returns Frozen ReduceResult transitioning to paused with slideshow timers cancelled.
- */
-function pausePhoto(state: ReceiverState, nowMs: number): ReduceResult {
-    const nextState: ReceiverState = {
-        ...state,
-        bufferingSinceMs: null,
-        pausedSinceMs: nowMs,
-        phase: 'paused'
-    };
-    const { params, senderData } = buildProgressPair(nextState, 0);
-    const effects: ReceiverEffect[] = [
-        { timerId: 'photo_slide', type: 'CancelOverlayTimer' },
-        { timerId: 'photo_caption', type: 'CancelOverlayTimer' },
-        {
-            broadcastType: 'playstatechange',
-            params,
-            reportToServer: Boolean(nextState.session.itemId),
-            senderData,
-            type: 'ReportProgress'
-        }
-    ];
-
-    if (state.preferences.pauseDimDelaySec > 0) {
-        effects.push({
-            delayMs: state.preferences.pauseDimDelaySec * 1_000,
-            timerId: 'pause_dim',
-            type: 'ScheduleOverlayTimer'
-        });
-    }
-
-    return transition(nextState, effects);
 }
 
 /**
@@ -403,12 +373,20 @@ export function handleInstantMixRequested(
  * Stop active playback and invalidate in-flight loads, clearing mediaSource to prevent leaked stats while preserving IDs for CAF's subsequent MediaFinished.
  * @param state - Current ReceiverState.
  * @param event - Incoming StopRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleStopRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'StopRequested' }>
+    event: Extract<ReceiverEvent, { type: 'StopRequested' }>,
+    nowMs: number
 ): ReduceResult {
+    const breadcrumbs = recordBreadcrumb(
+        state,
+        'stop',
+        event.fromNativeCaf ? 'caf' : 'command',
+        nowMs
+    );
     const effects: ReceiverEffect[] = [
         ...cancelErrorTimers(),
         { timerId: 'buffering', type: 'CancelOverlayTimer' },
@@ -440,6 +418,7 @@ export function handleStopRequested(
             {
                 ...state,
                 ...createClearedPlaybackFields(),
+                breadcrumbs,
                 loadGeneration: state.loadGeneration + 1,
                 overlayIntent: 'waiting',
                 pendingItem: null,
@@ -481,6 +460,7 @@ export function handleStopRequested(
         {
             ...state,
             ...createClearedPlaybackFields(),
+            breadcrumbs,
             loadGeneration: state.loadGeneration + 1,
             overlayIntent: 'waiting',
             pendingItem: null,
@@ -565,6 +545,32 @@ export function handlePhotoAdvanceRequested(
         return transition(state);
     }
 
+    if (state.sleepTimer?.mode === 'end_of_item') {
+        const osd = createOsdToast(
+            'sleep',
+            'amber',
+            t('sleepTimerTriggered', state.locale),
+            nowMs,
+            OSD_STATUS_TOAST_DURATION_MS
+        );
+
+        return pausePhoto(
+            {
+                ...state,
+                breadcrumbs: recordBreadcrumb(
+                    state,
+                    'sleep_timer',
+                    'expired',
+                    nowMs
+                ),
+                osdToast: osd.toast,
+                sleepTimer: null
+            },
+            nowMs,
+            [{ type: 'CancelSleepTimer' }, osd.effect]
+        );
+    }
+
     const step = advanceQueue(state.queue, state.repeatMode);
 
     if (
@@ -646,11 +652,13 @@ export function handleQueueItemsInsertedNext(
  * Remove a queue item by zero-based index, invalidating prefetch and syncing CAF queue metadata.
  * @param state - Current ReceiverState.
  * @param event - Incoming RemoveQueueItemRequested event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleRemoveQueueItemRequested(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'RemoveQueueItemRequested' }>
+    event: Extract<ReceiverEvent, { type: 'RemoveQueueItemRequested' }>,
+    nowMs: number
 ): ReduceResult {
     const nextQueue = removeQueueItem(state.queue, event.index);
 
@@ -678,10 +686,14 @@ export function handleRemoveQueueItemRequested(
             );
         }
 
-        const stopResult = handleStopRequested(state, {
-            fromNativeCaf: false,
-            type: 'StopRequested'
-        });
+        const stopResult = handleStopRequested(
+            state,
+            {
+                fromNativeCaf: false,
+                type: 'StopRequested'
+            },
+            nowMs
+        );
 
         return transition(stopResult.state, [
             ...stopResult.effects,
@@ -1185,12 +1197,26 @@ export function handleSetSubtitleStreamIndexRequested(
         event.index != null && event.index !== -1
             ? getStreamByIndex(mediaStreams, 'Subtitle', event.index)
             : undefined;
-    const action = resolveSubtitleSwitchAction(
+    const rawAction = resolveSubtitleSwitchAction(
         currentStream,
         event.index,
         targetStream,
         state.auth?.serverAddress ?? ''
     );
+    const clientSubOpts = getClientSubtitleOptions(
+        state.preferences,
+        state.recovery.overrides
+    );
+    const action: SubtitleSwitchAction =
+        rawAction.kind === 'apply-client' &&
+        ((rawAction.format === 'ass' && !clientSubOpts.allowAss) ||
+            (rawAction.format === 'pgs' && !clientSubOpts.allowPgs) ||
+            (rawAction.format === 'vtt' && !clientSubOpts.allowVtt))
+            ? Object.freeze({
+                  kind: 'reload-stream',
+                  targetIndex: rawAction.trackIndex
+              })
+            : rawAction;
 
     switch (action.kind) {
         case 'noop':
@@ -1398,6 +1424,43 @@ export function handleSkipActiveSegmentRequested(
         (durationSec > 0 && target.endSec >= durationSec - 1);
 
     if (isOutroOrEof) {
+        if (state.sleepTimer?.mode === 'end_of_item') {
+            const osd = createOsdToast(
+                'sleep',
+                'amber',
+                t('sleepTimerTriggered', state.locale),
+                nowMs,
+                OSD_STATUS_TOAST_DURATION_MS
+            );
+            const stopResult = handleStopRequested(
+                state,
+                {
+                    fromNativeCaf: false,
+                    type: 'StopRequested'
+                },
+                nowMs
+            );
+
+            return transition(
+                {
+                    ...stopResult.state,
+                    breadcrumbs: recordBreadcrumb(
+                        stopResult.state,
+                        'sleep_timer',
+                        'expired',
+                        nowMs
+                    ),
+                    osdToast: osd.toast,
+                    sleepTimer: null
+                },
+                [
+                    ...stopResult.effects,
+                    { type: 'CancelSleepTimer' },
+                    osd.effect
+                ]
+            );
+        }
+
         if (getNextQueueItem(state.queue, state.repeatMode)) {
             const nextResult = handleNextTrackRequested(nextState, nowMs);
 
@@ -1425,10 +1488,14 @@ export function handleSkipActiveSegmentRequested(
             ]);
         }
 
-        return handleStopRequested(state, {
-            fromNativeCaf: false,
-            type: 'StopRequested'
-        });
+        return handleStopRequested(
+            state,
+            {
+                fromNativeCaf: false,
+                type: 'StopRequested'
+            },
+            nowMs
+        );
     }
 
     if (state.session.canClientSeek) {

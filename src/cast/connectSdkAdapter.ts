@@ -1,5 +1,9 @@
 import { secondsToTicks } from '../domain/mediaSource';
 import { classifyServerAddress } from '../domain/networkDiagnostics';
+import {
+    parseDeviceProfiles,
+    type ReceiverPreferences
+} from '../domain/preferences';
 import type { PlayOptions, ReceiverEvent } from '../domain/state';
 import type { SubtitleAppearance } from '../domain/subtitles';
 import {
@@ -698,6 +702,62 @@ export function translateTinkerNorthMessage(
                 ]),
                 kind: 'events'
             });
+        case 'SetSleepTimer': {
+            const rawMode = readString(params, 'mode');
+
+            if (
+                rawMode !== 'end_of_item' &&
+                rawMode !== 'minutes' &&
+                rawMode !== 'off'
+            ) {
+                return Object.freeze({
+                    error: 'SetSleepTimer requires a valid mode (off, minutes, or end_of_item)',
+                    kind: 'error'
+                });
+            }
+
+            const minutes = readNumber(params, 'minutes');
+
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        ...(minutes !== undefined ? { minutes } : {}),
+                        mode: rawMode,
+                        type: 'SleepTimerRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        }
+        case 'ReloadPreferences':
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({ type: 'ReloadPreferencesRequested' })
+                ]),
+                kind: 'events'
+            });
+        case 'PreviewPreferences': {
+            if (!isRecord(rawOptions)) {
+                return Object.freeze({
+                    error: 'PreviewPreferences requires an options object',
+                    kind: 'error'
+                });
+            }
+
+            const patch: Partial<ReceiverPreferences> =
+                parseDeviceProfiles({ preview: rawOptions })['preview'] ??
+                Object.freeze({});
+
+            return Object.freeze({
+                events: Object.freeze([
+                    Object.freeze({
+                        patch,
+                        type: 'PreviewPreferencesRequested'
+                    })
+                ]),
+                kind: 'events'
+            });
+        }
         default:
             return Object.freeze({
                 error: command

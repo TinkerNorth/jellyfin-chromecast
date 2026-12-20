@@ -1,10 +1,16 @@
+import type { MaxResolutionCap } from './preferences';
+
 export interface CapabilityOverrides {
+    readonly disableAssSubtitles?: boolean;
     readonly disableAv1: boolean;
     readonly disableClientSubtitles: boolean;
     readonly disableDolbyVision?: boolean;
     readonly disableHdr: boolean;
     readonly disableHevc: boolean;
+    readonly disablePgsSubtitles?: boolean;
     readonly disableSurround: boolean;
+    readonly forceStereoDownmix?: boolean;
+    readonly maxResolutionCap?: MaxResolutionCap;
 }
 
 export interface RecoveryState {
@@ -27,12 +33,16 @@ export type RecoveryStep =
       }>;
 
 export const EMPTY_CAPABILITY_OVERRIDES: CapabilityOverrides = Object.freeze({
+    disableAssSubtitles: false,
     disableAv1: false,
     disableClientSubtitles: false,
     disableDolbyVision: false,
     disableHdr: false,
     disableHevc: false,
-    disableSurround: false
+    disablePgsSubtitles: false,
+    disableSurround: false,
+    forceStereoDownmix: false,
+    maxResolutionCap: 'auto'
 });
 
 /**
@@ -57,21 +67,46 @@ export function createInitialRecoveryState(): RecoveryState {
 export function mergeCapabilityOverrides(
     recoveryOverrides: CapabilityOverrides,
     prefs: Readonly<{
+        disableDolbyVision?: boolean;
+        disableHevc?: boolean;
+        enableAssSubtitles?: boolean;
         enableClientSubtitles: boolean;
         enableHdr: boolean;
+        enablePgsSubtitles?: boolean;
         enableSurroundSound: boolean;
+        forceStereoDownmix?: boolean;
+        maxResolutionCap?: MaxResolutionCap;
     }>
 ): CapabilityOverrides {
+    const baseCap = recoveryOverrides.maxResolutionCap ?? 'auto';
+    const maxResolutionCap =
+        prefs.maxResolutionCap && prefs.maxResolutionCap !== 'auto'
+            ? prefs.maxResolutionCap
+            : baseCap;
+
     return Object.freeze({
+        disableAssSubtitles:
+            Boolean(recoveryOverrides.disableAssSubtitles) ||
+            prefs.enableAssSubtitles === false,
         disableAv1: recoveryOverrides.disableAv1,
         disableClientSubtitles:
             recoveryOverrides.disableClientSubtitles ||
             !prefs.enableClientSubtitles,
-        disableDolbyVision: Boolean(recoveryOverrides.disableDolbyVision),
+        disableDolbyVision:
+            Boolean(recoveryOverrides.disableDolbyVision) ||
+            Boolean(prefs.disableDolbyVision),
         disableHdr: recoveryOverrides.disableHdr || !prefs.enableHdr,
-        disableHevc: recoveryOverrides.disableHevc,
+        disableHevc:
+            recoveryOverrides.disableHevc || Boolean(prefs.disableHevc),
+        disablePgsSubtitles:
+            Boolean(recoveryOverrides.disablePgsSubtitles) ||
+            prefs.enablePgsSubtitles === false,
         disableSurround:
-            recoveryOverrides.disableSurround || !prefs.enableSurroundSound
+            recoveryOverrides.disableSurround || !prefs.enableSurroundSound,
+        forceStereoDownmix:
+            Boolean(recoveryOverrides.forceStereoDownmix) ||
+            Boolean(prefs.forceStereoDownmix),
+        maxResolutionCap
     });
 }
 

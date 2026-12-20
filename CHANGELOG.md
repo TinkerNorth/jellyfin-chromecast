@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.0] - 2026-12-20
+
+### Added
+
+- **Pure `<video id="video-player">` Player & Custom Input Controller**: Replaced `<cast-media-player>` and Google's `.tv-overlay` Shadow DOM (eliminating the ghost pause button and duplicate overlays) with direct CAF v3 `<video id="video-player">` attachment (`options.mediaElement`, `options.skipMplLoad = true`, `options.useShakaForHls = true`) plus a dedicated D-pad/keyboard and touch transport controller (`src/ui/inputController.ts`, `#touch-controls` hidden on non-touch TVs).
+- **On-Demand Lazy External WebVTT & Unified Canvas Subtitle Engine**: Stopped Shaka from eagerly downloading all external `.vtt` subtitle tracks on episode start by keeping metadata-only tracks in CAF while rendering external WebVTT/SRT lazily through a zero-DOM, XSS-safe parser (`src/subtitles/vttParser.ts`) and Chrome-90-safe canvas compositor (`src/subtitles/canvasSubtitleRenderer.ts`) alongside ASS/SSA and Blu-ray PGS. Added full receiver subtitle styling overrides (`subtitleOverrideMode`, `subtitleFontSize`, `subtitleTextColor`, `subtitleEdgeStyle`, `subtitleBgOpacity`, `subtitleVerticalOffset`) plus automatic **HDR subtitle brightness dimming** (`subtitleHdrDimming`).
+- **Enriched Pause HUD**: Added a custom Nord Frost pause emblem (`#pause-emblem`), chapter tick markers (`#pause-chapters`) with active chapter highlight on the scrub track, `"Ends at HH:MM"` (`#pause-ends-at`) and remaining time (`#pause-remaining`), active sleep timer pill (`#pause-sleep-badge`), and **Rich vs Minimal** Pause HUD layout (`pauseHudStyle`).
+- **TV Themes & Couch-Distance UI Scale**: Added 4 pure CSS custom-property TV color presets (`nord`, `jellyfin`, `cinema`, `oled`) and 3 couch-distance UI scale presets (`compact`, `standard`, `large`) with zero extra DOM or GPU blur overhead.
+- **Live Cast App Status & On-Device Diagnostics Breadcrumbs**: Wired `context.setApplicationState(...)` for Google Home / Android / iOS Cast tiles and added a 20-entry `sessionStorage`-persisted diagnostic breadcrumb ring buffer (`src/domain/breadcrumbs.ts`) surfaced in Nerd Stats (`#stats-breadcrumbs`) and the Error Screen (`#error-breadcrumbs`).
+- **Binge, Segment, Ambient & Codec/Buffer Controls**: Added `autoPlayNext`, `upNextWindowSec` (`15`/`30`/`45`), `autoSkipOutro`, `codecBadgeDurationSec` (`0`/`3`/`5`/`8`), ambient feed selection (`ambientFeedSource`: `resume`/`latest`/`favorites`/`random`/`branded`), `ambientRotationSec` (`15`/`30`/`60`), `ambientMinimalMode`, and granular codec/HDR/audio/buffer overrides (`disableDolbyVision`, `disableHevc`, `maxResolutionCap`, `forceStereoDownmix`, `enableAssSubtitles`, `enablePgsSubtitles`, `bufferProfile`: `fast`/`balanced`/`stable` within 512 MB Chromecast Ultra ceilings).
+- **Music Equalizer, Large Lyrics, Sleep Timer & Continue Watching Shelf**: Added a lightweight CSS 7-bar music equalizer visualizer (`#music-visualizer`, paused on pause, `display: none` outside Music mode, respects `prefers-reduced-motion`), large synced lyrics (`lyricsFontSize`), Sleep Timer (`off`/`15m`/`30m`/`60m`/`end_of_item` across video, audio, and photo slideshows with Cinema Intro awareness), and a clickable/D-pad-navigable Continue Watching horizontal poster shelf (`#browse-shelf`) on the idle screen.
+- **Per-Device Settings Profiles & Opt-In Live TV Remote Deck (`/settings.html`)**: Added per-TV preference profile overrides stored under `CustomPrefs['deviceProfiles']` (up to 12 profiles, prototype-pollution safe) plus an opt-in **Live TV Remote & Real-Time Preview Deck** (default OFF to preserve instant auto-logout; when enabled, discovers active Cast sessions via `GET /Sessions?activeWithinSeconds=960`, keeps tokens strictly in memory with universal `pagehide` logout, and sends `ToggleStats` plus real-Jellyfin `GeneralCommandType.SendString`-tunneled `PreviewPreferences`, `ReloadPreferences`, and `SetSleepTimer` commands).
+
+### Fixed
+
+- **Permanent `"Buffering…"` overlay during active video playback**: Allowed smooth forward-advancing `PlayerTimeUpdate` ticks (`<= 2.5 s`) to recover `phase: 'buffering'` back to `'playing'` even after `hasRenderedFirstFrame` is true (`src/domain/reducer/playerEvents.ts`), and ignored spurious CAF `BUFFERING` events while `PAUSED` (`src/cast/cafRuntime.ts`), preventing `#rebuffer-scrim` from ever staying stuck over playing video.
+- Fixed external TTML subtitle misclassification, `enableClientSubtitles: false` / `ClientSubtitleLoadFailed` fallback loops on external VTT, native Cast `onEditTracksInfo` HLS in-band track deselection, burned-in (`Encode`) double-subtitle language fallback, live subtitle style updates for CAF HLS tracks, and `MediaCustomData.bitrate` propagation for high-bitrate Shaka MSE buffer selection.
+- Hardened `/settings.html` session hygiene so `window` `pagehide` logs out any owned Jellyfin session even when Live Remote is OFF, resets UI state cleanly for bfcache restoration, clears `#password` immediately after auth, and locks `#live-remote-toggle` while connected.
+
 ## [4.3.3] - 2026-12-20
 
 ### Fixed

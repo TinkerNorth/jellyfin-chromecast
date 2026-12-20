@@ -1030,9 +1030,7 @@ describe('resolvePlaybackForItem', () => {
         const profile = recordedRequests[0]?.DeviceProfile;
 
         expect(profile?.SubtitleProfiles.map((s) => s.Format)).toStrictEqual([
-            'vtt',
-            'vtt',
-            'ttml'
+            'vtt'
         ]);
         expect(
             profile?.CodecProfiles.some(

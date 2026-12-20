@@ -6,6 +6,7 @@ import { buildStreamInfo } from '../mediaSource';
 import { buildMediaLoadSpec } from '../metadata';
 import { reduceReceiver } from '../reducer';
 import { createInitialState, type ReceiverState } from '../state';
+import { deriveViewModel } from '../viewModel';
 
 const CANCEL_ERROR_TIMERS = [
     { timerId: 'error_return', type: 'CancelOverlayTimer' },
@@ -168,6 +169,10 @@ describe('reduceReceiver FSM', () => {
             },
             {
                 type: 'FetchPreferences'
+            },
+            {
+                feedSource: 'resume',
+                type: 'FetchBrowseItems'
             },
             {
                 auth: AUTH,
@@ -964,8 +969,13 @@ describe('reduceReceiver FSM', () => {
         ).state;
 
         const preShutdownGen = activeState.loadGeneration;
-        const activeShutdown = reduceReceiver(
+        const activeWithSleep = reduceReceiver(
             activeState,
+            { minutes: 30, mode: 'minutes', type: 'SleepTimerRequested' },
+            1_500
+        ).state;
+        const activeShutdown = reduceReceiver(
+            activeWithSleep,
             { currentMediaTimeSec: 25, type: 'ShutdownRequested' },
             2_000
         );
@@ -976,31 +986,33 @@ describe('reduceReceiver FSM', () => {
         expect(activeShutdown.state.pendingItem).toBeNull();
         expect(activeShutdown.state.queue.items).toStrictEqual([]);
         expect(activeShutdown.state.session.itemId).toBeNull();
+        expect(activeShutdown.state.sleepTimer).toBeNull();
         expect(activeShutdown.state.loadGeneration).toBe(preShutdownGen + 1);
-        expect(activeShutdown.effects).toHaveLength(12);
-        expect(activeShutdown.effects.slice(0, 4)).toStrictEqual([
+        expect(activeShutdown.effects).toHaveLength(13);
+        expect(activeShutdown.effects.slice(0, 5)).toStrictEqual([
             ...CANCEL_ERROR_TIMERS,
-            { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' }
+            { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
+            { type: 'CancelSleepTimer' }
         ]);
-        expect(activeShutdown.effects[4]).toStrictEqual({
+        expect(activeShutdown.effects[5]).toStrictEqual({
             type: 'StopBackdropRotation'
         });
-        expect(activeShutdown.effects[5]).toStrictEqual({
+        expect(activeShutdown.effects[6]).toStrictEqual({
             type: 'StopTranscoderPing'
         });
-        expect(activeShutdown.effects[6]).toStrictEqual({
+        expect(activeShutdown.effects[7]).toStrictEqual({
             type: 'ClearClientSubtitle'
         });
-        expect(activeShutdown.effects[7]).toStrictEqual({
+        expect(activeShutdown.effects[8]).toStrictEqual({
             type: 'ClearFontAttachments'
         });
-        expect(activeShutdown.effects[8]).toStrictEqual({
+        expect(activeShutdown.effects[9]).toStrictEqual({
             type: 'ClearTrickplayCache'
         });
-        expect(activeShutdown.effects[9]).toStrictEqual({
+        expect(activeShutdown.effects[10]).toStrictEqual({
             type: 'DisconnectWebSocket'
         });
-        expect(activeShutdown.effects[10]).toMatchObject({
+        expect(activeShutdown.effects[11]).toMatchObject({
             keepalive: true,
             params: {
                 IsPaused: false,
@@ -1010,7 +1022,7 @@ describe('reduceReceiver FSM', () => {
             },
             type: 'ReportStopped'
         });
-        expect(activeShutdown.effects[11]).toStrictEqual({
+        expect(activeShutdown.effects[12]).toStrictEqual({
             keepalive: true,
             playSessionId: 'ps-prog-shutdown',
             type: 'StopActiveEncodings'
@@ -1043,12 +1055,12 @@ describe('reduceReceiver FSM', () => {
             3_100
         );
 
-        expect(pausedShutdown.effects[10]).toMatchObject({
+        expect(pausedShutdown.effects[11]).toMatchObject({
             keepalive: true,
             params: { IsPaused: true, PositionTicks: 400_000_000 },
             type: 'ReportStopped'
         });
-        expect(pausedShutdown.effects[11]).toStrictEqual({
+        expect(pausedShutdown.effects[12]).toStrictEqual({
             keepalive: true,
             playSessionId: 'ps-dp-shut',
             type: 'StopActiveEncodings'
@@ -1066,6 +1078,7 @@ describe('reduceReceiver FSM', () => {
             'CancelOverlayTimer',
             'CancelOverlayTimer',
             'CancelOverlayTimer',
+            'CancelSleepTimer',
             'StopBackdropRotation',
             'StopTranscoderPing',
             'ClearClientSubtitle',
@@ -1108,6 +1121,7 @@ describe('reduceReceiver FSM', () => {
         expect(idleShutdown.effects).toStrictEqual([
             ...CANCEL_ERROR_TIMERS,
             { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
+            { type: 'CancelSleepTimer' },
             { type: 'StopBackdropRotation' },
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
@@ -1139,6 +1153,7 @@ describe('reduceReceiver FSM', () => {
         expect(resolvingShutdown.effects).toStrictEqual([
             ...CANCEL_ERROR_TIMERS,
             { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
+            { type: 'CancelSleepTimer' },
             { type: 'StopBackdropRotation' },
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
@@ -1752,6 +1767,10 @@ describe('reduceReceiver FSM', () => {
                 type: 'FetchPreferences'
             },
             {
+                feedSource: 'resume',
+                type: 'FetchBrowseItems'
+            },
+            {
                 auth: { ...AUTH, accessToken: 'token-2' },
                 type: 'ConnectWebSocket'
             }
@@ -2006,7 +2025,16 @@ describe('reduceReceiver FSM', () => {
             1_620
         );
 
-        expect(prefsUiOnly.effects).toStrictEqual([]);
+        expect(prefsUiOnly.effects).toStrictEqual([
+            {
+                profile: 'balanced',
+                type: 'ApplyBufferProfile'
+            },
+            {
+                feedSource: 'resume',
+                type: 'FetchBrowseItems'
+            }
+        ]);
 
         const prefsBitrateChanged = reduceReceiver(
             prefsUiOnly.state,
@@ -2022,8 +2050,16 @@ describe('reduceReceiver FSM', () => {
 
         expect(prefsBitrateChanged.effects).toStrictEqual([
             {
+                profile: 'balanced',
+                type: 'ApplyBufferProfile'
+            },
+            {
                 serverKey: `${AUTH.serverAddress}|${AUTH.accessToken}`,
                 type: 'ReportCapabilities'
+            },
+            {
+                feedSource: 'resume',
+                type: 'FetchBrowseItems'
             }
         ]);
 
@@ -2207,7 +2243,7 @@ describe('reduceReceiver FSM', () => {
             1_300
         );
 
-        expect(readyPgs.state.mediaBadgesVisibleUntilMs).toBe(5_800);
+        expect(readyPgs.state.mediaBadgesVisibleUntilMs).toBe(6_300);
         expect(readyPgs.effects).toContainEqual({
             seconds: 2,
             type: 'SetAutoResumeDuration'
@@ -2272,8 +2308,12 @@ describe('reduceReceiver FSM', () => {
 
         expect(switchToVtt.state.session.subtitleStreamIndex).toBe(2);
         expect(switchToVtt.effects).toStrictEqual([
-            { appearance: null, trackIndex: 2, type: 'ApplyTextTrack' },
-            { type: 'ClearClientSubtitle' },
+            { appearance: null, trackIndex: null, type: 'ApplyTextTrack' },
+            {
+                format: 'vtt',
+                type: 'LoadClientSubtitle',
+                url: 'https://jellyfin.example/subs/en.vtt'
+            },
             { type: 'ClearFontAttachments' },
             { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
         ]);
@@ -2285,7 +2325,7 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(loadCompleteVtt.effects).toStrictEqual([
-            { appearance: null, trackIndex: 2, type: 'ApplyTextTrack' }
+            { appearance: null, trackIndex: null, type: 'ApplyTextTrack' }
         ]);
 
         const switchToEncode = reduceReceiver(
@@ -3733,7 +3773,7 @@ describe('reduceReceiver FSM', () => {
             2_000
         ).state;
 
-        expect(ready.mediaBadgesVisibleUntilMs).toBe(6_500);
+        expect(ready.mediaBadgesVisibleUntilMs).toBe(7_000);
 
         const firstPlaying = reduceReceiver(
             ready,
@@ -3741,7 +3781,7 @@ describe('reduceReceiver FSM', () => {
             10_000
         ).state;
 
-        expect(firstPlaying.mediaBadgesVisibleUntilMs).toBe(14_500);
+        expect(firstPlaying.mediaBadgesVisibleUntilMs).toBe(15_000);
 
         const paused = reduceReceiver(
             firstPlaying,
@@ -3754,7 +3794,7 @@ describe('reduceReceiver FSM', () => {
             25_000
         ).state;
 
-        expect(resumed.mediaBadgesVisibleUntilMs).toBe(14_500);
+        expect(resumed.mediaBadgesVisibleUntilMs).toBe(15_000);
     });
 
     test('handles PlayNext insertion, full queue management, RepeatAll PreviousTrack, and Live TV CloseLiveStream lifecycle', () => {
@@ -5133,7 +5173,7 @@ describe('reduceReceiver FSM', () => {
         expect(skipOutroNext.state.phase).toBe('resolving');
         expect(skipOutroNext.state.queue.currentIndex).toBe(1);
         expect(skipOutroNext.state.segmentToast?.label).toBe(
-            'Abspann übersprungen'
+            'Abspann wird übersprungen'
         );
         expect(skipOutroNext.effects.some((e) => e.type === 'PlayerSeek')).toBe(
             false
@@ -5179,7 +5219,7 @@ describe('reduceReceiver FSM', () => {
         expect(skipOutroPrefetched.state.phase).toBe('loading');
         expect(skipOutroPrefetched.state.session.itemId).toBe('ep-outro-2');
         expect(skipOutroPrefetched.state.segmentToast?.label).toBe(
-            'Abspann übersprungen'
+            'Abspann wird übersprungen'
         );
         expect(
             skipOutroPrefetched.effects.some(
@@ -5244,7 +5284,7 @@ describe('reduceReceiver FSM', () => {
             }
         ]);
         expect(skipSoloDirect.state.segmentToast?.label).toBe(
-            'Skipped Credits'
+            'Skipping credits'
         );
 
         const soloZeroDuration = reduceReceiver(
@@ -8177,5 +8217,1548 @@ describe('reduceReceiver FSM', () => {
         expect(forwardTick.effects).toContainEqual(
             expect.objectContaining({ type: 'ReportStart' })
         );
+    });
+
+    test('handles v4.4 binge controls (autoPlayNext, autoSkipOutro, upNextWindowSec, codecBadgeDurationSec)', () => {
+        const ep1: JellyfinItem = {
+            Id: 'v44-ep-1',
+            MediaType: 'Video',
+            Name: 'Episode One',
+            RunTimeTicks: 3_000_000_000,
+            Type: 'Episode'
+        };
+        const ep2: JellyfinItem = {
+            Id: 'v44-ep-2',
+            MediaType: 'Video',
+            Name: 'Episode Two',
+            RunTimeTicks: 3_000_000_000,
+            Type: 'Episode'
+        };
+        const epSource: MediaSourceInfo = {
+            ...DIRECT_SOURCE,
+            Id: 'ms-v44-ep',
+            RunTimeTicks: 3_000_000_000
+        };
+
+        // codecBadgeDurationSec = 0 disables initial and first-frame badge timers; = 8 uses 8000ms
+        let stateZeroBadges = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            100
+        ).state;
+
+        stateZeroBadges = reduceReceiver(
+            stateZeroBadges,
+            {
+                patch: { codecBadgeDurationSec: 0 },
+                type: 'UpdatePreferencesRequested'
+            },
+            150
+        ).state;
+        stateZeroBadges = reduceReceiver(
+            stateZeroBadges,
+            {
+                mode: 'PlayNow',
+                options: { items: [ep1, ep2] },
+                type: 'PlayRequested'
+            },
+            200
+        ).state;
+        stateZeroBadges = reduceReceiver(
+            stateZeroBadges,
+            {
+                generation: stateZeroBadges.loadGeneration,
+                items: [ep1, ep2],
+                options: { items: [ep1, ep2] },
+                type: 'PlayItemsResolved'
+            },
+            250
+        ).state;
+
+        const readyZero = reduceReceiver(
+            stateZeroBadges,
+            {
+                currentMediaTimeSec: 0,
+                generation: stateZeroBadges.loadGeneration,
+                item: ep1,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-v44-zero',
+                    ep1,
+                    buildStreamInfo(
+                        ep1,
+                        epSource,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: epSource,
+                type: 'PlaybackReady'
+            },
+            300
+        ).state;
+
+        expect(readyZero.mediaBadgesVisibleUntilMs).toBe(0);
+
+        const playingZero = reduceReceiver(
+            readyZero,
+            { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+            400
+        ).state;
+
+        expect(playingZero.mediaBadgesVisibleUntilMs).toBe(0);
+
+        // codecBadgeDurationSec = 8 yields +8000ms on first frame
+        const playingEight = reduceReceiver(
+            {
+                ...readyZero,
+                preferences: {
+                    ...readyZero.preferences,
+                    codecBadgeDurationSec: 8
+                }
+            },
+            { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+            1_000
+        ).state;
+
+        expect(playingEight.mediaBadgesVisibleUntilMs).toBe(9_000);
+
+        // upNextWindowSec = 45 triggers Up-Next + PrefetchNextItem at 40s remaining (outside default 30s)
+        const with45sWindow = reduceReceiver(
+            playingEight,
+            {
+                patch: { upNextWindowSec: 45 },
+                type: 'UpdatePreferencesRequested'
+            },
+            1_100
+        ).state;
+        const tickAt40Left = reduceReceiver(
+            with45sWindow,
+            { currentMediaTimeSec: 260, type: 'PlayerTimeUpdate' },
+            2_000
+        );
+
+        expect(tickAt40Left.state.upNextCountdownSec).toBe(40);
+        expect(tickAt40Left.effects).toContainEqual({
+            item: ep2,
+            type: 'PrefetchNextItem'
+        });
+
+        // upNextWindowSec = 15 suppresses Up-Next at 20s remaining
+        const with15sWindow = reduceReceiver(
+            with45sWindow,
+            {
+                patch: { upNextWindowSec: 15 },
+                type: 'UpdatePreferencesRequested'
+            },
+            2_100
+        ).state;
+        const tickAt20Left = reduceReceiver(
+            with15sWindow,
+            { currentMediaTimeSec: 280, type: 'PlayerTimeUpdate' },
+            3_000
+        );
+
+        expect(tickAt20Left.state.upNextCountdownSec).toBeNull();
+
+        // autoSkipOutro = true automatically seeks past Outro segment with localized skipOutro toast
+        const withOutro = reduceReceiver(
+            {
+                ...with15sWindow,
+                preferences: {
+                    ...with15sWindow.preferences,
+                    autoSkipOutro: true
+                }
+            },
+            {
+                itemId: 'v44-ep-1',
+                segments: [
+                    {
+                        endSec: 298,
+                        id: 'outro-auto',
+                        startSec: 270,
+                        type: 'Outro'
+                    }
+                ],
+                type: 'MediaSegmentsLoaded'
+            },
+            3_100
+        ).state;
+        const autoSkippedOutro = reduceReceiver(
+            withOutro,
+            { currentMediaTimeSec: 272, type: 'PlayerTimeUpdate' },
+            4_000
+        );
+
+        expect(autoSkippedOutro.state.segmentToast?.label).toBe(
+            'Skipping credits'
+        );
+        expect(autoSkippedOutro.effects).toContainEqual({
+            positionSec: 298,
+            type: 'PlayerSeek'
+        });
+
+        // autoPlayNext = false returns cleanly to idle at END_OF_STREAM instead of advancing queue
+        const noAutoPlay = reduceReceiver(
+            {
+                ...playingEight,
+                preferences: {
+                    ...playingEight.preferences,
+                    autoPlayNext: false
+                }
+            },
+            {
+                currentMediaTimeSec: 300,
+                endedReason: 'END_OF_STREAM',
+                type: 'MediaFinished'
+            },
+            5_000
+        );
+
+        expect(noAutoPlay.state.phase).toBe('idle');
+        expect(noAutoPlay.state.queue.items).toStrictEqual([]);
+        expect(
+            noAutoPlay.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(false);
+        expect(noAutoPlay.effects).toContainEqual({
+            type: 'StartBackdropRotation'
+        });
+
+        // Cinema intro ALWAYS advances to feature movie even when autoPlayNext = false
+        const introFinished = reduceReceiver(
+            {
+                ...playingEight,
+                cinemaIntroFeatureTitle: 'Episode Two',
+                preferences: {
+                    ...playingEight.preferences,
+                    autoPlayNext: false
+                }
+            },
+            {
+                currentMediaTimeSec: 300,
+                endedReason: 'END_OF_STREAM',
+                type: 'MediaFinished'
+            },
+            5_100
+        );
+
+        expect(introFinished.state.phase).toBe('resolving');
+        expect(introFinished.state.queue.currentIndex).toBe(1);
+        expect(introFinished.effects).toContainEqual(
+            expect.objectContaining({ item: ep2, type: 'ResolvePlayback' })
+        );
+    });
+
+    test('handles SleepTimerRequested, SleepTimerExpired, and end_of_item sleep termination', () => {
+        const active = playingState(MOVIE_A, DIRECT_SOURCE, 'ps-sleep', [
+            MOVIE_A,
+            MOVIE_B
+        ]);
+
+        // Set minutes timer (clamped high > 240 -> 240)
+        const clampedHigh = reduceReceiver(
+            active,
+            { minutes: 999, mode: 'minutes', type: 'SleepTimerRequested' },
+            10_000
+        );
+
+        expect(clampedHigh.state.sleepTimer).toStrictEqual({
+            expiresAtMs: 10_000 + 240 * 60_000,
+            mode: 'minutes',
+            totalMinutes: 240
+        });
+        expect(clampedHigh.state.osdToast).toMatchObject({
+            accent: 'violet',
+            kind: 'sleep',
+            label: 'Sleep in 240m'
+        });
+        expect(clampedHigh.effects).toContainEqual({
+            delayMs: 240 * 60_000,
+            type: 'ScheduleSleepTimer'
+        });
+
+        // Fractional positive minutes clamps to minimum 1 minute
+        const clampedLow = reduceReceiver(
+            clampedHigh.state,
+            { minutes: 0.4, mode: 'minutes', type: 'SleepTimerRequested' },
+            11_000
+        );
+
+        expect(clampedLow.state.sleepTimer).toStrictEqual({
+            expiresAtMs: 11_000 + 60_000,
+            mode: 'minutes',
+            totalMinutes: 1
+        });
+        expect(clampedLow.state.osdToast?.label).toBe('Sleep in 1m');
+
+        // Zero, negative, missing, NaN minutes or mode='off' cancels sleep timer
+        const invalidZero = reduceReceiver(
+            clampedLow.state,
+            { minutes: 0, mode: 'minutes', type: 'SleepTimerRequested' },
+            12_000
+        );
+
+        expect(invalidZero.state.sleepTimer).toBeNull();
+        expect(invalidZero.state.osdToast).toMatchObject({
+            accent: 'frost',
+            kind: 'sleep',
+            label: 'Sleep timer off'
+        });
+        expect(invalidZero.effects).toContainEqual({
+            type: 'CancelSleepTimer'
+        });
+
+        const explicitOff = reduceReceiver(
+            clampedLow.state,
+            { mode: 'off', type: 'SleepTimerRequested' },
+            12_500
+        );
+
+        expect(explicitOff.state.sleepTimer).toBeNull();
+
+        const missingMinutes = reduceReceiver(
+            clampedLow.state,
+            { mode: 'minutes', type: 'SleepTimerRequested' },
+            12_600
+        );
+
+        expect(missingMinutes.state.sleepTimer).toBeNull();
+
+        // SleepTimerExpired while playing emits CancelSleepTimer, amber toast, and PlayerPause
+        const expiredPlaying = reduceReceiver(
+            clampedLow.state,
+            { type: 'SleepTimerExpired' },
+            71_000
+        );
+
+        expect(expiredPlaying.state.sleepTimer).toBeNull();
+        expect(expiredPlaying.state.osdToast).toMatchObject({
+            accent: 'amber',
+            kind: 'sleep',
+            label: 'Sleep timer finished'
+        });
+        expect(expiredPlaying.effects).toContainEqual({
+            type: 'CancelSleepTimer'
+        });
+        expect(expiredPlaying.effects).toContainEqual({ type: 'PlayerPause' });
+
+        // SleepTimerExpired while buffering also emits PlayerPause
+        const expiredBuffering = reduceReceiver(
+            { ...clampedLow.state, phase: 'buffering' },
+            { type: 'SleepTimerExpired' },
+            72_000
+        );
+
+        expect(expiredBuffering.effects).toContainEqual({
+            type: 'PlayerPause'
+        });
+
+        // SleepTimerExpired while paused does NOT emit PlayerPause
+        const expiredPaused = reduceReceiver(
+            { ...clampedLow.state, phase: 'paused' },
+            { type: 'SleepTimerExpired' },
+            73_000
+        );
+
+        expect(
+            expiredPaused.effects.some((e) => e.type === 'PlayerPause')
+        ).toBe(false);
+
+        // end_of_item mode cancels scheduled timer, sets violet toast, and stops after END_OF_STREAM
+        const endOfItemSet = reduceReceiver(
+            active,
+            { mode: 'end_of_item', type: 'SleepTimerRequested' },
+            20_000
+        );
+
+        expect(endOfItemSet.state.sleepTimer).toStrictEqual({
+            expiresAtMs: null,
+            mode: 'end_of_item',
+            totalMinutes: null
+        });
+        expect(endOfItemSet.state.osdToast).toMatchObject({
+            accent: 'violet',
+            kind: 'sleep',
+            label: 'Sleep after current'
+        });
+        expect(endOfItemSet.effects).toContainEqual({
+            type: 'CancelSleepTimer'
+        });
+
+        const endOfItemFinished = reduceReceiver(
+            endOfItemSet.state,
+            {
+                currentMediaTimeSec: 120,
+                endedReason: 'END_OF_STREAM',
+                type: 'MediaFinished'
+            },
+            30_000
+        );
+
+        expect(endOfItemFinished.state.phase).toBe('idle');
+        expect(endOfItemFinished.state.sleepTimer).toBeNull();
+        expect(endOfItemFinished.state.queue.items).toStrictEqual([]);
+        expect(endOfItemFinished.state.osdToast).toMatchObject({
+            accent: 'amber',
+            kind: 'sleep',
+            label: 'Sleep timer finished'
+        });
+        expect(
+            endOfItemFinished.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(false);
+        expect(endOfItemFinished.effects).toContainEqual({
+            type: 'StartBackdropRotation'
+        });
+    });
+
+    test('handles BrowseItemsLoaded, ReloadPreferencesRequested, PreviewPreferencesRequested, buffer/browse preference effects, and profile diffing', () => {
+        const unauthed = createInitialState();
+
+        // ReloadPreferencesRequested is a no-op when unauthenticated
+        expect(
+            reduceReceiver(
+                unauthed,
+                { type: 'ReloadPreferencesRequested' },
+                1_000
+            ).effects
+        ).toStrictEqual([]);
+
+        const authed = reduceReceiver(
+            unauthed,
+            { auth: AUTH, type: 'Authenticate' },
+            1_100
+        ).state;
+
+        expect(
+            reduceReceiver(
+                authed,
+                { type: 'ReloadPreferencesRequested' },
+                1_200
+            ).effects
+        ).toStrictEqual([{ type: 'FetchPreferences' }]);
+
+        // BrowseItemsLoaded stores frozen shelf items
+        const shelfItem = Object.freeze({
+            id: 'movie-a',
+            imageUrl: 'https://jellyfin.example/img.jpg',
+            item: MOVIE_A,
+            progressPct: 30,
+            subtitle: '2020',
+            title: 'Movie A'
+        });
+        const loadedShelf = reduceReceiver(
+            authed,
+            { items: [shelfItem], type: 'BrowseItemsLoaded' },
+            1_300
+        );
+
+        expect(loadedShelf.state.browseItems).toStrictEqual([shelfItem]);
+        expect(Object.isFrozen(loadedShelf.state.browseItems)).toBe(true);
+
+        // PreviewPreferencesRequested updates in memory without BroadcastBus, triggers ApplyBufferProfile & FetchBrowseItems when idle
+        const previewIdle = reduceReceiver(
+            loadedShelf.state,
+            {
+                patch: {
+                    ambientFeedSource: 'latest',
+                    bufferProfile: 'fast',
+                    showStatsOverlay: true,
+                    tvTheme: 'oled'
+                },
+                type: 'PreviewPreferencesRequested'
+            },
+            1_400
+        );
+
+        expect(previewIdle.state.preferences.tvTheme).toBe('oled');
+        expect(previewIdle.state.preferences.bufferProfile).toBe('fast');
+        expect(previewIdle.state.preferences.ambientFeedSource).toBe('latest');
+        expect(previewIdle.state.statsVisible).toBe(true);
+        expect(previewIdle.effects).toStrictEqual([
+            { profile: 'fast', type: 'ApplyBufferProfile' },
+            { feedSource: 'latest', type: 'FetchBrowseItems' }
+        ]);
+
+        // PreviewPreferencesRequested with empty/unchanged patch emits no effects and logs 'none'
+        const previewNoop = reduceReceiver(
+            previewIdle.state,
+            { patch: {}, type: 'PreviewPreferencesRequested' },
+            1_500
+        );
+
+        expect(previewNoop.effects).toStrictEqual([]);
+        expect(
+            previewNoop.state.breadcrumbs[
+                previewNoop.state.breadcrumbs.length - 1
+            ]
+        ).toMatchObject({ detail: 'none', kind: 'prefs_preview' });
+
+        // PreviewPreferencesRequested while playing still emits FetchBrowseItems when authenticated
+        const previewWhilePlaying = reduceReceiver(
+            { ...previewIdle.state, phase: 'playing' },
+            {
+                patch: { ambientFeedSource: 'favorites' },
+                type: 'PreviewPreferencesRequested'
+            },
+            1_600
+        );
+
+        expect(previewWhilePlaying.effects).toStrictEqual([
+            { feedSource: 'favorites', type: 'FetchBrowseItems' }
+        ]);
+
+        // PreviewPreferencesRequested while unauthenticated does NOT emit FetchBrowseItems
+        const previewUnauthed = reduceReceiver(
+            unauthed,
+            {
+                patch: { ambientFeedSource: 'favorites' },
+                type: 'PreviewPreferencesRequested'
+            },
+            1_650
+        );
+
+        expect(previewUnauthed.effects).toStrictEqual([]);
+
+        // UpdatePreferencesRequested emits ApplyBufferProfile, FetchBrowseItems, and ReportCapabilities for all v4.4 profile fields
+        const updateBufferAndFeed = reduceReceiver(
+            authed,
+            {
+                patch: {
+                    ambientFeedSource: 'favorites',
+                    bufferProfile: 'stable'
+                },
+                type: 'UpdatePreferencesRequested'
+            },
+            1_700
+        );
+
+        expect(updateBufferAndFeed.effects).toContainEqual({
+            profile: 'stable',
+            type: 'ApplyBufferProfile'
+        });
+        expect(updateBufferAndFeed.effects).toContainEqual({
+            feedSource: 'favorites',
+            type: 'FetchBrowseItems'
+        });
+
+        const updateEmpty = reduceReceiver(
+            authed,
+            { patch: {}, type: 'UpdatePreferencesRequested' },
+            1_750
+        );
+
+        expect(
+            updateEmpty.state.breadcrumbs[
+                updateEmpty.state.breadcrumbs.length - 1
+            ]
+        ).toMatchObject({ detail: 'none', kind: 'prefs_updated' });
+
+        const profilePatches: readonly Readonly<Record<string, unknown>>[] = [
+            { disableDolbyVision: true },
+            { disableHevc: true },
+            { enableAssSubtitles: false },
+            { enablePgsSubtitles: false },
+            { forceStereoDownmix: true },
+            { maxResolutionCap: '1080p' }
+        ];
+
+        for (const patch of profilePatches) {
+            const res = reduceReceiver(
+                authed,
+                { patch, type: 'UpdatePreferencesRequested' },
+                1_800
+            );
+
+            expect(
+                res.effects.some((e) => e.type === 'ReportCapabilities')
+            ).toBe(true);
+        }
+    });
+
+    test('gates external ASS/PGS subtitles by preferences while keeping external VTT lazy and recording diagnostic breadcrumbs', () => {
+        const subSource: MediaSourceInfo = {
+            ...DIRECT_SOURCE,
+            DefaultSubtitleStreamIndex: 6,
+            Id: 'ms-sub-gate',
+            MediaStreams: [
+                { Codec: 'h264', Index: 0, Type: 'Video' },
+                { Codec: 'aac', Index: 1, Type: 'Audio' },
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.vtt',
+                    DisplayTitle: 'English VTT',
+                    Index: 2,
+                    Language: 'eng',
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.sup',
+                    DisplayTitle: 'English PGS',
+                    Index: 5,
+                    Language: 'eng',
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'ass',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/jp.ass',
+                    DisplayTitle: 'Japanese ASS',
+                    Index: 6,
+                    Language: 'jpn',
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'Hls',
+                    DisplayTitle: 'HLS VTT',
+                    Index: 8,
+                    Language: 'eng',
+                    Type: 'Subtitle'
+                }
+            ]
+        };
+
+        let base = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            100
+        ).state;
+
+        base = reduceReceiver(
+            base,
+            {
+                patch: {
+                    enableAssSubtitles: false,
+                    enablePgsSubtitles: false
+                },
+                type: 'UpdatePreferencesRequested'
+            },
+            150
+        ).state;
+        base = reduceReceiver(
+            base,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            200
+        ).state;
+
+        // PlaybackReady with disabled ASS default clears client subtitle instead of loading ASS
+        const unnamedItem: JellyfinItem = {
+            Id: 'movie-unnamed',
+            MediaType: 'Video',
+            Type: 'Movie'
+        };
+        const readyNoAss = reduceReceiver(
+            base,
+            {
+                currentMediaTimeSec: 0,
+                generation: base.loadGeneration,
+                item: unnamedItem,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-sub-gate',
+                    unnamedItem,
+                    buildStreamInfo(
+                        unnamedItem,
+                        subSource,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: subSource,
+                type: 'PlaybackReady'
+            },
+            300
+        );
+
+        expect(readyNoAss.effects).toContainEqual({
+            type: 'ClearClientSubtitle'
+        });
+        expect(
+            readyNoAss.state.breadcrumbs[
+                readyNoAss.state.breadcrumbs.length - 1
+            ]
+        ).toMatchObject({
+            detail: 'DirectPlay',
+            kind: 'playback_ready'
+        });
+
+        // Switching to disabled ASS falls back to reload-stream
+        const switchDisabledAss = reduceReceiver(
+            readyNoAss.state,
+            {
+                currentMediaTimeSec: 10,
+                index: 6,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            400
+        );
+
+        expect(switchDisabledAss.state.phase).toBe('resolving');
+        expect(switchDisabledAss.effects).toContainEqual(
+            expect.objectContaining({ type: 'ResolvePlayback' })
+        );
+
+        // Switching to disabled PGS falls back to reload-stream
+        const switchDisabledPgs = reduceReceiver(
+            readyNoAss.state,
+            {
+                currentMediaTimeSec: 10,
+                index: 5,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            500
+        );
+
+        expect(switchDisabledPgs.state.phase).toBe('resolving');
+        expect(switchDisabledPgs.effects).toContainEqual(
+            expect.objectContaining({ type: 'ResolvePlayback' })
+        );
+
+        // Switching to external VTT routes to reload-stream when enableClientSubtitles = false
+        const switchExternalVtt = reduceReceiver(
+            {
+                ...readyNoAss.state,
+                preferences: {
+                    ...readyNoAss.state.preferences,
+                    enableClientSubtitles: false
+                }
+            },
+            {
+                currentMediaTimeSec: 15,
+                index: 2,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            600
+        );
+
+        expect(switchExternalVtt.state.phase).toBe('resolving');
+        expect(
+            switchExternalVtt.effects.some(
+                (e) => e.type === 'LoadClientSubtitle'
+            )
+        ).toBe(false);
+        expect(switchExternalVtt.effects).toContainEqual({
+            type: 'ClearClientSubtitle'
+        });
+        expect(
+            switchExternalVtt.effects.find((e) => e.type === 'ResolvePlayback')
+        ).toMatchObject({
+            options: { subtitleStreamIndex: 2 },
+            type: 'ResolvePlayback'
+        });
+
+        // Switching to HLS in-band VTT uses ApplyTextTrack(8) and PlayerLoadComplete keeps trackIndex 8
+        const switchHlsVtt = reduceReceiver(
+            readyNoAss.state,
+            {
+                currentMediaTimeSec: 20,
+                index: 8,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            700
+        );
+
+        expect(switchHlsVtt.effects).toContainEqual({
+            appearance: null,
+            trackIndex: 8,
+            type: 'ApplyTextTrack'
+        });
+        expect(
+            reduceReceiver(
+                switchHlsVtt.state,
+                { type: 'PlayerLoadComplete' },
+                750
+            ).effects
+        ).toStrictEqual([
+            { appearance: null, trackIndex: 8, type: 'ApplyTextTrack' }
+        ]);
+
+        // Verify breadcrumbs across PlayerPlaying (first frame + recovery), WebSocketStatusChanged, PlayerError, PlaybackResolutionFailed, StopRequested
+        const firstPlay = reduceReceiver(
+            readyNoAss.state,
+            { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+            800
+        ).state;
+
+        expect(
+            firstPlay.breadcrumbs[firstPlay.breadcrumbs.length - 1]
+        ).toMatchObject({ detail: 'first_frame', kind: 'playing' });
+
+        const recoveredPlay = reduceReceiver(
+            { ...firstPlay, recoveryReason: 'Falling back to SDR video' },
+            { currentMediaTimeSec: 5, type: 'PlayerPlaying' },
+            900
+        ).state;
+
+        expect(
+            recoveredPlay.breadcrumbs[recoveredPlay.breadcrumbs.length - 1]
+        ).toMatchObject({
+            detail: 'Falling back to SDR video',
+            kind: 'recovered'
+        });
+
+        const wsReconn = reduceReceiver(
+            recoveredPlay,
+            {
+                attempt: 2,
+                status: 'reconnecting',
+                type: 'WebSocketStatusChanged'
+            },
+            1_000
+        ).state;
+
+        expect(
+            wsReconn.breadcrumbs[wsReconn.breadcrumbs.length - 1]
+        ).toMatchObject({ detail: 'reconnecting (#2)', kind: 'ws' });
+
+        const wsConn = reduceReceiver(
+            wsReconn,
+            { attempt: 0, status: 'connected', type: 'WebSocketStatusChanged' },
+            1_100
+        ).state;
+
+        expect(wsConn.breadcrumbs[wsConn.breadcrumbs.length - 1]).toMatchObject(
+            { detail: 'connected', kind: 'ws' }
+        );
+
+        const stoppedCaf = reduceReceiver(
+            wsConn,
+            { fromNativeCaf: true, type: 'StopRequested' },
+            1_200
+        ).state;
+
+        expect(
+            stoppedCaf.breadcrumbs[stoppedCaf.breadcrumbs.length - 1]
+        ).toMatchObject({ detail: 'caf', kind: 'stop' });
+
+        const failedHttp = reduceReceiver(
+            { ...stoppedCaf, loadGeneration: 99, phase: 'resolving' },
+            {
+                errorCode: 'HTTP_500',
+                generation: 99,
+                httpStatus: 500,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            },
+            1_300
+        ).state;
+
+        expect(
+            failedHttp.breadcrumbs[failedHttp.breadcrumbs.length - 1]
+        ).toMatchObject({
+            detail: 'HTTP 500 HTTP_500',
+            kind: 'resolve_failed'
+        });
+    });
+
+    test('recovers mid-playback permanent buffering on smooth forward PlayerTimeUpdate while ignoring flat or seek-jump ticks', () => {
+        const playing = reduceReceiver(
+            playingState(MOVIE_A, DIRECT_SOURCE, 'ps-rebuf', [MOVIE_A]),
+            { currentMediaTimeSec: 42, type: 'PlayerPlaying' },
+            9_000
+        ).state;
+
+        expect(playing.hasRenderedFirstFrame).toBe(true);
+        expect(playing.phase).toBe('playing');
+
+        const buffering = reduceReceiver(
+            playing,
+            { type: 'PlayerBuffering' },
+            10_000
+        );
+
+        expect(buffering.state.phase).toBe('buffering');
+        expect(buffering.state.bufferingSinceMs).toBe(10_000);
+        expect(
+            deriveViewModel(buffering.state, 10_500).rebufferCapsule
+        ).toStrictEqual({
+            accent: 'frost',
+            badge: null,
+            label: 'Buffering…',
+            sublabel: null
+        });
+
+        // Flat / non-advancing time update (+0s) keeps phase in buffering
+        const flatTick = reduceReceiver(
+            buffering.state,
+            { currentMediaTimeSec: 42, type: 'PlayerTimeUpdate' },
+            10_600
+        );
+
+        expect(flatTick.state.phase).toBe('buffering');
+        expect(flatTick.state.bufferingSinceMs).toBe(10_000);
+
+        // Large seek jump (> 2.5s) keeps phase in buffering
+        const jumpTick = reduceReceiver(
+            flatTick.state,
+            { currentMediaTimeSec: 50, type: 'PlayerTimeUpdate' },
+            10_700
+        );
+
+        expect(jumpTick.state.phase).toBe('buffering');
+        expect(jumpTick.state.bufferingSinceMs).toBe(10_000);
+        expect(jumpTick.state.currentMediaTimeSec).toBe(50);
+
+        // Smooth forward advance (+0.5s) recovers immediately to playing and hides rebufferCapsule
+        const recovered = reduceReceiver(
+            jumpTick.state,
+            { currentMediaTimeSec: 50.5, type: 'PlayerTimeUpdate' },
+            11_000
+        );
+
+        expect(recovered.state.phase).toBe('playing');
+        expect(recovered.state.bufferingSinceMs).toBeNull();
+        expect(recovered.state.currentMediaTimeSec).toBe(50.5);
+        expect(recovered.effects).toContainEqual({
+            timerId: 'buffering',
+            type: 'CancelOverlayTimer'
+        });
+        expect(
+            deriveViewModel(recovered.state, 11_000).rebufferCapsule
+        ).toBeNull();
+
+        // Non-buffering, non-loading phase with hasRenderedFirstFrame: false does not spuriously transition to playing
+        const pausedBeforeFirstFrame = reduceReceiver(
+            {
+                ...playing,
+                currentMediaTimeSec: 10,
+                hasRenderedFirstFrame: false,
+                phase: 'paused'
+            },
+            { currentMediaTimeSec: 10.5, type: 'PlayerTimeUpdate' },
+            11_500
+        );
+
+        expect(pausedBeforeFirstFrame.state.phase).toBe('paused');
+    });
+
+    test('suppresses CAF ApplyTextTrack for burned-in Encode subtitles and gates external VTT on ClientSubtitleLoadFailed recovery', () => {
+        const subSource: MediaSourceInfo = {
+            Container: 'mkv',
+            DefaultSubtitleStreamIndex: 3,
+            Id: 'src-sub-gate',
+            MediaStreams: [
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.vtt',
+                    DisplayTitle: 'English VTT',
+                    Index: 2,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'Encode',
+                    DisplayTitle: 'Burned PGS',
+                    Index: 3,
+                    Type: 'Subtitle'
+                }
+            ],
+            Protocol: 'Http',
+            RunTimeTicks: 36_000_000_000,
+            SupportsDirectPlay: true
+        };
+
+        // Burned-in Encode subtitle passes trackIndex: null on PlayerLoadComplete
+        const encodePlaying = playingState(MOVIE_A, subSource, 'ps-enc', [
+            MOVIE_A
+        ]);
+        const encodeLoadComplete = reduceReceiver(
+            encodePlaying,
+            { type: 'PlayerLoadComplete' },
+            1_500
+        );
+
+        expect(encodeLoadComplete.effects).toStrictEqual([
+            { appearance: null, trackIndex: null, type: 'ApplyTextTrack' }
+        ]);
+
+        // External VTT ClientSubtitleLoadFailed disables client subtitles on reload for same item, then resets on new item
+        const vttSource: MediaSourceInfo = {
+            ...subSource,
+            DefaultSubtitleStreamIndex: 2
+        };
+        const vttPlaying = playingState(MOVIE_A, vttSource, 'ps-vtt', [
+            MOVIE_A,
+            MOVIE_B
+        ]);
+        const vttFailed = reduceReceiver(
+            vttPlaying,
+            { currentMediaTimeSec: 25, type: 'ClientSubtitleLoadFailed' },
+            2_000
+        );
+
+        expect(vttFailed.state.phase).toBe('resolving');
+        expect(vttFailed.state.recovery.overrides.disableClientSubtitles).toBe(
+            true
+        );
+
+        const reloadedSameItem = reduceReceiver(
+            vttFailed.state,
+            {
+                currentMediaTimeSec: 25,
+                generation: vttFailed.state.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-vtt-reload',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        vttSource,
+                        250_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: vttSource,
+                type: 'PlaybackReady'
+            },
+            2_100
+        );
+
+        expect(
+            reloadedSameItem.effects.some(
+                (e) => e.type === 'LoadClientSubtitle'
+            )
+        ).toBe(false);
+        expect(reloadedSameItem.effects).toContainEqual({
+            type: 'ClearClientSubtitle'
+        });
+
+        // Selecting external VTT while recovery.overrides.disableClientSubtitles is true routes to reload-stream
+        const selectVttWhileDisabled = reduceReceiver(
+            reloadedSameItem.state,
+            {
+                currentMediaTimeSec: 25,
+                index: 2,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            2_200
+        );
+
+        expect(selectVttWhileDisabled.state.phase).toBe('resolving');
+        expect(
+            selectVttWhileDisabled.effects.find(
+                (e) => e.type === 'ResolvePlayback'
+            )
+        ).toMatchObject({
+            options: { subtitleStreamIndex: 2 },
+            type: 'ResolvePlayback'
+        });
+
+        // Moving to a fresh item resets recovery so external VTT renders client-side again
+        const freshItemReady = reduceReceiver(
+            reloadedSameItem.state,
+            {
+                currentMediaTimeSec: 0,
+                generation: reloadedSameItem.state.loadGeneration,
+                item: MOVIE_B,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-vtt-b',
+                    MOVIE_B,
+                    buildStreamInfo(
+                        MOVIE_B,
+                        vttSource,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: vttSource,
+                type: 'PlaybackReady'
+            },
+            2_300
+        );
+
+        expect(
+            freshItemReady.state.recovery.overrides.disableClientSubtitles
+        ).toBe(false);
+        expect(freshItemReady.effects).toContainEqual({
+            format: 'vtt',
+            type: 'LoadClientSubtitle',
+            url: 'https://jellyfin.example/subs/en.vtt'
+        });
+    });
+
+    test('handles sleep timer FSM edge cases for photos, loading/resolving, Cinema Intros, and manual Outro skips', () => {
+        const photoA: JellyfinItem = {
+            Id: 'photo-1',
+            ImageTags: { Primary: 'pt-1' },
+            MediaType: 'Photo',
+            Name: 'Sunset',
+            Type: 'Photo'
+        };
+        const photoB: JellyfinItem = {
+            Id: 'photo-2',
+            ImageTags: { Primary: 'pt-2' },
+            MediaType: 'Photo',
+            Name: 'Alps',
+            Type: 'Photo'
+        };
+
+        // 1. SleepTimerExpired while playing a photo pauses slideshow cleanly without PlayerPause
+        let photoState = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            1_000
+        ).state;
+
+        photoState = reduceReceiver(
+            photoState,
+            {
+                mode: 'PlayNow',
+                options: { items: [photoA, photoB] },
+                type: 'PlayRequested'
+            },
+            1_100
+        ).state;
+        photoState = reduceReceiver(
+            photoState,
+            {
+                generation: photoState.loadGeneration,
+                items: [photoA, photoB],
+                options: { items: [photoA, photoB] },
+                type: 'PlayItemsResolved'
+            },
+            1_200
+        ).state;
+
+        const photoLoading = reduceReceiver(
+            photoState,
+            {
+                currentMediaTimeSec: 0,
+                generation: photoState.loadGeneration,
+                item: photoA,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-photo',
+                    photoA,
+                    buildStreamInfo(
+                        photoA,
+                        { Id: 'src-photo' },
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: { Id: 'src-photo' },
+                type: 'PlaybackReady'
+            },
+            1_300
+        ).state;
+
+        // SleepTimerExpired while photo is loading cancels pending load cleanly without PlayerStop
+        const expiredPhotoLoading = reduceReceiver(
+            photoLoading,
+            { type: 'SleepTimerExpired' },
+            1_350
+        );
+
+        expect(expiredPhotoLoading.state.phase).toBe('idle');
+        expect(expiredPhotoLoading.state.sleepTimer).toBeNull();
+        expect(expiredPhotoLoading.state.loadGeneration).toBe(
+            photoLoading.loadGeneration + 1
+        );
+        expect(expiredPhotoLoading.state.osdToast).toMatchObject({
+            accent: 'amber',
+            kind: 'sleep',
+            label: 'Sleep timer finished'
+        });
+        expect(
+            expiredPhotoLoading.effects.some((e) => e.type === 'PlayerStop')
+        ).toBe(false);
+        expect(expiredPhotoLoading.effects).toContainEqual({
+            type: 'CancelSleepTimer'
+        });
+        expect(expiredPhotoLoading.effects).toContainEqual({
+            type: 'StartBackdropRotation'
+        });
+        expect(expiredPhotoLoading.effects).toContainEqual(
+            expect.objectContaining({ type: 'ReportStopped' })
+        );
+
+        const photoPlaying = reduceReceiver(
+            photoLoading,
+            { itemId: 'photo-1', type: 'PhotoLoaded' },
+            1_400
+        ).state;
+        const photoWithMinutes = reduceReceiver(
+            photoPlaying,
+            { minutes: 5, mode: 'minutes', type: 'SleepTimerRequested' },
+            1_500
+        ).state;
+        const photoExpired = reduceReceiver(
+            photoWithMinutes,
+            { type: 'SleepTimerExpired' },
+            301_500
+        );
+
+        expect(photoExpired.state.phase).toBe('paused');
+        expect(photoExpired.state.pausedSinceMs).toBe(301_500);
+        expect(photoExpired.state.sleepTimer).toBeNull();
+        expect(photoExpired.state.osdToast).toMatchObject({
+            accent: 'amber',
+            kind: 'sleep',
+            label: 'Sleep timer finished'
+        });
+        expect(photoExpired.effects.some((e) => e.type === 'PlayerPause')).toBe(
+            false
+        );
+        expect(photoExpired.effects).toContainEqual({
+            timerId: 'photo_slide',
+            type: 'CancelOverlayTimer'
+        });
+        expect(photoExpired.effects).toContainEqual({
+            timerId: 'photo_caption',
+            type: 'CancelOverlayTimer'
+        });
+        expect(photoExpired.effects).toContainEqual({
+            type: 'CancelSleepTimer'
+        });
+        expect(
+            photoExpired.effects.find((e) => e.type === 'ReportProgress')
+        ).toMatchObject({
+            broadcastType: 'playstatechange',
+            params: { IsPaused: true },
+            type: 'ReportProgress'
+        });
+
+        // 2. PhotoAdvanceRequested honors end_of_item by pausing instead of advancing
+        const photoWithEndOfItem = reduceReceiver(
+            photoPlaying,
+            { mode: 'end_of_item', type: 'SleepTimerRequested' },
+            1_600
+        ).state;
+        const photoAdvanceEnd = reduceReceiver(
+            photoWithEndOfItem,
+            { type: 'PhotoAdvanceRequested' },
+            9_600
+        );
+
+        expect(photoAdvanceEnd.state.phase).toBe('paused');
+        expect(photoAdvanceEnd.state.sleepTimer).toBeNull();
+        expect(photoAdvanceEnd.state.queue.currentIndex).toBe(0);
+        expect(photoAdvanceEnd.state.osdToast).toMatchObject({
+            accent: 'amber',
+            kind: 'sleep',
+            label: 'Sleep timer finished'
+        });
+        expect(photoAdvanceEnd.effects).toContainEqual({
+            timerId: 'photo_slide',
+            type: 'CancelOverlayTimer'
+        });
+        expect(photoAdvanceEnd.effects).toContainEqual({
+            timerId: 'photo_caption',
+            type: 'CancelOverlayTimer'
+        });
+        expect(photoAdvanceEnd.effects).toContainEqual({
+            type: 'CancelSleepTimer'
+        });
+        expect(
+            photoAdvanceEnd.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(false);
+
+        // 3. SleepTimerExpired while loading a transcoding live video stops player, encodings, and live stream cleanly
+        const txLiveSource: MediaSourceInfo = {
+            ...TRANSCODE_SOURCE,
+            LiveStreamId: 'live-sleep-1'
+        };
+        let txLoading = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            2_000
+        ).state;
+
+        txLoading = reduceReceiver(
+            txLoading,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            2_100
+        ).state;
+        txLoading = reduceReceiver(
+            txLoading,
+            {
+                currentMediaTimeSec: 0,
+                generation: txLoading.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-tx-sleep',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        txLiveSource,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: txLiveSource,
+                type: 'PlaybackReady'
+            },
+            2_200
+        ).state;
+
+        const expiredTxLoading = reduceReceiver(
+            txLoading,
+            { type: 'SleepTimerExpired' },
+            2_300
+        );
+
+        expect(expiredTxLoading.state.phase).toBe('idle');
+        expect(expiredTxLoading.state.session.itemId).toBeNull();
+        expect(expiredTxLoading.state.loadGeneration).toBe(
+            txLoading.loadGeneration + 1
+        );
+        expect(expiredTxLoading.state.sleepTimer).toBeNull();
+        expect(expiredTxLoading.state.osdToast).toMatchObject({
+            accent: 'amber',
+            kind: 'sleep',
+            label: 'Sleep timer finished'
+        });
+        expect(expiredTxLoading.effects).toContainEqual({
+            type: 'CancelSleepTimer'
+        });
+        expect(expiredTxLoading.effects).toContainEqual({
+            playSessionId: 'ps-tx-sleep',
+            type: 'StopActiveEncodings'
+        });
+        expect(expiredTxLoading.effects).toContainEqual({
+            liveStreamId: 'live-sleep-1',
+            type: 'CloseLiveStream'
+        });
+        expect(expiredTxLoading.effects).toContainEqual({ type: 'PlayerStop' });
+        expect(expiredTxLoading.effects).toContainEqual({
+            type: 'StartBackdropRotation'
+        });
+
+        // 4. SleepTimerExpired while resolving unauthenticated cancels pending resolution cleanly
+        const resolvingUnauth = reduceReceiver(
+            createInitialState(),
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            3_000
+        ).state;
+        const expiredResolving = reduceReceiver(
+            resolvingUnauth,
+            { type: 'SleepTimerExpired' },
+            3_100
+        );
+
+        expect(expiredResolving.state.phase).toBe('idle');
+        expect(expiredResolving.state.loadGeneration).toBe(
+            resolvingUnauth.loadGeneration + 1
+        );
+        expect(expiredResolving.effects).toContainEqual({ type: 'PlayerStop' });
+        expect(
+            expiredResolving.effects.some(
+                (e) => e.type === 'StartBackdropRotation'
+            )
+        ).toBe(false);
+        expect(
+            expiredResolving.effects.some((e) => e.type === 'ReportStopped')
+        ).toBe(false);
+
+        // 5. Cinema Intro END_OF_STREAM defers end_of_item sleep timer until the feature ends
+        const introItem: JellyfinItem = {
+            Id: 'intro-1',
+            MediaType: 'Video',
+            Name: 'Studio Bumper',
+            RunTimeTicks: 150_000_000,
+            Type: 'Trailer'
+        };
+        let introState = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            4_000
+        ).state;
+
+        introState = reduceReceiver(
+            introState,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            4_100
+        ).state;
+        introState = reduceReceiver(
+            introState,
+            {
+                cinemaIntroCount: 1,
+                generation: introState.loadGeneration,
+                items: [introItem, MOVIE_A],
+                options: { items: [introItem, MOVIE_A] },
+                type: 'PlayItemsResolved'
+            },
+            4_200
+        ).state;
+        introState = reduceReceiver(
+            introState,
+            {
+                currentMediaTimeSec: 0,
+                generation: introState.loadGeneration,
+                item: introItem,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-intro',
+                    introItem,
+                    buildStreamInfo(
+                        introItem,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            4_300
+        ).state;
+        introState = reduceReceiver(
+            introState,
+            { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+            4_400
+        ).state;
+        introState = reduceReceiver(
+            introState,
+            { mode: 'end_of_item', type: 'SleepTimerRequested' },
+            4_500
+        ).state;
+
+        expect(introState.cinemaIntroFeatureTitle).toBe('Movie A');
+
+        const introFinished = reduceReceiver(
+            introState,
+            {
+                currentMediaTimeSec: 15,
+                endedReason: 'END_OF_STREAM',
+                type: 'MediaFinished'
+            },
+            4_600
+        );
+
+        expect(introFinished.state.phase).toBe('resolving');
+        expect(introFinished.state.cinemaIntroFeatureTitle).toBeNull();
+        expect(introFinished.state.sleepTimer?.mode).toBe('end_of_item');
+        expect(introFinished.effects).toContainEqual(
+            expect.objectContaining({ item: MOVIE_A, type: 'ResolvePlayback' })
+        );
+
+        let featureState = reduceReceiver(
+            introFinished.state,
+            {
+                currentMediaTimeSec: 0,
+                generation: introFinished.state.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-feature',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            4_700
+        ).state;
+
+        featureState = reduceReceiver(
+            featureState,
+            { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+            4_800
+        ).state;
+
+        const featureFinished = reduceReceiver(
+            featureState,
+            {
+                currentMediaTimeSec: 3_600,
+                endedReason: 'END_OF_STREAM',
+                type: 'MediaFinished'
+            },
+            4_900
+        );
+
+        expect(featureFinished.state.phase).toBe('idle');
+        expect(featureFinished.state.sleepTimer).toBeNull();
+        expect(featureFinished.state.osdToast).toMatchObject({
+            accent: 'amber',
+            kind: 'sleep',
+            label: 'Sleep timer finished'
+        });
+
+        // 6. Manual Outro skip while sleepTimer.mode === 'end_of_item' stops playback instead of advancing queue
+        let outroState = playingState(MOVIE_A, DIRECT_SOURCE, 'ps-outro', [
+            MOVIE_A,
+            MOVIE_B
+        ]);
+
+        outroState = reduceReceiver(
+            outroState,
+            {
+                itemId: 'movie-a',
+                segments: [
+                    {
+                        endSec: 3_600,
+                        id: 'seg-outro',
+                        startSec: 3_500,
+                        type: 'Outro'
+                    }
+                ],
+                type: 'MediaSegmentsLoaded'
+            },
+            5_000
+        ).state;
+        outroState = reduceReceiver(
+            outroState,
+            { mode: 'end_of_item', type: 'SleepTimerRequested' },
+            5_100
+        ).state;
+
+        const outroSkipped = reduceReceiver(
+            outroState,
+            { currentMediaTimeSec: 3_520, type: 'SkipActiveSegmentRequested' },
+            5_200
+        );
+
+        expect(outroSkipped.state.phase).toBe('idle');
+        expect(outroSkipped.state.sleepTimer).toBeNull();
+        expect(outroSkipped.state.queue.items).toStrictEqual([]);
+        expect(outroSkipped.state.osdToast).toMatchObject({
+            accent: 'amber',
+            kind: 'sleep',
+            label: 'Sleep timer finished'
+        });
+        expect(outroSkipped.effects).toContainEqual({ type: 'PlayerStop' });
+        expect(outroSkipped.effects).toContainEqual({
+            type: 'CancelSleepTimer'
+        });
+        expect(
+            outroSkipped.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(false);
     });
 });

@@ -1,6 +1,7 @@
 import type { CastDeviceUiCapabilities } from '../cast/types';
 import type {
     CriticVerdict,
+    PauseChapterMarker,
     PlaybackStatsSummary,
     PosterAspect,
     QueuePreviewItem
@@ -11,6 +12,7 @@ import type {
     RecoveryErrorState
 } from '../domain/recoveryErrors';
 import type {
+    BrowseShelfItem,
     OsdToastAccent,
     RebufferCapsuleViewModel,
     ReceiverViewModel
@@ -87,9 +89,13 @@ interface RendererElements {
     readonly audiobookPosition: HTMLElement;
     readonly audiobookProgress: HTMLProgressElement;
     readonly audiobookRemaining: HTMLElement;
+    readonly audiobookSleepPill: HTMLElement;
     readonly audiobookSpeedPill: HTMLElement;
     readonly audiobookTitle: HTMLElement;
     readonly bootStatus: HTMLElement;
+    readonly browseShelf: HTMLElement;
+    readonly browseShelfHeading: HTMLElement;
+    readonly browseShelfItems: HTMLElement;
     readonly criticRating: HTMLElement;
     readonly criticRatingValue: HTMLElement;
     readonly detailContent: HTMLElement;
@@ -101,6 +107,7 @@ interface RendererElements {
     readonly detailsSkeletonLabel: HTMLElement;
     readonly detailTagline: HTMLElement;
     readonly displayName: HTMLElement;
+    readonly errorBreadcrumbs: HTMLElement;
     readonly errorCard: HTMLElement;
     readonly errorCountdown: HTMLElement;
     readonly errorGuidance: HTMLElement;
@@ -160,24 +167,33 @@ interface RendererElements {
     readonly musicQueueList: HTMLElement;
     readonly musicQueuePanel: HTMLElement;
     readonly musicRepeatPill: HTMLElement;
+    readonly musicSleepPill: HTMLElement;
     readonly musicTitle: HTMLElement;
     readonly musicTrackCounter: HTMLElement;
+    readonly musicVisualizer: HTMLElement;
     readonly musicYear: HTMLElement;
     readonly osdToast: HTMLElement;
     readonly osdToastDetail: HTMLElement;
+    readonly osdToastDot: HTMLElement;
     readonly osdToastLabel: HTMLElement;
+    readonly osdToastSleepIcon: HTMLElement;
     readonly overview: HTMLElement;
     readonly pauseChapter: HTMLElement;
+    readonly pauseChapters: HTMLElement;
     readonly pauseDimClock: HTMLElement;
     readonly pauseDimTitle: HTMLElement;
     readonly pauseDuration: HTMLElement;
+    readonly pauseEndsAt: HTMLElement;
     readonly pauseHud: HTMLElement;
     readonly pauseLogo: HTMLImageElement;
     readonly pausePosition: HTMLElement;
     readonly pauseProgressFill: HTMLElement;
     readonly pauseProgressTrack: HTMLElement;
     readonly pauseRateBadge: HTMLElement;
+    readonly pauseRemaining: HTMLElement;
+    readonly pauseSleepBadge: HTMLElement;
     readonly pauseSubtitle: HTMLElement;
+    readonly pauseTimingRow: HTMLElement;
     readonly pauseTitle: HTMLElement;
     readonly photoAlbum: HTMLElement;
     readonly photoBgA: HTMLElement;
@@ -201,6 +217,8 @@ interface RendererElements {
     readonly segmentToast: HTMLElement;
     readonly starRating: HTMLElement;
     readonly starRatingValue: HTMLElement;
+    readonly statsBody: HTMLElement;
+    readonly statsBreadcrumbs: HTMLElement;
     readonly statsOverlay: HTMLElement;
     readonly statusChip: HTMLElement;
     readonly statusChipText: HTMLElement;
@@ -222,7 +240,6 @@ interface RendererElements {
     readonly upNextSubtitle: HTMLElement;
     readonly upNextThumb: HTMLElement;
     readonly upNextTitle: HTMLElement;
-    readonly videoPlayer: HTMLElement;
     readonly waitingBackdrop: HTMLElement;
     readonly waitingBackdropAlt: HTMLElement;
     readonly waitingClock: HTMLElement;
@@ -1389,7 +1406,194 @@ function renderMusicQueueRows(
 }
 
 /**
- * Project body mode, loader style, and modifier classes without clobbering device capability classes.
+ * Render deduplicated diagnostic breadcrumbs into a container using safe DOM nodes.
+ * @param ctx - RendererContext.
+ * @param cacheKey - Unique cache key prefix for list and visibility diffing.
+ * @param container - Target breadcrumbs container element.
+ * @param breadcrumbs - Formatted breadcrumb lines to display.
+ * @param locale - Active SupportedLocale for section heading.
+ */
+function renderBreadcrumbsList(
+    ctx: RendererContext,
+    cacheKey: string,
+    container: HTMLElement,
+    breadcrumbs: readonly string[],
+    locale: SupportedLocale
+): void {
+    const hasBreadcrumbs = breadcrumbs.length > 0;
+    const signature = hasBreadcrumbs
+        ? [locale, ...breadcrumbs]
+        : EMPTY_STRING_LIST;
+
+    if (!areStringListsEqual(ctx.cache.lists.get(cacheKey), signature)) {
+        if (!hasBreadcrumbs) {
+            container.replaceChildren();
+        } else {
+            const heading = ctx.doc.createElement('div');
+            const list = ctx.doc.createElement('ul');
+
+            heading.className = 'breadcrumbsHeading';
+            heading.textContent = t('breadcrumbsTitle', locale);
+            list.className = 'breadcrumbsList';
+
+            for (const entry of breadcrumbs) {
+                const li = ctx.doc.createElement('li');
+
+                li.className = 'breadcrumbItem';
+                li.textContent = entry;
+                list.append(li);
+            }
+
+            container.replaceChildren(heading, list);
+        }
+
+        ctx.cache.lists.set(cacheKey, signature);
+    }
+
+    setVisible(ctx, `${cacheKey}Visible`, container, hasBreadcrumbs);
+}
+
+/**
+ * Project the Continue Watching horizontal poster shelf in waiting mode using safe DOM nodes.
+ * @param ctx - RendererContext.
+ * @param viewModel - Active ReceiverViewModel.
+ */
+function renderBrowseShelf(
+    ctx: RendererContext,
+    viewModel: ReceiverViewModel
+): void {
+    const items: readonly BrowseShelfItem[] =
+        viewModel.mode === 'waiting' ? viewModel.browseShelf : [];
+    const hasItems = items.length > 0;
+
+    setClassFlag(
+        ctx,
+        'bodyHasBrowseShelf',
+        ctx.doc.body,
+        'has-browse-shelf',
+        hasItems
+    );
+    setText(
+        ctx,
+        'browseShelfHeading',
+        ctx.elements.browseShelfHeading,
+        t('continueWatchingShelf', viewModel.locale)
+    );
+
+    const signature = hasItems
+        ? items.map(
+              (entry) =>
+                  `${entry.id}\0${sanitizeImageUrl(entry.imageUrl)}\0${entry.progressPct ?? ''}\0${entry.title}\0${entry.subtitle}`
+          )
+        : EMPTY_STRING_LIST;
+
+    if (!areStringListsEqual(ctx.cache.lists.get('browseShelf'), signature)) {
+        ctx.elements.browseShelfItems.replaceChildren();
+
+        for (const entry of items) {
+            const card = ctx.doc.createElement('button');
+            const media = ctx.doc.createElement('span');
+            const meta = ctx.doc.createElement('span');
+            const titleEl = ctx.doc.createElement('span');
+            const safeImgUrl = sanitizeImageUrl(entry.imageUrl);
+
+            card.type = 'button';
+            card.className = 'browseCard';
+            card.setAttribute('data-browse-item-id', entry.id);
+
+            media.className = 'browseCardMedia';
+
+            if (safeImgUrl) {
+                const img = ctx.doc.createElement('img');
+
+                img.className = 'browseCardPoster';
+                img.alt = entry.title;
+                img.src = safeImgUrl;
+                media.append(img);
+            }
+
+            if (entry.progressPct !== null && entry.progressPct > 0) {
+                const track = ctx.doc.createElement('span');
+                const fill = ctx.doc.createElement('span');
+
+                track.className = 'browseCardProgressTrack';
+                fill.className = 'browseCardProgressFill';
+                fill.style.width = `${clampPercent(entry.progressPct)}%`;
+                track.append(fill);
+                media.append(track);
+            }
+
+            meta.className = 'browseCardMeta';
+            titleEl.className = 'browseCardTitle';
+            titleEl.textContent = entry.title;
+            meta.append(titleEl);
+
+            if (entry.subtitle.length > 0) {
+                const subtitleEl = ctx.doc.createElement('span');
+
+                subtitleEl.className = 'browseCardSubtitle';
+                subtitleEl.textContent = entry.subtitle;
+                meta.append(subtitleEl);
+            }
+
+            card.append(media, meta);
+            ctx.elements.browseShelfItems.append(card);
+        }
+
+        ctx.cache.lists.set('browseShelf', signature);
+    }
+
+    setVisible(ctx, 'browseShelfVisible', ctx.elements.browseShelf, hasItems);
+}
+
+/**
+ * Render deduplicated chapter tick markers along the pause HUD progress track.
+ * @param ctx - RendererContext.
+ * @param chapters - Active PauseChapterMarker list (empty when none or Live TV).
+ */
+function renderPauseChapters(
+    ctx: RendererContext,
+    chapters: readonly PauseChapterMarker[]
+): void {
+    const hasChapters = chapters.length > 0;
+    const signature = hasChapters
+        ? chapters.map(
+              (ch) =>
+                  `${clampPercent(ch.positionPct)}\0${ch.isActive ? '1' : '0'}\0${ch.name}`
+          )
+        : EMPTY_STRING_LIST;
+
+    if (!areStringListsEqual(ctx.cache.lists.get('pauseChapters'), signature)) {
+        ctx.elements.pauseChapters.replaceChildren();
+
+        for (const ch of chapters) {
+            const tick = ctx.doc.createElement('span');
+
+            tick.className = ch.isActive
+                ? 'pauseChapterTick is-active'
+                : 'pauseChapterTick';
+            tick.style.left = `${clampPercent(ch.positionPct)}%`;
+
+            if (ch.name.length > 0) {
+                tick.title = ch.name;
+            }
+
+            ctx.elements.pauseChapters.append(tick);
+        }
+
+        ctx.cache.lists.set('pauseChapters', signature);
+    }
+
+    setVisible(
+        ctx,
+        'pauseChaptersVisible',
+        ctx.elements.pauseChapters,
+        hasChapters
+    );
+}
+
+/**
+ * Project body mode, loader style, theme, UI scale, and modifier classes without clobbering device capability classes.
  * @param ctx - RendererContext.
  * @param viewModel - Active ReceiverViewModel.
  * @param isBrandedIdle - True when waiting mode displays the branded idle canvas.
@@ -1414,6 +1618,23 @@ function renderBodyState(
         ctx.cache.strings.set('loaderStyle', viewModel.loaderStyle);
     }
 
+    if (ctx.cache.strings.get('tvTheme') !== viewModel.tvTheme) {
+        ctx.doc.body.dataset['theme'] = viewModel.tvTheme;
+        ctx.cache.strings.set('tvTheme', viewModel.tvTheme);
+    }
+
+    if (ctx.cache.strings.get('uiScale') !== viewModel.uiScale) {
+        ctx.doc.body.dataset['scale'] = viewModel.uiScale;
+        ctx.cache.strings.set('uiScale', viewModel.uiScale);
+    }
+
+    setClassFlag(
+        ctx,
+        'bodyAmbientMinimal',
+        ctx.doc.body,
+        'is-ambient-minimal',
+        viewModel.ambientMinimalMode
+    );
     setClassFlag(
         ctx,
         'bodyBrandedIdle',
@@ -1514,6 +1735,8 @@ function renderBootAndWaiting(
     } else {
         ctx.faders.waitingBackdrop.clear();
     }
+
+    renderBrowseShelf(ctx, viewModel);
 }
 
 /**
@@ -1803,6 +2026,9 @@ function renderDetails(
         );
     } else {
         ctx.faders.detailsBackdrop.clear();
+        setBackground(ctx, 'detailPosterCss', ctx.elements.detailImage, null);
+        setBackground(ctx, 'detailLogoCss', ctx.elements.detailLogo, null);
+        setVisible(ctx, 'detailLogoVisible', ctx.elements.detailLogo, false);
     }
 
     if (!details) {
@@ -1816,26 +2042,30 @@ function renderDetails(
         ASPECT_CLASSES,
         ASPECT_CLASS_MAP[details.aspect]
     );
-    setBackground(
-        ctx,
-        'detailPosterCss',
-        ctx.elements.detailImage,
-        details.posterUrl
-    );
 
-    const logoCss = setBackground(
-        ctx,
-        'detailLogoCss',
-        ctx.elements.detailLogo,
-        details.logoUrl
-    );
+    if (viewModel.mode === 'details') {
+        setBackground(
+            ctx,
+            'detailPosterCss',
+            ctx.elements.detailImage,
+            details.posterUrl
+        );
 
-    setVisible(
-        ctx,
-        'detailLogoVisible',
-        ctx.elements.detailLogo,
-        logoCss.length > 0
-    );
+        const logoCss = setBackground(
+            ctx,
+            'detailLogoCss',
+            ctx.elements.detailLogo,
+            details.logoUrl
+        );
+
+        setVisible(
+            ctx,
+            'detailLogoVisible',
+            ctx.elements.detailLogo,
+            logoCss.length > 0
+        );
+    }
+
     setText(ctx, 'displayName', ctx.elements.displayName, details.title);
     setText(ctx, 'miscInfo', ctx.elements.miscInfo, details.miscInfo);
     setText(ctx, 'genres', ctx.elements.genres, details.genres);
@@ -1974,6 +2204,33 @@ function renderMusic(ctx: RendererContext, viewModel: ReceiverViewModel): void {
     if (!music) {
         ctx.faders.musicBackdrop.clear();
         ctx.faders.musicCover.clear();
+        setVisible(
+            ctx,
+            'musicVisualizerVisible',
+            ctx.elements.musicVisualizer,
+            false
+        );
+        setClassFlag(
+            ctx,
+            'musicVisualizerHidden',
+            ctx.elements.musicVisualizer,
+            'is-hidden',
+            true
+        );
+        setClassFlag(
+            ctx,
+            'musicVisualizerPaused',
+            ctx.elements.musicVisualizer,
+            'is-paused',
+            false
+        );
+        setText(ctx, 'musicSleepPill', ctx.elements.musicSleepPill, '');
+        setVisible(
+            ctx,
+            'musicSleepPillVisible',
+            ctx.elements.musicSleepPill,
+            false
+        );
 
         return;
     }
@@ -1985,6 +2242,8 @@ function renderMusic(ctx: RendererContext, viewModel: ReceiverViewModel): void {
 
     const hasLyrics = music.lyrics !== null;
     const showQueue = !hasLyrics && music.upcomingTracks.length > 0;
+    const showVisualizer = viewModel.showMusicVisualizer;
+    const sleepLabel = viewModel.sleepTimerLabel ?? '';
 
     setClassFlag(
         ctx,
@@ -2012,6 +2271,33 @@ function renderMusic(ctx: RendererContext, viewModel: ReceiverViewModel): void {
         'musicPauseBadgeVisible',
         ctx.elements.musicPauseBadge,
         music.isPaused
+    );
+    setVisible(
+        ctx,
+        'musicVisualizerVisible',
+        ctx.elements.musicVisualizer,
+        showVisualizer
+    );
+    setClassFlag(
+        ctx,
+        'musicVisualizerHidden',
+        ctx.elements.musicVisualizer,
+        'is-hidden',
+        !showVisualizer
+    );
+    setClassFlag(
+        ctx,
+        'musicVisualizerPaused',
+        ctx.elements.musicVisualizer,
+        'is-paused',
+        music.isPaused
+    );
+    setText(ctx, 'musicSleepPill', ctx.elements.musicSleepPill, sleepLabel);
+    setVisible(
+        ctx,
+        'musicSleepPillVisible',
+        ctx.elements.musicSleepPill,
+        sleepLabel.length > 0
     );
 
     const trackCounter = music.trackCounter ?? '';
@@ -2104,6 +2390,13 @@ function renderMusic(ctx: RendererContext, viewModel: ReceiverViewModel): void {
     );
 
     setVisible(ctx, 'musicLyricsVisible', ctx.elements.musicLyrics, hasLyrics);
+    setClassFlag(
+        ctx,
+        'musicLyricsLarge',
+        ctx.elements.musicLyrics,
+        'is-large-lyrics',
+        viewModel.lyricsFontSize === 'large'
+    );
     setText(
         ctx,
         'musicLyricPrev',
@@ -2176,6 +2469,13 @@ function renderAudiobook(
             ctx.elements.audiobookCover,
             null
         );
+        setText(ctx, 'audiobookSleepPill', ctx.elements.audiobookSleepPill, '');
+        setVisible(
+            ctx,
+            'audiobookSleepPillVisible',
+            ctx.elements.audiobookSleepPill,
+            false
+        );
 
         return;
     }
@@ -2233,6 +2533,21 @@ function renderAudiobook(
         'audiobookSpeedPillVisible',
         ctx.elements.audiobookSpeedPill,
         showSpeedPill
+    );
+
+    const sleepLabel = viewModel.sleepTimerLabel ?? '';
+
+    setText(
+        ctx,
+        'audiobookSleepPill',
+        ctx.elements.audiobookSleepPill,
+        sleepLabel
+    );
+    setVisible(
+        ctx,
+        'audiobookSleepPillVisible',
+        ctx.elements.audiobookSleepPill,
+        sleepLabel.length > 0
     );
     setText(
         ctx,
@@ -2558,6 +2873,13 @@ function renderErrorUi(
         ctx.elements.errorLoaderRow,
         countdownText.length > 0
     );
+    renderBreadcrumbsList(
+        ctx,
+        'errorBreadcrumbs',
+        ctx.elements.errorBreadcrumbs,
+        viewModel.breadcrumbs,
+        viewModel.locale
+    );
     setText(
         ctx,
         'errorTechFooter',
@@ -2594,6 +2916,36 @@ function renderPauseHud(
             'is-dimmed',
             false
         );
+        setClassFlag(
+            ctx,
+            'pauseHudMinimal',
+            ctx.elements.pauseHud,
+            'is-minimal',
+            false
+        );
+        renderPauseChapters(ctx, []);
+        setText(ctx, 'pauseEndsAt', ctx.elements.pauseEndsAt, '');
+        setVisible(ctx, 'pauseEndsAtVisible', ctx.elements.pauseEndsAt, false);
+        setText(ctx, 'pauseRemaining', ctx.elements.pauseRemaining, '');
+        setVisible(
+            ctx,
+            'pauseRemainingVisible',
+            ctx.elements.pauseRemaining,
+            false
+        );
+        setVisible(
+            ctx,
+            'pauseTimingRowVisible',
+            ctx.elements.pauseTimingRow,
+            false
+        );
+        setText(ctx, 'pauseSleepBadge', ctx.elements.pauseSleepBadge, '');
+        setVisible(
+            ctx,
+            'pauseSleepBadgeVisible',
+            ctx.elements.pauseSleepBadge,
+            false
+        );
 
         return;
     }
@@ -2605,6 +2957,13 @@ function renderPauseHud(
         ctx.elements.pauseHud,
         'is-dimmed',
         pauseHud.isDimmed
+    );
+    setClassFlag(
+        ctx,
+        'pauseHudMinimal',
+        ctx.elements.pauseHud,
+        'is-minimal',
+        pauseHud.style === 'minimal'
     );
 
     const hasLogo = ctx.images.pauseLogo.setSource(
@@ -2640,6 +2999,16 @@ function renderPauseHud(
         ctx.elements.pauseRateBadge,
         rateLabel.length > 0
     );
+
+    const sleepLabel = pauseHud.sleepTimerLabel ?? '';
+
+    setText(ctx, 'pauseSleepBadge', ctx.elements.pauseSleepBadge, sleepLabel);
+    setVisible(
+        ctx,
+        'pauseSleepBadgeVisible',
+        ctx.elements.pauseSleepBadge,
+        sleepLabel.length > 0
+    );
     setText(
         ctx,
         'pausePosition',
@@ -2658,11 +3027,36 @@ function renderPauseHud(
         ctx.elements.pauseProgressFill,
         pauseHud.progressPercent
     );
+    renderPauseChapters(ctx, pauseHud.isLive ? [] : pauseHud.chapters);
     setText(
         ctx,
         'pauseDuration',
         ctx.elements.pauseDuration,
         pauseHud.durationLabel
+    );
+
+    const hasEndsAt = pauseHud.endsAtLabel.length > 0;
+    const hasRemaining = pauseHud.remainingLabel.length > 0;
+
+    setText(ctx, 'pauseEndsAt', ctx.elements.pauseEndsAt, pauseHud.endsAtLabel);
+    setVisible(ctx, 'pauseEndsAtVisible', ctx.elements.pauseEndsAt, hasEndsAt);
+    setText(
+        ctx,
+        'pauseRemaining',
+        ctx.elements.pauseRemaining,
+        pauseHud.remainingLabel
+    );
+    setVisible(
+        ctx,
+        'pauseRemainingVisible',
+        ctx.elements.pauseRemaining,
+        hasRemaining
+    );
+    setVisible(
+        ctx,
+        'pauseTimingRowVisible',
+        ctx.elements.pauseTimingRow,
+        hasEndsAt || hasRemaining
     );
     setText(ctx, 'pauseDimTitle', ctx.elements.pauseDimTitle, pauseHud.title);
     setText(
@@ -2870,6 +3264,7 @@ function renderGlobalTopOverlays(
 
     if (osdToast) {
         const detailText = osdToast.detail ?? '';
+        const isSleepToast = osdToast.kind === 'sleep';
 
         setExclusive(
             ctx,
@@ -2877,6 +3272,24 @@ function renderGlobalTopOverlays(
             ctx.elements.osdToast,
             OSD_ACCENT_CLASSES,
             OSD_ACCENT_CLASS_MAP[osdToast.accent]
+        );
+
+        if (ctx.cache.strings.get('osdToastKind') !== osdToast.kind) {
+            ctx.elements.osdToast.dataset['kind'] = osdToast.kind;
+            ctx.cache.strings.set('osdToastKind', osdToast.kind);
+        }
+
+        setVisible(
+            ctx,
+            'osdToastDotVisible',
+            ctx.elements.osdToastDot,
+            !isSleepToast
+        );
+        setVisible(
+            ctx,
+            'osdToastSleepIconVisible',
+            ctx.elements.osdToastSleepIcon,
+            isSleepToast
         );
         setText(
             ctx,
@@ -2893,6 +3306,11 @@ function renderGlobalTopOverlays(
         );
         setVisible(ctx, 'osdToastVisible', ctx.elements.osdToast, true);
     } else {
+        if (ctx.cache.strings.get('osdToastKind') !== '') {
+            delete ctx.elements.osdToast.dataset['kind'];
+            ctx.cache.strings.set('osdToastKind', '');
+        }
+
         setVisible(ctx, 'osdToastVisible', ctx.elements.osdToast, false);
     }
 
@@ -3103,21 +3521,31 @@ function renderPlaybackOverlays(
         const signature = serializeStatsSignature(viewModel.stats);
 
         if (ctx.cache.strings.get('statsSignature') !== signature) {
-            buildStatsCardDom(
-                ctx.doc,
-                ctx.elements.statsOverlay,
-                viewModel.stats
-            );
+            buildStatsCardDom(ctx.doc, ctx.elements.statsBody, viewModel.stats);
             ctx.cache.strings.set('statsSignature', signature);
         }
 
+        renderBreadcrumbsList(
+            ctx,
+            'statsBreadcrumbs',
+            ctx.elements.statsBreadcrumbs,
+            viewModel.breadcrumbs,
+            viewModel.locale
+        );
         setVisible(ctx, 'statsVisible', ctx.elements.statsOverlay, true);
     } else {
         if (ctx.cache.strings.get('statsSignature') !== '') {
-            ctx.elements.statsOverlay.replaceChildren();
+            ctx.elements.statsBody.replaceChildren();
             ctx.cache.strings.set('statsSignature', '');
         }
 
+        renderBreadcrumbsList(
+            ctx,
+            'statsBreadcrumbs',
+            ctx.elements.statsBreadcrumbs,
+            EMPTY_STRING_LIST,
+            viewModel.locale
+        );
         setVisible(ctx, 'statsVisible', ctx.elements.statsOverlay, false);
     }
 }
@@ -3158,7 +3586,8 @@ function disposeRendererContext(
 
     doc.body.className = 'waiting';
     doc.body.dataset['loader'] = 'shimmer-nord';
-    elements.videoPlayer.style.removeProperty('--background-image');
+    doc.body.dataset['theme'] = 'nord';
+    doc.body.dataset['scale'] = 'standard';
 
     elements.bootStatus.textContent = '';
 
@@ -3167,6 +3596,9 @@ function disposeRendererContext(
     elements.waitingLabel.textContent = '';
     setElementVisible(elements.waitingLabel, false);
     elements.waitingDescription.textContent = '';
+    elements.browseShelfHeading.textContent = '';
+    elements.browseShelfItems.replaceChildren();
+    setElementVisible(elements.browseShelf, false);
 
     elements.loadingBackdrop.style.backgroundImage = '';
     elements.loadingBackdrop.classList.remove('is-pending');
@@ -3230,8 +3662,13 @@ function disposeRendererContext(
     setElementVisible(elements.musicTrackCounter, false);
     elements.musicRepeatPill.textContent = '';
     setElementVisible(elements.musicRepeatPill, false);
+    elements.musicSleepPill.textContent = '';
+    setElementVisible(elements.musicSleepPill, false);
     elements.musicPausedPill.textContent = '';
     setElementVisible(elements.musicPausedPill, false);
+    setElementVisible(elements.musicVisualizer, false);
+    elements.musicVisualizer.classList.add('is-hidden');
+    elements.musicVisualizer.classList.remove('is-paused');
     elements.musicTitle.textContent = '';
     elements.musicArtist.textContent = '';
     elements.musicAlbum.textContent = '';
@@ -3245,6 +3682,7 @@ function disposeRendererContext(
     elements.musicProgress.value = 0;
     elements.musicDuration.textContent = '';
     setElementVisible(elements.musicLyrics, true);
+    elements.musicLyrics.classList.remove('is-large-lyrics');
     elements.musicLyricPrev.textContent = '';
     elements.musicLyricActive.textContent = '';
     elements.musicLyricActive.classList.remove('lyric-enter');
@@ -3260,6 +3698,8 @@ function disposeRendererContext(
     elements.audiobookPill.textContent = '';
     elements.audiobookSpeedPill.textContent = '';
     setElementVisible(elements.audiobookSpeedPill, false);
+    elements.audiobookSleepPill.textContent = '';
+    setElementVisible(elements.audiobookSleepPill, false);
     elements.audiobookTitle.textContent = '';
     elements.audiobookAuthor.textContent = '';
     setElementVisible(elements.audiobookChapterCard, false);
@@ -3300,11 +3740,13 @@ function disposeRendererContext(
     setElementVisible(elements.errorSteps, false);
     setElementVisible(elements.errorLoaderRow, false);
     elements.errorCountdown.textContent = '';
+    elements.errorBreadcrumbs.replaceChildren();
+    setElementVisible(elements.errorBreadcrumbs, false);
     elements.errorTechFooter.textContent = '';
     setElementVisible(elements.errorTechFooter, false);
 
     setElementVisible(elements.pauseHud, false);
-    elements.pauseHud.classList.remove('is-dimmed');
+    elements.pauseHud.classList.remove('is-dimmed', 'is-minimal');
     elements.pauseLogo.removeAttribute('src');
     elements.pauseLogo.alt = '';
     setElementVisible(elements.pauseLogo, false);
@@ -3314,10 +3756,19 @@ function disposeRendererContext(
     setElementVisible(elements.pauseChapter, false);
     elements.pauseRateBadge.textContent = '';
     setElementVisible(elements.pauseRateBadge, false);
+    elements.pauseSleepBadge.textContent = '';
+    setElementVisible(elements.pauseSleepBadge, false);
     elements.pausePosition.textContent = '';
     setElementVisible(elements.pauseProgressTrack, true);
     elements.pauseProgressFill.style.width = '';
+    elements.pauseChapters.replaceChildren();
+    setElementVisible(elements.pauseChapters, false);
     elements.pauseDuration.textContent = '';
+    elements.pauseEndsAt.textContent = '';
+    setElementVisible(elements.pauseEndsAt, false);
+    elements.pauseRemaining.textContent = '';
+    setElementVisible(elements.pauseRemaining, false);
+    setElementVisible(elements.pauseTimingRow, false);
     elements.pauseDimTitle.textContent = '';
     elements.pauseDimClock.textContent = '';
 
@@ -3357,6 +3808,9 @@ function disposeRendererContext(
 
     setElementVisible(elements.osdToast, false);
     setExclusiveClass(elements.osdToast, OSD_ACCENT_CLASSES, 'osd-frost');
+    delete elements.osdToast.dataset['kind'];
+    setElementVisible(elements.osdToastDot, true);
+    setElementVisible(elements.osdToastSleepIcon, false);
     elements.osdToastLabel.textContent = '';
     elements.osdToastDetail.textContent = '';
     setElementVisible(elements.osdToastDetail, false);
@@ -3388,7 +3842,9 @@ function disposeRendererContext(
     elements.upNextSubtitle.textContent = '';
     setElementVisible(elements.upNextOverlay, false);
 
-    elements.statsOverlay.replaceChildren();
+    elements.statsBody.replaceChildren();
+    elements.statsBreadcrumbs.replaceChildren();
+    setElementVisible(elements.statsBreadcrumbs, false);
     setElementVisible(elements.statsOverlay, false);
 }
 
@@ -3424,9 +3880,13 @@ function resolveRendererElements(doc: Document): RendererElements {
             HTMLProgressElement
         ),
         audiobookRemaining: requireElement(doc, '#audiobook-remaining'),
+        audiobookSleepPill: requireElement(doc, '#audiobook-sleep-pill'),
         audiobookSpeedPill: requireElement(doc, '#audiobook-speed-pill'),
         audiobookTitle: requireElement(doc, '#audiobook-title'),
         bootStatus: requireElement(doc, '#boot-status'),
+        browseShelf: requireElement(doc, '#browse-shelf'),
+        browseShelfHeading: requireElement(doc, '#browse-shelf-heading'),
+        browseShelfItems: requireElement(doc, '#browse-shelf-items'),
         criticRating: requireElement(doc, '#critic-rating'),
         criticRatingValue: requireElement(doc, '#critic-rating-value'),
         detailContent: requireElement(doc, '.detailContent'),
@@ -3441,6 +3901,7 @@ function resolveRendererElements(doc: Document): RendererElements {
         ),
         detailTagline: requireElement(doc, '#detail-tagline'),
         displayName: requireElement(doc, '.displayName'),
+        errorBreadcrumbs: requireElement(doc, '#error-breadcrumbs'),
         errorCard: requireElement(doc, '#error-card'),
         errorCountdown: requireElement(doc, '#error-countdown'),
         errorGuidance: requireElement(doc, '#error-guidance'),
@@ -3512,24 +3973,33 @@ function resolveRendererElements(doc: Document): RendererElements {
         musicQueueList: requireElement(doc, '#music-queue-list'),
         musicQueuePanel: requireElement(doc, '#music-queue-panel'),
         musicRepeatPill: requireElement(doc, '#music-repeat-pill'),
+        musicSleepPill: requireElement(doc, '#music-sleep-pill'),
         musicTitle: requireElement(doc, '#music-title'),
         musicTrackCounter: requireElement(doc, '#music-track-counter'),
+        musicVisualizer: requireElement(doc, '#music-visualizer'),
         musicYear: requireElement(doc, '#music-year'),
         osdToast: requireElement(doc, '#osd-toast'),
         osdToastDetail: requireElement(doc, '#osd-toast-detail'),
+        osdToastDot: requireElement(doc, '#osd-toast-dot'),
         osdToastLabel: requireElement(doc, '#osd-toast-label'),
+        osdToastSleepIcon: requireElement(doc, '#osd-toast-sleep-icon'),
         overview: requireElement(doc, '.overview'),
         pauseChapter: requireElement(doc, '#pause-chapter'),
+        pauseChapters: requireElement(doc, '#pause-chapters'),
         pauseDimClock: requireElement(doc, '#pause-dim-clock'),
         pauseDimTitle: requireElement(doc, '#pause-dim-title'),
         pauseDuration: requireElement(doc, '#pause-duration'),
+        pauseEndsAt: requireElement(doc, '#pause-ends-at'),
         pauseHud: requireElement(doc, '#pause-hud'),
         pauseLogo: requireTypedElement(doc, '#pause-logo', HTMLImageElement),
         pausePosition: requireElement(doc, '#pause-position'),
         pauseProgressFill: requireElement(doc, '#pause-progress-fill'),
         pauseProgressTrack: requireElement(doc, '#pause-progress-track'),
         pauseRateBadge: requireElement(doc, '#pause-rate-badge'),
+        pauseRemaining: requireElement(doc, '#pause-remaining'),
+        pauseSleepBadge: requireElement(doc, '#pause-sleep-badge'),
         pauseSubtitle: requireElement(doc, '#pause-subtitle'),
+        pauseTimingRow: requireElement(doc, '#pause-timing-row'),
         pauseTitle: requireElement(doc, '#pause-title'),
         photoAlbum: requireElement(doc, '#photo-album'),
         photoBgA: requireElement(doc, '#photo-bg-a'),
@@ -3557,6 +4027,8 @@ function resolveRendererElements(doc: Document): RendererElements {
         segmentToast: requireElement(doc, '#segment-toast'),
         starRating: requireElement(doc, '#star-rating'),
         starRatingValue: requireElement(doc, '#star-rating-value'),
+        statsBody: requireElement(doc, '#stats-body'),
+        statsBreadcrumbs: requireElement(doc, '#stats-breadcrumbs'),
         statsOverlay: requireElement(doc, '#stats-overlay'),
         statusChip: requireElement(doc, '#status-chip'),
         statusChipText: requireElement(doc, '#status-chip-text'),
@@ -3582,7 +4054,6 @@ function resolveRendererElements(doc: Document): RendererElements {
         upNextSubtitle: requireElement(doc, '#up-next-subtitle'),
         upNextThumb: requireElement(doc, '#up-next-thumb'),
         upNextTitle: requireElement(doc, '#up-next-title'),
-        videoPlayer: requireElement(doc, '#video-player'),
         waitingBackdrop: requireElement(doc, '#waiting-container-backdrop'),
         waitingBackdropAlt: requireElement(doc, '#waiting-backdrop-alt'),
         waitingClock: requireElement(doc, '#waiting-clock'),
@@ -3727,26 +4198,6 @@ export function createDomRenderer(
             const prevMode = ctx.cache.strings.get('bodyMode');
 
             renderBodyState(ctx, viewModel, isBrandedIdle, hudBottomActive);
-
-            const playerBackdropCss = formatSafeCssUrl(
-                viewModel.playerBackdropUrl
-            );
-
-            if (ctx.cache.strings.get('playerBackdrop') !== playerBackdropCss) {
-                if (playerBackdropCss) {
-                    elements.videoPlayer.style.setProperty(
-                        '--background-image',
-                        playerBackdropCss
-                    );
-                } else {
-                    elements.videoPlayer.style.removeProperty(
-                        '--background-image'
-                    );
-                }
-
-                ctx.cache.strings.set('playerBackdrop', playerBackdropCss);
-            }
-
             renderBootAndWaiting(ctx, viewModel, waitingBackdropCss);
             renderLoading(ctx, viewModel, prevMode);
             renderDetails(ctx, viewModel);

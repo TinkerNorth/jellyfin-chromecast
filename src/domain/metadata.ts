@@ -39,6 +39,7 @@ export interface EffectiveOutputCapabilities {
 
 export interface MediaCustomData {
     readonly audioStreamIndex: number | null;
+    readonly bitrate?: number;
     readonly canClientSeek: boolean;
     readonly itemId: string;
     readonly liveStreamId: string | null;
@@ -233,9 +234,17 @@ export function buildMediaLoadSpec(
         streamInfo.canClientSeek && streamInfo.playerStartPositionTicks > 0
             ? ticksToSeconds(streamInfo.playerStartPositionTicks)
             : undefined;
+    const rawBitrate = streamInfo.mediaSource.Bitrate;
+    const bitrate =
+        typeof rawBitrate === 'number' &&
+        Number.isFinite(rawBitrate) &&
+        rawBitrate > 0
+            ? rawBitrate
+            : undefined;
 
     const customData: MediaCustomData = Object.freeze({
         audioStreamIndex: streamInfo.audioStreamIndex,
+        ...(bitrate !== undefined ? { bitrate } : {}),
         canClientSeek: streamInfo.canClientSeek,
         itemId: item.Id ?? '',
         liveStreamId: streamInfo.mediaSource.LiveStreamId ?? null,

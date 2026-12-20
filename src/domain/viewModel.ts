@@ -1,4 +1,5 @@
 import type { JellyfinItem } from '../jellyfin/types';
+import { formatBreadcrumbTrail } from './breadcrumbs';
 import {
     buildAudiobookViewModel,
     buildLiveTvViewModel,
@@ -7,6 +8,7 @@ import {
     buildPauseHudViewModel,
     buildPhotoViewModel,
     buildPlaybackStats,
+    formatCastApplicationState,
     formatDisplayName,
     formatMiscInfo,
     formatTimestampLabel,
@@ -32,6 +34,7 @@ import { getNextQueueItem } from './queue';
 import type {
     BootStage,
     BootViewModel,
+    BrowseShelfItem,
     DetailsViewModel,
     LoadingViewModel,
     RebufferCapsuleViewModel,
@@ -43,7 +46,36 @@ import type {
 } from './state';
 
 const BUFFERING_DEBOUNCE_MS = 300;
+const EMPTY_BROWSE_SHELF: readonly BrowseShelfItem[] = Object.freeze([]);
+const MAX_VISIBLE_BREADCRUMBS = 6;
+const MS_PER_MINUTE = 60_000;
 const WS_RECONNECT_BADGE_MIN_ATTEMPT = 2;
+
+/**
+ * Format the active sleep timer into a localized badge label, or null when inactive.
+ * @param sleepTimer - Active SleepTimerState, or null.
+ * @param locale - Active SupportedLocale.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Localized sleep timer label or null.
+ */
+function formatSleepTimerLabel(
+    sleepTimer: ReceiverState['sleepTimer'],
+    locale: SupportedLocale,
+    nowMs: number
+): string | null {
+    if (!sleepTimer) {
+        return null;
+    }
+
+    if (sleepTimer.mode === 'end_of_item') {
+        return t('sleepTimerEndOfItem', locale);
+    }
+
+    const remainingMs = (sleepTimer.expiresAtMs ?? nowMs) - nowMs;
+    const minutes = Math.max(1, Math.ceil(remainingMs / MS_PER_MINUTE));
+
+    return t('sleepTimerMinutes', locale, { minutes });
+}
 
 /**
  * Resolve the localized status label for an active non-ready BootStage.
@@ -457,6 +489,11 @@ export function deriveViewModel(
                   title: state.cinemaIntroFeatureTitle
               })
             : null;
+    const sleepTimerLabel = formatSleepTimerLabel(
+        state.sleepTimer,
+        state.locale,
+        nowMs
+    );
     const pauseHud =
         mode === 'playback' && state.phase === 'paused'
             ? buildPauseHudViewModel(
@@ -465,13 +502,24 @@ export function deriveViewModel(
                   serverAddress,
                   {
                       cinemaIntroFeatureTitle: state.cinemaIntroFeatureTitle,
+                      clock24h: state.preferences.ambientClock24h,
                       isDimmed: isPauseDimmed,
                       isSyncPlay: state.syncPlay.groupId !== null,
                       locale: state.locale,
-                      playbackRate: state.playbackRate
+                      nowMs,
+                      pauseHudStyle: state.preferences.pauseHudStyle,
+                      playbackRate: state.playbackRate,
+                      sleepTimerLabel
                   }
               )
             : null;
+    const castAppStatusText = formatCastApplicationState({
+        groupName: state.syncPlay.groupName,
+        isPaused: state.phase === 'paused',
+        item: mode === 'details' ? (state.details?.item ?? null) : activeItem,
+        locale: state.locale,
+        mode
+    });
     const liveTv =
         mode === 'playback' &&
         state.phase !== 'paused' &&
@@ -488,6 +536,7 @@ export function deriveViewModel(
 
     return Object.freeze({
         ambientClock: state.ambientClock,
+        ambientMinimalMode: state.preferences.ambientMinimalMode,
         audiobook:
             mode === 'audiobook'
                 ? buildAudiobookViewModel(
@@ -504,6 +553,15 @@ export function deriveViewModel(
                   )
                 : null,
         boot,
+        breadcrumbs: formatBreadcrumbTrail(
+            state.breadcrumbs,
+            MAX_VISIBLE_BREADCRUMBS
+        ),
+        browseShelf:
+            mode === 'waiting' && !state.preferences.ambientMinimalMode
+                ? state.browseItems
+                : EMPTY_BROWSE_SHELF,
+        castAppStatusText,
         cinemaIntroBanner,
         connectedSenderCount: state.connectedSenderCount,
         details: buildDetailsViewModel(state),
@@ -520,6 +578,7 @@ export function deriveViewModel(
                 ? buildLoadingViewModel(state, serverAddress)
                 : null,
         locale: state.locale,
+        lyricsFontSize: state.preferences.lyricsFontSize,
         mediaBadges: showMediaBadges
             ? buildMediaBadges(state.session, state.telemetry)
             : Object.freeze([]),
@@ -565,6 +624,8 @@ export function deriveViewModel(
         recoveryError: state.recoveryError,
         segmentToast,
         showAmbientFanart: state.preferences.showAmbientFanart,
+        showMusicVisualizer: state.preferences.showMusicVisualizer,
+        sleepTimerLabel,
         stats: state.statsVisible
             ? buildPlaybackStats(state.session, state.telemetry)
             : null,
@@ -577,6 +638,8 @@ export function deriveViewModel(
         trickplayTimeLabel: trickplay
             ? formatTimestampLabel(trickplay.timestampSec)
             : null,
+        tvTheme: state.preferences.tvTheme,
+        uiScale: state.preferences.uiScale,
         upNext: buildUpNextViewModel(state, mode === 'playback', serverAddress),
         waiting: state.waitingBackdrop,
         wsReconnecting:

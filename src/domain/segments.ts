@@ -1,7 +1,12 @@
 import type { MediaSegmentDto, MediaSegmentType } from '../jellyfin/types';
 import { type SupportedLocale, t } from './i18n';
 import { ticksToSeconds } from './mediaSource';
-import type { ReceiverPreferences } from './preferences';
+
+export interface SegmentPreferences {
+    readonly autoSkipIntro: boolean;
+    readonly autoSkipOutro?: boolean;
+    readonly autoSkipRecap: boolean;
+}
 
 export interface MediaSegment {
     readonly endSec: number;
@@ -65,15 +70,19 @@ export function normalizeMediaSegments(
 /**
  * Check whether a MediaSegment should auto-skip under the current user preferences.
  * @param segment - Candidate MediaSegment.
- * @param prefs - Active ReceiverPreferences.
+ * @param prefs - Active segment auto-skip preferences.
  * @returns True when automatic skipping is enabled for this segment type.
  */
 function shouldAutoSkip(
     segment: MediaSegment,
-    prefs: ReceiverPreferences
+    prefs: SegmentPreferences
 ): boolean {
     if (segment.type === 'Intro') {
         return prefs.autoSkipIntro;
+    }
+
+    if (segment.type === 'Outro') {
+        return prefs.autoSkipOutro === true;
     }
 
     if (segment.type === 'Recap') {
@@ -103,7 +112,7 @@ export function formatSegmentSkipLabel(
         case 'Preview':
             return t('skippedPreview', locale);
         case 'Outro':
-            return t('skippedCredits', locale);
+            return t('skipOutro', locale);
         default:
             return 'Skipped Segment';
     }
@@ -115,7 +124,7 @@ export function formatSegmentSkipLabel(
  * @param skippedIds - Segment IDs already auto-skipped during this playback session.
  * @param timeSec - Current playback position in seconds.
  * @param durationSec - Total item duration in seconds, or 0 if unknown.
- * @param prefs - Active ReceiverPreferences.
+ * @param prefs - Active segment auto-skip preferences.
  * @returns Frozen SegmentEvaluation.
  */
 export function evaluateMediaSegments(
@@ -123,7 +132,7 @@ export function evaluateMediaSegments(
     skippedIds: readonly string[],
     timeSec: number,
     durationSec: number,
-    prefs: ReceiverPreferences
+    prefs: SegmentPreferences
 ): SegmentEvaluation {
     let autoSkipSegment: MediaSegment | null = null;
     let skippableSegment: MediaSegment | null = null;

@@ -5,7 +5,9 @@ import {
     LEGACY_CONNECTSDK_NAMESPACE,
     TINKERNORTH_CUSTOM_NAMESPACE
 } from '../../cast/connectSdkAdapter';
+import { BREADCRUMBS_STORAGE_KEY } from '../../domain/breadcrumbs';
 import { formatClockTime } from '../../domain/formatting';
+import { reduceReceiver } from '../../domain/reducer';
 import type {
     ClientCapabilitiesPayload,
     JellyfinItem,
@@ -191,6 +193,7 @@ describe('createReceiver end-to-end integration', () => {
     };
 
     beforeEach(() => {
+        sessionStorage.clear();
         mountReceiverDom(document);
         runtime = new FakeCastRuntime();
         runtime.autoEmitOnLoad = true;
@@ -1721,7 +1724,7 @@ describe('createReceiver end-to-end integration', () => {
             recordedPlaybackReqs[0]?.DeviceProfile.SubtitleProfiles.map(
                 (s) => s.Format
             )
-        ).toStrictEqual(['vtt', 'vtt', 'ttml']);
+        ).toStrictEqual(['vtt']);
         expect(runtime.autoResumeDurationSec).toBe(2);
     });
 
@@ -1988,9 +1991,11 @@ describe('createReceiver end-to-end integration', () => {
         const subtitleRenderer = {
             clear: vi.fn(),
             dispose: vi.fn(),
+            loadVtt: vi.fn(),
             renderAtTime: vi.fn(),
             setAssTrack: vi.fn(),
-            setPgsTrack: vi.fn()
+            setPgsTrack: vi.fn(),
+            setVttStyle: vi.fn()
         };
         const assText = [
             '[Script Info]',
@@ -2189,15 +2194,25 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().phase).toBe('playing');
         expect(runtime.autoResumeDurationSec).toBe(2);
 
-        // Stall watchdog: buffering arms timer; duplicate buffering preserves timer; non-advancing timeUpdate preserves timer; advancing timeUpdate clears timer
+        // Stall watchdog: buffering arms timer; duplicate buffering preserves timer; non-advancing timeUpdate preserves buffering & timer; advancing timeUpdate recovers to playing and clears timer
         runtime.emitTimeUpdate(30);
         runtime.emitBuffering();
         runtime.emitBuffering();
         runtime.emitTimeUpdate(30);
+        expect(receiver.getState().phase).toBe('buffering');
         await vi.advanceTimersByTimeAsync(STALL_WATCHDOG_MS - 1_000);
         expect(runtime.seekCalls).toHaveLength(0);
+        expect(receiver.getState().phase).toBe('buffering');
 
+        runtime.emitTimeUpdate(31);
+        expect(receiver.getState().phase).toBe('playing');
+        await vi.advanceTimersByTimeAsync(STALL_WATCHDOG_MS * 2);
+        expect(runtime.seekCalls).toHaveLength(0);
+
+        // Large advancing jump (>2.5s) while buffering stays buffering (avoids stale seek false-positive) while clearing stall watchdog
+        runtime.emitBuffering();
         runtime.emitTimeUpdate(35);
+        expect(receiver.getState().phase).toBe('buffering');
         await vi.advanceTimersByTimeAsync(STALL_WATCHDOG_MS * 2);
         expect(runtime.seekCalls).toHaveLength(0);
 
@@ -3263,9 +3278,11 @@ describe('createReceiver end-to-end integration', () => {
         const subtitleRenderer = {
             clear: vi.fn(),
             dispose: vi.fn(),
+            loadVtt: vi.fn(),
             renderAtTime: vi.fn(),
             setAssTrack: vi.fn(),
-            setPgsTrack: vi.fn()
+            setPgsTrack: vi.fn(),
+            setVttStyle: vi.fn()
         };
         let failPlaybackInfo = false;
         let playbackSessionIndex = 0;
@@ -3450,7 +3467,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().phase).toBe('idle');
         expect(receiver.getState().trickplayBlobUrl).toBeNull();
         expect(receiver.getState().trickplayPreview).toBeNull();
-        expect(subtitleRenderer.clear).toHaveBeenCalledTimes(1);
+        expect(subtitleRenderer.clear).toHaveBeenCalledTimes(2);
         expect(revokeSpy).toHaveBeenCalledWith(blobBeforeLoadFail);
         expect(
             document
@@ -3918,8 +3935,7 @@ describe('createReceiver end-to-end integration', () => {
                                 MediaStreams: [
                                     {
                                         Codec: 'vtt',
-                                        DeliveryMethod: 'External',
-                                        DeliveryUrl: '/subs/en.vtt',
+                                        DeliveryMethod: 'Hls',
                                         Index: 2,
                                         Language: 'eng',
                                         Type: 'Subtitle'
@@ -4533,8 +4549,7 @@ describe('createReceiver end-to-end integration', () => {
                                     },
                                     {
                                         Codec: 'vtt',
-                                        DeliveryMethod: 'External',
-                                        DeliveryUrl: '/subs/en.vtt',
+                                        DeliveryMethod: 'Hls',
                                         Index: 4,
                                         Language: 'eng',
                                         Type: 'Subtitle'
@@ -5225,7 +5240,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(playbackReqs).toHaveLength(2);
         expect(
             playbackReqs[1]?.DeviceProfile.SubtitleProfiles.map((p) => p.Format)
-        ).toStrictEqual(['vtt', 'vtt', 'ttml']);
+        ).toStrictEqual(['vtt']);
 
         scenario = 'dvRecovery';
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
@@ -5258,10 +5273,12 @@ describe('createReceiver end-to-end integration', () => {
         const subtitleRenderer = {
             clear: vi.fn(),
             dispose: vi.fn(),
+            loadVtt: vi.fn(),
             renderAtTime: vi.fn(),
             setAssTrack: vi.fn(),
             setPgsTrack: vi.fn(),
-            setVideoAspectRatio
+            setVideoAspectRatio,
+            setVttStyle: vi.fn()
         };
         const audioTrack: JellyfinItem = {
             Id: 'song-ar',
@@ -6559,5 +6576,942 @@ describe('createReceiver end-to-end integration', () => {
         now += 120_000;
         await vi.advanceTimersByTimeAsync(120_000);
         expect(progressBodies).toHaveLength(6);
+    });
+
+    test('loads VTT client subtitles with HDR dimming, updates live VTT style, applies buffer profile, and propagates v4.4 capability overrides', async () => {
+        const subtitleRenderer = {
+            clear: vi.fn(),
+            dispose: vi.fn(),
+            loadVtt: vi.fn(),
+            renderAtTime: vi.fn(),
+            setAssTrack: vi.fn(),
+            setPgsTrack: vi.fn(),
+            setVttStyle: vi.fn()
+        };
+        const capabilityPosts: ClientCapabilitiesPayload[] = [];
+        const sampleVtt =
+            'WEBVTT\n\n00:00:01.000 --> 00:00:10.000\nHDR dimmed caption';
+
+        runtime.rawCaps = {
+            ...runtime.rawCaps,
+            dvSupported: true,
+            hdrSupported: true
+        };
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.includes('/Sessions/Capabilities/Full')) {
+                capabilityPosts.push(
+                    JSON.parse(
+                        typeof init?.body === 'string' ? init.body : '{}'
+                    ) as ClientCapabilitiesPayload
+                );
+
+                return Promise.resolve(jsonOk({}));
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                DefaultSubtitleStreamIndex: 2,
+                                Id: 'src-hdr-vtt',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'hevc',
+                                        Height: 2160,
+                                        Index: 0,
+                                        Type: 'Video',
+                                        VideoRange: 'HDR',
+                                        VideoRangeType: 'HDR10',
+                                        Width: 3840
+                                    },
+                                    {
+                                        Codec: 'vtt',
+                                        DeliveryMethod: 'External',
+                                        DeliveryUrl: '/subs/hdr.vtt',
+                                        DisplayTitle: 'English VTT',
+                                        Index: 2,
+                                        Language: 'eng',
+                                        Type: 'Subtitle'
+                                    }
+                                ],
+                                Protocol: 'Http',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-hdr-vtt'
+                    })
+                );
+            }
+
+            if (url.endsWith('/subs/hdr.vtt')) {
+                return Promise.resolve(
+                    new Response(sampleVtt, { status: 200 })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.4.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true),
+            subtitleRenderer
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-vtt',
+            command: 'PlayNow',
+            maxBitrate: 40_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(subtitleRenderer.loadVtt).toHaveBeenCalledTimes(1);
+        expect(subtitleRenderer.loadVtt).toHaveBeenCalledWith(
+            sampleVtt,
+            expect.objectContaining({
+                foregroundColor: '#B8B8B8FF',
+                verticalOffsetPct: 0
+            })
+        );
+
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UpdatePreferences',
+            preferences: {
+                bufferProfile: 'fast',
+                disableDolbyVision: true,
+                disableHevc: true,
+                enableAssSubtitles: false,
+                enablePgsSubtitles: false,
+                forceStereoDownmix: true,
+                maxResolutionCap: '1080p',
+                subtitleBgOpacity: 75,
+                subtitleHdrDimming: false,
+                subtitleOverrideMode: 'override',
+                subtitleTextColor: '#FFE066',
+                subtitleVerticalOffset: -6
+            }
+        });
+        await flushAsync();
+
+        expect(runtime.bufferProfiles).toContain('fast');
+        expect(subtitleRenderer.setVttStyle).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                backgroundColor: '#000000BF',
+                foregroundColor: '#FFE066FF',
+                verticalOffsetPct: -6
+            })
+        );
+
+        const latestProfile = capabilityPosts.at(-1)?.DeviceProfile;
+        const subtitleFormats =
+            latestProfile?.SubtitleProfiles.map((p) => p.Format) ?? [];
+
+        expect(subtitleFormats).not.toContain('ass');
+        expect(subtitleFormats).not.toContain('pgssub');
+
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UpdatePreferences',
+            preferences: { enableClientSubtitles: false }
+        });
+        await flushAsync();
+        expect(capabilityPosts.length).toBeGreaterThanOrEqual(3);
+    });
+
+    test('schedules, cancels, expires, and disposes sleep timers cleanly', async () => {
+        vi.useFakeTimers();
+
+        const fetchFn = vi.fn((url: string) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-sleep',
+                                Protocol: 'Http',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-sleep'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.4.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-sleep',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('playing');
+
+        // Arm sleep timer then cancel before it expires
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SetSleepTimer',
+            options: { minutes: 15, mode: 'minutes' }
+        });
+        expect(receiver.getState().sleepTimer?.mode).toBe('minutes');
+
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SetSleepTimer',
+            options: { mode: 'off' }
+        });
+        expect(receiver.getState().sleepTimer).toBeNull();
+
+        now += 15 * 60_000;
+        await vi.advanceTimersByTimeAsync(15 * 60_000);
+        expect(receiver.getState().phase).toBe('playing');
+        expect(runtime.stopCalls).toHaveLength(0);
+
+        // Arm sleep timer and let it expire
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SetSleepTimer',
+            options: { minutes: 10, mode: 'minutes' }
+        });
+
+        now += 10 * 60_000;
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(runtime.pauseCalls).toHaveLength(1);
+        expect(receiver.getState().phase).toBe('paused');
+        expect(receiver.getState().sleepTimer).toBeNull();
+
+        // Resume, arm sleep timer, and verify dispose clears pending timeout
+        runtime.emitPlaying(120);
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'SetSleepTimer',
+            options: { minutes: 5, mode: 'minutes' }
+        });
+        receiver.dispose();
+
+        now += 5 * 60_000;
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(runtime.pauseCalls).toHaveLength(1);
+    });
+
+    test('handles WebSocket remote commands, sessionStorage breadcrumbs, browse shelf, ambient feed/rotation updates, and SetApplicationState deduplication', async () => {
+        vi.useFakeTimers();
+
+        let prefsFetchCount = 0;
+        let emitCustomAppState = false;
+        let customStatusText = 'Custom Status';
+
+        const latestMovie: JellyfinItem = {
+            BackdropImageTags: ['bd-latest'],
+            Id: 'latest-1',
+            ImageTags: { Primary: 'pri-latest' },
+            Name: 'Latest Hit',
+            ProductionYear: 2026,
+            Type: 'Movie'
+        };
+
+        const fetchFn = vi.fn((url: string) => {
+            if (url.includes('/DisplayPreferences/usersettings')) {
+                prefsFetchCount += 1;
+
+                return Promise.resolve(
+                    jsonOk({
+                        CustomPrefs: {
+                            ambientFeedSource: 'resume',
+                            ambientRotationSec: '30',
+                            bufferProfile: 'balanced'
+                        }
+                    })
+                );
+            }
+
+            if (url.includes('/UserItems/Resume')) {
+                return Promise.resolve(jsonOk({ Items: [MOVIE_A, MOVIE_B] }));
+            }
+
+            if (url.includes('/Items/Latest')) {
+                return Promise.resolve(jsonOk([latestMovie]));
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        const renderer = createDomRenderer(document, true);
+        const fastRenderer = {
+            ...renderer,
+            preloadImage: (url: string | null): Promise<string | null> =>
+                Promise.resolve(url)
+        };
+
+        sessionStorage.clear();
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.4.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            reduce: (s, e, t) => {
+                const base = reduceReceiver(s, e, t);
+
+                if (emitCustomAppState) {
+                    return Object.freeze({
+                        effects: Object.freeze([
+                            ...base.effects,
+                            Object.freeze({
+                                statusText: customStatusText,
+                                type: 'SetApplicationState'
+                            }),
+                            Object.freeze({
+                                statusText: customStatusText,
+                                type: 'SetApplicationState'
+                            })
+                        ]),
+                        state: base.state
+                    });
+                }
+
+                return base;
+            },
+            renderer: fastRenderer
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        expect(runtime.applicationStates).toStrictEqual([
+            'Ready to cast • TinkerNorth'
+        ]);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-ws-v44',
+            command: 'Identify',
+            options: {},
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(receiver.getState().browseItems).toHaveLength(2);
+        expect(prefsFetchCount).toBe(1);
+
+        const ws = sockets[0];
+
+        expect(ws).toBeDefined();
+        ws?.emitOpen();
+
+        // SessionStorage breadcrumbs updated on WebSocket status change
+        expect(sessionStorage.getItem(BREADCRUMBS_STORAGE_KEY)).toContain(
+            '"kind":"ws"'
+        );
+
+        // ReloadPreferences triggers fresh DisplayPreferences fetch
+        ws?.emitMessage({
+            Data: { Arguments: {}, Name: 'ReloadPreferences' },
+            MessageType: 'GeneralCommand'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(prefsFetchCount).toBe(2);
+
+        // ToggleStats toggles stats overlay
+        expect(receiver.getState().statsVisible).toBe(false);
+        ws?.emitMessage({
+            Data: { Arguments: {}, Name: 'ToggleStats' },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().statsVisible).toBe(true);
+
+        // SetSleepTimer handles valid and invalid modes over WebSocket
+        ws?.emitMessage({
+            Data: {
+                Arguments: { minutes: '20', mode: 'minutes' },
+                Name: 'SetSleepTimer'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().sleepTimer?.totalMinutes).toBe(20);
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: { mode: 'end_of_item' },
+                Name: 'SetSleepTimer'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().sleepTimer?.mode).toBe('end_of_item');
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: { mode: 'off' },
+                Name: 'SetSleepTimer'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().sleepTimer).toBeNull();
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: { mode: 'invalid' },
+                Name: 'SetSleepTimer'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().sleepTimer).toBeNull();
+
+        // PreviewPreferences parses valid JSON patches, updates ambient feed/rotation live, and ignores invalid patches
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    patch: JSON.stringify({
+                        ambientFeedSource: 'latest',
+                        ambientRotationSec: 15,
+                        bufferProfile: 'stable',
+                        tvTheme: 'oled'
+                    })
+                },
+                Name: 'PreviewPreferences'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().preferences.tvTheme).toBe('oled');
+        expect(receiver.getState().preferences.ambientFeedSource).toBe(
+            'latest'
+        );
+        expect(receiver.getState().preferences.ambientRotationSec).toBe(15);
+        expect(runtime.bufferProfiles).toContain('stable');
+        expect(receiver.getState().browseItems[0]?.id).toBe('latest-1');
+
+        // Empty/unknown keys, non-object JSON, malformed JSON, and non-string patch are handled safely
+        ws?.emitMessage({
+            Data: {
+                Arguments: { patch: JSON.stringify({ unknownKey: true }) },
+                Name: 'PreviewPreferences'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { patch: '[1,2,3]' },
+                Name: 'PreviewPreferences'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { patch: '{not-valid-json' },
+                Name: 'PreviewPreferences'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { patch: 123 },
+                Name: 'PreviewPreferences'
+            },
+            MessageType: 'GeneralCommand'
+        });
+
+        // SetApplicationState effect is deduplicated against lastCastAppStatusText
+        emitCustomAppState = true;
+        customStatusText = 'Custom Status';
+        receiver.dispatch({ type: 'ToggleStatsRequested' });
+        expect(
+            runtime.applicationStates.filter((s) => s === 'Custom Status')
+        ).toHaveLength(1);
+    });
+
+    test('hydrates crash breadcrumbs on startup, advertises SupportedCommands, tunnels SendString commands safely, and updates live HLS subtitle styles', async () => {
+        vi.useFakeTimers();
+
+        sessionStorage.setItem(
+            BREADCRUMBS_STORAGE_KEY,
+            JSON.stringify([
+                {
+                    detail: 'prior crash recovery',
+                    kind: 'error',
+                    timestampMs: 5_000
+                }
+            ])
+        );
+
+        const capabilitiesBodies: { SupportedCommands?: string[] }[] = [];
+        let prefsFetchCount = 0;
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.includes('/Sessions/Capabilities/Full')) {
+                if (typeof init?.body === 'string') {
+                    capabilitiesBodies.push(
+                        JSON.parse(init.body) as {
+                            SupportedCommands?: string[];
+                        }
+                    );
+                }
+
+                return Promise.resolve(jsonOk({}));
+            }
+
+            if (url.includes('/DisplayPreferences/usersettings')) {
+                prefsFetchCount += 1;
+
+                return Promise.resolve(
+                    jsonOk({
+                        CustomPrefs: {
+                            ambientFeedSource: 'resume',
+                            tvTheme: 'nord'
+                        }
+                    })
+                );
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                const requestedSubIndex =
+                    typeof init?.body === 'string'
+                        ? (
+                              JSON.parse(init.body) as {
+                                  SubtitleStreamIndex?: number;
+                              }
+                          ).SubtitleStreamIndex
+                        : undefined;
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'ts',
+                                DefaultSubtitleStreamIndex:
+                                    requestedSubIndex ?? 4,
+                                Id: 'src-hls-sub',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'h264',
+                                        Height: 1080,
+                                        Index: 0,
+                                        Type: 'Video',
+                                        Width: 1920
+                                    },
+                                    {
+                                        Codec: 'aac',
+                                        Index: 1,
+                                        Language: 'eng',
+                                        Type: 'Audio'
+                                    },
+                                    {
+                                        Codec: 'vtt',
+                                        DeliveryMethod: 'Hls',
+                                        DisplayTitle: 'English (HLS)',
+                                        Index: 4,
+                                        Language: 'en',
+                                        Type: 'Subtitle'
+                                    },
+                                    {
+                                        Codec: 'vtt',
+                                        DeliveryMethod: 'External',
+                                        DeliveryUrl: '/subs/5.vtt',
+                                        DisplayTitle: 'Spanish (External)',
+                                        Index: 5,
+                                        Language: 'es',
+                                        Type: 'Subtitle'
+                                    },
+                                    {
+                                        Codec: 'pgssub',
+                                        DeliveryMethod: 'Encode',
+                                        DisplayTitle: 'French (Burned)',
+                                        Index: 6,
+                                        Language: 'fr',
+                                        Type: 'Subtitle'
+                                    }
+                                ],
+                                Protocol: 'Http',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: false,
+                                SupportsDirectStream: false,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'ts',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl: '/videos/movie-a/hls.m3u8'
+                            }
+                        ],
+                        PlaySessionId: 'ps-hls-style'
+                    })
+                );
+            }
+
+            if (url.includes('/subs/5.vtt')) {
+                return Promise.resolve(
+                    new Response(
+                        'WEBVTT\n\n00:00:01.000 --> 00:00:05.000\nHola'
+                    )
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.4.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+
+        // Initial breadcrumbs hydrated from sessionStorage before start()
+        expect(receiver.getState().breadcrumbs).toStrictEqual([
+            {
+                detail: 'prior crash recovery',
+                kind: 'error',
+                timestampMs: 5_000
+            }
+        ]);
+
+        receiver.start();
+
+        // Style change while unauthenticated (auth === null) updates VTT style safely without calling applyTextTrack
+        receiver.dispatch({
+            patch: {
+                subtitleFontSize: 'small',
+                subtitleOverrideMode: 'override'
+            },
+            type: 'PreviewPreferencesRequested'
+        });
+        expect(runtime.appliedTextTracks).toHaveLength(0);
+
+        // Play item with default HLS in-band subtitle (Index 4, Language 'en')
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-sendstring',
+            command: 'PlayNow',
+            maxBitrate: 40_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Verify SupportedCommands advertised in postFullCapabilities
+        expect(capabilitiesBodies[0]?.SupportedCommands).toStrictEqual([
+            'SendString',
+            'ToggleStats',
+            'SetAudioStreamIndex',
+            'SetSubtitleStreamIndex',
+            'SetRepeatMode',
+            'SetShuffleQueue'
+        ]);
+
+        const ws = sockets[0];
+
+        expect(ws).toBeDefined();
+        ws?.emitOpen();
+
+        // SendString: ReloadPreferences triggers DisplayPreferences refresh
+        const prefsBeforeReload = prefsFetchCount;
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        tinkernorth: 'ReloadPreferences'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(prefsFetchCount).toBe(prefsBeforeReload + 1);
+
+        // SendString: PreviewPreferences with plain object patch updates preferences AND live CAF HLS text track style
+        const appliedCountBeforePreview = runtime.appliedTextTracks.length;
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        patch: {
+                            subtitleBgOpacity: 75,
+                            subtitleFontSize: 'large',
+                            subtitleOverrideMode: 'override',
+                            subtitleTextColor: '#FFEEAA',
+                            tvTheme: 'cinema'
+                        },
+                        tinkernorth: 'PreviewPreferences'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().preferences.tvTheme).toBe('cinema');
+        expect(runtime.appliedTextTracks.length).toBe(
+            appliedCountBeforePreview + 1
+        );
+
+        const lastApplied =
+            runtime.appliedTextTracks[runtime.appliedTextTracks.length - 1];
+
+        expect(lastApplied?.trackIndex).toBe(4);
+        expect(lastApplied?.language).toBe('en');
+        expect(lastApplied?.style.fontScale).toBe(1.2);
+        expect(lastApplied?.style.foregroundColor).toBe('#FFEEAAFF');
+
+        // SendString: PreviewPreferences with JSON-string patch also works
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        patch: JSON.stringify({
+                            subtitleFontSize: 'extralarge',
+                            tvTheme: 'jellyfin'
+                        }),
+                        tinkernorth: 'PreviewPreferences'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().preferences.tvTheme).toBe('jellyfin');
+        expect(
+            runtime.appliedTextTracks[runtime.appliedTextTracks.length - 1]
+                ?.style.fontScale
+        ).toBe(1.4);
+
+        // SendString: SetSleepTimer supports numeric minutes, string minutes, end_of_item, and off
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        minutes: 25,
+                        mode: 'minutes',
+                        tinkernorth: 'SetSleepTimer'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().sleepTimer?.totalMinutes).toBe(25);
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        minutes: '15',
+                        mode: 'minutes',
+                        tinkernorth: 'SetSleepTimer'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().sleepTimer?.totalMinutes).toBe(15);
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        mode: 'end_of_item',
+                        tinkernorth: 'SetSleepTimer'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().sleepTimer?.mode).toBe('end_of_item');
+
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        mode: 'off',
+                        tinkernorth: 'SetSleepTimer'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(receiver.getState().sleepTimer).toBeNull();
+
+        // SendString safety: non-string, empty, oversized, plain text, array, non-TinkerNorth JSON, non-string tinkernorth, unknown command are cleanly ignored
+        const prefsBeforeInvalid = prefsFetchCount;
+
+        ws?.emitMessage({
+            Data: { Arguments: {}, Name: 'SendString' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Arguments: { String: '' }, Name: 'SendString' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { String: 'x'.repeat(32_769) },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { String: 'plain user chat text' },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: { Arguments: { String: '[1,2,3]' }, Name: 'SendString' },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { String: JSON.stringify({ foo: 'bar' }) },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { String: JSON.stringify({ tinkernorth: 123 }) },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({ tinkernorth: 'UnknownCommand' })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        ws?.emitMessage({
+            Data: {
+                Arguments: { patch: 'x'.repeat(32_769) },
+                Name: 'PreviewPreferences'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        expect(prefsFetchCount).toBe(prefsBeforeInvalid);
+        expect(receiver.getState().sleepTimer).toBeNull();
+
+        // Switch to client-rendered External VTT subtitle (Index 5): style preview does NOT call applyTextTrack
+        receiver.dispatch({
+            currentMediaTimeSec: 10,
+            index: 5,
+            type: 'SetSubtitleStreamIndexRequested'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        const appliedCountClientSub = runtime.appliedTextTracks.length;
+
+        receiver.dispatch({
+            patch: { subtitleFontSize: 'small' },
+            type: 'PreviewPreferencesRequested'
+        });
+        expect(runtime.appliedTextTracks.length).toBe(appliedCountClientSub);
+
+        // Switch to burned-in Encode subtitle (Index 6): style preview does NOT call applyTextTrack
+        receiver.dispatch({
+            currentMediaTimeSec: 12,
+            index: 6,
+            type: 'SetSubtitleStreamIndexRequested'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().session.subtitleStreamIndex).toBe(6);
+
+        const appliedCountEncodeSub = runtime.appliedTextTracks.length;
+
+        receiver.dispatch({
+            patch: { subtitleFontSize: 'normal' },
+            type: 'PreviewPreferencesRequested'
+        });
+        expect(runtime.appliedTextTracks.length).toBe(appliedCountEncodeSub);
+
+        // Missing MediaStream metadata for an active subtitle index still passes undefined language safely
+        receiver.dispose();
+
+        const runtimeMissingStream = new FakeCastRuntime();
+
+        receiver = createReceiver({
+            castRuntime: runtimeMissingStream,
+            clientVersion: '4.4.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            reduce: (s, e, t) => {
+                const base = reduceReceiver(s, e, t);
+
+                if (e.type === 'PreviewPreferencesRequested') {
+                    return Object.freeze({
+                        effects: base.effects,
+                        state: Object.freeze({
+                            ...base.state,
+                            session: Object.freeze({
+                                ...base.state.session,
+                                mediaSource: null,
+                                subtitleStreamIndex: 99
+                            })
+                        })
+                    });
+                }
+
+                return base;
+            },
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        receiver.dispatch({
+            patch: {
+                subtitleFontSize: 'large',
+                subtitleOverrideMode: 'override'
+            },
+            type: 'PreviewPreferencesRequested'
+        });
+        expect(runtimeMissingStream.appliedTextTracks).toHaveLength(1);
+        expect(runtimeMissingStream.appliedTextTracks[0]?.trackIndex).toBe(99);
+        expect(
+            runtimeMissingStream.appliedTextTracks[0]?.language
+        ).toBeUndefined();
     });
 });

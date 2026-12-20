@@ -5,7 +5,11 @@ import {
     translateLegacyMessage,
     translateTinkerNorthMessage
 } from '../cast/connectSdkAdapter';
-import type { CastDeviceUiCapabilities, CastRuntimePort } from '../cast/types';
+import type {
+    CastDeviceUiCapabilities,
+    CastRuntimePort,
+    CastTextTrackInfo
+} from '../cast/types';
 import { getStreamByIndex, secondsToTicks } from '../domain/mediaSource';
 import type { SessionTransferState } from '../domain/metadata';
 import { computePositionTicks } from '../domain/reporting';
@@ -57,6 +61,29 @@ function findStreamInTrackIds(
 }
 
 /**
+ * Compare a stream language tag against a normalized RFC 5646 target language tag.
+ * @param streamLanguage - Candidate stream language tag.
+ * @param targetLanguage - Normalized non-empty lowercase target language tag.
+ * @returns True when tags match exactly or by hyphen-delimited RFC 5646 prefix.
+ */
+function matchesLanguageTag(
+    streamLanguage: string | null | undefined,
+    targetLanguage: string
+): boolean {
+    const normalized = normalizeLanguageTag(streamLanguage);
+
+    if (!normalized) {
+        return false;
+    }
+
+    return (
+        normalized === targetLanguage ||
+        normalized.startsWith(`${targetLanguage}-`) ||
+        targetLanguage.startsWith(`${normalized}-`)
+    );
+}
+
+/**
  * Find the first Audio MediaStream matching a requested language by exact or prefix match.
  * @param mediaStreams - Active MediaSource streams.
  * @param targetLanguage - Normalized non-empty lowercase language tag.
@@ -71,19 +98,70 @@ function findAudioStreamByLanguage(
             continue;
         }
 
-        const streamLanguage = normalizeLanguageTag(stream.Language);
-
-        if (
-            streamLanguage &&
-            (streamLanguage === targetLanguage ||
-                streamLanguage.startsWith(`${targetLanguage}-`) ||
-                targetLanguage.startsWith(`${streamLanguage}-`))
-        ) {
+        if (matchesLanguageTag(stream.Language, targetLanguage)) {
             return { index: stream.Index, stream };
         }
     }
 
     return undefined;
+}
+
+/**
+ * Find the first CAF text track whose trackId appears in activeTrackIds.
+ * @param cafTextTracks - Text tracks exposed by CAF TextTracksManager.
+ * @param activeTrackIds - CAF activeTrackIds array.
+ * @returns Matched CastTextTrackInfo or undefined.
+ */
+function findCafTextTrackInIds(
+    cafTextTracks: readonly CastTextTrackInfo[],
+    activeTrackIds: readonly number[]
+): CastTextTrackInfo | undefined {
+    for (const id of activeTrackIds) {
+        const match = cafTextTracks.find((track) => track.trackId === id);
+
+        if (match) {
+            return match;
+        }
+    }
+
+    return undefined;
+}
+
+/**
+ * Resolve a Shaka-discovered HLS in-band CAF text track back to its Jellyfin HLS Subtitle MediaStream.
+ * @param mediaStreams - Active MediaSource streams.
+ * @param cafTrack - Active CAF text track discovered from an HLS manifest.
+ * @returns Matched Jellyfin stream index and metadata, or undefined when no HLS subtitle streams exist.
+ */
+function findHlsSubtitleStream(
+    mediaStreams: readonly MediaStream[],
+    cafTrack: CastTextTrackInfo
+): Readonly<{ id: number; stream: MediaStream }> | undefined {
+    const hlsStreams = mediaStreams.filter(
+        (stream): stream is MediaStream & { readonly Index: number } =>
+            stream.Type === 'Subtitle' &&
+            stream.DeliveryMethod === 'Hls' &&
+            stream.Index != null
+    );
+    const [firstHls] = hlsStreams;
+
+    if (!firstHls) {
+        return undefined;
+    }
+
+    const targetLanguage = normalizeLanguageTag(cafTrack.language);
+
+    if (targetLanguage) {
+        const languageMatch = hlsStreams.find((stream) =>
+            matchesLanguageTag(stream.Language, targetLanguage)
+        );
+
+        if (languageMatch) {
+            return { id: languageMatch.Index, stream: languageMatch };
+        }
+    }
+
+    return { id: firstHls.Index, stream: firstHls };
 }
 
 /**
@@ -252,10 +330,24 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
                     deps.castRuntime.getCurrentTimeSec();
                 const mediaStreams =
                     state.session.mediaSource?.MediaStreams ?? [];
+                const cafTextTracks = deps.castRuntime.getTextTracks?.() ?? [];
+                const matchedCafTextTrack = findCafTextTrackInIds(
+                    cafTextTracks,
+                    activeTrackIds
+                );
+                const audioCandidateIds =
+                    cafTextTracks.length > 0
+                        ? activeTrackIds.filter(
+                              (id) =>
+                                  !cafTextTracks.some(
+                                      (track) => track.trackId === id
+                                  )
+                          )
+                        : activeTrackIds;
                 const requestedAudio = findStreamInTrackIds(
                     mediaStreams,
                     'Audio',
-                    activeTrackIds
+                    audioCandidateIds
                 );
                 let audioNeedsReload = false;
                 let audioSwitched = false;
@@ -284,11 +376,18 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
                     });
                 }
 
-                const requestedSubtitle = findStreamInTrackIds(
-                    mediaStreams,
-                    'Subtitle',
-                    activeTrackIds
-                );
+                const requestedSubtitle =
+                    findStreamInTrackIds(
+                        mediaStreams,
+                        'Subtitle',
+                        activeTrackIds
+                    ) ??
+                    (matchedCafTextTrack
+                        ? findHlsSubtitleStream(
+                              mediaStreams,
+                              matchedCafTextTrack
+                          )
+                        : undefined);
                 const targetIndex = requestedSubtitle?.id ?? -1;
                 const currentSubtitleIndex =
                     state.session.subtitleStreamIndex ?? -1;

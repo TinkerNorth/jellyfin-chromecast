@@ -7,12 +7,35 @@ import type {
 } from '../../jellyfin/types';
 import { normalizeLyrics, resolveActiveLyricsWindow } from '../lyrics';
 import {
+    AMBIENT_FEED_SOURCES,
+    AMBIENT_ROTATION_SECS,
+    BUFFER_PROFILES,
+    CODEC_BADGE_DURATION_SECS,
     DEFAULT_RECEIVER_PREFERENCES,
+    DEVICE_PROFILES_PREF_KEY,
     LOADER_STYLE_IDS,
+    LYRICS_FONT_SIZES,
+    MAX_DEVICE_PROFILE_ENTRIES_SCANNED,
+    MAX_DEVICE_PROFILES,
+    MAX_DEVICE_PROFILES_JSON_LENGTH,
+    MAX_RESOLUTION_CAPS,
+    normalizeDeviceProfileKey,
+    parseCustomPrefsBundle,
+    parseDeviceProfiles,
     parseReceiverPreferences,
+    PAUSE_HUD_STYLES,
     RECEIVER_PREFERENCES_CLIENT,
     RECEIVER_PREFERENCES_ID,
-    serializeReceiverPreferences
+    resolveDevicePreferences,
+    serializeDeviceProfiles,
+    serializeReceiverPreferences,
+    SUBTITLE_BG_OPACITIES,
+    SUBTITLE_EDGE_PREFS,
+    SUBTITLE_FONT_SIZE_PREFS,
+    SUBTITLE_OVERRIDE_MODES,
+    TV_THEME_IDS,
+    UI_SCALE_IDS,
+    UP_NEXT_WINDOW_SECS
 } from '../preferences';
 import {
     classifyPlaybackError,
@@ -26,6 +49,7 @@ import {
     formatSegmentSkipLabel,
     normalizeMediaSegments
 } from '../segments';
+import { createInitialState } from '../state';
 import { resolveTrickplayPreview } from '../trickplay';
 
 describe('preferences module', () => {
@@ -73,6 +97,7 @@ describe('preferences module', () => {
 
         expect(Object.isFrozen(parsed)).toBe(true);
         expect(parsed).toStrictEqual({
+            ...DEFAULT_RECEIVER_PREFERENCES,
             ambientClock24h: true,
             autoSkipIntro: false,
             autoSkipRecap: true,
@@ -97,22 +122,48 @@ describe('preferences module', () => {
         expect(Object.isFrozen(serialized)).toBe(true);
         expect(serialized).toStrictEqual({
             ambientClock24h: 'true',
+            ambientFeedSource: 'resume',
+            ambientMinimalMode: 'false',
+            ambientRotationSec: '30',
+            autoPlayNext: 'true',
             autoSkipIntro: 'false',
+            autoSkipOutro: 'false',
             autoSkipRecap: 'true',
+            bufferProfile: 'balanced',
+            codecBadgeDurationSec: '5',
+            disableDolbyVision: 'false',
+            disableHevc: 'false',
+            enableAssSubtitles: 'true',
             enableCinemaIntros: 'true',
             enableClientSubtitles: 'false',
             enableHdr: 'false',
+            enablePgsSubtitles: 'true',
             enableSurroundSound: 'true',
+            forceStereoDownmix: 'false',
             loaderStyle: 'ring-nord',
+            lyricsFontSize: 'normal',
             maxBitrateCap: '24000001',
+            maxResolutionCap: 'auto',
             pauseDimDelaySec: '300',
+            pauseHudStyle: 'rich',
             photoKenBurns: 'false',
             photoSlideshowSec: '20',
             showAmbientFanart: 'false',
             showCodecBadges: 'true',
+            showMusicVisualizer: 'true',
             showOsdToasts: 'false',
             showStatsOverlay: 'false',
-            showUpNext: 'true'
+            showUpNext: 'true',
+            subtitleBgOpacity: '0',
+            subtitleEdgeStyle: 'dropshadow',
+            subtitleFontSize: 'normal',
+            subtitleHdrDimming: 'true',
+            subtitleOverrideMode: 'follow',
+            subtitleTextColor: '#FFFFFF',
+            subtitleVerticalOffset: '0',
+            tvTheme: 'nord',
+            uiScale: 'standard',
+            upNextWindowSec: '30'
         });
 
         expect(parseReceiverPreferences(serialized)).toStrictEqual(parsed);
@@ -237,6 +288,381 @@ describe('preferences module', () => {
         expect(patched.maxBitrateCap).toBe(15_000_000);
         expect(patched.showStatsOverlay).toBe(true);
     });
+
+    test('exports v4.4 option lists and parses/serializes all v4.4 preference fields with strict validation', () => {
+        expect(AMBIENT_FEED_SOURCES).toStrictEqual([
+            'branded',
+            'favorites',
+            'latest',
+            'random',
+            'resume'
+        ]);
+        expect(AMBIENT_ROTATION_SECS).toStrictEqual([15, 30, 60]);
+        expect(BUFFER_PROFILES).toStrictEqual(['balanced', 'fast', 'stable']);
+        expect(CODEC_BADGE_DURATION_SECS).toStrictEqual([0, 3, 5, 8]);
+        expect(LYRICS_FONT_SIZES).toStrictEqual(['large', 'normal']);
+        expect(MAX_RESOLUTION_CAPS).toStrictEqual(['1080p', '4k', 'auto']);
+        expect(PAUSE_HUD_STYLES).toStrictEqual(['minimal', 'rich']);
+        expect(SUBTITLE_BG_OPACITIES).toStrictEqual([0, 40, 75]);
+        expect(SUBTITLE_EDGE_PREFS).toStrictEqual([
+            'depressed',
+            'dropshadow',
+            'none',
+            'raised',
+            'uniform'
+        ]);
+        expect(SUBTITLE_FONT_SIZE_PREFS).toStrictEqual([
+            'extralarge',
+            'large',
+            'normal',
+            'small',
+            'smaller'
+        ]);
+        expect(SUBTITLE_OVERRIDE_MODES).toStrictEqual(['follow', 'override']);
+        expect(TV_THEME_IDS).toStrictEqual([
+            'cinema',
+            'jellyfin',
+            'nord',
+            'oled'
+        ]);
+        expect(UI_SCALE_IDS).toStrictEqual(['compact', 'large', 'standard']);
+        expect(UP_NEXT_WINDOW_SECS).toStrictEqual([15, 30, 45]);
+        expect(DEVICE_PROFILES_PREF_KEY).toBe('deviceProfiles');
+        expect(MAX_DEVICE_PROFILES).toBe(12);
+
+        const custom = parseReceiverPreferences({
+            ambientFeedSource: '  FAVORITES ',
+            ambientMinimalMode: 'true',
+            ambientRotationSec: '60',
+            autoPlayNext: false,
+            autoSkipOutro: '1',
+            bufferProfile: 'STABLE',
+            codecBadgeDurationSec: 8,
+            disableDolbyVision: true,
+            disableHevc: 'true',
+            enableAssSubtitles: '0',
+            enablePgsSubtitles: false,
+            forceStereoDownmix: '1',
+            lyricsFontSize: 'LARGE',
+            maxResolutionCap: '1080P',
+            pauseHudStyle: 'minimal',
+            showMusicVisualizer: 'false',
+            subtitleBgOpacity: '75',
+            subtitleEdgeStyle: 'UNIFORM',
+            subtitleFontSize: 'extralarge',
+            subtitleHdrDimming: false,
+            subtitleOverrideMode: 'OVERRIDE',
+            subtitleTextColor: '  #a1b2c3  ',
+            subtitleVerticalOffset: '-7.6',
+            tvTheme: 'OLED',
+            uiScale: 'compact',
+            upNextWindowSec: 45
+        });
+
+        expect(custom.ambientFeedSource).toBe('favorites');
+        expect(custom.ambientMinimalMode).toBe(true);
+        expect(custom.ambientRotationSec).toBe(60);
+        expect(custom.autoPlayNext).toBe(false);
+        expect(custom.autoSkipOutro).toBe(true);
+        expect(custom.bufferProfile).toBe('stable');
+        expect(custom.codecBadgeDurationSec).toBe(8);
+        expect(custom.disableDolbyVision).toBe(true);
+        expect(custom.disableHevc).toBe(true);
+        expect(custom.enableAssSubtitles).toBe(false);
+        expect(custom.enablePgsSubtitles).toBe(false);
+        expect(custom.forceStereoDownmix).toBe(true);
+        expect(custom.lyricsFontSize).toBe('large');
+        expect(custom.maxResolutionCap).toBe('1080p');
+        expect(custom.pauseHudStyle).toBe('minimal');
+        expect(custom.showMusicVisualizer).toBe(false);
+        expect(custom.subtitleBgOpacity).toBe(75);
+        expect(custom.subtitleEdgeStyle).toBe('uniform');
+        expect(custom.subtitleFontSize).toBe('extralarge');
+        expect(custom.subtitleHdrDimming).toBe(false);
+        expect(custom.subtitleOverrideMode).toBe('override');
+        expect(custom.subtitleTextColor).toBe('#A1B2C3');
+        expect(custom.subtitleVerticalOffset).toBe(-8);
+        expect(custom.tvTheme).toBe('oled');
+        expect(custom.uiScale).toBe('compact');
+        expect(custom.upNextWindowSec).toBe(45);
+
+        const serialized = serializeReceiverPreferences(custom);
+
+        expect(parseReceiverPreferences(serialized)).toStrictEqual(custom);
+
+        // Hex color & clamped offset edge cases
+        expect(
+            parseReceiverPreferences({ subtitleTextColor: '#FFF' }, custom)
+                .subtitleTextColor
+        ).toBe('#A1B2C3');
+        expect(
+            parseReceiverPreferences({ subtitleTextColor: 'FFFFFF' }, custom)
+                .subtitleTextColor
+        ).toBe('#A1B2C3');
+        expect(
+            parseReceiverPreferences({ subtitleTextColor: 123 }, custom)
+                .subtitleTextColor
+        ).toBe('#A1B2C3');
+
+        expect(
+            parseReceiverPreferences({ subtitleVerticalOffset: 99 }, custom)
+                .subtitleVerticalOffset
+        ).toBe(10);
+        expect(
+            parseReceiverPreferences({ subtitleVerticalOffset: -99 }, custom)
+                .subtitleVerticalOffset
+        ).toBe(-10);
+        expect(
+            parseReceiverPreferences({ subtitleVerticalOffset: -0.2 }, custom)
+                .subtitleVerticalOffset
+        ).toBe(0);
+        expect(
+            parseReceiverPreferences({ subtitleVerticalOffset: '' }, custom)
+                .subtitleVerticalOffset
+        ).toBe(-8);
+        expect(
+            parseReceiverPreferences(
+                { subtitleVerticalOffset: 'not-num' },
+                custom
+            ).subtitleVerticalOffset
+        ).toBe(-8);
+        expect(
+            parseReceiverPreferences(
+                { subtitleVerticalOffset: Number.POSITIVE_INFINITY },
+                custom
+            ).subtitleVerticalOffset
+        ).toBe(-8);
+        expect(
+            parseReceiverPreferences({ subtitleVerticalOffset: false }, custom)
+                .subtitleVerticalOffset
+        ).toBe(-8);
+    });
+
+    test('parses, serializes, and resolves per-device profiles and CustomPrefs bundles safely', () => {
+        expect(normalizeDeviceProfileKey('  Living   Room\tTV  ')).toBe(
+            'living room tv'
+        );
+        expect(normalizeDeviceProfileKey('   ')).toBe('');
+        expect(normalizeDeviceProfileKey(`${'a'.repeat(63)} bbb`)).toBe(
+            'a'.repeat(63)
+        );
+
+        expect(parseDeviceProfiles(null)).toStrictEqual({});
+        expect(parseDeviceProfiles(undefined)).toStrictEqual({});
+        expect(parseDeviceProfiles(42)).toStrictEqual({});
+        expect(parseDeviceProfiles([])).toStrictEqual({});
+        expect(parseDeviceProfiles('')).toStrictEqual({});
+        expect(parseDeviceProfiles('   ')).toStrictEqual({});
+        expect(parseDeviceProfiles('{not-json')).toStrictEqual({});
+        expect(parseDeviceProfiles('[]')).toStrictEqual({});
+        expect(parseDeviceProfiles('null')).toStrictEqual({});
+
+        const rawJson = JSON.stringify({
+            '   ': { enableHdr: false },
+            '  living   room ': {
+                enableHdr: false
+            },
+            'Bad Entry': 'not-an-object',
+            'Bedroom   TV': {
+                ambientRotationSec: '15',
+                enableHdr: 'false',
+                maxBitrateCap: null,
+                subtitleTextColor: '#00ff88',
+                subtitleVerticalOffset: 15,
+                tvTheme: 'oled',
+                unknownField: 'ignored'
+            },
+            'Empty Entry': {
+                ambientRotationSec: 999,
+                enableHdr: 'nope',
+                maxBitrateCap: 'invalid',
+                subtitleTextColor: 'invalid',
+                subtitleVerticalOffset: 'bad',
+                tvTheme: 'invalid'
+            },
+            'Living Room': {
+                bufferProfile: 'fast',
+                maxBitrateCap: '12000000'
+            }
+        });
+        const withProto = `{"__proto__":{"enableHdr":false},"constructor":{"enableHdr":false},"prototype":{"enableHdr":false},${rawJson.slice(1)}`;
+        const profiles = parseDeviceProfiles(withProto);
+
+        expect(Object.isFrozen(profiles)).toBe(true);
+        expect(Object.isFrozen(profiles['bedroom tv'])).toBe(true);
+        expect(profiles).toStrictEqual({
+            'bedroom tv': {
+                ambientRotationSec: 15,
+                enableHdr: false,
+                maxBitrateCap: null,
+                subtitleTextColor: '#00FF88',
+                subtitleVerticalOffset: 10,
+                tvTheme: 'oled'
+            },
+            'living room': {
+                bufferProfile: 'fast',
+                maxBitrateCap: 12_000_000
+            }
+        });
+
+        // Deterministic sorted JSON serialization & empty handling
+        expect(serializeDeviceProfiles({})).toBe('');
+        expect(
+            serializeDeviceProfiles({
+                'Empty Device': {}
+            })
+        ).toBe('');
+
+        const unsortedProfiles = Object.fromEntries([
+            [
+                'Zebra TV',
+                {
+                    bufferProfile: 'fast' as const,
+                    enableHdr: false,
+                    showStatsOverlay: true
+                }
+            ],
+            [
+                'Alpha TV',
+                {
+                    bufferProfile: 'stable' as const,
+                    tvTheme: 'cinema' as const
+                }
+            ]
+        ]);
+        const serializedA = serializeDeviceProfiles(unsortedProfiles);
+        const serializedB = serializeDeviceProfiles({
+            'alpha tv': { bufferProfile: 'stable', tvTheme: 'cinema' },
+            'zebra tv': {
+                bufferProfile: 'fast',
+                enableHdr: false,
+                showStatsOverlay: true
+            }
+        });
+
+        expect(serializedA).toBe(serializedB);
+        expect(serializedA).toBe(
+            '{"alpha tv":{"bufferProfile":"stable","tvTheme":"cinema"},"zebra tv":{"bufferProfile":"fast","enableHdr":false,"showStatsOverlay":true}}'
+        );
+        expect(parseDeviceProfiles(serializedA)).toStrictEqual({
+            'alpha tv': { bufferProfile: 'stable', tvTheme: 'cinema' },
+            'zebra tv': {
+                bufferProfile: 'fast',
+                enableHdr: false,
+                showStatsOverlay: true
+            }
+        });
+
+        // Cap at MAX_DEVICE_PROFILES (12)
+        const manyDevices: Record<string, Record<string, unknown>> = {};
+
+        for (let i = 1; i <= MAX_DEVICE_PROFILES + 3; i += 1) {
+            manyDevices[`Device ${i}`] = { enableHdr: false };
+        }
+
+        const cappedProfiles = parseDeviceProfiles(manyDevices);
+
+        expect(Object.keys(cappedProfiles)).toHaveLength(MAX_DEVICE_PROFILES);
+
+        // Reject oversized JSON payloads before JSON.parse
+        const oversizedJson = `{"tv":{"tvTheme":"oled"},"pad":"${'x'.repeat(MAX_DEVICE_PROFILES_JSON_LENGTH)}"}`;
+
+        expect(oversizedJson.length).toBeGreaterThan(
+            MAX_DEVICE_PROFILES_JSON_LENGTH
+        );
+        expect(parseDeviceProfiles(oversizedJson)).toStrictEqual({});
+
+        // Cap scanned entries at MAX_DEVICE_PROFILE_ENTRIES_SCANNED (64)
+        const manyInvalidThenValid: Record<string, unknown> = {};
+
+        for (let i = 0; i < MAX_DEVICE_PROFILE_ENTRIES_SCANNED; i += 1) {
+            manyInvalidThenValid[`empty-${i}`] = {};
+        }
+
+        manyInvalidThenValid['late-valid-tv'] = { tvTheme: 'oled' };
+        expect(parseDeviceProfiles(manyInvalidThenValid)).toStrictEqual({});
+
+        const lastScannedValid: Record<string, unknown> = {};
+
+        for (let i = 0; i < MAX_DEVICE_PROFILE_ENTRIES_SCANNED - 1; i += 1) {
+            lastScannedValid[`empty-${i}`] = {};
+        }
+
+        lastScannedValid['tv-64'] = { tvTheme: 'oled' };
+        expect(parseDeviceProfiles(lastScannedValid)).toStrictEqual({
+            'tv-64': { tvTheme: 'oled' }
+        });
+
+        // resolveDevicePreferences
+        const globalPrefs = parseReceiverPreferences({
+            enableHdr: true,
+            maxBitrateCap: 20_000_000,
+            tvTheme: 'nord'
+        });
+
+        expect(resolveDevicePreferences(globalPrefs, profiles)).toBe(
+            globalPrefs
+        );
+        expect(resolveDevicePreferences(globalPrefs, profiles, null)).toBe(
+            globalPrefs
+        );
+        expect(resolveDevicePreferences(globalPrefs, profiles, '   ')).toBe(
+            globalPrefs
+        );
+        expect(
+            resolveDevicePreferences(globalPrefs, profiles, 'Unknown TV')
+        ).toBe(globalPrefs);
+
+        const bedroomResolved = resolveDevicePreferences(
+            globalPrefs,
+            profiles,
+            '  BEDROOM  tv '
+        );
+
+        expect(Object.isFrozen(bedroomResolved)).toBe(true);
+        expect(bedroomResolved.enableHdr).toBe(false);
+        expect(bedroomResolved.maxBitrateCap).toBeNull();
+        expect(bedroomResolved.tvTheme).toBe('oled');
+        expect(bedroomResolved.subtitleTextColor).toBe('#00FF88');
+        expect(bedroomResolved.subtitleVerticalOffset).toBe(10);
+
+        const rawKeyResolved = resolveDevicePreferences(
+            globalPrefs,
+            { 'Den TV': { disableHevc: true } },
+            'den tv'
+        );
+
+        expect(rawKeyResolved.disableHevc).toBe(true);
+
+        // parseCustomPrefsBundle
+        const emptyBundle = parseCustomPrefsBundle(null);
+
+        expect(Object.isFrozen(emptyBundle)).toBe(true);
+        expect(emptyBundle.preferences).toBe(DEFAULT_RECEIVER_PREFERENCES);
+        expect(emptyBundle.deviceProfiles).toStrictEqual({});
+
+        const noProfilesBundle = parseCustomPrefsBundle({
+            tvTheme: 'cinema'
+        });
+
+        expect(noProfilesBundle.preferences.tvTheme).toBe('cinema');
+        expect(noProfilesBundle.deviceProfiles).toStrictEqual({});
+
+        const fullBundle = parseCustomPrefsBundle({
+            [DEVICE_PROFILES_PREF_KEY]: serializedA,
+            tvTheme: 'jellyfin'
+        });
+
+        expect(fullBundle.preferences.tvTheme).toBe('jellyfin');
+        expect(fullBundle.deviceProfiles).toStrictEqual({
+            'alpha tv': { bufferProfile: 'stable', tvTheme: 'cinema' },
+            'zebra tv': {
+                bufferProfile: 'fast',
+                enableHdr: false,
+                showStatsOverlay: true
+            }
+        });
+    });
 });
 
 describe('recovery module', () => {
@@ -290,37 +716,84 @@ describe('recovery module', () => {
         );
 
         expect(mergedDisabledByPrefs).toStrictEqual({
+            disableAssSubtitles: false,
             disableAv1: false,
             disableClientSubtitles: true,
             disableDolbyVision: false,
             disableHdr: true,
             disableHevc: false,
-            disableSurround: true
+            disablePgsSubtitles: false,
+            disableSurround: true,
+            forceStereoDownmix: false,
+            maxResolutionCap: 'auto'
         });
 
         const mergedDisabledByRecovery = mergeCapabilityOverrides(
             Object.freeze({
+                disableAssSubtitles: true,
                 disableAv1: true,
                 disableClientSubtitles: true,
                 disableDolbyVision: true,
                 disableHdr: true,
                 disableHevc: true,
-                disableSurround: true
+                disablePgsSubtitles: true,
+                disableSurround: true,
+                forceStereoDownmix: true,
+                maxResolutionCap: '1080p'
             }),
             {
                 enableClientSubtitles: true,
                 enableHdr: true,
-                enableSurroundSound: true
+                enableSurroundSound: true,
+                maxResolutionCap: 'auto'
             }
         );
 
         expect(mergedDisabledByRecovery).toStrictEqual({
+            disableAssSubtitles: true,
             disableAv1: true,
             disableClientSubtitles: true,
             disableDolbyVision: true,
             disableHdr: true,
             disableHevc: true,
-            disableSurround: true
+            disablePgsSubtitles: true,
+            disableSurround: true,
+            forceStereoDownmix: true,
+            maxResolutionCap: '1080p'
+        });
+
+        const mergedV44Prefs = mergeCapabilityOverrides(
+            Object.freeze({
+                disableAv1: false,
+                disableClientSubtitles: false,
+                disableHdr: false,
+                disableHevc: false,
+                disableSurround: false
+            }),
+            {
+                disableDolbyVision: true,
+                disableHevc: true,
+                enableAssSubtitles: false,
+                enableClientSubtitles: true,
+                enableHdr: true,
+                enablePgsSubtitles: false,
+                enableSurroundSound: true,
+                forceStereoDownmix: true,
+                maxResolutionCap: '4k'
+            }
+        );
+
+        expect(mergedV44Prefs).toStrictEqual({
+            disableAssSubtitles: true,
+            disableAv1: false,
+            disableClientSubtitles: false,
+            disableDolbyVision: true,
+            disableHdr: false,
+            disableHevc: true,
+            disablePgsSubtitles: true,
+            disableSurround: false,
+            forceStereoDownmix: true,
+            maxResolutionCap: '4k'
         });
     });
 
@@ -613,7 +1086,7 @@ describe('segments module', () => {
         expect(formatSegmentSkipLabel('Recap')).toBe('Skipped Recap');
         expect(formatSegmentSkipLabel('Commercial')).toBe('Skipped Ad');
         expect(formatSegmentSkipLabel('Preview')).toBe('Skipped Preview');
-        expect(formatSegmentSkipLabel('Outro')).toBe('Skipped Credits');
+        expect(formatSegmentSkipLabel('Outro')).toBe('Skipping credits');
         expect(formatSegmentSkipLabel('Unknown')).toBe('Skipped Segment');
 
         expect(formatSegmentSkipLabel('Intro', 'de')).toBe(
@@ -629,14 +1102,16 @@ describe('segments module', () => {
             'Vorschau übersprungen'
         );
         expect(formatSegmentSkipLabel('Outro', 'de')).toBe(
-            'Abspann übersprungen'
+            'Abspann wird übersprungen'
         );
         expect(formatSegmentSkipLabel('Unknown', 'de')).toBe('Skipped Segment');
 
         expect(formatSegmentSkipLabel('Intro', 'es')).toBe('Intro omitida');
-        expect(formatSegmentSkipLabel('Outro', 'es')).toBe('Créditos omitidos');
+        expect(formatSegmentSkipLabel('Outro', 'es')).toBe('Saltando créditos');
         expect(formatSegmentSkipLabel('Intro', 'fr')).toBe('Intro ignorée');
-        expect(formatSegmentSkipLabel('Outro', 'fr')).toBe('Générique ignoré');
+        expect(formatSegmentSkipLabel('Outro', 'fr')).toBe(
+            'Générique de fin ignoré'
+        );
     });
 
     test('evaluates auto-skip preferences, manual skippable windows, overlaps, and outro countdowns', () => {
@@ -785,6 +1260,55 @@ describe('segments module', () => {
         );
 
         expect(endBoundary.inOutro).toBe(false);
+
+        const outroAutoSkip = evaluateMediaSegments(segments, [], 280, 300, {
+            ...DEFAULT_RECEIVER_PREFERENCES,
+            autoSkipOutro: true
+        });
+
+        expect(outroAutoSkip.inOutro).toBe(true);
+        expect(outroAutoSkip.autoSkipSegment?.id).toBe('outro-1');
+        expect(outroAutoSkip.skippableSegment?.id).toBe('outro-1');
+
+        const outroAutoSkipAlreadySkipped = evaluateMediaSegments(
+            segments,
+            ['outro-1'],
+            280,
+            300,
+            {
+                ...DEFAULT_RECEIVER_PREFERENCES,
+                autoSkipOutro: true
+            }
+        );
+
+        expect(outroAutoSkipAlreadySkipped.autoSkipSegment).toBeNull();
+
+        const minimalPrefsWithoutOutro = evaluateMediaSegments(
+            segments,
+            [],
+            280,
+            300,
+            {
+                autoSkipIntro: true,
+                autoSkipRecap: false
+            }
+        );
+
+        expect(minimalPrefsWithoutOutro.autoSkipSegment).toBeNull();
+    });
+
+    test('initializes v4.4 state slices in createInitialState immutably', () => {
+        const ready = createInitialState();
+        const starting = createInitialState('starting');
+
+        expect(Object.isFrozen(ready)).toBe(true);
+        expect(ready.bootStage).toBe('ready');
+        expect(starting.bootStage).toBe('starting');
+        expect(ready.breadcrumbs).toStrictEqual([]);
+        expect(Object.isFrozen(ready.breadcrumbs)).toBe(true);
+        expect(ready.browseItems).toStrictEqual([]);
+        expect(Object.isFrozen(ready.browseItems)).toBe(true);
+        expect(ready.sleepTimer).toBeNull();
     });
 });
 

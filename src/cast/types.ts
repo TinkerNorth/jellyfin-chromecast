@@ -12,6 +12,8 @@ import type {
 
 export type { PlaybackTelemetry };
 
+export type CastBufferProfile = 'balanced' | 'fast' | 'stable';
+
 export interface CastDeviceUiCapabilities {
     readonly castLiteOnly: boolean;
     readonly dpadInputSupported: boolean;
@@ -71,6 +73,11 @@ export interface CastCustomMessageEvent {
     readonly senderId?: string;
 }
 
+export interface CastTextTrackInfo {
+    readonly language?: string;
+    readonly trackId: number;
+}
+
 export interface CastAuthHeaderProvider {
     readonly getAuthorizationHeader: (requestUrl: string) => string | null;
 }
@@ -98,6 +105,7 @@ export interface CastRuntimePort {
     readonly getPlaybackTelemetry: () => PlaybackTelemetry | null;
     readonly getPrimarySenderId: () => string | null;
     readonly getRawDeviceCapabilities: () => RawDeviceCapabilities;
+    readonly getTextTracks?: () => readonly CastTextTrackInfo[];
     readonly installInterceptors: (
         handlers: CastInterceptorHandlers
     ) => () => void;
@@ -109,10 +117,12 @@ export interface CastRuntimePort {
         namespace: string,
         message: BusMessage
     ) => void;
+    readonly setApplicationState?: (statusText: string) => void;
     readonly setAuthHeaderProvider: (
         provider: CastAuthHeaderProvider | null
     ) => void;
     readonly setAutoResumeDuration: (seconds: number) => void;
+    readonly setBufferProfile?: (profile: CastBufferProfile) => void;
     readonly setPlaybackRate: (rate: number) => void;
     readonly setStreamingBandwidthHint: (bitrateBps: number) => void;
     readonly start: () => void;

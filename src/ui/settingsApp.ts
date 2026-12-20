@@ -1,29 +1,46 @@
 import {
     DEFAULT_RECEIVER_PREFERENCES,
+    DEVICE_PROFILES_PREF_KEY,
     LOADER_STYLE_IDS,
+    MAX_DEVICE_PROFILES,
+    normalizeDeviceProfileKey,
+    parseCustomPrefsBundle,
+    parseDeviceProfiles,
     parseReceiverPreferences,
     RECEIVER_PREFERENCES_CLIENT,
     RECEIVER_PREFERENCES_ID,
+    resolveDevicePreferences,
+    serializeDeviceProfiles,
     serializeReceiverPreferences,
+    TV_THEME_IDS,
+    type DeviceProfileMap,
     type LoaderStyleId,
-    type ReceiverPreferences
+    type ReceiverPreferences,
+    type TvThemeId
 } from '../domain/preferences';
 import {
     buildConsoleInstallSnippet,
     evaluateCastReachability,
+    evaluatePreferenceDiagnostics,
+    formatRemoteSessionSummary,
     isMixedContentBlocked,
     type ReachabilityCheckItem,
-    type ReachabilityLevel
+    type ReachabilityLevel,
+    type RemoteSessionDisplay
 } from '../domain/settingsDiagnostics';
 import {
     buildServerUrl,
+    createJellyfinClient,
     createTimeoutSignal,
     DEFAULT_REQUEST_TIMEOUT_MS,
+    JellyfinHttpError,
     JellyfinTimeoutError,
-    type FetchFn
+    type FetchFn,
+    type JellyfinClient
 } from '../jellyfin/client';
 import type {
     DisplayPreferencesDto,
+    JellyfinSessionSummary,
     PublicSystemInfo,
     QuickConnectAuthRequest
 } from '../jellyfin/types';
@@ -37,6 +54,24 @@ export type AuthMode = 'password' | 'quickconnect' | 'token';
 export type StatusTone = 'error' | 'info' | 'success';
 
 export type ThemeMode = 'dark' | 'light' | 'system';
+
+export type TinkerNorthSendStringPayload =
+    | Readonly<{
+          patch: Partial<ReceiverPreferences>;
+          tinkernorth: 'PreviewPreferences';
+      }>
+    | Readonly<{
+          tinkernorth: 'ReloadPreferences';
+      }>
+    | Readonly<{
+          minutes: number;
+          mode: 'minutes';
+          tinkernorth: 'SetSleepTimer';
+      }>
+    | Readonly<{
+          mode: 'end_of_item' | 'off';
+          tinkernorth: 'SetSleepTimer';
+      }>;
 
 export interface CastReceiverAppEntry {
     readonly Id: string;
@@ -75,8 +110,19 @@ interface ConnectedSession {
     readonly userName: string;
 }
 
+interface ActiveRemoteSession {
+    readonly id: string;
+    readonly summary: RemoteSessionDisplay;
+}
+
+type MutablePartialReceiverPreferences = {
+    -readonly [K in keyof ReceiverPreferences]?: ReceiverPreferences[K];
+};
+
 const DEFAULT_POLL_INTERVAL_MS = 3_000;
 const DEFAULT_QUICK_CONNECT_TIMEOUT_MS = 300_000;
+const SETTINGS_CLIENT_DEVICE_ID = 'tinkernorth-cast-settings';
+const BLOCKED_PROFILE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const MIXED_CONTENT_ERROR_MESSAGE =
     'This HTTPS page cannot connect to an http:// server due to browser mixed-content rules. Use the Jellyfin Web Console snippet below or switch your server to HTTPS.';
@@ -95,6 +141,60 @@ const PRESET_BITRATE_VALUES = new Set([
     '80000000',
     '120000000'
 ]);
+
+const PRESET_SUBTITLE_COLORS = new Set([
+    '#FFFFFF',
+    '#FFE066',
+    '#88C0D0',
+    '#D8DEE9'
+]);
+
+const RECEIVER_PREF_KEYS: readonly (keyof ReceiverPreferences)[] =
+    Object.freeze([
+        'ambientClock24h',
+        'ambientFeedSource',
+        'ambientMinimalMode',
+        'ambientRotationSec',
+        'autoPlayNext',
+        'autoSkipIntro',
+        'autoSkipOutro',
+        'autoSkipRecap',
+        'bufferProfile',
+        'codecBadgeDurationSec',
+        'disableDolbyVision',
+        'disableHevc',
+        'enableAssSubtitles',
+        'enableCinemaIntros',
+        'enableClientSubtitles',
+        'enableHdr',
+        'enablePgsSubtitles',
+        'enableSurroundSound',
+        'forceStereoDownmix',
+        'loaderStyle',
+        'lyricsFontSize',
+        'maxBitrateCap',
+        'maxResolutionCap',
+        'pauseDimDelaySec',
+        'pauseHudStyle',
+        'photoKenBurns',
+        'photoSlideshowSec',
+        'showAmbientFanart',
+        'showCodecBadges',
+        'showMusicVisualizer',
+        'showOsdToasts',
+        'showStatsOverlay',
+        'showUpNext',
+        'subtitleBgOpacity',
+        'subtitleEdgeStyle',
+        'subtitleFontSize',
+        'subtitleHdrDimming',
+        'subtitleOverrideMode',
+        'subtitleTextColor',
+        'subtitleVerticalOffset',
+        'tvTheme',
+        'uiScale',
+        'upNextWindowSec'
+    ]);
 
 const REACHABILITY_CLASS_BY_LEVEL: Readonly<Record<ReachabilityLevel, string>> =
     Object.freeze({
@@ -174,13 +274,32 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Convert known domain or timeout errors into a user-facing SettingsAppError.
+ * Convert an HTTP failure status into a clear user-facing error.
+ * @param status - HTTP response status code.
+ * @returns SettingsAppError instance.
+ */
+function createHttpError(status: number): SettingsAppError {
+    if (status === 401 || status === 403) {
+        return new SettingsAppError(
+            'Authentication failed. Check your server credentials and try again.'
+        );
+    }
+
+    return new SettingsAppError(`Jellyfin server returned HTTP ${status}.`);
+}
+
+/**
+ * Convert known domain, HTTP, or timeout errors into a user-facing SettingsAppError.
  * @param error - Unknown thrown error.
  * @returns SettingsAppError when recognized, or null for generic network failures.
  */
 function toSettingsError(error: unknown): SettingsAppError | null {
     if (error instanceof SettingsAppError) {
         return error;
+    }
+
+    if (error instanceof JellyfinHttpError) {
+        return createHttpError(error.status);
     }
 
     if (error instanceof JellyfinTimeoutError) {
@@ -280,6 +399,113 @@ function requireTypedElement<T extends HTMLElement>(
 }
 
 /**
+ * Copy a single preference key from target into diff when its value differs from base.
+ * @param diff - Mutable partial preferences destination.
+ * @param base - Global baseline ReceiverPreferences.
+ * @param target - Profile-edited ReceiverPreferences.
+ * @param key - Preference key to compare.
+ */
+function copyIfDifferent<K extends keyof ReceiverPreferences>(
+    diff: Partial<Record<K, ReceiverPreferences[K]>>,
+    base: Readonly<Record<K, ReceiverPreferences[K]>>,
+    target: Readonly<Record<K, ReceiverPreferences[K]>>,
+    key: K
+): void {
+    if (target[key] !== base[key]) {
+        diff[key] = target[key];
+    }
+}
+
+/**
+ * Compute the minimal partial override record of keys where target differs from base.
+ * @param base - Global baseline ReceiverPreferences.
+ * @param target - Edited per-device ReceiverPreferences.
+ * @returns Frozen partial override object containing only changed fields.
+ */
+export function diffReceiverPreferences(
+    base: ReceiverPreferences,
+    target: ReceiverPreferences
+): Partial<ReceiverPreferences> {
+    const diff: MutablePartialReceiverPreferences = {};
+
+    for (const key of RECEIVER_PREF_KEYS) {
+        copyIfDifferent(diff, base, target, key);
+    }
+
+    return Object.freeze(diff);
+}
+
+/**
+ * Wrap a custom TinkerNorth Live Remote command payload inside a standard Jellyfin SendString GeneralCommand Arguments object.
+ * @param payload - Custom TinkerNorth command payload to serialize under Arguments.String.
+ * @returns Frozen GeneralCommand Arguments record compatible with Jellyfin's GeneralCommandType.SendString enum.
+ */
+export function buildTinkerNorthSendStringArgs(
+    payload: TinkerNorthSendStringPayload
+): Readonly<Record<string, string>> {
+    return Object.freeze({
+        String: JSON.stringify(payload)
+    });
+}
+
+/**
+ * Build the Jellyfin SendString GeneralCommand Arguments payload for SetSleepTimer handled by src/app/receiver.ts.
+ * @param selection - Selected option value ('off' | 'end_of_item' | minute count string).
+ * @returns Frozen SendString GeneralCommand Arguments record.
+ */
+export function buildSleepTimerCommandArgs(
+    selection: string
+): Readonly<Record<string, string>> {
+    if (selection === 'off') {
+        return buildTinkerNorthSendStringArgs({
+            mode: 'off',
+            tinkernorth: 'SetSleepTimer'
+        });
+    }
+
+    if (selection === 'end_of_item') {
+        return buildTinkerNorthSendStringArgs({
+            mode: 'end_of_item',
+            tinkernorth: 'SetSleepTimer'
+        });
+    }
+
+    return buildTinkerNorthSendStringArgs({
+        minutes: Number(selection),
+        mode: 'minutes',
+        tinkernorth: 'SetSleepTimer'
+    });
+}
+
+/**
+ * Normalize and filter active Jellyfin Cast session summaries to controllable remote receivers.
+ * @param sessions - Raw JellyfinSessionSummary list returned by JellyfinClient.getActiveCastSessions.
+ * @returns Frozen array of ActiveRemoteSession items with valid non-empty IDs.
+ */
+function normalizeRemoteSessions(
+    sessions: readonly JellyfinSessionSummary[]
+): readonly ActiveRemoteSession[] {
+    const items: ActiveRemoteSession[] = [];
+
+    for (const entry of sessions) {
+        const id = entry.Id?.trim() ?? '';
+
+        if (!id || entry.DeviceId === SETTINGS_CLIENT_DEVICE_ID) {
+            continue;
+        }
+
+        items.push(
+            Object.freeze({
+                id,
+                summary: formatRemoteSessionSummary(entry)
+            })
+        );
+    }
+
+    return Object.freeze(items);
+}
+
+/**
  * Validate and normalize a Jellyfin server URL restricted to http/https.
  * @param raw - User-entered server URL string.
  * @returns Normalized base URL without trailing slashes, or null if invalid.
@@ -325,7 +551,7 @@ export function buildSettingsAuthHeader(
     const entries: (readonly [string, string])[] = [
         ['Client', 'TinkerNorth Cast Settings'],
         ['Device', 'Web Companion'],
-        ['DeviceId', 'tinkernorth-cast-settings'],
+        ['DeviceId', SETTINGS_CLIENT_DEVICE_ID],
         ['Version', clientVersion]
     ];
 
@@ -447,19 +673,27 @@ export function buildUpdatedServerConfig(
 }
 
 /**
- * Merge serialized ReceiverPreferences onto an existing DisplayPreferencesDto without dropping unrelated keys.
+ * Merge serialized ReceiverPreferences and optional per-device profiles onto an existing DisplayPreferencesDto without dropping unrelated keys.
  * @param existing - Previously loaded DisplayPreferencesDto, if any.
- * @param prefs - ReceiverPreferences to serialize and persist.
+ * @param prefs - Global ReceiverPreferences to serialize and persist.
+ * @param deviceProfiles - Optional per-device profile override map to serialize under CustomPrefs['deviceProfiles'].
  * @returns Frozen DisplayPreferencesDto ready to POST back to Jellyfin.
  */
 export function mergeDisplayPreferencesDto(
     existing: DisplayPreferencesDto | null,
-    prefs: ReceiverPreferences
+    prefs: ReceiverPreferences,
+    deviceProfiles?: DeviceProfileMap
 ): DisplayPreferencesDto {
     const serialized = serializeReceiverPreferences(prefs);
     const mergedCustomPrefs = Object.freeze({
         ...(existing?.CustomPrefs ?? {}),
-        ...serialized
+        ...serialized,
+        ...(deviceProfiles !== undefined
+            ? {
+                  [DEVICE_PROFILES_PREF_KEY]:
+                      serializeDeviceProfiles(deviceProfiles)
+              }
+            : {})
     });
 
     return Object.freeze({
@@ -482,21 +716,6 @@ function buildDisplayPreferencesPath(userId: string): string {
     });
 
     return `DisplayPreferences/${RECEIVER_PREFERENCES_ID}?${params.toString()}`;
-}
-
-/**
- * Convert an HTTP failure status into a clear user-facing error.
- * @param status - HTTP response status code.
- * @returns SettingsAppError instance.
- */
-function createHttpError(status: number): SettingsAppError {
-    if (status === 401 || status === 403) {
-        return new SettingsAppError(
-            'Authentication failed. Check your server credentials and try again.'
-        );
-    }
-
-    return new SettingsAppError(`Jellyfin server returned HTTP ${status}.`);
 }
 
 /**
@@ -678,6 +897,21 @@ export function mountSettingsApp(
             '#pref-ambient-clock-24h',
             HTMLInputElement
         ),
+        ambientFeedSourceSelect: requireTypedElement(
+            doc,
+            '#pref-ambient-feed-source',
+            HTMLSelectElement
+        ),
+        ambientMinimalMode: requireTypedElement(
+            doc,
+            '#pref-ambient-minimal-mode',
+            HTMLInputElement
+        ),
+        ambientRotationSecSelect: requireTypedElement(
+            doc,
+            '#pref-ambient-rotation-sec',
+            HTMLSelectElement
+        ),
         apiToken: requireTypedElement(doc, '#api-token', HTMLInputElement),
         authModePassword: requireTypedElement(
             doc,
@@ -694,9 +928,19 @@ export function mountSettingsApp(
             '#auth-mode-token',
             HTMLButtonElement
         ),
+        autoPlayNext: requireTypedElement(
+            doc,
+            '#pref-auto-play-next',
+            HTMLInputElement
+        ),
         autoSkipIntro: requireTypedElement(
             doc,
             '#pref-auto-skip-intro',
+            HTMLInputElement
+        ),
+        autoSkipOutro: requireTypedElement(
+            doc,
+            '#pref-auto-skip-outro',
             HTMLInputElement
         ),
         autoSkipRecap: requireTypedElement(
@@ -704,10 +948,20 @@ export function mountSettingsApp(
             '#pref-auto-skip-recap',
             HTMLInputElement
         ),
+        bufferProfileSelect: requireTypedElement(
+            doc,
+            '#pref-buffer-profile',
+            HTMLSelectElement
+        ),
         checkReachabilityButton: requireTypedElement(
             doc,
             '#check-reachability-button',
             HTMLButtonElement
+        ),
+        codecBadgeDurationSelect: requireTypedElement(
+            doc,
+            '#pref-codec-badge-duration',
+            HTMLSelectElement
         ),
         connectButton: requireTypedElement(
             doc,
@@ -732,10 +986,25 @@ export function mountSettingsApp(
             HTMLInputElement
         ),
         customBitrateRow: requireElement(doc, '#custom-bitrate-row'),
+        disableDolbyVision: requireTypedElement(
+            doc,
+            '#pref-disable-dolby-vision',
+            HTMLInputElement
+        ),
+        disableHevc: requireTypedElement(
+            doc,
+            '#pref-disable-hevc',
+            HTMLInputElement
+        ),
         disconnectButton: requireTypedElement(
             doc,
             '#disconnect-button',
             HTMLButtonElement
+        ),
+        enableAssSubtitles: requireTypedElement(
+            doc,
+            '#pref-enable-ass-subtitles',
+            HTMLInputElement
         ),
         enableCinemaIntros: requireTypedElement(
             doc,
@@ -752,15 +1021,31 @@ export function mountSettingsApp(
             '#pref-enable-hdr',
             HTMLInputElement
         ),
+        enablePgsSubtitles: requireTypedElement(
+            doc,
+            '#pref-enable-pgs-subtitles',
+            HTMLInputElement
+        ),
         enableSurroundSound: requireTypedElement(
             doc,
             '#pref-enable-surround-sound',
+            HTMLInputElement
+        ),
+        forceStereoDownmix: requireTypedElement(
+            doc,
+            '#pref-force-stereo-downmix',
             HTMLInputElement
         ),
         installReceiverButton: requireTypedElement(
             doc,
             '#install-receiver-button',
             HTMLButtonElement
+        ),
+        liveRemoteCard: requireElement(doc, '#live-remote-card'),
+        liveRemoteToggle: requireTypedElement(
+            doc,
+            '#live-remote-toggle',
+            HTMLInputElement
         ),
         loaderRadios: Object.freeze<Record<LoaderStyleId, HTMLInputElement>>({
             'dual-relay': requireTypedElement(
@@ -794,9 +1079,19 @@ export function mountSettingsApp(
                 HTMLInputElement
             )
         }),
+        lyricsFontSizeSelect: requireTypedElement(
+            doc,
+            '#pref-lyrics-font-size',
+            HTMLSelectElement
+        ),
         maxBitrateSelect: requireTypedElement(
             doc,
             '#pref-max-bitrate',
+            HTMLSelectElement
+        ),
+        maxResolutionCapSelect: requireTypedElement(
+            doc,
+            '#pref-max-resolution-cap',
             HTMLSelectElement
         ),
         mixedContentHelper: requireElement(doc, '#mixed-content-helper'),
@@ -805,6 +1100,11 @@ export function mountSettingsApp(
         pauseDimDelaySelect: requireTypedElement(
             doc,
             '#pref-pause-dim-delay',
+            HTMLSelectElement
+        ),
+        pauseHudStyleSelect: requireTypedElement(
+            doc,
+            '#pref-pause-hud-style',
             HTMLSelectElement
         ),
         photoKenBurns: requireTypedElement(
@@ -817,6 +1117,11 @@ export function mountSettingsApp(
             '#pref-photo-slideshow-sec',
             HTMLSelectElement
         ),
+        preferencesDiagnostics: requireTypedElement(
+            doc,
+            '#preferences-diagnostics',
+            HTMLUListElement
+        ),
         preferencesForm: requireTypedElement(
             doc,
             '#preferences-form',
@@ -824,6 +1129,27 @@ export function mountSettingsApp(
         ),
         preferencesHeading: requireElement(doc, '#preferences-heading'),
         preferencesSection: requireElement(doc, '#preferences-section'),
+        profileAddButton: requireTypedElement(
+            doc,
+            '#profile-add-btn',
+            HTMLButtonElement
+        ),
+        profileDeleteButton: requireTypedElement(
+            doc,
+            '#profile-delete-btn',
+            HTMLButtonElement
+        ),
+        profileNameInput: requireTypedElement(
+            doc,
+            '#profile-name-input',
+            HTMLInputElement
+        ),
+        profileScopeNote: requireElement(doc, '#profile-scope-note'),
+        profileSelect: requireTypedElement(
+            doc,
+            '#profile-select',
+            HTMLSelectElement
+        ),
         quickConnectCancelButton: requireTypedElement(
             doc,
             '#quickconnect-cancel-button',
@@ -837,6 +1163,52 @@ export function mountSettingsApp(
             doc,
             '#reachability-results',
             HTMLUListElement
+        ),
+        remoteCreateProfileButton: requireTypedElement(
+            doc,
+            '#remote-create-profile-btn',
+            HTMLButtonElement
+        ),
+        remoteDisconnectButton: requireTypedElement(
+            doc,
+            '#remote-disconnect-btn',
+            HTMLButtonElement
+        ),
+        remotePreviewButton: requireTypedElement(
+            doc,
+            '#remote-preview-btn',
+            HTMLButtonElement
+        ),
+        remoteRefreshButton: requireTypedElement(
+            doc,
+            '#remote-refresh-btn',
+            HTMLButtonElement
+        ),
+        remoteReloadButton: requireTypedElement(
+            doc,
+            '#remote-reload-btn',
+            HTMLButtonElement
+        ),
+        remoteSessionInfo: requireElement(doc, '#remote-session-info'),
+        remoteSessionSelect: requireTypedElement(
+            doc,
+            '#remote-session-select',
+            HTMLSelectElement
+        ),
+        remoteSleepApplyButton: requireTypedElement(
+            doc,
+            '#remote-sleep-apply-btn',
+            HTMLButtonElement
+        ),
+        remoteSleepSelect: requireTypedElement(
+            doc,
+            '#remote-sleep-select',
+            HTMLSelectElement
+        ),
+        remoteStatsButton: requireTypedElement(
+            doc,
+            '#remote-stats-btn',
+            HTMLButtonElement
         ),
         removeReceiverButton: requireTypedElement(
             doc,
@@ -863,6 +1235,11 @@ export function mountSettingsApp(
             '#pref-show-codec-badges',
             HTMLInputElement
         ),
+        showMusicVisualizer: requireTypedElement(
+            doc,
+            '#pref-show-music-visualizer',
+            HTMLInputElement
+        ),
         showOsdToasts: requireTypedElement(
             doc,
             '#pref-show-osd-toasts',
@@ -879,6 +1256,45 @@ export function mountSettingsApp(
             HTMLInputElement
         ),
         statusBanner: requireElement(doc, '#status-banner'),
+        subtitleBgOpacitySelect: requireTypedElement(
+            doc,
+            '#pref-subtitle-bg-opacity',
+            HTMLSelectElement
+        ),
+        subtitleEdgeStyleSelect: requireTypedElement(
+            doc,
+            '#pref-subtitle-edge-style',
+            HTMLSelectElement
+        ),
+        subtitleFontSizeSelect: requireTypedElement(
+            doc,
+            '#pref-subtitle-font-size',
+            HTMLSelectElement
+        ),
+        subtitleHdrDimming: requireTypedElement(
+            doc,
+            '#pref-subtitle-hdr-dimming',
+            HTMLInputElement
+        ),
+        subtitleOverrideControls: requireElement(
+            doc,
+            '#subtitle-override-controls'
+        ),
+        subtitleOverrideModeSelect: requireTypedElement(
+            doc,
+            '#pref-subtitle-override-mode',
+            HTMLSelectElement
+        ),
+        subtitleTextColorSelect: requireTypedElement(
+            doc,
+            '#pref-subtitle-text-color',
+            HTMLSelectElement
+        ),
+        subtitleVerticalOffsetSelect: requireTypedElement(
+            doc,
+            '#pref-subtitle-vertical-offset',
+            HTMLSelectElement
+        ),
         themeModeDark: requireTypedElement(
             doc,
             '#theme-mode-dark',
@@ -895,16 +1311,55 @@ export function mountSettingsApp(
             HTMLButtonElement
         ),
         tokenFields: requireElement(doc, '#token-fields'),
+        tvThemeRadios: Object.freeze<Record<TvThemeId, HTMLInputElement>>({
+            cinema: requireTypedElement(
+                doc,
+                '#pref-tv-theme-cinema',
+                HTMLInputElement
+            ),
+            jellyfin: requireTypedElement(
+                doc,
+                '#pref-tv-theme-jellyfin',
+                HTMLInputElement
+            ),
+            nord: requireTypedElement(
+                doc,
+                '#pref-tv-theme-nord',
+                HTMLInputElement
+            ),
+            oled: requireTypedElement(
+                doc,
+                '#pref-tv-theme-oled',
+                HTMLInputElement
+            )
+        }),
+        uiScaleSelect: requireTypedElement(
+            doc,
+            '#pref-ui-scale',
+            HTMLSelectElement
+        ),
+        upNextWindowSecSelect: requireTypedElement(
+            doc,
+            '#pref-up-next-window-sec',
+            HTMLSelectElement
+        ),
         username: requireTypedElement(doc, '#username', HTMLInputElement)
     };
 
+    let activeAbort: AbortController | null = null;
     let authMode: AuthMode = 'password';
     let busy = false;
+    let deviceProfiles: Record<string, Partial<ReceiverPreferences>> = {};
     let disposed = false;
-    let session: ConnectedSession | null = null;
+    let globalPrefs: ReceiverPreferences = DEFAULT_RECEIVER_PREFERENCES;
+    let liveClient: JellyfinClient | null = null;
+    let liveRemoteActive = false;
     let loadedDto: DisplayPreferencesDto | null = null;
     let loadedServerConfig: Readonly<Record<string, unknown>> | null = null;
-    let activeAbort: AbortController | null = null;
+    let pageHideAttached = false;
+    let remoteSessions: readonly ActiveRemoteSession[] = Object.freeze([]);
+    let selectedProfile = '';
+    let session: ConnectedSession | null = null;
 
     const isDisposed = (): boolean => disposed;
     const isCancelled = (signal: AbortSignal): boolean =>
@@ -962,6 +1417,74 @@ export function mountSettingsApp(
             }
         );
 
+    const logoutOwnedSession = async (
+        activeSession: ConnectedSession,
+        keepalive = false
+    ): Promise<void> => {
+        if (!activeSession.ownsSession) {
+            return;
+        }
+
+        const logoutUrl = buildServerUrl(
+            activeSession.serverUrl,
+            'Sessions/Logout'
+        );
+        const logoutInit: Omit<RequestInit, 'signal'> = {
+            headers: {
+                Authorization: buildSettingsAuthHeader(
+                    clientVersion,
+                    activeSession.accessToken
+                )
+            },
+            ...(keepalive ? { keepalive: true } : {}),
+            method: 'POST'
+        };
+
+        try {
+            if (keepalive) {
+                await fetchFn(logoutUrl, logoutInit);
+
+                return;
+            }
+
+            await runFetchWithTimeout(logoutUrl, logoutInit, undefined, () =>
+                Promise.resolve()
+            );
+        } catch {
+            return;
+        }
+    };
+
+    const handlePageHide = (): void => {
+        const activeSession = session;
+
+        if (activeSession?.ownsSession) {
+            void logoutOwnedSession(activeSession, true);
+        }
+
+        clearConnectedSessionState();
+        elements.statusBanner.classList.add('d-none');
+        elements.statusBanner.textContent = '';
+    };
+
+    const detachPageHideListener = (): void => {
+        if (!pageHideAttached) {
+            return;
+        }
+
+        doc.defaultView?.removeEventListener('pagehide', handlePageHide);
+        pageHideAttached = false;
+    };
+
+    const attachPageHideListener = (): void => {
+        if (pageHideAttached || !doc.defaultView) {
+            return;
+        }
+
+        doc.defaultView.addEventListener('pagehide', handlePageHide);
+        pageHideAttached = true;
+    };
+
     const showStatus = (tone: StatusTone, message: string): void => {
         elements.statusBanner.textContent = message;
         elements.statusBanner.setAttribute(
@@ -988,18 +1511,47 @@ export function mountSettingsApp(
         }
     };
 
+    const getSelectedRemoteSession = (): ActiveRemoteSession | null => {
+        const selectedId = elements.remoteSessionSelect.value;
+
+        return remoteSessions.find((entry) => entry.id === selectedId) ?? null;
+    };
+
+    const syncInteractiveControls = (): void => {
+        const selectedRemote = getSelectedRemoteSession();
+        const hasRemoteSelection = selectedRemote !== null;
+
+        elements.authModePassword.disabled = busy;
+        elements.authModeQuickConnect.disabled = busy;
+        elements.authModeToken.disabled = busy;
+        elements.liveRemoteToggle.disabled = busy || session !== null;
+        elements.checkReachabilityButton.disabled = busy;
+        elements.connectButton.disabled = busy;
+        elements.saveButton.disabled = busy;
+        elements.disconnectButton.disabled = busy;
+        elements.resetDefaultsButton.disabled = busy;
+        elements.installReceiverButton.disabled = busy;
+        elements.removeReceiverButton.disabled = busy;
+        elements.profileSelect.disabled = busy;
+        elements.profileNameInput.disabled = busy;
+        elements.profileAddButton.disabled = busy;
+        elements.profileDeleteButton.disabled = busy || selectedProfile === '';
+        elements.remoteSessionSelect.disabled =
+            busy || remoteSessions.length === 0;
+        elements.remoteRefreshButton.disabled = busy;
+        elements.remoteDisconnectButton.disabled = busy;
+        elements.remoteCreateProfileButton.disabled =
+            busy || !(selectedRemote?.summary.hasDeviceName ?? false);
+        elements.remotePreviewButton.disabled = busy || !hasRemoteSelection;
+        elements.remoteReloadButton.disabled = busy || !hasRemoteSelection;
+        elements.remoteStatsButton.disabled = busy || !hasRemoteSelection;
+        elements.remoteSleepSelect.disabled = busy || !hasRemoteSelection;
+        elements.remoteSleepApplyButton.disabled = busy || !hasRemoteSelection;
+    };
+
     const setBusy = (nextBusy: boolean): void => {
         busy = nextBusy;
-        elements.authModePassword.disabled = nextBusy;
-        elements.authModeQuickConnect.disabled = nextBusy;
-        elements.authModeToken.disabled = nextBusy;
-        elements.checkReachabilityButton.disabled = nextBusy;
-        elements.connectButton.disabled = nextBusy;
-        elements.saveButton.disabled = nextBusy;
-        elements.disconnectButton.disabled = nextBusy;
-        elements.resetDefaultsButton.disabled = nextBusy;
-        elements.installReceiverButton.disabled = nextBusy;
-        elements.removeReceiverButton.disabled = nextBusy;
+        syncInteractiveControls();
     };
 
     const releaseAbortController = (controller: AbortController): void => {
@@ -1015,14 +1567,17 @@ export function mountSettingsApp(
         elements.quickConnectStatus.textContent = '';
     };
 
-    const clearReachabilityResults = (): void => {
-        elements.reachabilityResults.replaceChildren();
-        elements.reachabilityResults.classList.add('d-none');
-    };
-
-    const renderReachabilityResults = (
+    const renderDiagnosticList = (
+        listElement: HTMLUListElement,
         items: readonly ReachabilityCheckItem[]
     ): void => {
+        if (items.length === 0) {
+            listElement.replaceChildren();
+            listElement.classList.add('d-none');
+
+            return;
+        }
+
         const nodes = items.map((item) => {
             const li = doc.createElement('li');
 
@@ -1032,8 +1587,8 @@ export function mountSettingsApp(
             return li;
         });
 
-        elements.reachabilityResults.replaceChildren(...nodes);
-        elements.reachabilityResults.classList.remove('d-none');
+        listElement.replaceChildren(...nodes);
+        listElement.classList.remove('d-none');
     };
 
     const renderServerSetup = (
@@ -1077,6 +1632,109 @@ export function mountSettingsApp(
                 ? `Registered Cast receivers: ${apps.map((entry) => `${entry.Name} (${entry.Id})`).join(', ')}`
                 : 'No Cast receivers are currently registered on this server.';
         elements.serverSetupSection.classList.remove('d-none');
+    };
+
+    const renderRemoteSessionInfo = (errorNote?: string): void => {
+        const selectedRemote = getSelectedRemoteSession();
+
+        if (selectedRemote) {
+            elements.remoteSessionInfo.textContent =
+                selectedRemote.summary.detail;
+        } else {
+            elements.remoteSessionInfo.textContent =
+                errorNote ??
+                'Start casting with the TinkerNorth receiver on a Chromecast, then click Refresh TVs.';
+        }
+
+        syncInteractiveControls();
+    };
+
+    const renderRemoteSessions = (
+        sessions: readonly JellyfinSessionSummary[],
+        errorNote?: string
+    ): void => {
+        const previousId = elements.remoteSessionSelect.value;
+
+        remoteSessions = normalizeRemoteSessions(sessions);
+
+        const [firstSession] = remoteSessions;
+
+        if (!firstSession) {
+            const emptyOption = doc.createElement('option');
+
+            emptyOption.value = '';
+            emptyOption.textContent = 'No active Chromecast TVs found';
+            elements.remoteSessionSelect.replaceChildren(emptyOption);
+            elements.remoteSessionSelect.value = '';
+        } else {
+            const options = remoteSessions.map((entry) => {
+                const option = doc.createElement('option');
+
+                option.value = entry.id;
+                option.textContent = entry.summary.label;
+
+                return option;
+            });
+
+            elements.remoteSessionSelect.replaceChildren(...options);
+
+            const stillPresent = remoteSessions.some(
+                (entry) => entry.id === previousId
+            );
+
+            elements.remoteSessionSelect.value = stillPresent
+                ? previousId
+                : firstSession.id;
+        }
+
+        renderRemoteSessionInfo(errorNote);
+    };
+
+    const renderProfileSelector = (): void => {
+        const globalOption = doc.createElement('option');
+
+        globalOption.value = '';
+        globalOption.textContent = 'All TVs (Global Default)';
+
+        const sortedNames = Object.keys(deviceProfiles).sort((a, b) =>
+            a < b ? -1 : 1
+        );
+        const profileOptions = sortedNames.map((name) => {
+            const option = doc.createElement('option');
+
+            option.value = name;
+            option.textContent = name;
+
+            return option;
+        });
+
+        elements.profileSelect.replaceChildren(globalOption, ...profileOptions);
+        elements.profileSelect.value = selectedProfile;
+        elements.profileScopeNote.textContent = selectedProfile
+            ? `Editing overrides for "${selectedProfile}". Unchanged settings inherit from Global Defaults.`
+            : 'Editing global defaults shared across all Chromecast devices.';
+        syncInteractiveControls();
+    };
+
+    const clearConnectedSessionState = (): void => {
+        detachPageHideListener();
+        session = null;
+        liveClient = null;
+        liveRemoteActive = false;
+        loadedDto = null;
+        loadedServerConfig = null;
+        globalPrefs = DEFAULT_RECEIVER_PREFERENCES;
+        deviceProfiles = {};
+        selectedProfile = '';
+        remoteSessions = Object.freeze([]);
+        renderServerSetup(null);
+        elements.liveRemoteCard.classList.add('d-none');
+        renderRemoteSessions([]);
+        renderProfileSelector();
+        elements.connectionSummary.textContent = '';
+        elements.preferencesSection.classList.add('d-none');
+        elements.profileNameInput.value = '';
+        syncInteractiveControls();
     };
 
     const setAuthMode = (nextMode: AuthMode): void => {
@@ -1139,51 +1797,43 @@ export function mountSettingsApp(
         elements.customBitrateRow.classList.toggle('d-none', !isCustom);
     };
 
-    const applyPreferencesToForm = (prefs: ReceiverPreferences): void => {
-        elements.ambientClock24h.checked = prefs.ambientClock24h;
-        elements.autoSkipIntro.checked = prefs.autoSkipIntro;
-        elements.autoSkipRecap.checked = prefs.autoSkipRecap;
-        elements.enableCinemaIntros.checked = prefs.enableCinemaIntros;
-        elements.enableClientSubtitles.checked = prefs.enableClientSubtitles;
-        elements.enableHdr.checked = prefs.enableHdr;
-        elements.enableSurroundSound.checked = prefs.enableSurroundSound;
-        elements.pauseDimDelaySelect.value = String(prefs.pauseDimDelaySec);
-        elements.photoKenBurns.checked = prefs.photoKenBurns;
-        elements.photoSlideshowSecSelect.value = String(
-            prefs.photoSlideshowSec
+    const syncSubtitleOverrideControls = (): void => {
+        const disableOverrides =
+            elements.subtitleOverrideModeSelect.value !== 'override';
+
+        elements.subtitleOverrideControls.classList.toggle(
+            'isDimmed',
+            disableOverrides
         );
-        elements.showAmbientFanart.checked = prefs.showAmbientFanart;
-        elements.showCodecBadges.checked = prefs.showCodecBadges;
-        elements.showOsdToasts.checked = prefs.showOsdToasts;
-        elements.showStatsOverlay.checked = prefs.showStatsOverlay;
-        elements.showUpNext.checked = prefs.showUpNext;
-
-        for (const styleId of LOADER_STYLE_IDS) {
-            elements.loaderRadios[styleId].checked =
-                styleId === prefs.loaderStyle;
-        }
-
-        if (prefs.maxBitrateCap === null) {
-            elements.maxBitrateSelect.value = '';
-            elements.customBitrateInput.value = '';
-        } else if (PRESET_BITRATE_VALUES.has(String(prefs.maxBitrateCap))) {
-            elements.maxBitrateSelect.value = String(prefs.maxBitrateCap);
-            elements.customBitrateInput.value = '';
-        } else {
-            elements.maxBitrateSelect.value = 'custom';
-            elements.customBitrateInput.value = String(
-                Number((prefs.maxBitrateCap / 1_000_000).toFixed(2))
-            );
-        }
-
-        syncCustomBitrateVisibility();
+        elements.subtitleFontSizeSelect.disabled = disableOverrides;
+        elements.subtitleTextColorSelect.disabled = disableOverrides;
+        elements.subtitleEdgeStyleSelect.disabled = disableOverrides;
+        elements.subtitleBgOpacitySelect.disabled = disableOverrides;
+        elements.subtitleVerticalOffsetSelect.disabled = disableOverrides;
     };
 
-    const readPreferencesFromForm = (): ReceiverPreferences | null => {
+    const readPreferencesFromForm = (
+        reportBitrateError: boolean
+    ): ReceiverPreferences | null => {
         const parsedSelectPrefs = parseReceiverPreferences({
+            ambientFeedSource: elements.ambientFeedSourceSelect.value,
+            ambientRotationSec: elements.ambientRotationSecSelect.value,
+            bufferProfile: elements.bufferProfileSelect.value,
+            codecBadgeDurationSec: elements.codecBadgeDurationSelect.value,
+            lyricsFontSize: elements.lyricsFontSizeSelect.value,
             maxBitrateCap: elements.maxBitrateSelect.value,
+            maxResolutionCap: elements.maxResolutionCapSelect.value,
             pauseDimDelaySec: elements.pauseDimDelaySelect.value,
-            photoSlideshowSec: elements.photoSlideshowSecSelect.value
+            pauseHudStyle: elements.pauseHudStyleSelect.value,
+            photoSlideshowSec: elements.photoSlideshowSecSelect.value,
+            subtitleBgOpacity: elements.subtitleBgOpacitySelect.value,
+            subtitleEdgeStyle: elements.subtitleEdgeStyleSelect.value,
+            subtitleFontSize: elements.subtitleFontSizeSelect.value,
+            subtitleOverrideMode: elements.subtitleOverrideModeSelect.value,
+            subtitleTextColor: elements.subtitleTextColorSelect.value,
+            subtitleVerticalOffset: elements.subtitleVerticalOffsetSelect.value,
+            uiScale: elements.uiScaleSelect.value,
+            upNextWindowSec: elements.upNextWindowSecSelect.value
         });
         let maxBitrateCap: number | null;
 
@@ -1192,10 +1842,12 @@ export function mountSettingsApp(
             const parsedMbps = Number(rawCustom);
 
             if (!rawCustom || !Number.isFinite(parsedMbps) || parsedMbps <= 0) {
-                showStatus(
-                    'error',
-                    'Enter a positive custom bitrate cap in Mbps (for example, 25).'
-                );
+                if (reportBitrateError) {
+                    showStatus(
+                        'error',
+                        'Enter a positive custom bitrate cap in Mbps (for example, 25).'
+                    );
+                }
 
                 return null;
             }
@@ -1215,52 +1867,256 @@ export function mountSettingsApp(
             }
         }
 
+        let tvTheme: TvThemeId = DEFAULT_RECEIVER_PREFERENCES.tvTheme;
+
+        for (const themeId of TV_THEME_IDS) {
+            if (elements.tvThemeRadios[themeId].checked) {
+                tvTheme = themeId;
+                break;
+            }
+        }
+
         return Object.freeze({
             ambientClock24h: elements.ambientClock24h.checked,
+            ambientFeedSource: parsedSelectPrefs.ambientFeedSource,
+            ambientMinimalMode: elements.ambientMinimalMode.checked,
+            ambientRotationSec: parsedSelectPrefs.ambientRotationSec,
+            autoPlayNext: elements.autoPlayNext.checked,
             autoSkipIntro: elements.autoSkipIntro.checked,
+            autoSkipOutro: elements.autoSkipOutro.checked,
             autoSkipRecap: elements.autoSkipRecap.checked,
+            bufferProfile: parsedSelectPrefs.bufferProfile,
+            codecBadgeDurationSec: parsedSelectPrefs.codecBadgeDurationSec,
+            disableDolbyVision: elements.disableDolbyVision.checked,
+            disableHevc: elements.disableHevc.checked,
+            enableAssSubtitles: elements.enableAssSubtitles.checked,
             enableCinemaIntros: elements.enableCinemaIntros.checked,
             enableClientSubtitles: elements.enableClientSubtitles.checked,
             enableHdr: elements.enableHdr.checked,
+            enablePgsSubtitles: elements.enablePgsSubtitles.checked,
             enableSurroundSound: elements.enableSurroundSound.checked,
+            forceStereoDownmix: elements.forceStereoDownmix.checked,
             loaderStyle,
+            lyricsFontSize: parsedSelectPrefs.lyricsFontSize,
             maxBitrateCap,
+            maxResolutionCap: parsedSelectPrefs.maxResolutionCap,
             pauseDimDelaySec: parsedSelectPrefs.pauseDimDelaySec,
+            pauseHudStyle: parsedSelectPrefs.pauseHudStyle,
             photoKenBurns: elements.photoKenBurns.checked,
             photoSlideshowSec: parsedSelectPrefs.photoSlideshowSec,
             showAmbientFanart: elements.showAmbientFanart.checked,
             showCodecBadges: elements.showCodecBadges.checked,
+            showMusicVisualizer: elements.showMusicVisualizer.checked,
             showOsdToasts: elements.showOsdToasts.checked,
             showStatsOverlay: elements.showStatsOverlay.checked,
-            showUpNext: elements.showUpNext.checked
+            showUpNext: elements.showUpNext.checked,
+            subtitleBgOpacity: parsedSelectPrefs.subtitleBgOpacity,
+            subtitleEdgeStyle: parsedSelectPrefs.subtitleEdgeStyle,
+            subtitleFontSize: parsedSelectPrefs.subtitleFontSize,
+            subtitleHdrDimming: elements.subtitleHdrDimming.checked,
+            subtitleOverrideMode: parsedSelectPrefs.subtitleOverrideMode,
+            subtitleTextColor: parsedSelectPrefs.subtitleTextColor,
+            subtitleVerticalOffset: parsedSelectPrefs.subtitleVerticalOffset,
+            tvTheme,
+            uiScale: parsedSelectPrefs.uiScale,
+            upNextWindowSec: parsedSelectPrefs.upNextWindowSec
         });
     };
 
-    const logoutOwnedSession = async (
-        activeSession: ConnectedSession
-    ): Promise<void> => {
-        if (!activeSession.ownsSession) {
+    const refreshPreferenceDiagnostics = (): void => {
+        const draft = readPreferencesFromForm(false);
+
+        renderDiagnosticList(
+            elements.preferencesDiagnostics,
+            draft ? evaluatePreferenceDiagnostics(draft) : Object.freeze([])
+        );
+    };
+
+    const applyPreferencesToForm = (prefs: ReceiverPreferences): void => {
+        elements.ambientClock24h.checked = prefs.ambientClock24h;
+        elements.ambientFeedSourceSelect.value = prefs.ambientFeedSource;
+        elements.ambientMinimalMode.checked = prefs.ambientMinimalMode;
+        elements.ambientRotationSecSelect.value = String(
+            prefs.ambientRotationSec
+        );
+        elements.autoPlayNext.checked = prefs.autoPlayNext;
+        elements.autoSkipIntro.checked = prefs.autoSkipIntro;
+        elements.autoSkipOutro.checked = prefs.autoSkipOutro;
+        elements.autoSkipRecap.checked = prefs.autoSkipRecap;
+        elements.bufferProfileSelect.value = prefs.bufferProfile;
+        elements.codecBadgeDurationSelect.value = String(
+            prefs.codecBadgeDurationSec
+        );
+        elements.disableDolbyVision.checked = prefs.disableDolbyVision;
+        elements.disableHevc.checked = prefs.disableHevc;
+        elements.enableAssSubtitles.checked = prefs.enableAssSubtitles;
+        elements.enableCinemaIntros.checked = prefs.enableCinemaIntros;
+        elements.enableClientSubtitles.checked = prefs.enableClientSubtitles;
+        elements.enableHdr.checked = prefs.enableHdr;
+        elements.enablePgsSubtitles.checked = prefs.enablePgsSubtitles;
+        elements.enableSurroundSound.checked = prefs.enableSurroundSound;
+        elements.forceStereoDownmix.checked = prefs.forceStereoDownmix;
+        elements.lyricsFontSizeSelect.value = prefs.lyricsFontSize;
+        elements.maxResolutionCapSelect.value = prefs.maxResolutionCap;
+        elements.pauseDimDelaySelect.value = String(prefs.pauseDimDelaySec);
+        elements.pauseHudStyleSelect.value = prefs.pauseHudStyle;
+        elements.photoKenBurns.checked = prefs.photoKenBurns;
+        elements.photoSlideshowSecSelect.value = String(
+            prefs.photoSlideshowSec
+        );
+        elements.showAmbientFanart.checked = prefs.showAmbientFanart;
+        elements.showCodecBadges.checked = prefs.showCodecBadges;
+        elements.showMusicVisualizer.checked = prefs.showMusicVisualizer;
+        elements.showOsdToasts.checked = prefs.showOsdToasts;
+        elements.showStatsOverlay.checked = prefs.showStatsOverlay;
+        elements.showUpNext.checked = prefs.showUpNext;
+        elements.subtitleBgOpacitySelect.value = String(
+            prefs.subtitleBgOpacity
+        );
+        elements.subtitleEdgeStyleSelect.value = prefs.subtitleEdgeStyle;
+        elements.subtitleFontSizeSelect.value = prefs.subtitleFontSize;
+        elements.subtitleHdrDimming.checked = prefs.subtitleHdrDimming;
+        elements.subtitleOverrideModeSelect.value = prefs.subtitleOverrideMode;
+        elements.subtitleTextColorSelect.value = PRESET_SUBTITLE_COLORS.has(
+            prefs.subtitleTextColor
+        )
+            ? prefs.subtitleTextColor
+            : DEFAULT_RECEIVER_PREFERENCES.subtitleTextColor;
+
+        const snappedOffset = Math.max(
+            -10,
+            Math.min(10, Math.round(prefs.subtitleVerticalOffset / 2) * 2)
+        );
+
+        elements.subtitleVerticalOffsetSelect.value = String(snappedOffset);
+        elements.uiScaleSelect.value = prefs.uiScale;
+        elements.upNextWindowSecSelect.value = String(prefs.upNextWindowSec);
+
+        for (const styleId of LOADER_STYLE_IDS) {
+            elements.loaderRadios[styleId].checked =
+                styleId === prefs.loaderStyle;
+        }
+
+        for (const themeId of TV_THEME_IDS) {
+            elements.tvThemeRadios[themeId].checked = themeId === prefs.tvTheme;
+        }
+
+        if (prefs.maxBitrateCap === null) {
+            elements.maxBitrateSelect.value = '';
+            elements.customBitrateInput.value = '';
+        } else if (PRESET_BITRATE_VALUES.has(String(prefs.maxBitrateCap))) {
+            elements.maxBitrateSelect.value = String(prefs.maxBitrateCap);
+            elements.customBitrateInput.value = '';
+        } else {
+            elements.maxBitrateSelect.value = 'custom';
+            elements.customBitrateInput.value = String(
+                Number((prefs.maxBitrateCap / 1_000_000).toFixed(2))
+            );
+        }
+
+        syncCustomBitrateVisibility();
+        syncSubtitleOverrideControls();
+        refreshPreferenceDiagnostics();
+    };
+
+    const getDisplayedPreferences = (): ReceiverPreferences =>
+        selectedProfile
+            ? resolveDevicePreferences(
+                  globalPrefs,
+                  deviceProfiles,
+                  selectedProfile
+              )
+            : globalPrefs;
+
+    const commitCurrentFormDraft = (): boolean => {
+        const draft = readPreferencesFromForm(true);
+
+        if (!draft) {
+            return false;
+        }
+
+        if (selectedProfile) {
+            deviceProfiles[selectedProfile] = diffReceiverPreferences(
+                globalPrefs,
+                draft
+            );
+        } else {
+            globalPrefs = draft;
+        }
+
+        return true;
+    };
+
+    const addOrSelectDeviceProfile = (rawName: string): void => {
+        if (busy) {
             return;
         }
 
-        try {
-            await runFetchWithTimeout(
-                buildServerUrl(activeSession.serverUrl, 'Sessions/Logout'),
-                {
-                    headers: {
-                        Authorization: buildSettingsAuthHeader(
-                            clientVersion,
-                            activeSession.accessToken
-                        )
-                    },
-                    method: 'POST'
-                },
-                undefined,
-                () => Promise.resolve()
+        const normalizedKey = normalizeDeviceProfileKey(rawName);
+
+        if (!normalizedKey || BLOCKED_PROFILE_KEYS.has(normalizedKey)) {
+            showStatus(
+                'error',
+                'Enter a valid TV or Cast device name (for example, Living Room TV).'
             );
-        } catch {
+
             return;
         }
+
+        const exists = Object.prototype.hasOwnProperty.call(
+            deviceProfiles,
+            normalizedKey
+        );
+
+        if (exists) {
+            elements.profileNameInput.value = '';
+
+            if (normalizedKey === selectedProfile) {
+                showStatus(
+                    'info',
+                    `Already editing TV profile "${normalizedKey}".`
+                );
+
+                return;
+            }
+
+            if (!commitCurrentFormDraft()) {
+                return;
+            }
+
+            selectedProfile = normalizedKey;
+            renderProfileSelector();
+            applyPreferencesToForm(getDisplayedPreferences());
+            showStatus(
+                'info',
+                `Switched to existing TV profile "${normalizedKey}".`
+            );
+
+            return;
+        }
+
+        if (Object.keys(deviceProfiles).length >= MAX_DEVICE_PROFILES) {
+            showStatus(
+                'error',
+                `You can save up to ${MAX_DEVICE_PROFILES} TV profiles. Remove an existing profile first.`
+            );
+
+            return;
+        }
+
+        if (!commitCurrentFormDraft()) {
+            return;
+        }
+
+        deviceProfiles[normalizedKey] = Object.freeze({});
+        selectedProfile = normalizedKey;
+        elements.profileNameInput.value = '';
+        renderProfileSelector();
+        applyPreferencesToForm(getDisplayedPreferences());
+        showStatus(
+            'info',
+            `Created TV profile "${normalizedKey}". Customize overrides below and click Save to Jellyfin.`
+        );
     };
 
     const authenticateWithPassword = async (
@@ -1560,6 +2416,48 @@ export function mountSettingsApp(
         return parseDisplayPreferencesDto(payload);
     };
 
+    const createSessionLiveClient = (
+        activeSession: ConnectedSession
+    ): JellyfinClient =>
+        createJellyfinClient(
+            {
+                accessToken: activeSession.accessToken,
+                clientVersion,
+                deviceId: SETTINGS_CLIENT_DEVICE_ID,
+                deviceName: 'Web Companion',
+                serverAddress: activeSession.serverUrl
+            },
+            fetchFn,
+            nowMs,
+            { requestTimeoutMs }
+        );
+
+    const fetchInitialRemoteSessions = async (
+        client: JellyfinClient | null,
+        signal: AbortSignal
+    ): Promise<
+        Readonly<{
+            errorNote?: string;
+            sessions: readonly JellyfinSessionSummary[];
+        }>
+    > => {
+        if (!client) {
+            return Object.freeze({ sessions: Object.freeze([]) });
+        }
+
+        try {
+            const sessions = await client.getActiveCastSessions(signal);
+
+            return Object.freeze({ sessions });
+        } catch {
+            return Object.freeze({
+                errorNote:
+                    'Unable to query active Chromecast sessions right now. Click Refresh TVs to retry.',
+                sessions: Object.freeze([])
+            });
+        }
+    };
+
     const reportAsyncError = (error: unknown): void => {
         if (isAbortError(error) || isDisposed()) {
             return;
@@ -1606,6 +2504,7 @@ export function mountSettingsApp(
 
         const previousSession = session;
         const selectedAuthMode = authMode;
+        const wantsLiveRemote = elements.liveRemoteToggle.checked;
         const controller = new AbortController();
 
         activeAbort = controller;
@@ -1644,29 +2543,56 @@ export function mountSettingsApp(
                     throw createAbortError();
                 }
 
-                const [dto, serverConfig] = await Promise.all([
+                elements.password.value = '';
+
+                const nextLiveClient = wantsLiveRemote
+                    ? createSessionLiveClient(nextSession)
+                    : null;
+                const [dto, serverConfig, remoteProbe] = await Promise.all([
                     fetchDisplayPreferences(nextSession, signal),
-                    fetchServerConfigIfAdmin(nextSession, signal)
+                    fetchServerConfigIfAdmin(nextSession, signal),
+                    fetchInitialRemoteSessions(nextLiveClient, signal)
                 ]);
 
                 if (isCancelled(signal)) {
                     throw createAbortError();
                 }
 
+                const bundle = parseCustomPrefsBundle(dto.CustomPrefs);
+
                 session = nextSession;
                 createdSession = null;
+                liveClient = nextLiveClient;
+                liveRemoteActive = wantsLiveRemote;
                 loadedDto = dto;
                 loadedServerConfig = serverConfig;
+                globalPrefs = bundle.preferences;
+                deviceProfiles = { ...bundle.deviceProfiles };
+                selectedProfile = '';
+                attachPageHideListener();
+
+                if (wantsLiveRemote) {
+                    elements.liveRemoteCard.classList.remove('d-none');
+                    renderRemoteSessions(
+                        remoteProbe.sessions,
+                        remoteProbe.errorNote
+                    );
+                } else {
+                    elements.liveRemoteCard.classList.add('d-none');
+                    renderRemoteSessions([]);
+                }
+
                 renderServerSetup(serverConfig);
-                applyPreferencesToForm(
-                    parseReceiverPreferences(dto.CustomPrefs)
-                );
+                renderProfileSelector();
+                applyPreferencesToForm(globalPrefs);
                 elements.connectionSummary.textContent = `Connected as ${nextSession.userName} on ${nextSession.serverUrl}`;
                 elements.preferencesSection.classList.remove('d-none');
                 elements.preferencesHeading.focus();
                 showStatus(
                     'success',
-                    `Loaded Cast receiver preferences for ${nextSession.userName}.`
+                    wantsLiveRemote
+                        ? `Loaded Cast receiver preferences for ${nextSession.userName} with Live TV Remote enabled.`
+                        : `Loaded Cast receiver preferences for ${nextSession.userName}.`
                 );
 
                 if (previousSession) {
@@ -1693,7 +2619,8 @@ export function mountSettingsApp(
 
         if (!normalizedUrl) {
             elements.mixedContentHelper.classList.add('d-none');
-            renderReachabilityResults(
+            renderDiagnosticList(
+                elements.reachabilityResults,
                 evaluateCastReachability({
                     pageProtocol,
                     serverAddress: elements.serverUrl.value
@@ -1709,7 +2636,8 @@ export function mountSettingsApp(
 
         if (isMixedContentBlocked(pageProtocol, normalizedUrl)) {
             elements.mixedContentHelper.classList.remove('d-none');
-            renderReachabilityResults(
+            renderDiagnosticList(
+                elements.reachabilityResults,
                 evaluateCastReachability({
                     pageProtocol,
                     serverAddress: normalizedUrl
@@ -1761,7 +2689,7 @@ export function mountSettingsApp(
                     serverAddress: normalizedUrl
                 });
 
-                renderReachabilityResults(items);
+                renderDiagnosticList(elements.reachabilityResults, items);
 
                 const hasIssue = items.some(
                     (item) => item.level === 'error' || item.level === 'warn'
@@ -1782,7 +2710,8 @@ export function mountSettingsApp(
                 const fetchError =
                     settingsError?.message ?? UNREACHABLE_ERROR_MESSAGE;
 
-                renderReachabilityResults(
+                renderDiagnosticList(
+                    elements.reachabilityResults,
                     evaluateCastReachability({
                         fetchError,
                         pageProtocol,
@@ -1844,14 +2773,33 @@ export function mountSettingsApp(
             return;
         }
 
-        const nextPrefs = readPreferencesFromForm();
+        const formPrefs = readPreferencesFromForm(true);
 
-        if (!nextPrefs) {
+        if (!formPrefs) {
             return;
         }
 
         const activeSession = session;
-        const payload = mergeDisplayPreferencesDto(loadedDto, nextPrefs);
+        const activeLiveClient = liveClient;
+        const keepLiveOpen = liveRemoteActive;
+        const selectedRemote = keepLiveOpen ? getSelectedRemoteSession() : null;
+        const nextGlobalPrefs = selectedProfile ? globalPrefs : formPrefs;
+        const nextProfiles: Record<string, Partial<ReceiverPreferences>> = {
+            ...deviceProfiles
+        };
+
+        if (selectedProfile) {
+            nextProfiles[selectedProfile] = diffReceiverPreferences(
+                globalPrefs,
+                formPrefs
+            );
+        }
+
+        const payload = mergeDisplayPreferencesDto(
+            loadedDto,
+            nextGlobalPrefs,
+            nextProfiles
+        );
         const controller = new AbortController();
 
         activeAbort = controller;
@@ -1883,32 +2831,78 @@ export function mountSettingsApp(
                     assertOkResponse
                 );
 
-                if (activeSession.ownsSession) {
+                if (activeSession.ownsSession && !keepLiveOpen) {
                     await logoutOwnedSession(activeSession);
 
                     if (isDisposed()) {
                         return;
                     }
 
-                    session = null;
-                    loadedDto = null;
-                    loadedServerConfig = null;
-                    renderServerSetup(null);
+                    clearConnectedSessionState();
                     elements.password.value = '';
-                    elements.connectionSummary.textContent = '';
-                    elements.preferencesSection.classList.add('d-none');
                     showStatus(
                         'success',
                         'Preferences saved to Jellyfin and temporary session signed out.'
                     );
-                } else {
+
+                    return;
+                }
+
+                if (isDisposed()) {
+                    return;
+                }
+
+                loadedDto = payload;
+                globalPrefs = nextGlobalPrefs;
+
+                const persistedProfiles = parseDeviceProfiles(nextProfiles);
+
+                deviceProfiles = { ...persistedProfiles };
+
+                if (
+                    selectedProfile &&
+                    !Object.prototype.hasOwnProperty.call(
+                        deviceProfiles,
+                        selectedProfile
+                    )
+                ) {
+                    selectedProfile = '';
+                }
+
+                renderProfileSelector();
+
+                if (activeLiveClient && selectedRemote) {
+                    let reloadPushed = false;
+
+                    try {
+                        await activeLiveClient.sendSessionCommand(
+                            selectedRemote.id,
+                            'SendString',
+                            buildTinkerNorthSendStringArgs({
+                                tinkernorth: 'ReloadPreferences'
+                            }),
+                            signal
+                        );
+                        reloadPushed = true;
+                    } catch {
+                        reloadPushed = false;
+                    }
+
                     if (isDisposed()) {
                         return;
                     }
 
-                    loadedDto = payload;
-                    showStatus('success', 'Preferences saved to Jellyfin.');
+                    showStatus(
+                        'success',
+                        reloadPushed
+                            ? `Preferences saved to Jellyfin and pushed live to ${selectedRemote.summary.deviceName}.`
+                            : 'Preferences saved to Jellyfin (could not push live reload to TV).'
+                    );
+
+                    return;
                 }
+
+                showStatus('success', 'Preferences saved to Jellyfin.');
             } catch (error) {
                 reportAsyncError(error);
             } finally {
@@ -1983,6 +2977,216 @@ export function mountSettingsApp(
         })();
     };
 
+    const runRemoteCommand = (
+        name: string,
+        args: Readonly<Record<string, string>>,
+        pendingMessage: string,
+        successMessage: (deviceName: string) => string
+    ): void => {
+        const selectedRemote = getSelectedRemoteSession();
+
+        if (busy || !liveClient || !selectedRemote) {
+            return;
+        }
+
+        const activeClient = liveClient;
+        const controller = new AbortController();
+
+        activeAbort = controller;
+
+        const { signal } = controller;
+
+        setBusy(true);
+        showStatus('info', pendingMessage);
+
+        void (async (): Promise<void> => {
+            try {
+                await activeClient.sendSessionCommand(
+                    selectedRemote.id,
+                    name,
+                    args,
+                    signal
+                );
+
+                if (isCancelled(signal)) {
+                    return;
+                }
+
+                showStatus(
+                    'success',
+                    successMessage(selectedRemote.summary.deviceName)
+                );
+            } catch (error) {
+                reportAsyncError(error);
+            } finally {
+                releaseAbortController(controller);
+            }
+        })();
+    };
+
+    const handleRemoteRefreshClick = (): void => {
+        if (busy || !liveClient) {
+            return;
+        }
+
+        const activeClient = liveClient;
+        const controller = new AbortController();
+
+        activeAbort = controller;
+
+        const { signal } = controller;
+
+        setBusy(true);
+        showStatus('info', 'Scanning for active Chromecast TVs…');
+
+        void (async (): Promise<void> => {
+            try {
+                const sessions =
+                    await activeClient.getActiveCastSessions(signal);
+
+                if (isCancelled(signal)) {
+                    return;
+                }
+
+                renderRemoteSessions(sessions);
+
+                const count = remoteSessions.length;
+
+                showStatus(
+                    count > 0 ? 'success' : 'info',
+                    count > 0
+                        ? `Found ${count} active Chromecast TV${count === 1 ? '' : 's'}.`
+                        : 'No active Chromecast TVs found right now.'
+                );
+            } catch (error) {
+                reportAsyncError(error);
+            } finally {
+                releaseAbortController(controller);
+            }
+        })();
+    };
+
+    const handleRemotePreviewClick = (): void => {
+        if (busy || !liveClient || !getSelectedRemoteSession()) {
+            return;
+        }
+
+        const draft = readPreferencesFromForm(true);
+
+        if (!draft) {
+            return;
+        }
+
+        runRemoteCommand(
+            'SendString',
+            buildTinkerNorthSendStringArgs({
+                patch: draft,
+                tinkernorth: 'PreviewPreferences'
+            }),
+            'Pushing live preview to Chromecast…',
+            (deviceName) => `Pushed live preview to ${deviceName}.`
+        );
+    };
+
+    const handleRemoteReloadClick = (): void => {
+        runRemoteCommand(
+            'SendString',
+            buildTinkerNorthSendStringArgs({
+                tinkernorth: 'ReloadPreferences'
+            }),
+            'Applying saved preferences on Chromecast…',
+            (deviceName) =>
+                `Triggered saved preference reload on ${deviceName}.`
+        );
+    };
+
+    const handleRemoteStatsClick = (): void => {
+        runRemoteCommand(
+            'ToggleStats',
+            Object.freeze({}),
+            'Toggling Nerd Stats overlay on Chromecast…',
+            (deviceName) => `Toggled Nerd Stats overlay on ${deviceName}.`
+        );
+    };
+
+    const handleRemoteSleepApplyClick = (): void => {
+        const selection = elements.remoteSleepSelect.value;
+        const args = buildSleepTimerCommandArgs(selection);
+
+        runRemoteCommand(
+            'SendString',
+            args,
+            'Updating sleep timer on Chromecast…',
+            (deviceName) => {
+                if (selection === 'off') {
+                    return `Cancelled sleep timer on ${deviceName}.`;
+                }
+
+                if (selection === 'end_of_item') {
+                    return `Set sleep timer to End of Item on ${deviceName}.`;
+                }
+
+                return `Set ${selection}-minute sleep timer on ${deviceName}.`;
+            }
+        );
+    };
+
+    const handleRemoteCreateProfileClick = (): void => {
+        const selectedRemote = getSelectedRemoteSession();
+
+        if (!selectedRemote?.summary.hasDeviceName) {
+            return;
+        }
+
+        elements.profileNameInput.value = selectedRemote.summary.deviceName;
+        addOrSelectDeviceProfile(selectedRemote.summary.deviceName);
+    };
+
+    const handleRemoteSessionChange = (): void => {
+        renderRemoteSessionInfo();
+    };
+
+    const handleProfileSelectChange = (): void => {
+        if (busy) {
+            elements.profileSelect.value = selectedProfile;
+
+            return;
+        }
+
+        const targetProfile = elements.profileSelect.value;
+
+        if (!commitCurrentFormDraft()) {
+            elements.profileSelect.value = selectedProfile;
+
+            return;
+        }
+
+        selectedProfile = targetProfile;
+        renderProfileSelector();
+        applyPreferencesToForm(getDisplayedPreferences());
+    };
+
+    const handleProfileAddClick = (): void => {
+        addOrSelectDeviceProfile(elements.profileNameInput.value);
+    };
+
+    const handleProfileDeleteClick = (): void => {
+        if (busy || !selectedProfile) {
+            return;
+        }
+
+        const removedName = selectedProfile;
+
+        Reflect.deleteProperty(deviceProfiles, removedName);
+        selectedProfile = '';
+        renderProfileSelector();
+        applyPreferencesToForm(globalPrefs);
+        showStatus(
+            'info',
+            `Removed TV profile "${removedName}". Click Save to Jellyfin to apply.`
+        );
+    };
+
     const onInstallReceiverClick = (): void => {
         handleServerReceiverAction('install');
     };
@@ -2008,14 +3212,9 @@ export function mountSettingsApp(
                     return;
                 }
 
-                session = null;
-                loadedDto = null;
-                loadedServerConfig = null;
-                renderServerSetup(null);
+                clearConnectedSessionState();
                 elements.password.value = '';
                 elements.apiToken.value = '';
-                elements.connectionSummary.textContent = '';
-                elements.preferencesSection.classList.add('d-none');
                 showStatus('info', 'Disconnected from Jellyfin.');
             } finally {
                 if (!isDisposed()) {
@@ -2030,11 +3229,28 @@ export function mountSettingsApp(
             return;
         }
 
+        if (selectedProfile) {
+            deviceProfiles[selectedProfile] = Object.freeze({});
+            applyPreferencesToForm(globalPrefs);
+            showStatus(
+                'info',
+                `Reset "${selectedProfile}" to Global Defaults. Click Save to Jellyfin to apply.`
+            );
+
+            return;
+        }
+
         applyPreferencesToForm(DEFAULT_RECEIVER_PREFERENCES);
         showStatus(
             'info',
             'Form reset to recommended defaults. Click Save to Jellyfin to apply.'
         );
+    };
+
+    const handlePreferencesFormChange = (): void => {
+        syncCustomBitrateVisibility();
+        syncSubtitleOverrideControls();
+        refreshPreferenceDiagnostics();
     };
 
     const onPasswordModeClick = (): void => {
@@ -2063,6 +3279,8 @@ export function mountSettingsApp(
 
     elements.consoleSnippetCode.textContent = consoleSnippet;
     applyTheme(readStoredTheme(doc), false);
+    renderProfileSelector();
+    renderRemoteSessions([]);
     applyPreferencesToForm(DEFAULT_RECEIVER_PREFERENCES);
     setAuthMode('password');
 
@@ -2089,6 +3307,18 @@ export function mountSettingsApp(
     );
     elements.connectionForm.addEventListener('submit', handleConnectSubmit);
     elements.preferencesForm.addEventListener('submit', handleSaveSubmit);
+    elements.preferencesForm.addEventListener(
+        'change',
+        handlePreferencesFormChange
+    );
+    elements.maxBitrateSelect.addEventListener(
+        'change',
+        handlePreferencesFormChange
+    );
+    elements.subtitleOverrideModeSelect.addEventListener(
+        'change',
+        handlePreferencesFormChange
+    );
     elements.disconnectButton.addEventListener('click', handleDisconnectClick);
     elements.installReceiverButton.addEventListener(
         'click',
@@ -2102,22 +3332,65 @@ export function mountSettingsApp(
         'click',
         handleResetDefaultsClick
     );
-    elements.maxBitrateSelect.addEventListener(
+    elements.profileSelect.addEventListener(
         'change',
-        syncCustomBitrateVisibility
+        handleProfileSelectChange
+    );
+    elements.profileAddButton.addEventListener('click', handleProfileAddClick);
+    elements.profileDeleteButton.addEventListener(
+        'click',
+        handleProfileDeleteClick
+    );
+    elements.remoteSessionSelect.addEventListener(
+        'change',
+        handleRemoteSessionChange
+    );
+    elements.remoteRefreshButton.addEventListener(
+        'click',
+        handleRemoteRefreshClick
+    );
+    elements.remoteDisconnectButton.addEventListener(
+        'click',
+        handleDisconnectClick
+    );
+    elements.remoteCreateProfileButton.addEventListener(
+        'click',
+        handleRemoteCreateProfileClick
+    );
+    elements.remotePreviewButton.addEventListener(
+        'click',
+        handleRemotePreviewClick
+    );
+    elements.remoteReloadButton.addEventListener(
+        'click',
+        handleRemoteReloadClick
+    );
+    elements.remoteStatsButton.addEventListener(
+        'click',
+        handleRemoteStatsClick
+    );
+    elements.remoteSleepApplyButton.addEventListener(
+        'click',
+        handleRemoteSleepApplyClick
     );
 
     return Object.freeze({
         dispose: (): void => {
             disposed = true;
+            detachPageHideListener();
             activeAbort?.abort();
             activeAbort = null;
             session = null;
+            liveClient = null;
+            liveRemoteActive = false;
             loadedDto = null;
             loadedServerConfig = null;
+            remoteSessions = Object.freeze([]);
             hideQuickConnectCodeBox();
-            clearReachabilityResults();
+            renderDiagnosticList(elements.reachabilityResults, []);
+            renderDiagnosticList(elements.preferencesDiagnostics, []);
             elements.mixedContentHelper.classList.add('d-none');
+            elements.liveRemoteCard.classList.add('d-none');
             elements.authModePassword.removeEventListener(
                 'click',
                 onPasswordModeClick
@@ -2162,6 +3435,18 @@ export function mountSettingsApp(
                 'submit',
                 handleSaveSubmit
             );
+            elements.preferencesForm.removeEventListener(
+                'change',
+                handlePreferencesFormChange
+            );
+            elements.maxBitrateSelect.removeEventListener(
+                'change',
+                handlePreferencesFormChange
+            );
+            elements.subtitleOverrideModeSelect.removeEventListener(
+                'change',
+                handlePreferencesFormChange
+            );
             elements.disconnectButton.removeEventListener(
                 'click',
                 handleDisconnectClick
@@ -2178,9 +3463,49 @@ export function mountSettingsApp(
                 'click',
                 handleResetDefaultsClick
             );
-            elements.maxBitrateSelect.removeEventListener(
+            elements.profileSelect.removeEventListener(
                 'change',
-                syncCustomBitrateVisibility
+                handleProfileSelectChange
+            );
+            elements.profileAddButton.removeEventListener(
+                'click',
+                handleProfileAddClick
+            );
+            elements.profileDeleteButton.removeEventListener(
+                'click',
+                handleProfileDeleteClick
+            );
+            elements.remoteSessionSelect.removeEventListener(
+                'change',
+                handleRemoteSessionChange
+            );
+            elements.remoteRefreshButton.removeEventListener(
+                'click',
+                handleRemoteRefreshClick
+            );
+            elements.remoteDisconnectButton.removeEventListener(
+                'click',
+                handleDisconnectClick
+            );
+            elements.remoteCreateProfileButton.removeEventListener(
+                'click',
+                handleRemoteCreateProfileClick
+            );
+            elements.remotePreviewButton.removeEventListener(
+                'click',
+                handleRemotePreviewClick
+            );
+            elements.remoteReloadButton.removeEventListener(
+                'click',
+                handleRemoteReloadClick
+            );
+            elements.remoteStatsButton.removeEventListener(
+                'click',
+                handleRemoteStatsClick
+            );
+            elements.remoteSleepApplyButton.removeEventListener(
+                'click',
+                handleRemoteSleepApplyClick
             );
         },
         getState: (): SettingsAppState =>

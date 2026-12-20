@@ -228,7 +228,10 @@ export function buildAudioTrackSpecs(
 }
 
 /**
- * Build subtitle track specifications for CAF (external VTT/TTML, HLS in-band VTT, and client-rendered PGS/ASS/SSA metadata entries).
+ * Build subtitle track specifications for CAF (HLS in-band VTT plus external subtitle entries).
+ * External tracks matching a client-rendered format (VTT/SRT/PGS/ASS/SSA, excluding TTML) set
+ * `isClientRendered: true` so CAF/Shaka never eagerly downloads sideloaded subtitle URLs at load time
+ * while still advertising trackId, language, and name in Cast track pickers.
  * @param mediaSource - Selected MediaSourceInfo.
  * @param serverAddress - Jellyfin server base URL.
  * @returns Frozen array of ExternalSubtitleTrackSpec entries.
@@ -269,23 +272,11 @@ export function buildExternalSubtitleTracks(
             continue;
         }
 
-        if (classifyClientSubtitleFormat(stream.Codec) !== null) {
-            tracks.push(
-                Object.freeze({
-                    contentId: '',
-                    contentType: 'text/vtt',
-                    isClientRendered: true,
-                    language: stream.Language ?? 'und',
-                    name: stream.DisplayTitle ?? `Subtitle ${stream.Index}`,
-                    trackId: stream.Index
-                })
-            );
-            continue;
-        }
-
         const isTtml =
             stream.Codec?.trim().toLowerCase() === 'ttml' ||
             /\.ttml(?:$|\?)/i.test(stream.DeliveryUrl);
+        const isClientRendered =
+            !isTtml && classifyClientSubtitleFormat(stream.Codec) !== null;
         const contentId = stream.IsExternalUrl
             ? stream.DeliveryUrl
             : buildServerUrl(serverAddress, stream.DeliveryUrl);
@@ -294,6 +285,7 @@ export function buildExternalSubtitleTracks(
             Object.freeze({
                 contentId,
                 contentType: isTtml ? 'application/ttml+xml' : 'text/vtt',
+                ...(isClientRendered ? { isClientRendered: true } : {}),
                 language: stream.Language ?? 'und',
                 name: stream.DisplayTitle ?? `Subtitle ${stream.Index}`,
                 trackId: stream.Index

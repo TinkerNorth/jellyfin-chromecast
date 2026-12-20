@@ -11,6 +11,11 @@ import type {
     CastQueueSyncItem,
     CastRuntimePort
 } from '../cast/types';
+import {
+    readSessionBreadcrumbs,
+    writeSessionBreadcrumbs
+} from '../domain/breadcrumbs';
+import { resolveDeliveredStream } from '../domain/deliveredStream';
 import { buildDeviceProfile } from '../domain/deviceProfile';
 import {
     getStreamByIndex,
@@ -19,6 +24,11 @@ import {
     ticksToSeconds
 } from '../domain/mediaSource';
 import { buildMediaMetadataSpec } from '../domain/metadata';
+import {
+    parseDeviceProfiles,
+    type AmbientFeedSource,
+    type ReceiverPreferences
+} from '../domain/preferences';
 import {
     mergeCapabilityOverrides,
     type CapabilityOverrides
@@ -38,7 +48,13 @@ import {
     type ReceiverState,
     type SyncPlayGroupStatus
 } from '../domain/state';
-import { resolveTextTrackStyle } from '../domain/subtitles';
+import {
+    resolveClientSubtitleSpec,
+    resolveEffectiveSubtitleAppearance,
+    resolveTextTrackStyle,
+    resolveVttRenderStyle,
+    type VttRenderStyle
+} from '../domain/subtitles';
 import { deriveViewModel } from '../domain/viewModel';
 import {
     buildAuthorizationHeader,
@@ -91,6 +107,7 @@ export interface ReceiverDependencies {
     readonly createWebSocket?: WebSocketFactory;
     readonly fetchFn?: FetchFn;
     readonly nowMs?: () => number;
+    readonly reduce?: typeof reduceReceiver;
     readonly registerFontFace?: (
         family: string,
         bytes: Uint8Array
@@ -109,6 +126,7 @@ export interface ReceiverController {
 }
 
 const ERROR_COUNTDOWN_TICK_MS = 1_000;
+const MAX_SEND_STRING_LENGTH = 32_768;
 const MAX_SYNC_PLAY_DELAY_MS = 10_000;
 const PAUSED_PROGRESS_HEARTBEAT_MS = 60_000;
 const SEEK_STEP_TICKS = secondsToTicks(30);
@@ -194,6 +212,38 @@ function parseIntegerArg(raw: unknown): number | undefined {
     const parsed = Number(raw);
 
     return Number.isFinite(parsed) ? Math.trunc(parsed) : undefined;
+}
+
+/**
+ * Parse a preview preferences patch from either a plain object record or a JSON string.
+ * @param rawPatch - Candidate patch payload from PreviewPreferences or SendString.
+ * @returns Sanitized partial ReceiverPreferences patch, or null when malformed.
+ */
+function parsePreviewPreferencesPatch(
+    rawPatch: unknown
+): Partial<ReceiverPreferences> | null {
+    let candidate: unknown = rawPatch;
+
+    if (typeof rawPatch === 'string') {
+        if (rawPatch.length > MAX_SEND_STRING_LENGTH) {
+            return null;
+        }
+
+        try {
+            candidate = JSON.parse(rawPatch);
+        } catch {
+            return null;
+        }
+    }
+
+    if (!isRecord(candidate)) {
+        return null;
+    }
+
+    return (
+        parseDeviceProfiles({ preview: candidate })['preview'] ??
+        Object.freeze({})
+    );
 }
 
 /**
@@ -295,6 +345,36 @@ function resolveSessionVideoAspectRatio(state: ReceiverState): number | null {
 }
 
 /**
+ * Resolve the active canvas WebVTT render style from sender appearance, receiver overrides, and delivered HDR range.
+ * @param currentState - Current ReceiverState.
+ * @returns Frozen VttRenderStyle for CanvasSubtitleRenderer.
+ */
+function resolveActiveVttStyle(currentState: ReceiverState): VttRenderStyle {
+    const effectiveAppearance = resolveEffectiveSubtitleAppearance(
+        currentState.subtitleAppearance,
+        currentState.preferences
+    );
+    const isHdr =
+        resolveDeliveredStream(currentState.session, currentState.telemetry)
+            ?.isHdrDelivered ?? false;
+
+    return resolveVttRenderStyle(effectiveAppearance, {
+        hdrDimming: currentState.preferences.subtitleHdrDimming,
+        isHdr,
+        verticalOffsetPct: currentState.preferences.subtitleVerticalOffset
+    });
+}
+
+/**
+ * Serialize a VttRenderStyle into a deterministic comparison signature to avoid redundant redraws.
+ * @param style - Active VttRenderStyle.
+ * @returns Deterministic comparison key string.
+ */
+function serializeVttStyleSignature(style: VttRenderStyle): string {
+    return `${style.foregroundColor}|${style.backgroundColor}|${style.edgeColor}|${style.edgeType}|${style.fontFamily}|${style.fontScale}|${style.verticalOffsetPct}`;
+}
+
+/**
  * Execute an async side effect without propagating network errors to unhandled rejections.
  * @param task - Async operation to run safely.
  */
@@ -313,6 +393,7 @@ async function ignoreErrors(task: Promise<void>): Promise<void> {
  */
 export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     const nowMs = deps.nowMs ?? ((): number => Date.now());
+    const reduce = deps.reduce ?? reduceReceiver;
     let capabilities: DeviceCapabilitiesSnapshot = probeDeviceCapabilities(
         deps.castRuntime.canDisplayType,
         deps.castRuntime.getRawDeviceCapabilities()
@@ -336,12 +417,20 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     let apiClient: JellyfinClient | null = null;
     let disposed = false;
     let errorCountdownTimer: ReturnType<typeof setInterval> | null = null;
+    let lastCastAppStatusText: string | null = null;
     let lastTranscoderCheckInMs = 0;
     let pausedProgressTimer: ReturnType<typeof setInterval> | null = null;
     let photoPrefetchController: AbortController | null = null;
     let shutdownDispatched = false;
+    let sleepTimerHandle: ReturnType<typeof setTimeout> | null = null;
     let stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
-    let state: ReceiverState = createInitialState('starting');
+    let state: ReceiverState = Object.freeze({
+        ...createInitialState('starting'),
+        breadcrumbs: readSessionBreadcrumbs()
+    });
+    let lastVttStyleSignature = serializeVttStyleSignature(
+        resolveActiveVttStyle(state)
+    );
     let syncPlayTimer: ReturnType<typeof setTimeout> | null = null;
     let transcoderPingTimer: ReturnType<typeof setInterval> | null = null;
     let unbindCast: (() => void) | null = null;
@@ -384,10 +473,21 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
      * @returns Frozen effective CapabilityOverrides.
      */
     function getEffectiveCapabilityOverrides(): CapabilityOverrides {
-        return mergeCapabilityOverrides(
-            state.recovery.overrides,
-            state.preferences
-        );
+        const prefs = state.preferences;
+
+        return mergeCapabilityOverrides(state.recovery.overrides, {
+            disableDolbyVision: prefs.disableDolbyVision,
+            disableHevc: prefs.disableHevc,
+            enableAssSubtitles:
+                prefs.enableClientSubtitles && prefs.enableAssSubtitles,
+            enableClientSubtitles: prefs.enableClientSubtitles,
+            enableHdr: prefs.enableHdr,
+            enablePgsSubtitles:
+                prefs.enableClientSubtitles && prefs.enablePgsSubtitles,
+            enableSurroundSound: prefs.enableSurroundSound,
+            forceStereoDownmix: prefs.forceStereoDownmix,
+            maxResolutionCap: prefs.maxResolutionCap
+        });
     }
 
     /**
@@ -465,10 +565,51 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
+     * Clear any armed sleep timer timeout handle.
+     */
+    function clearSleepTimer(): void {
+        if (sleepTimerHandle !== null) {
+            clearTimeout(sleepTimerHandle);
+            sleepTimerHandle = null;
+        }
+    }
+
+    /**
+     * Schedule a one-shot sleep timer dispatching SleepTimerExpired when elapsed.
+     * @param delayMs - Delay in milliseconds before stopping playback.
+     */
+    function scheduleSleepTimer(delayMs: number): void {
+        clearSleepTimer();
+
+        const safeDelayMs = Math.max(0, delayMs);
+
+        sleepTimerHandle = setTimeout(() => {
+            sleepTimerHandle = null;
+            dispatch({ type: 'SleepTimerExpired' });
+        }, safeDelayMs);
+    }
+
+    /**
+     * Forward deduplicated Cast application status text updates to connected senders.
+     * @param statusText - Human-readable Cast application status text.
+     */
+    function updateCastApplicationState(statusText: string): void {
+        if (statusText === lastCastAppStatusText) {
+            return;
+        }
+
+        lastCastAppStatusText = statusText;
+        deps.castRuntime.setApplicationState?.(statusText);
+    }
+
+    /**
      * Render the current ReceiverState using the latest wall-clock timestamp.
      */
     function renderCurrent(): void {
-        deps.renderer.render(deriveViewModel(state, nowMs()));
+        const viewModel = deriveViewModel(state, nowMs());
+
+        deps.renderer.render(viewModel);
+        updateCastApplicationState(viewModel.castAppStatusText);
     }
 
     /**
@@ -582,6 +723,10 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         dispatch: (event): void => {
             dispatch(event);
         },
+        getAmbientFeedSource: (): AmbientFeedSource =>
+            state.preferences.ambientFeedSource,
+        getAmbientRotationMs: (): number =>
+            state.preferences.ambientRotationSec * 1_000,
         getClient: (): JellyfinClient | null => ensureApiClient(),
         getClock24h: (): boolean => state.preferences.ambientClock24h,
         getDisplaySupported: (): boolean => capabilities.displaySupported,
@@ -770,6 +915,45 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
+     * Validate and dispatch a sleep timer update from either direct GeneralCommand or SendString tunneling.
+     * @param rawMode - Candidate sleep timer mode ('off' | 'minutes' | 'end_of_item').
+     * @param rawMinutes - Optional numeric or numeric-string duration in minutes.
+     */
+    function dispatchSleepTimerCommand(
+        rawMode: unknown,
+        rawMinutes: unknown
+    ): void {
+        if (
+            rawMode === 'end_of_item' ||
+            rawMode === 'minutes' ||
+            rawMode === 'off'
+        ) {
+            const minutes = parseIntegerArg(rawMinutes);
+
+            dispatch({
+                ...(minutes !== undefined ? { minutes } : {}),
+                mode: rawMode,
+                type: 'SleepTimerRequested'
+            });
+        }
+    }
+
+    /**
+     * Validate and dispatch a preferences preview patch from either direct GeneralCommand or SendString tunneling.
+     * @param rawPatch - Candidate JSON string or plain object preferences patch.
+     */
+    function dispatchPreviewPreferencesCommand(rawPatch: unknown): void {
+        const patch = parsePreviewPreferencesPatch(rawPatch);
+
+        if (patch !== null) {
+            dispatch({
+                patch,
+                type: 'PreviewPreferencesRequested'
+            });
+        }
+    }
+
+    /**
      * Dispatch a Jellyfin WebSocket GeneralCommand remote-control action.
      * @param data - Incoming GeneralCommandData payload.
      */
@@ -839,6 +1023,66 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             case 'SetShuffleQueue':
                 dispatch({ type: 'ShuffleQueueRequested' });
                 break;
+            case 'ReloadPreferences':
+                dispatch({ type: 'ReloadPreferencesRequested' });
+                break;
+            case 'ToggleStats':
+                dispatch({ type: 'ToggleStatsRequested' });
+                break;
+            case 'SetSleepTimer':
+                dispatchSleepTimerCommand(args?.['mode'], args?.['minutes']);
+                break;
+            case 'PreviewPreferences':
+                dispatchPreviewPreferencesCommand(args?.['patch']);
+                break;
+            case 'SendString': {
+                const rawString = args?.['String'];
+
+                if (
+                    typeof rawString !== 'string' ||
+                    rawString.length === 0 ||
+                    rawString.length > MAX_SEND_STRING_LENGTH
+                ) {
+                    break;
+                }
+
+                let parsed: unknown;
+
+                try {
+                    parsed = JSON.parse(rawString);
+                } catch {
+                    break;
+                }
+
+                if (!isRecord(parsed)) {
+                    break;
+                }
+
+                const tinkerNorthCommand = parsed['tinkernorth'];
+
+                if (typeof tinkerNorthCommand !== 'string') {
+                    break;
+                }
+
+                switch (tinkerNorthCommand) {
+                    case 'ReloadPreferences':
+                        dispatch({ type: 'ReloadPreferencesRequested' });
+                        break;
+                    case 'PreviewPreferences':
+                        dispatchPreviewPreferencesCommand(parsed['patch']);
+                        break;
+                    case 'SetSleepTimer':
+                        dispatchSleepTimerCommand(
+                            parsed['mode'],
+                            parsed['minutes']
+                        );
+                        break;
+                    default:
+                        break;
+                }
+
+                break;
+            }
             default:
                 break;
         }
@@ -1147,6 +1391,15 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
      */
     function executeEffect(effect: ReceiverEffect): void {
         switch (effect.type) {
+            case 'ApplyBufferProfile':
+                deps.castRuntime.setBufferProfile?.(effect.profile);
+                break;
+            case 'CancelSleepTimer':
+                clearSleepTimer();
+                break;
+            case 'FetchBrowseItems':
+                void overlayResolver.fetchBrowseItems(effect.feedSource);
+                break;
             case 'FetchPreferences':
                 void mediaEnricher.fetchPreferences();
                 break;
@@ -1174,6 +1427,12 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             case 'CancelOverlayTimer':
                 cancelOverlayTimer(effect.timerId);
                 break;
+            case 'ScheduleSleepTimer':
+                scheduleSleepTimer(effect.delayMs);
+                break;
+            case 'SetApplicationState':
+                updateCastApplicationState(effect.statusText);
+                break;
             case 'LoadClientSubtitle':
                 if (state.phase === 'playing') {
                     subtitleRenderer.startAnimationLoop?.(getEffectiveTimeSec);
@@ -1181,7 +1440,8 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                 void mediaEnricher.loadClientSubtitle(
                     effect.format,
-                    effect.url
+                    effect.url,
+                    resolveActiveVttStyle(state)
                 );
                 break;
             case 'ClearClientSubtitle':
@@ -1271,6 +1531,14 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                             await client.postFullCapabilities({
                                 DeviceProfile: deviceProfile,
                                 PlayableMediaTypes: ['Audio', 'Photo', 'Video'],
+                                SupportedCommands: [
+                                    'SendString',
+                                    'ToggleStats',
+                                    'SetAudioStreamIndex',
+                                    'SetSubtitleStreamIndex',
+                                    'SetRepeatMode',
+                                    'SetShuffleQueue'
+                                ],
                                 SupportsMediaControl: true,
                                 SupportsPersistentIdentifier: false
                             });
@@ -1534,7 +1802,12 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
                 deps.castRuntime.applyTextTrack(
                     effect.trackIndex,
-                    resolveTextTrackStyle(effect.appearance),
+                    resolveTextTrackStyle(
+                        resolveEffectiveSubtitleAppearance(
+                            effect.appearance,
+                            state.preferences
+                        )
+                    ),
                     targetStream?.Language
                 );
                 break;
@@ -1638,7 +1911,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
         const prevState = state;
         const currentNowMs = nowMs();
-        const result = reduceReceiver(state, event, currentNowMs);
+        const result = reduce(state, event, currentNowMs);
 
         state = result.state;
 
@@ -1675,7 +1948,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             const telemetry = deps.castRuntime.getPlaybackTelemetry();
 
             if (!areTelemetryEqual(state.telemetry, telemetry)) {
-                state = reduceReceiver(
+                state = reduce(
                     state,
                     {
                         telemetry,
@@ -1687,9 +1960,15 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         }
 
         const nextState = state;
+
+        if (nextState.breadcrumbs !== prevState.breadcrumbs) {
+            writeSessionBreadcrumbs(nextState.breadcrumbs);
+        }
+
         const viewModel = deriveViewModel(nextState, currentNowMs);
 
         deps.renderer.render(viewModel);
+        updateCastApplicationState(viewModel.castAppStatusText);
 
         if (viewModel.errorCountdownSec !== null) {
             startErrorCountdownTimer();
@@ -1704,6 +1983,49 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
         if (prevVerticalPosition !== nextVerticalPosition) {
             subtitleRenderer.setVerticalPosition?.(nextVerticalPosition);
+        }
+
+        const nextVttStyle = resolveActiveVttStyle(nextState);
+        const nextVttStyleSignature = serializeVttStyleSignature(nextVttStyle);
+
+        if (nextVttStyleSignature !== lastVttStyleSignature) {
+            lastVttStyleSignature = nextVttStyleSignature;
+            subtitleRenderer.setVttStyle?.(nextVttStyle);
+
+            const activeSubIdx = nextState.session.subtitleStreamIndex;
+            const serverAddress = nextState.auth?.serverAddress ?? '';
+
+            if (activeSubIdx !== null && activeSubIdx >= 0) {
+                const activeSubStream = getStreamByIndex(
+                    getSessionMediaStreams(),
+                    'Subtitle',
+                    activeSubIdx
+                );
+                const effectiveOverrides = getEffectiveCapabilityOverrides();
+                const isClientRendered =
+                    resolveClientSubtitleSpec(activeSubStream, serverAddress, {
+                        allowAss: !effectiveOverrides.disableAssSubtitles,
+                        allowPgs: !effectiveOverrides.disablePgsSubtitles,
+                        allowVtt: !effectiveOverrides.disableClientSubtitles
+                    }) !== null;
+
+                if (
+                    !isClientRendered &&
+                    activeSubStream?.DeliveryMethod !== 'Encode'
+                ) {
+                    const effectiveAppearance =
+                        resolveEffectiveSubtitleAppearance(
+                            nextState.subtitleAppearance,
+                            nextState.preferences
+                        );
+
+                    deps.castRuntime.applyTextTrack(
+                        activeSubIdx,
+                        resolveTextTrackStyle(effectiveAppearance),
+                        activeSubStream?.Language
+                    );
+                }
+            }
         }
 
         const prevVideoAspectRatio = resolveSessionVideoAspectRatio(prevState);
@@ -1767,7 +2089,8 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
 
         if (
             event.type === 'PreferencesLoaded' ||
-            event.type === 'UpdatePreferencesRequested'
+            event.type === 'UpdatePreferencesRequested' ||
+            event.type === 'PreviewPreferencesRequested'
         ) {
             if (
                 prevState.preferences.ambientClock24h !==
@@ -1776,10 +2099,17 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 overlayResolver.refreshClock();
             }
 
-            if (
+            const fanartToggled =
                 prevState.preferences.showAmbientFanart !==
-                nextState.preferences.showAmbientFanart
-            ) {
+                nextState.preferences.showAmbientFanart;
+            const ambientFeedChanged =
+                prevState.preferences.ambientFeedSource !==
+                nextState.preferences.ambientFeedSource;
+            const ambientRotationChanged =
+                prevState.preferences.ambientRotationSec !==
+                nextState.preferences.ambientRotationSec;
+
+            if (fanartToggled || ambientFeedChanged || ambientRotationChanged) {
                 if (nextState.preferences.showAmbientFanart) {
                     if (
                         nextState.phase === 'idle' &&
@@ -1861,6 +2191,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
         cancelPhotoPrefetch();
         clearAllOverlayTimers();
         clearErrorCountdownTimer();
+        clearSleepTimer();
         clearStallWatchdog();
         clearSyncPlayTimer();
         jellyfinWs.dispose();

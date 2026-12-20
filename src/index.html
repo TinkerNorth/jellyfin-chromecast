@@ -23,7 +23,7 @@
                 margin: 0;
                 padding: 0;
                 overflow: hidden;
-                background: #0f131b;
+                background: #0c1017;
                 color: #eceff4;
                 font-family:
                     system-ui,
@@ -54,6 +54,7 @@
             body.boot > #waiting-container-backdrop,
             body.boot > #waiting-backdrop-alt,
             body.boot > #waiting-container,
+            body.boot > #browse-shelf,
             body.boot > #loading-overlay,
             body.boot > #details-backdrop-a,
             body.boot > #details-backdrop-b,
@@ -326,7 +327,12 @@
         ></script>
         <script type="module" src="./main.ts"></script>
     </head>
-    <body class="boot" data-loader="shimmer-nord">
+    <body
+        class="boot"
+        data-loader="shimmer-nord"
+        data-theme="nord"
+        data-scale="standard"
+    >
         <svg class="tn-svg-defs" aria-hidden="true" focusable="false">
             <defs>
                 <linearGradient
@@ -492,7 +498,7 @@
         </svg>
 
         <!-- Active Video Player & Stylized Subtitle Canvas -->
-        <cast-media-player id="video-player"></cast-media-player>
+        <video id="video-player" class="videoPlayer" playsinline></video>
         <canvas id="subtitle-canvas" width="1920" height="1080"></canvas>
 
         <!-- Unified Stage 1-3 Boot & Branded Idle Shell (Instant First-Paint, Zero-Jump Handoff) -->
@@ -603,6 +609,16 @@
                 <div id="waiting-description" class="waitingDescription"></div>
             </div>
         </div>
+        <section
+            id="browse-shelf"
+            class="browseShelf d-none"
+            aria-labelledby="browse-shelf-heading"
+        >
+            <div id="browse-shelf-heading" class="browseShelfHeading">
+                Continue Watching
+            </div>
+            <div id="browse-shelf-items" class="browseShelfItems"></div>
+        </section>
 
         <!-- Stage 4 Loading Overlay (Poster & Spec Split + Full Backdrop) -->
         <div id="loading-overlay">
@@ -886,11 +902,28 @@
                             class="musicMetaPill musicMetaPillAccent d-none"
                         ></span>
                         <span
+                            id="music-sleep-pill"
+                            class="musicMetaPill musicMetaPillSleep d-none"
+                        ></span>
+                        <span
                             id="music-paused-pill"
                             class="musicMetaPill musicMetaPillPaused d-none"
                         >
                             PAUSED
                         </span>
+                        <div
+                            id="music-visualizer"
+                            class="musicVisualizer d-none is-hidden"
+                            aria-hidden="true"
+                        >
+                            <span class="musicEqBar"></span>
+                            <span class="musicEqBar"></span>
+                            <span class="musicEqBar"></span>
+                            <span class="musicEqBar"></span>
+                            <span class="musicEqBar"></span>
+                            <span class="musicEqBar"></span>
+                            <span class="musicEqBar"></span>
+                        </div>
                     </div>
                     <div id="music-title" class="musicTitle"></div>
                     <div id="music-artist" class="musicArtist"></div>
@@ -1021,6 +1054,10 @@
                         <span
                             id="audiobook-speed-pill"
                             class="audiobookSpeedPill d-none"
+                        ></span>
+                        <span
+                            id="audiobook-sleep-pill"
+                            class="audiobookSleepPill d-none"
                         ></span>
                     </div>
                     <div id="audiobook-title" class="audiobookTitle"></div>
@@ -1345,6 +1382,10 @@
                     <span id="error-countdown" class="errorCountdown"></span>
                 </div>
                 <div
+                    id="error-breadcrumbs"
+                    class="errorBreadcrumbs d-none"
+                ></div>
+                <div
                     id="error-tech-footer"
                     class="errorTechFooter d-none"
                 ></div>
@@ -1355,6 +1396,11 @@
         <div id="pause-hud" class="pauseHud d-none">
             <div class="pauseTopScrim" aria-hidden="true"></div>
             <div class="pauseBottomScrim" aria-hidden="true"></div>
+            <div id="pause-emblem" class="pauseEmblem" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                    <use href="#icon-pause"></use>
+                </svg>
+            </div>
             <div class="pauseBottomBar">
                 <div class="pauseHeaderRow">
                     <div class="pauseTitleBlock">
@@ -1375,6 +1421,10 @@
                             id="pause-rate-badge"
                             class="pauseRateBadge d-none"
                         ></div>
+                        <div
+                            id="pause-sleep-badge"
+                            class="pauseSleepBadge d-none"
+                        ></div>
                     </div>
                 </div>
                 <div class="pauseScrubRow">
@@ -1384,8 +1434,159 @@
                             id="pause-progress-fill"
                             class="pauseProgressFill"
                         ></div>
+                        <div
+                            id="pause-chapters"
+                            class="pauseChapters d-none"
+                            aria-hidden="true"
+                        ></div>
                     </div>
                     <span id="pause-duration" class="pauseTime"></span>
+                </div>
+                <div id="pause-timing-row" class="pauseTimingRow d-none">
+                    <span id="pause-ends-at" class="pauseEndsAt d-none"></span>
+                    <span
+                        id="pause-remaining"
+                        class="pauseRemaining d-none"
+                    ></span>
+                </div>
+                <div
+                    id="touch-controls"
+                    class="touchControls"
+                    role="toolbar"
+                    aria-label="Playback controls"
+                >
+                    <button
+                        id="touch-prev"
+                        type="button"
+                        class="touchControlBtn"
+                        aria-label="Previous"
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <rect
+                                x="5"
+                                y="5"
+                                width="2.5"
+                                height="14"
+                                rx="1"
+                                fill="currentColor"
+                            />
+                            <polygon
+                                points="19,5 9.5,12 19,19"
+                                fill="currentColor"
+                            />
+                        </svg>
+                    </button>
+                    <button
+                        id="touch-back"
+                        type="button"
+                        class="touchControlBtn"
+                        aria-label="Rewind 30 seconds"
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <polygon
+                                points="11.5,6 4,12 11.5,18"
+                                fill="currentColor"
+                            />
+                            <polygon
+                                points="20,6 12.5,12 20,18"
+                                fill="currentColor"
+                            />
+                        </svg>
+                    </button>
+                    <button
+                        id="touch-play-pause"
+                        type="button"
+                        class="touchControlBtn touchControlBtnPrimary"
+                        aria-label="Play or pause"
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <polygon
+                                points="8,5 19,12 8,19"
+                                fill="currentColor"
+                            />
+                        </svg>
+                    </button>
+                    <button
+                        id="touch-fwd"
+                        type="button"
+                        class="touchControlBtn"
+                        aria-label="Fast forward 30 seconds"
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <polygon
+                                points="4,6 11.5,12 4,18"
+                                fill="currentColor"
+                            />
+                            <polygon
+                                points="12.5,6 20,12 12.5,18"
+                                fill="currentColor"
+                            />
+                        </svg>
+                    </button>
+                    <button
+                        id="touch-next"
+                        type="button"
+                        class="touchControlBtn"
+                        aria-label="Next"
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <polygon
+                                points="5,5 14.5,12 5,19"
+                                fill="currentColor"
+                            />
+                            <rect
+                                x="16.5"
+                                y="5"
+                                width="2.5"
+                                height="14"
+                                rx="1"
+                                fill="currentColor"
+                            />
+                        </svg>
+                    </button>
+                    <button
+                        id="touch-captions"
+                        type="button"
+                        class="touchControlBtn"
+                        aria-label="Cycle subtitles"
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <rect
+                                x="3"
+                                y="5"
+                                width="18"
+                                height="14"
+                                rx="2.5"
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="2"
+                            />
+                            <path
+                                d="M7 11h4M13 11h4M7 15h6M15 15h2"
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="2"
+                                stroke-linecap="round"
+                            />
+                        </svg>
+                    </button>
+                    <button
+                        id="touch-sleep"
+                        type="button"
+                        class="touchControlBtn"
+                        aria-label="Cycle sleep timer"
+                    >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="2"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
+                            />
+                        </svg>
+                    </button>
                 </div>
             </div>
             <div class="pauseDimmer">
@@ -1501,7 +1702,13 @@
 
         <!-- Top-Left Stack (Telemetry Nerd Card + Ambient/Playback Status Chip) -->
         <div id="top-left-stack" class="topLeftStack">
-            <div id="stats-overlay" class="statsOverlay d-none"></div>
+            <div id="stats-overlay" class="statsOverlay d-none">
+                <div id="stats-body" class="statsBody"></div>
+                <div
+                    id="stats-breadcrumbs"
+                    class="statsBreadcrumbs d-none"
+                ></div>
+            </div>
             <div id="status-chip" class="statusChip chip-frost d-none">
                 <span
                     id="status-chip-dot"
@@ -1525,6 +1732,22 @@
                     class="osdToastDot"
                     aria-hidden="true"
                 ></span>
+                <span
+                    id="osd-toast-sleep-icon"
+                    class="osdToastIcon d-none"
+                    aria-hidden="true"
+                >
+                    <svg viewBox="0 0 24 24">
+                        <path
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
+                        />
+                    </svg>
+                </span>
                 <span id="osd-toast-label" class="osdToastLabel"></span>
                 <span
                     id="osd-toast-detail"

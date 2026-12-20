@@ -513,6 +513,33 @@ describe('createJellyfinWebSocket', () => {
         );
         ws?.emitMessage(
             JSON.stringify({
+                Data: { Arguments: {}, Name: 'ReloadPreferences' },
+                MessageType: 'GeneralCommand'
+            })
+        );
+        ws?.emitMessage(
+            JSON.stringify({
+                Data: { Name: 'ToggleStats' },
+                MessageType: 'GeneralCommand'
+            })
+        );
+        ws?.emitMessage(
+            JSON.stringify({
+                Data: { Arguments: { Minutes: '30' }, Name: 'SetSleepTimer' },
+                MessageType: 'GeneralCommand'
+            })
+        );
+        ws?.emitMessage(
+            JSON.stringify({
+                Data: {
+                    Arguments: { loaderStyle: 'ring-nord' },
+                    Name: 'PreviewPreferences'
+                },
+                MessageType: 'GeneralCommand'
+            })
+        );
+        ws?.emitMessage(
+            JSON.stringify({
                 Data: {
                     Command: 'Unpause',
                     GroupId: 'grp-1',
@@ -539,7 +566,14 @@ describe('createJellyfinWebSocket', () => {
             { ItemIds: ['item-1'], PlayCommand: 'PlayNow' }
         ]);
         expect(generalEvents).toStrictEqual([
-            { Arguments: { Volume: '50' }, Name: 'SetVolume' }
+            { Arguments: { Volume: '50' }, Name: 'SetVolume' },
+            { Arguments: {}, Name: 'ReloadPreferences' },
+            { Name: 'ToggleStats' },
+            { Arguments: { Minutes: '30' }, Name: 'SetSleepTimer' },
+            {
+                Arguments: { loaderStyle: 'ring-nord' },
+                Name: 'PreviewPreferences'
+            }
         ]);
         expect(syncPlayCommands).toStrictEqual([
             {

@@ -52,6 +52,7 @@ export interface TranscodingProfile {
     readonly Container: string;
     readonly Context: 'Streaming';
     readonly CopyTimestamps?: boolean;
+    readonly MaxAudioChannels?: string;
     readonly MinSegments?: number;
     readonly Protocol: 'hls' | 'http';
     readonly Type: 'Audio' | 'Video';
@@ -84,6 +85,7 @@ export interface DeviceProfile {
 export interface ClientCapabilitiesPayload {
     readonly DeviceProfile: DeviceProfile;
     readonly PlayableMediaTypes: readonly ('Audio' | 'Photo' | 'Video')[];
+    readonly SupportedCommands?: readonly string[];
     readonly SupportsMediaControl: boolean;
     readonly SupportsPersistentIdentifier: boolean;
 }
@@ -248,6 +250,25 @@ export interface JellyfinUser {
         readonly EnableNextEpisodeAutoPlay?: boolean | null;
     } | null;
     readonly Id?: string;
+}
+
+export interface JellyfinSessionSummary {
+    readonly ApplicationVersion?: string | null;
+    readonly Client?: string | null;
+    readonly DeviceId?: string | null;
+    readonly DeviceName?: string | null;
+    readonly Id?: string | null;
+    readonly NowPlayingItem?: JellyfinItem | null;
+    readonly PlayState?: {
+        readonly IsPaused?: boolean | null;
+        readonly PlayMethod?: PlayMethod | null;
+        readonly PositionTicks?: number | null;
+    } | null;
+    readonly SupportsRemoteControl?: boolean | null;
+    readonly TranscodingInfo?: {
+        readonly Bitrate?: number | null;
+        readonly VideoCodec?: string | null;
+    } | null;
 }
 
 export interface PlaybackInfoRequest {

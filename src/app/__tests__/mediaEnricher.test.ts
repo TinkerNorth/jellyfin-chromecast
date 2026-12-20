@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { probeDeviceCapabilities } from '../../cast/capabilityProbe';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
+    DEVICE_PROFILES_PREF_KEY,
     RECEIVER_PREFERENCES_CLIENT,
     RECEIVER_PREFERENCES_ID
 } from '../../domain/preferences';
@@ -10,6 +11,7 @@ import {
     type CapabilityOverrides
 } from '../../domain/recovery';
 import type { ReceiverEvent } from '../../domain/state';
+import { resolveVttRenderStyle } from '../../domain/subtitles';
 import {
     createJellyfinClient,
     type JellyfinClient
@@ -155,6 +157,9 @@ function buildMinimalPgsBytes(): Uint8Array {
 function createMockSubtitleRenderer(): {
     readonly clear: ReturnType<typeof vi.fn<() => void>>;
     readonly dispose: ReturnType<typeof vi.fn<() => void>>;
+    readonly loadVtt: ReturnType<
+        typeof vi.fn<CanvasSubtitleRenderer['loadVtt']>
+    >;
     readonly renderAtTime: ReturnType<typeof vi.fn<(timeSec: number) => void>>;
     readonly setAssTrack: ReturnType<
         typeof vi.fn<CanvasSubtitleRenderer['setAssTrack']>
@@ -162,13 +167,18 @@ function createMockSubtitleRenderer(): {
     readonly setPgsTrack: ReturnType<
         typeof vi.fn<CanvasSubtitleRenderer['setPgsTrack']>
     >;
+    readonly setVttStyle: ReturnType<
+        typeof vi.fn<NonNullable<CanvasSubtitleRenderer['setVttStyle']>>
+    >;
 } {
     return {
         clear: vi.fn(),
         dispose: vi.fn(),
+        loadVtt: vi.fn(),
         renderAtTime: vi.fn(),
         setAssTrack: vi.fn(),
-        setPgsTrack: vi.fn()
+        setPgsTrack: vi.fn(),
+        setVttStyle: vi.fn()
     };
 }
 
@@ -630,7 +640,7 @@ describe('mediaEnricher', () => {
             recordedRequests[0]?.DeviceProfile.SubtitleProfiles.map(
                 (s) => s.Format
             )
-        ).toStrictEqual(['vtt', 'vtt', 'ttml']);
+        ).toStrictEqual(['vtt']);
 
         // Superseding in-flight ep-2 prefetch with ep-3 cleans up properly without clobbering ep-3
         let resolveFirstSlow: ((item: JellyfinItem) => void) | undefined;
@@ -1637,5 +1647,89 @@ describe('mediaEnricher', () => {
         resolveSecond?.(fontBytes);
         await disposedDual;
         expect(callOrder).toStrictEqual([]);
+    });
+
+    test('loads VTT client subtitles with optional VttRenderStyle and resolves per-device preference profiles', async () => {
+        const events: ReceiverEvent[] = [];
+        const subtitleRenderer = createMockSubtitleRenderer();
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        const sampleVtt = 'WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello VTT';
+        const customAuth = Object.freeze({
+            ...AUTH,
+            deviceName: '  Living Room   TV  '
+        });
+        const base = createJellyfinClient(customAuth, () =>
+            Promise.resolve(new Response('{}', { status: 200 }))
+        );
+        const client: JellyfinClient = {
+            ...base,
+            fetchText: vi.fn(() => Promise.resolve(sampleVtt)),
+            getDisplayPreferences: vi.fn(() =>
+                Promise.resolve({
+                    CustomPrefs: {
+                        ambientClock24h: 'true',
+                        [DEVICE_PROFILES_PREF_KEY]: JSON.stringify({
+                            'Bedroom TV': { tvTheme: 'cinema' },
+                            'living room tv': {
+                                forceStereoDownmix: true,
+                                maxResolutionCap: '1080p',
+                                tvTheme: 'oled'
+                            }
+                        }),
+                        tvTheme: 'nord'
+                    }
+                })
+            )
+        };
+        const enricher = createMediaEnricher({
+            bitrateResolver,
+            dispatch: (e) => {
+                events.push(e);
+            },
+            getCapabilities: () => CAPS,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getClient: () => client,
+            getCurrentTimeSec: () => 2,
+            getMaxBitrateOverride: () => null,
+            isDisposed: () => false,
+            subtitleRenderer
+        });
+
+        const vttStyle = resolveVttRenderStyle(
+            { textColor: '#FFFFFF' },
+            { hdrDimming: true, isHdr: true, verticalOffsetPct: -4 }
+        );
+
+        await enricher.loadClientSubtitle(
+            'vtt',
+            'https://jf.example/sub.vtt',
+            vttStyle
+        );
+        expect(client.fetchText).toHaveBeenCalledWith(
+            'https://jf.example/sub.vtt',
+            expect.any(AbortSignal)
+        );
+        expect(subtitleRenderer.loadVtt).toHaveBeenCalledWith(
+            sampleVtt,
+            vttStyle
+        );
+        expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(2);
+
+        await enricher.fetchPreferences();
+        expect(events).toStrictEqual([
+            {
+                preferences: {
+                    ...DEFAULT_RECEIVER_PREFERENCES,
+                    ambientClock24h: true,
+                    forceStereoDownmix: true,
+                    maxResolutionCap: '1080p',
+                    tvTheme: 'oled'
+                },
+                type: 'PreferencesLoaded'
+            }
+        ]);
     });
 });

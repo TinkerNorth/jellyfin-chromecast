@@ -1,6 +1,10 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import {
+    resolveVttRenderStyle,
+    type VttRenderStyle
+} from '../../domain/subtitles';
 import * as assParser from '../assParser';
 import { parseAssSubtitles } from '../assParser';
 import { createCanvasSubtitleRenderer } from '../canvasSubtitleRenderer';
@@ -52,6 +56,11 @@ interface TextDrawCall {
     readonly y: number;
 }
 
+interface FillCall {
+    readonly fillStyle: string;
+    readonly globalAlpha: number;
+}
+
 interface FillRectCall {
     readonly fillStyle: string;
     readonly globalAlpha: number;
@@ -92,6 +101,7 @@ interface RecordedContext2D {
     readonly clearRectCalls: ClearRectCall[];
     readonly clipCalls: ClipCall[];
     readonly drawImageCalls: DrawImageCall[];
+    readonly fillCalls: FillCall[];
     readonly fillRectCalls: FillRectCall[];
     readonly fillTextCalls: TextDrawCall[];
     readonly putImageDataCalls: PutImageDataCall[];
@@ -109,6 +119,7 @@ function createRecordedContext2D(): RecordedContext2D {
     const clearRectCalls: ClearRectCall[] = [];
     const clipCalls: ClipCall[] = [];
     const drawImageCalls: DrawImageCall[] = [];
+    const fillCalls: FillCall[] = [];
     const fillRectCalls: FillRectCall[] = [];
     const fillTextCalls: TextDrawCall[] = [];
     const putImageDataCalls: PutImageDataCall[] = [];
@@ -147,6 +158,9 @@ function createRecordedContext2D(): RecordedContext2D {
                 rects: [...currentPathRects]
             });
         },
+        closePath(): void {
+            return;
+        },
         createImageData(width: number, height: number): ImageData {
             return {
                 colorSpace: 'srgb',
@@ -182,6 +196,12 @@ function createRecordedContext2D(): RecordedContext2D {
                 sw,
                 sx,
                 sy
+            });
+        },
+        fill(): void {
+            fillCalls.push({
+                fillStyle: state.fillStyle,
+                globalAlpha: state.globalAlpha
             });
         },
         fillRect(x: number, y: number, w: number, h: number): void {
@@ -237,6 +257,9 @@ function createRecordedContext2D(): RecordedContext2D {
         set lineJoin(value: CanvasLineJoin) {
             state.lineJoin = value;
         },
+        lineTo(_x: number, _y: number): void {
+            return;
+        },
         get lineWidth(): number {
             return state.lineWidth;
         },
@@ -246,6 +269,9 @@ function createRecordedContext2D(): RecordedContext2D {
         measureText(text: string): Readonly<{ width: number }> {
             return { width: Array.from(text).length * 10 };
         },
+        moveTo(_x: number, _y: number): void {
+            return;
+        },
         putImageData(imageData: ImageData, x: number, y: number): void {
             putImageDataCalls.push({
                 data: new Uint8ClampedArray(imageData.data),
@@ -254,6 +280,14 @@ function createRecordedContext2D(): RecordedContext2D {
                 x,
                 y
             });
+        },
+        quadraticCurveTo(
+            _cpx: number,
+            _cpy: number,
+            _x: number,
+            _y: number
+        ): void {
+            return;
         },
         rect(x: number, y: number, w: number, h: number): void {
             currentPathRects.push({ h, w, x, y });
@@ -347,6 +381,7 @@ function createRecordedContext2D(): RecordedContext2D {
         clearRectCalls,
         clipCalls,
         drawImageCalls,
+        fillCalls,
         fillRectCalls,
         fillTextCalls,
         putImageDataCalls,
@@ -1261,5 +1296,272 @@ describe('createCanvasSubtitleRenderer', () => {
                 value: originalCaf
             });
         }
+    });
+
+    test('renders WebVTT cues with style caching, rounded background pills, all 5 edge types, inline bold/italic/underline, and live setVttStyle updates', () => {
+        const { canvas, ctx, getContextSpy } = createMockCanvas(1920, 1080);
+        const renderer = createCanvasSubtitleRenderer(canvas);
+        const vtt = [
+            'WEBVTT',
+            '',
+            '00:00:01.000 --> 00:00:05.000',
+            '<b>Bold</b> <i>Italic</i> <u>Under</u>',
+            '',
+            '00:00:06.000 --> 00:00:09.000 align:left line:15%',
+            'Top Left',
+            '',
+            '00:00:10.000 --> 00:00:14.000 align:right',
+            'Right Aligned'
+        ].join('\n');
+
+        // Calling setVttStyle before VTT track is loaded is safely ignored
+        renderer.setVttStyle(resolveVttRenderStyle(null));
+
+        // Loading VTT defers 2D context allocation; updating style before first render does not draw yet
+        const outlineStyle: VttRenderStyle = {
+            backgroundColor: '#000000BF',
+            edgeColor: '#111111FF',
+            edgeType: 'OUTLINE',
+            fontFamily: 'Roboto',
+            fontScale: 1.2,
+            foregroundColor: '#B8B8B8FF',
+            verticalOffsetPct: 5
+        };
+
+        renderer.loadVtt(vtt);
+        renderer.setVttStyle(outlineStyle);
+        renderer.renderAtTime(0.5);
+        expect(getContextSpy).toHaveBeenCalledTimes(0);
+
+        renderer.renderAtTime(2.0);
+        expect(getContextSpy).toHaveBeenCalledTimes(1);
+        expect(ctx.fillCalls).toHaveLength(1);
+        expect(ctx.fillCalls[0]?.fillStyle).toBe('#000000BF');
+        expect(ctx.strokeTextCalls.length).toBeGreaterThanOrEqual(3);
+        expect(ctx.strokeTextCalls[0]?.strokeStyle).toBe('#111111FF');
+        expect(ctx.strokeTextCalls[0]?.font).toBe(
+            'bold 62px "Roboto", sans-serif'
+        );
+        expect(ctx.fillTextCalls[0]?.fillStyle).toBe('#B8B8B8FF');
+        expect(
+            ctx.fillTextCalls.some((c) => c.font.startsWith('italic '))
+        ).toBe(true);
+        expect(ctx.fillRectCalls).toHaveLength(1);
+
+        // Unchanged active cue + style signature skips repaint
+        const clearsAfterFirst = ctx.clearRectCalls.length;
+
+        renderer.renderAtTime(2.5);
+        expect(ctx.clearRectCalls).toHaveLength(clearsAfterFirst);
+
+        // setVttStyle re-renders immediately at the active timestamp across every edgeType and background alpha variant
+        const edgeVariants: readonly Readonly<{
+            backgroundColor: string;
+            edgeType: VttRenderStyle['edgeType'];
+            expectBackground: boolean;
+        }>[] = [
+            {
+                backgroundColor: '#00000000',
+                edgeType: 'DROP_SHADOW',
+                expectBackground: false
+            },
+            {
+                backgroundColor: 'transparent',
+                edgeType: 'RAISED',
+                expectBackground: false
+            },
+            {
+                backgroundColor: 'rgba(0, 0, 0, 0)',
+                edgeType: 'DEPRESSED',
+                expectBackground: false
+            },
+            {
+                backgroundColor: 'rgba(0, 0, 0, 0.5)',
+                edgeType: 'NONE',
+                expectBackground: true
+            }
+        ];
+
+        for (const variant of edgeVariants) {
+            const fillsBefore = ctx.fillCalls.length;
+            const textsBefore = ctx.fillTextCalls.length;
+
+            renderer.setVttStyle({
+                ...outlineStyle,
+                backgroundColor: variant.backgroundColor,
+                edgeType: variant.edgeType,
+                fontFamily: 'sans-serif'
+            });
+
+            expect(ctx.fillTextCalls.length).toBeGreaterThan(textsBefore);
+            expect(ctx.fillCalls.length - fillsBefore).toBe(
+                variant.expectBackground ? 1 : 0
+            );
+
+            const draw = ctx.fillTextCalls[textsBefore];
+
+            if (variant.edgeType === 'DROP_SHADOW') {
+                expect(draw?.shadowOffsetX).toBeGreaterThan(0);
+            } else if (variant.edgeType === 'RAISED') {
+                expect(draw?.shadowOffsetY).toBeGreaterThan(0);
+            } else if (variant.edgeType === 'DEPRESSED') {
+                expect(draw?.shadowOffsetX).toBeLessThan(0);
+                expect(draw?.shadowOffsetY).toBeLessThan(0);
+            } else {
+                expect(draw?.shadowOffsetX).toBe(0);
+            }
+        }
+
+        // Explicit linePct + left alignment
+        const beforeTopLeft = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(7.0);
+        expect(ctx.fillTextCalls[beforeTopLeft]?.text).toBe('Top Left');
+        expect(ctx.fillTextCalls[beforeTopLeft]?.x).toBeCloseTo(1920 * 0.05, 4);
+        expect(ctx.fillTextCalls[beforeTopLeft]?.y).toBeCloseTo(1080 * 0.15, 4);
+
+        // Right alignment
+        const beforeRight = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(11.0);
+        expect(ctx.fillTextCalls[beforeRight]?.text).toBe('Right Aligned');
+        expect(ctx.fillTextCalls[beforeRight]?.x).toBeCloseTo(
+            1920 - 1920 * 0.05 - 130,
+            4
+        );
+
+        // Gap clears once and memoizes empty frame
+        const clearsBeforeGap = ctx.clearRectCalls.length;
+
+        renderer.renderAtTime(20.0);
+        expect(ctx.clearRectCalls).toHaveLength(clearsBeforeGap + 1);
+        renderer.renderAtTime(21.0);
+        expect(ctx.clearRectCalls).toHaveLength(clearsBeforeGap + 1);
+
+        // Reloading VTT while context already exists clears immediately
+        const clearsBeforeReload = ctx.clearRectCalls.length;
+
+        renderer.loadVtt(vtt);
+        expect(ctx.clearRectCalls).toHaveLength(clearsBeforeReload + 1);
+
+        // Disposed renderer ignores loadVtt and setVttStyle
+        renderer.dispose();
+        renderer.loadVtt(vtt);
+        renderer.setVttStyle(outlineStyle);
+    });
+
+    test('wraps VTT words and long unbroken tokens inside letterboxed video rect, stacks multiple cues bottom-up, and honors verticalPosition/offset', () => {
+        const { canvas, ctx } = createMockCanvas(200, 200);
+        const renderer = createCanvasSubtitleRenderer(canvas);
+        const vtt = [
+            'WEBVTT',
+            '',
+            '00:00:01.000 --> 00:00:05.000',
+            'First bottom cue',
+            '',
+            '00:00:01.000 --> 00:00:05.000',
+            'Second stacked cue',
+            '',
+            '00:00:06.000 --> 00:00:10.000',
+            '   AlphaBetaGamma Delta',
+            '',
+            '00:00:11.000 --> 00:00:15.000',
+            'Hi SuperLongUnbrokenTokenThatExceedsViewport',
+            '',
+            '00:00:16.000 --> 00:00:20.000',
+            'SuperLongUnbrokenTokenAtStartOfLine',
+            '',
+            '00:00:21.000 --> 00:00:25.000',
+            '<b>   </b>'
+        ].join('\n');
+
+        // 2:1 aspect ratio inside 200x200 => active video rect x=0, y=50, w=200, h=100
+        renderer.setVideoAspectRatio(2);
+        renderer.loadVtt(vtt, resolveVttRenderStyle(null));
+
+        // Multi-cue bottom-up stacking: second cue sits strictly above first cue
+        renderer.renderAtTime(2.0);
+        expect(ctx.fillTextCalls).toHaveLength(2);
+
+        const firstY = ctx.fillTextCalls[0]?.y ?? 0;
+        const secondY = ctx.fillTextCalls[1]?.y ?? 0;
+
+        expect(secondY).toBeLessThan(firstY);
+
+        // Positive verticalOffsetPct shifts bottom-aligned cues upward
+        const beforePositiveOffset = ctx.fillTextCalls.length;
+
+        renderer.setVttStyle(
+            resolveVttRenderStyle(null, { verticalOffsetPct: 10 })
+        );
+        expect(ctx.fillTextCalls[beforePositiveOffset]?.y ?? 0).toBeLessThan(
+            firstY
+        );
+
+        // Explicit setVerticalPosition shifts bottom baseline cleanly
+        renderer.setVerticalPosition(70);
+
+        const beforeVertPos = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(2.0);
+        expect(ctx.fillTextCalls[beforeVertPos]?.y ?? 0).toBeLessThan(
+            ctx.fillTextCalls[beforePositiveOffset]?.y ?? 0
+        );
+
+        // Space-delimited word wrapping skips leading spaces
+        const beforeWordWrap = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(7.0);
+
+        const wordWrapCalls = ctx.fillTextCalls.slice(beforeWordWrap);
+
+        expect(wordWrapCalls.map((c) => c.text)).toEqual([
+            'AlphaBetaGamma ',
+            'Delta'
+        ]);
+        expect(wordWrapCalls[1]?.y).toBeGreaterThan(wordWrapCalls[0]?.y ?? 0);
+
+        // Long unbroken token after existing fragment flushes previous line then breaks by grapheme
+        const beforeLongAfter = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(12.0);
+
+        const longAfterCalls = ctx.fillTextCalls.slice(beforeLongAfter);
+
+        expect(longAfterCalls.length).toBeGreaterThanOrEqual(3);
+        expect(longAfterCalls[0]?.text).toBe('Hi ');
+        expect(longAfterCalls.map((c) => c.text).join('')).toBe(
+            'Hi SuperLongUnbrokenTokenThatExceedsViewport'
+        );
+
+        // Long unbroken token at start of line breaks cleanly across lines
+        const beforeLongStart = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(17.0);
+
+        const longStartCalls = ctx.fillTextCalls.slice(beforeLongStart);
+
+        expect(longStartCalls.length).toBeGreaterThanOrEqual(2);
+        expect(longStartCalls.map((c) => c.text).join('')).toBe(
+            'SuperLongUnbrokenTokenAtStartOfLine'
+        );
+
+        // Whitespace-only cue produces zero draw calls without throwing
+        const beforeWhitespace = ctx.fillTextCalls.length;
+
+        renderer.renderAtTime(22.0);
+        expect(ctx.fillTextCalls).toHaveLength(beforeWhitespace);
+    });
+
+    test('degrades safely to no-op for VTT tracks when canvas 2D context is unavailable', () => {
+        const { canvas } = createMockCanvas(1280, 720, {
+            nullPrimaryContext: true
+        });
+        const renderer = createCanvasSubtitleRenderer(canvas);
+
+        expect(() => {
+            renderer.loadVtt('WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello');
+            renderer.renderAtTime(2.0);
+        }).not.toThrow();
     });
 });

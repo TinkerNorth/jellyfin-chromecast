@@ -1,14 +1,15 @@
 import type { DeviceCapabilitiesSnapshot } from '../cast/capabilityProbe';
 import { normalizeLyrics } from '../domain/lyrics';
 import {
-    parseReceiverPreferences,
+    parseCustomPrefsBundle,
     RECEIVER_PREFERENCES_CLIENT,
-    RECEIVER_PREFERENCES_ID
+    RECEIVER_PREFERENCES_ID,
+    resolveDevicePreferences
 } from '../domain/preferences';
 import type { CapabilityOverrides } from '../domain/recovery';
 import { normalizeMediaSegments } from '../domain/segments';
 import type { PlayOptions, ReceiverEvent } from '../domain/state';
-import type { ClientSubtitleFormat } from '../domain/subtitles';
+import type { ClientSubtitleFormat, VttRenderStyle } from '../domain/subtitles';
 import {
     isFontAttachment,
     isSameServerOrigin,
@@ -64,7 +65,8 @@ export interface MediaEnricher {
     readonly fetchTrickplayTile: (url: string) => Promise<void>;
     readonly loadClientSubtitle: (
         format: ClientSubtitleFormat,
-        url: string
+        url: string,
+        vttStyle?: VttRenderStyle
     ) => Promise<void>;
     readonly loadFontAttachments: (
         itemId: string,
@@ -230,8 +232,15 @@ export function createMediaEnricher(
                     return;
                 }
 
+                const bundle = parseCustomPrefsBundle(dto?.CustomPrefs);
+                const preferences = resolveDevicePreferences(
+                    bundle.preferences,
+                    bundle.deviceProfiles,
+                    client.auth.deviceName
+                );
+
                 deps.dispatch({
-                    preferences: parseReceiverPreferences(dto?.CustomPrefs),
+                    preferences,
                     type: 'PreferencesLoaded'
                 });
             } catch {
@@ -433,13 +442,15 @@ export function createMediaEnricher(
     }
 
     /**
-     * Download and parse a client-rendered PGS (.sup) or ASS/SSA subtitle track and render at the current playhead.
-     * @param format - Client subtitle format ('pgs' or 'ass').
+     * Download and parse a client-rendered PGS (.sup), ASS/SSA, or WebVTT/SRT subtitle track and render at the current playhead.
+     * @param format - Client subtitle format ('pgs', 'ass', or 'vtt').
      * @param url - External subtitle delivery URL.
+     * @param vttStyle - Optional VttRenderStyle applied when rendering VTT tracks on canvas.
      */
     async function loadClientSubtitle(
         format: ClientSubtitleFormat,
-        url: string
+        url: string,
+        vttStyle?: VttRenderStyle
     ): Promise<void> {
         if (deps.isDisposed() || !url) {
             return;
@@ -471,7 +482,11 @@ export function createMediaEnricher(
                     return;
                 }
 
-                deps.subtitleRenderer.setAssTrack(parseAssSubtitles(text));
+                if (format === 'vtt') {
+                    deps.subtitleRenderer.loadVtt(text, vttStyle);
+                } else {
+                    deps.subtitleRenderer.setAssTrack(parseAssSubtitles(text));
+                }
             }
 
             deps.subtitleRenderer.renderAtTime(getEffectiveTimeSec());

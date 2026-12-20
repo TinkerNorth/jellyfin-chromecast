@@ -6,10 +6,14 @@ export type MessageKey =
     | 'bootCheckingTv'
     | 'bootContactingJellyfin'
     | 'bootStartingUp'
+    | 'breadcrumbsTitle'
     | 'bufferingAudio'
     | 'bufferingVideo'
+    | 'captionsLabel'
     | 'cinemaIntroUpNext'
+    | 'continueWatchingShelf'
     | 'controllerDisconnected'
+    | 'endsAt'
     | 'errAuthExpiredHeadline'
     | 'errAuthForbiddenHeadline'
     | 'errAuthStep1'
@@ -37,7 +41,9 @@ export type MessageKey =
     | 'noControllerConnected'
     | 'optimizingStream'
     | 'pausedBadge'
+    | 'pauseLabel'
     | 'playbackRecovered'
+    | 'playLabel'
     | 'readyToCast'
     | 'reconnectingJellyfin'
     | 'remainingTime'
@@ -48,13 +54,25 @@ export type MessageKey =
     | 'returningToAmbient'
     | 'shuffleOn'
     | 'shuttingDown'
+    | 'skipOutro'
     | 'skippedCommercial'
     | 'skippedCredits'
     | 'skippedIntro'
     | 'skippedPreview'
     | 'skippedRecap'
     | 'skippingNextIn'
+    | 'sleepTimerCancelled'
+    | 'sleepTimerEndOfItem'
+    | 'sleepTimerMinutes'
+    | 'sleepTimerTriggered'
     | 'speedLabel'
+    | 'statusListening'
+    | 'statusLoading'
+    | 'statusPaused'
+    | 'statusPlaying'
+    | 'statusReadyToCast'
+    | 'statusSyncPlay'
+    | 'statusViewing'
     | 'subtitlesOff'
     | 'syncPlayActive'
     | 'syncPlayJoined'
@@ -79,11 +97,15 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             bootCheckingTv: 'TV-Funktionen werden geprüft…',
             bootContactingJellyfin: 'Verbindung zu Jellyfin…',
             bootStartingUp: 'Wird gestartet…',
+            breadcrumbsTitle: 'Letzte Ereignisse',
             bufferingAudio: 'Audio wird gepuffert…',
             bufferingVideo: 'Wird gepuffert…',
+            captionsLabel: 'Untertitel',
             cinemaIntroUpNext: 'Kino-Intro · Als Nächstes: {title}',
+            continueWatchingShelf: 'Weiterschauen',
             controllerDisconnected:
                 'Steuerung getrennt · Wiedergabe läuft weiter',
+            endsAt: 'Endet um {time}',
             errAuthExpiredHeadline: 'Deine Jellyfin-Anmeldung ist abgelaufen',
             errAuthForbiddenHeadline:
                 'Dieses Konto kann diesen Titel nicht abspielen',
@@ -120,7 +142,9 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
                 'Keine Steuerung verbunden · Bereit zum Verbinden',
             optimizingStream: 'Stream wird für diesen TV optimiert…',
             pausedBadge: 'Pausiert',
+            pauseLabel: 'Pausiert',
             playbackRecovered: 'Wiedergabe für diesen TV optimiert',
+            playLabel: 'Wiedergabe',
             readyToCast: 'Bereit zum Streamen',
             reconnectingJellyfin:
                 'Verbindung zu Jellyfin wird wiederhergestellt…',
@@ -133,13 +157,25 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             returningToAmbient: 'Zurück zum Ruhebildschirm in {seconds}s',
             shuffleOn: 'Wiedergabeliste gemischt',
             shuttingDown: 'Jellyfin wird beendet…',
+            skipOutro: 'Abspann wird übersprungen',
             skippedCommercial: 'Werbung übersprungen',
             skippedCredits: 'Abspann übersprungen',
             skippedIntro: 'Intro übersprungen',
             skippedPreview: 'Vorschau übersprungen',
             skippedRecap: 'Rückblick übersprungen',
             skippingNextIn: 'Weiter zum nächsten Titel in {seconds}s…',
+            sleepTimerCancelled: 'Sleep-Timer aus',
+            sleepTimerEndOfItem: 'Stopp nach aktuellem Titel',
+            sleepTimerMinutes: 'Sleep in {minutes} Min.',
+            sleepTimerTriggered: 'Sleep-Timer abgelaufen',
             speedLabel: 'Geschwindigkeit · {rate}x',
+            statusListening: 'Hört: {title}',
+            statusLoading: 'Lädt: {title}',
+            statusPaused: 'Pausiert: {title}',
+            statusPlaying: 'Wiedergabe: {title}',
+            statusReadyToCast: 'Bereit zum Streamen • TinkerNorth',
+            statusSyncPlay: 'SyncPlay • {group}',
+            statusViewing: 'Anzeige: {title}',
             subtitlesOff: 'Untertitel aus',
             syncPlayActive: 'SyncPlay aktiv',
             syncPlayJoined: 'SyncPlay beigetreten · {name}',
@@ -160,11 +196,15 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             bootCheckingTv: 'Checking TV capabilities…',
             bootContactingJellyfin: 'Contacting Jellyfin…',
             bootStartingUp: 'Starting up…',
+            breadcrumbsTitle: 'Recent events',
             bufferingAudio: 'Buffering audio…',
             bufferingVideo: 'Buffering…',
+            captionsLabel: 'Subtitles',
             cinemaIntroUpNext: 'Cinema Intro · Up next: {title}',
+            continueWatchingShelf: 'Continue Watching',
             controllerDisconnected:
                 'Controller disconnected · Playback continues',
+            endsAt: 'Ends at {time}',
             errAuthExpiredHeadline: 'Your Jellyfin sign-in expired',
             errAuthForbiddenHeadline: "This account can't play this title",
             errAuthStep1: 'Open your Jellyfin app on your phone or computer',
@@ -197,7 +237,9 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
                 'No controller connected · Ready to reconnect',
             optimizingStream: 'Optimizing stream for this TV…',
             pausedBadge: 'Paused',
+            pauseLabel: 'Paused',
             playbackRecovered: 'Playback optimized for this TV',
+            playLabel: 'Playing',
             readyToCast: 'Ready to cast',
             reconnectingJellyfin: 'Reconnecting to Jellyfin…',
             remainingTime: '{time} remaining',
@@ -209,13 +251,25 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             returningToAmbient: 'Returning to ambient screen in {seconds}s',
             shuffleOn: 'Queue Shuffled',
             shuttingDown: 'Closing Jellyfin…',
+            skipOutro: 'Skipping credits',
             skippedCommercial: 'Skipped Ad',
             skippedCredits: 'Skipped Credits',
             skippedIntro: 'Skipped Intro',
             skippedPreview: 'Skipped Preview',
             skippedRecap: 'Skipped Recap',
             skippingNextIn: 'Skipping to next item in {seconds}s…',
+            sleepTimerCancelled: 'Sleep timer off',
+            sleepTimerEndOfItem: 'Sleep after current',
+            sleepTimerMinutes: 'Sleep in {minutes}m',
+            sleepTimerTriggered: 'Sleep timer finished',
             speedLabel: 'Playback Speed · {rate}x',
+            statusListening: 'Listening: {title}',
+            statusLoading: 'Loading: {title}',
+            statusPaused: 'Paused: {title}',
+            statusPlaying: 'Playing: {title}',
+            statusReadyToCast: 'Ready to cast • TinkerNorth',
+            statusSyncPlay: 'SyncPlay • {group}',
+            statusViewing: 'Viewing: {title}',
             subtitlesOff: 'Subtitles Off',
             syncPlayActive: 'SyncPlay Active',
             syncPlayJoined: 'Joined SyncPlay · {name}',
@@ -236,11 +290,15 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             bootCheckingTv: 'Comprobando capacidades del TV…',
             bootContactingJellyfin: 'Conectando con Jellyfin…',
             bootStartingUp: 'Iniciando…',
+            breadcrumbsTitle: 'Eventos recientes',
             bufferingAudio: 'Cargando audio…',
             bufferingVideo: 'Cargando…',
+            captionsLabel: 'Subtítulos',
             cinemaIntroUpNext: 'Intro de cine · A continuación: {title}',
+            continueWatchingShelf: 'Seguir viendo',
             controllerDisconnected:
                 'Control desconectado · La reproducción continúa',
+            endsAt: 'Termina a las {time}',
             errAuthExpiredHeadline: 'Tu sesión de Jellyfin ha caducado',
             errAuthForbiddenHeadline:
                 'Esta cuenta no puede reproducir este título',
@@ -276,7 +334,9 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
                 'Sin control conectado · Listo para reconectar',
             optimizingStream: 'Optimizando transmisión para este TV…',
             pausedBadge: 'En pausa',
+            pauseLabel: 'En pausa',
             playbackRecovered: 'Reproducción optimizada para este TV',
+            playLabel: 'Reproduciendo',
             readyToCast: 'Listo para transmitir',
             reconnectingJellyfin: 'Reconectando con Jellyfin…',
             remainingTime: '{time} restantes',
@@ -289,13 +349,25 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
                 'Volviendo a la pantalla ambiente en {seconds}s',
             shuffleOn: 'Cola mezclada',
             shuttingDown: 'Cerrando Jellyfin…',
+            skipOutro: 'Saltando créditos',
             skippedCommercial: 'Anuncio omitido',
             skippedCredits: 'Créditos omitidos',
             skippedIntro: 'Intro omitida',
             skippedPreview: 'Avance omitido',
             skippedRecap: 'Resumen omitido',
             skippingNextIn: 'Pasando al siguiente elemento en {seconds}s…',
+            sleepTimerCancelled: 'Temporizador desactivado',
+            sleepTimerEndOfItem: 'Detener al terminar',
+            sleepTimerMinutes: 'Apagar en {minutes} min',
+            sleepTimerTriggered: 'Temporizador finalizado',
             speedLabel: 'Velocidad · {rate}x',
+            statusListening: 'Escuchando: {title}',
+            statusLoading: 'Cargando: {title}',
+            statusPaused: 'En pausa: {title}',
+            statusPlaying: 'Reproduciendo: {title}',
+            statusReadyToCast: 'Listo para transmitir • TinkerNorth',
+            statusSyncPlay: 'SyncPlay • {group}',
+            statusViewing: 'Viendo: {title}',
             subtitlesOff: 'Subtítulos desactivados',
             syncPlayActive: 'SyncPlay activo',
             syncPlayJoined: 'Unido a SyncPlay · {name}',
@@ -316,11 +388,15 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             bootCheckingTv: 'Vérification des capacités du TV…',
             bootContactingJellyfin: 'Connexion à Jellyfin…',
             bootStartingUp: 'Démarrage…',
+            breadcrumbsTitle: 'Événements récents',
             bufferingAudio: 'Mise en mémoire tampon audio…',
             bufferingVideo: 'Mise en mémoire tampon…',
+            captionsLabel: 'Sous-titres',
             cinemaIntroUpNext: 'Intro cinéma · À suivre : {title}',
+            continueWatchingShelf: 'Reprendre la lecture',
             controllerDisconnected:
                 'Télécommande déconnectée · Lecture en cours',
+            endsAt: 'Se termine à {time}',
             errAuthExpiredHeadline: 'Votre session Jellyfin a expiré',
             errAuthForbiddenHeadline: 'Ce compte ne peut pas lire ce titre',
             errAuthStep1:
@@ -353,7 +429,9 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             noControllerConnected: 'Aucune télécommande · Prêt à reconnecter',
             optimizingStream: 'Optimisation du flux pour ce TV…',
             pausedBadge: 'En pause',
+            pauseLabel: 'En pause',
             playbackRecovered: 'Lecture optimisée pour ce TV',
+            playLabel: 'En lecture',
             readyToCast: 'Prêt à diffuser',
             reconnectingJellyfin: 'Reconnexion à Jellyfin…',
             remainingTime: '{time} restantes',
@@ -365,13 +443,25 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             returningToAmbient: 'Retour à l’écran ambiant dans {seconds}s',
             shuffleOn: 'File mélangée',
             shuttingDown: 'Fermeture de Jellyfin…',
+            skipOutro: 'Générique de fin ignoré',
             skippedCommercial: 'Publicité ignorée',
             skippedCredits: 'Générique ignoré',
             skippedIntro: 'Intro ignorée',
             skippedPreview: 'Aperçu ignoré',
             skippedRecap: 'Résumé ignoré',
             skippingNextIn: 'Passage au titre suivant dans {seconds}s…',
+            sleepTimerCancelled: 'Minuterie désactivée',
+            sleepTimerEndOfItem: 'Arrêt en fin de lecture',
+            sleepTimerMinutes: 'Veille dans {minutes} min',
+            sleepTimerTriggered: 'Minuterie terminée',
             speedLabel: 'Vitesse · {rate}x',
+            statusListening: 'Écoute : {title}',
+            statusLoading: 'Chargement : {title}',
+            statusPaused: 'En pause : {title}',
+            statusPlaying: 'Lecture : {title}',
+            statusReadyToCast: 'Prêt à diffuser • TinkerNorth',
+            statusSyncPlay: 'SyncPlay • {group}',
+            statusViewing: 'Affichage : {title}',
             subtitlesOff: 'Sous-titres désactivés',
             syncPlayActive: 'SyncPlay actif',
             syncPlayJoined: 'SyncPlay rejoint · {name}',

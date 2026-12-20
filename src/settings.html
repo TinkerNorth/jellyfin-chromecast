@@ -301,6 +301,26 @@
                         </div>
                     </div>
 
+                    <div class="liveRemoteOptIn">
+                        <label class="toggleRow" for="live-remote-toggle">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Enable Live TV Remote &amp; Instant Preview
+                                </span>
+                                <span class="toggleDesc">
+                                    Keep session open for Live TV Remote &amp;
+                                    Instant Preview — auto-logs out on
+                                    disconnect or tab close.
+                                </span>
+                            </span>
+                            <input
+                                id="live-remote-toggle"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+                    </div>
+
                     <div class="buttonRow">
                         <button
                             id="check-reachability-button"
@@ -321,7 +341,8 @@
                     <p class="privacyNote">
                         Requests go directly from your browser to your Jellyfin
                         server. Password and Quick Connect logins are
-                        automatically signed out after saving.
+                        automatically signed out after saving unless Live TV
+                        Remote is enabled.
                     </p>
                 </form>
 
@@ -396,6 +417,136 @@
             </section>
 
             <section
+                id="live-remote-card"
+                class="card liveRemoteCard d-none"
+                aria-labelledby="live-remote-heading"
+            >
+                <div class="sectionHeader">
+                    <div>
+                        <div class="liveHeadingRow">
+                            <h2 id="live-remote-heading" class="cardTitle">
+                                Live TV Remote &amp; Preview Deck
+                            </h2>
+                            <span class="liveBadge">Live Session</span>
+                        </div>
+                        <p class="sectionSub">
+                            Preview unsaved edits, toggle Nerd Stats, or arm a
+                            sleep timer on an active Chromecast receiver.
+                        </p>
+                    </div>
+                    <button
+                        id="remote-disconnect-btn"
+                        class="ghostButton"
+                        type="button"
+                    >
+                        Disconnect &amp; Log Out
+                    </button>
+                </div>
+
+                <div class="remoteDeckBody">
+                    <div class="remoteSessionRow">
+                        <div class="fieldGroup remoteSessionField">
+                            <label
+                                class="fieldLabel"
+                                for="remote-session-select"
+                            >
+                                Active Chromecast TV
+                            </label>
+                            <select
+                                id="remote-session-select"
+                                class="selectInput"
+                                disabled
+                            >
+                                <option value="">
+                                    No active Chromecast TVs found
+                                </option>
+                            </select>
+                        </div>
+                        <button
+                            id="remote-refresh-btn"
+                            class="secondaryButton"
+                            type="button"
+                        >
+                            Refresh TVs
+                        </button>
+                    </div>
+
+                    <div class="remoteInfoBar">
+                        <p
+                            id="remote-session-info"
+                            class="remoteSessionInfo"
+                            aria-live="polite"
+                            dir="auto"
+                        ></p>
+                        <button
+                            id="remote-create-profile-btn"
+                            class="ghostButton"
+                            type="button"
+                            disabled
+                        >
+                            Create Profile for this TV
+                        </button>
+                    </div>
+
+                    <div class="remoteActionRow">
+                        <button
+                            id="remote-preview-btn"
+                            class="primaryButton"
+                            type="button"
+                            disabled
+                        >
+                            Push Preview to TV
+                        </button>
+                        <button
+                            id="remote-reload-btn"
+                            class="secondaryButton"
+                            type="button"
+                            disabled
+                        >
+                            Apply Saved Now
+                        </button>
+                        <button
+                            id="remote-stats-btn"
+                            class="secondaryButton"
+                            type="button"
+                            disabled
+                        >
+                            Toggle Nerd Stats
+                        </button>
+                    </div>
+
+                    <div class="remoteSleepRow">
+                        <div class="fieldGroup remoteSleepField">
+                            <label class="fieldLabel" for="remote-sleep-select">
+                                Sleep Timer
+                            </label>
+                            <select
+                                id="remote-sleep-select"
+                                class="selectInput"
+                                disabled
+                            >
+                                <option value="off">Off (Cancel Timer)</option>
+                                <option value="15">15 minutes</option>
+                                <option value="30" selected>30 minutes</option>
+                                <option value="60">60 minutes</option>
+                                <option value="end_of_item">
+                                    End of current item
+                                </option>
+                            </select>
+                        </div>
+                        <button
+                            id="remote-sleep-apply-btn"
+                            class="secondaryButton"
+                            type="button"
+                            disabled
+                        >
+                            Apply Sleep Timer
+                        </button>
+                    </div>
+                </div>
+            </section>
+
+            <section
                 id="preferences-section"
                 class="card d-none"
                 aria-labelledby="preferences-heading"
@@ -424,15 +575,251 @@
                     </button>
                 </div>
 
+                <div id="profile-bar" class="profileBar">
+                    <div class="profileSelectRow">
+                        <div class="fieldGroup profileSelectField">
+                            <label class="fieldLabel" for="profile-select">
+                                Device Profile
+                            </label>
+                            <select id="profile-select" class="selectInput">
+                                <option value="">
+                                    All TVs (Global Default)
+                                </option>
+                            </select>
+                        </div>
+                        <button
+                            id="profile-delete-btn"
+                            class="secondaryButton"
+                            type="button"
+                            disabled
+                        >
+                            Remove Profile
+                        </button>
+                    </div>
+                    <div class="profileAddRow">
+                        <div class="fieldGroup profileNameField">
+                            <label class="fieldLabel" for="profile-name-input">
+                                Add Per-TV Override Profile
+                            </label>
+                            <input
+                                id="profile-name-input"
+                                class="textInput"
+                                type="text"
+                                maxlength="64"
+                                placeholder="e.g. Living Room TV"
+                            />
+                        </div>
+                        <button
+                            id="profile-add-btn"
+                            class="secondaryButton"
+                            type="button"
+                        >
+                            Add TV Profile
+                        </button>
+                    </div>
+                    <p id="profile-scope-note" class="privacyNote" dir="auto">
+                        Editing global defaults shared across all Chromecast
+                        devices.
+                    </p>
+                </div>
+
                 <form id="preferences-form" class="formStack" novalidate>
+                    <ul
+                        id="preferences-diagnostics"
+                        class="reachabilityList diagnosticsList d-none"
+                        aria-live="polite"
+                    ></ul>
+
                     <fieldset class="prefGroup">
                         <legend class="groupLegend">
-                            Default TV Loading Indicator
+                            Appearance &amp; Theme
                         </legend>
-                        <p class="privacyNote">
-                            Choose the animated indicator shown across startup,
-                            media loading, and buffering on your TV.
-                        </p>
+
+                        <div class="fieldGroup">
+                            <span class="fieldLabel">TV Visual Theme</span>
+                            <div class="themePickerGrid">
+                                <label
+                                    class="themeSwatchCard"
+                                    for="pref-tv-theme-nord"
+                                >
+                                    <input
+                                        id="pref-tv-theme-nord"
+                                        class="themeSwatchRadio"
+                                        type="radio"
+                                        name="tvTheme"
+                                        value="nord"
+                                        checked
+                                    />
+                                    <span class="themeSwatchSurface">
+                                        <span
+                                            class="themeSwatchPreview swatchNord"
+                                            aria-hidden="true"
+                                        >
+                                            <span class="themeSwatchBar"></span>
+                                            <span class="themeSwatchDot"></span>
+                                        </span>
+                                        <span class="loaderCardMeta">
+                                            <span class="loaderCardTitleRow">
+                                                <span class="loaderCardTitle"
+                                                    >Nord Polar</span
+                                                >
+                                                <span class="loaderDefaultBadge"
+                                                    >Default</span
+                                                >
+                                            </span>
+                                            <span class="loaderCardDesc"
+                                                >Polar Night &amp; Frost</span
+                                            >
+                                        </span>
+                                    </span>
+                                </label>
+
+                                <label
+                                    class="themeSwatchCard"
+                                    for="pref-tv-theme-jellyfin"
+                                >
+                                    <input
+                                        id="pref-tv-theme-jellyfin"
+                                        class="themeSwatchRadio"
+                                        type="radio"
+                                        name="tvTheme"
+                                        value="jellyfin"
+                                    />
+                                    <span class="themeSwatchSurface">
+                                        <span
+                                            class="themeSwatchPreview swatchJellyfin"
+                                            aria-hidden="true"
+                                        >
+                                            <span class="themeSwatchBar"></span>
+                                            <span class="themeSwatchDot"></span>
+                                        </span>
+                                        <span class="loaderCardMeta">
+                                            <span class="loaderCardTitleRow">
+                                                <span class="loaderCardTitle"
+                                                    >Jellyfin</span
+                                                >
+                                            </span>
+                                            <span class="loaderCardDesc"
+                                                >Violet &amp; Electric
+                                                Blue</span
+                                            >
+                                        </span>
+                                    </span>
+                                </label>
+
+                                <label
+                                    class="themeSwatchCard"
+                                    for="pref-tv-theme-cinema"
+                                >
+                                    <input
+                                        id="pref-tv-theme-cinema"
+                                        class="themeSwatchRadio"
+                                        type="radio"
+                                        name="tvTheme"
+                                        value="cinema"
+                                    />
+                                    <span class="themeSwatchSurface">
+                                        <span
+                                            class="themeSwatchPreview swatchCinema"
+                                            aria-hidden="true"
+                                        >
+                                            <span class="themeSwatchBar"></span>
+                                            <span class="themeSwatchDot"></span>
+                                        </span>
+                                        <span class="loaderCardMeta">
+                                            <span class="loaderCardTitleRow">
+                                                <span class="loaderCardTitle"
+                                                    >Warm Cinema</span
+                                                >
+                                            </span>
+                                            <span class="loaderCardDesc"
+                                                >Theater dark &amp; amber</span
+                                            >
+                                        </span>
+                                    </span>
+                                </label>
+
+                                <label
+                                    class="themeSwatchCard"
+                                    for="pref-tv-theme-oled"
+                                >
+                                    <input
+                                        id="pref-tv-theme-oled"
+                                        class="themeSwatchRadio"
+                                        type="radio"
+                                        name="tvTheme"
+                                        value="oled"
+                                    />
+                                    <span class="themeSwatchSurface">
+                                        <span
+                                            class="themeSwatchPreview swatchOled"
+                                            aria-hidden="true"
+                                        >
+                                            <span class="themeSwatchBar"></span>
+                                            <span class="themeSwatchDot"></span>
+                                        </span>
+                                        <span class="loaderCardMeta">
+                                            <span class="loaderCardTitleRow">
+                                                <span class="loaderCardTitle"
+                                                    >Pure OLED</span
+                                                >
+                                            </span>
+                                            <span class="loaderCardDesc"
+                                                >True black &amp; frost</span
+                                            >
+                                        </span>
+                                    </span>
+                                </label>
+                            </div>
+                        </div>
+
+                        <div class="fieldGridTwo">
+                            <div class="fieldGroup">
+                                <label class="fieldLabel" for="pref-ui-scale">
+                                    TV UI Scale
+                                </label>
+                                <select id="pref-ui-scale" class="selectInput">
+                                    <option value="compact">Compact</option>
+                                    <option value="standard" selected>
+                                        Standard (Default)
+                                    </option>
+                                    <option value="large">
+                                        Large (High Visibility)
+                                    </option>
+                                </select>
+                            </div>
+
+                            <div class="fieldGroup">
+                                <label
+                                    class="fieldLabel"
+                                    for="pref-pause-hud-style"
+                                >
+                                    Pause Screen Layout
+                                </label>
+                                <select
+                                    id="pref-pause-hud-style"
+                                    class="selectInput"
+                                >
+                                    <option value="rich" selected>
+                                        Rich Poster &amp; Metadata (Default)
+                                    </option>
+                                    <option value="minimal">
+                                        Minimal Clean Bar
+                                    </option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="fieldGroup">
+                            <span class="fieldLabel">
+                                Default TV Loading Indicator
+                            </span>
+                            <p class="privacyNote">
+                                Choose the animated indicator shown across
+                                startup, media loading, and buffering on your
+                                TV.
+                            </p>
+                        </div>
 
                         <div class="loaderPickerGrid">
                             <label
@@ -1022,79 +1409,74 @@
                                 </span>
                             </label>
                         </div>
-                    </fieldset>
 
-                    <fieldset class="prefGroup">
-                        <legend class="groupLegend">
-                            Playback &amp; Automation
-                        </legend>
+                        <div class="fieldGroup">
+                            <label
+                                class="fieldLabel"
+                                for="pref-codec-badge-duration"
+                            >
+                                Codec &amp; HDR Badge Duration
+                            </label>
+                            <select
+                                id="pref-codec-badge-duration"
+                                class="selectInput"
+                            >
+                                <option value="0">Off</option>
+                                <option value="3">3 seconds</option>
+                                <option value="5" selected>
+                                    5 seconds (Default)
+                                </option>
+                                <option value="8">8 seconds</option>
+                            </select>
+                        </div>
 
-                        <label class="toggleRow" for="pref-auto-skip-intro">
+                        <label class="toggleRow" for="pref-show-codec-badges">
                             <span class="toggleCopy">
                                 <span class="toggleTitle">
-                                    Auto-skip intros
+                                    Show codec &amp; HDR badges
                                 </span>
                                 <span class="toggleDesc">
-                                    Automatically jump past detected Intro
-                                    segments.
+                                    Briefly display resolution, HDR, and audio
+                                    badges when playback begins.
                                 </span>
                             </span>
                             <input
-                                id="pref-auto-skip-intro"
+                                id="pref-show-codec-badges"
                                 class="toggleInput"
                                 type="checkbox"
                             />
                         </label>
 
-                        <label class="toggleRow" for="pref-auto-skip-recap">
+                        <label class="toggleRow" for="pref-show-osd-toasts">
                             <span class="toggleCopy">
                                 <span class="toggleTitle">
-                                    Auto-skip recaps
+                                    Show on-screen confirmation toasts
                                 </span>
                                 <span class="toggleDesc">
-                                    Automatically jump past detected Recap
-                                    segments.
+                                    Briefly display confirmation pills for
+                                    audio, subtitle, speed, volume, and SyncPlay
+                                    changes.
                                 </span>
                             </span>
                             <input
-                                id="pref-auto-skip-recap"
+                                id="pref-show-osd-toasts"
                                 class="toggleInput"
                                 type="checkbox"
                             />
                         </label>
 
-                        <label class="toggleRow" for="pref-show-up-next">
+                        <label class="toggleRow" for="pref-show-stats-overlay">
                             <span class="toggleCopy">
                                 <span class="toggleTitle">
-                                    Show Up-Next card
+                                    Show telemetry stats overlay
                                 </span>
                                 <span class="toggleDesc">
-                                    Display the countdown overlay before the
-                                    next queued episode starts.
+                                    Display live codec, bitrate, dropped frame,
+                                    and stall diagnostics during playback.
                                 </span>
                             </span>
                             <input
-                                id="pref-show-up-next"
-                                class="toggleInput"
-                                type="checkbox"
-                            />
-                        </label>
-
-                        <label
-                            class="toggleRow"
-                            for="pref-enable-cinema-intros"
-                        >
-                            <span class="toggleCopy">
-                                <span class="toggleTitle">
-                                    Play Cinema Intros before movies
-                                </span>
-                                <span class="toggleDesc">
-                                    Play configured Jellyfin Cinema Intros and
-                                    pre-rolls ahead of feature movies.
-                                </span>
-                            </span>
-                            <input
-                                id="pref-enable-cinema-intros"
+                                id="pref-show-stats-overlay"
                                 class="toggleInput"
                                 type="checkbox"
                             />
@@ -1103,65 +1485,8 @@
 
                     <fieldset class="prefGroup">
                         <legend class="groupLegend">
-                            Video, Audio &amp; Subtitles
+                            Playback, Codecs &amp; Buffer
                         </legend>
-
-                        <label class="toggleRow" for="pref-enable-hdr">
-                            <span class="toggleCopy">
-                                <span class="toggleTitle">
-                                    Enable HDR10 &amp; Dolby Vision
-                                </span>
-                                <span class="toggleDesc">
-                                    Allow HDR playback when supported by the
-                                    connected TV and Cast device.
-                                </span>
-                            </span>
-                            <input
-                                id="pref-enable-hdr"
-                                class="toggleInput"
-                                type="checkbox"
-                            />
-                        </label>
-
-                        <label
-                            class="toggleRow"
-                            for="pref-enable-surround-sound"
-                        >
-                            <span class="toggleCopy">
-                                <span class="toggleTitle">
-                                    Enable surround sound
-                                </span>
-                                <span class="toggleDesc">
-                                    Allow multichannel AC3, EAC3, and Atmos
-                                    passthrough when supported.
-                                </span>
-                            </span>
-                            <input
-                                id="pref-enable-surround-sound"
-                                class="toggleInput"
-                                type="checkbox"
-                            />
-                        </label>
-
-                        <label
-                            class="toggleRow"
-                            for="pref-enable-client-subtitles"
-                        >
-                            <span class="toggleCopy">
-                                <span class="toggleTitle">
-                                    Enable client-side canvas subtitles
-                                </span>
-                                <span class="toggleDesc">
-                                    Render ASS/SSA and PGS subtitle tracks on
-                                    the receiver without burning into video.
-                                </span>
-                            </span>
-                            <input
-                                id="pref-enable-client-subtitles"
-                                class="toggleInput"
-                                type="checkbox"
-                            />
-                        </label>
 
                         <div class="fieldGroup">
                             <label class="fieldLabel" for="pref-max-bitrate">
@@ -1209,64 +1534,572 @@
                                 placeholder="e.g. 25"
                             />
                         </div>
+
+                        <div class="fieldGridTwo">
+                            <div class="fieldGroup">
+                                <label
+                                    class="fieldLabel"
+                                    for="pref-max-resolution-cap"
+                                >
+                                    Maximum Resolution Cap
+                                </label>
+                                <select
+                                    id="pref-max-resolution-cap"
+                                    class="selectInput"
+                                >
+                                    <option value="auto" selected>
+                                        Auto (Hardware Native)
+                                    </option>
+                                    <option value="1080p">
+                                        1080p Full HD Cap
+                                    </option>
+                                    <option value="4k">4K UHD Cap</option>
+                                </select>
+                            </div>
+
+                            <div class="fieldGroup">
+                                <label
+                                    class="fieldLabel"
+                                    for="pref-buffer-profile"
+                                >
+                                    Streaming Buffer Profile
+                                </label>
+                                <select
+                                    id="pref-buffer-profile"
+                                    class="selectInput"
+                                >
+                                    <option value="fast">
+                                        Fast Startup (Low Buffer)
+                                    </option>
+                                    <option value="balanced" selected>
+                                        Balanced (Default)
+                                    </option>
+                                    <option value="stable">
+                                        Stable (Extra Cushion)
+                                    </option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <label class="toggleRow" for="pref-enable-hdr">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Enable HDR10 &amp; Dolby Vision
+                                </span>
+                                <span class="toggleDesc">
+                                    Allow HDR playback when supported by the
+                                    connected TV and Cast device.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-enable-hdr"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-disable-dolby-vision"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Disable Dolby Vision (keep HDR10)
+                                </span>
+                                <span class="toggleDesc">
+                                    Prefer HDR10 or SDR instead of Dolby Vision
+                                    on displays with DV flicker or purple tint.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-disable-dolby-vision"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label class="toggleRow" for="pref-disable-hevc">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Disable HEVC / H.265 direct play
+                                </span>
+                                <span class="toggleDesc">
+                                    Force H.264 playback on older Cast devices
+                                    or unstable HEVC encodes.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-disable-hevc"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-enable-surround-sound"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Enable surround sound
+                                </span>
+                                <span class="toggleDesc">
+                                    Allow multichannel AC3, EAC3, and Atmos
+                                    passthrough when supported.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-enable-surround-sound"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-force-stereo-downmix"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Force 2.0 stereo downmix
+                                </span>
+                                <span class="toggleDesc">
+                                    Request stereo audio for TV speakers or
+                                    soundbars that lose dialogue in 5.1 mixes.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-force-stereo-downmix"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+                    </fieldset>
+
+                    <fieldset class="prefGroup">
+                        <legend class="groupLegend">Subtitles</legend>
+
+                        <div class="fieldGroup">
+                            <label
+                                class="fieldLabel"
+                                for="pref-subtitle-override-mode"
+                            >
+                                Subtitle Appearance Mode
+                            </label>
+                            <select
+                                id="pref-subtitle-override-mode"
+                                class="selectInput"
+                            >
+                                <option value="follow" selected>
+                                    Follow Jellyfin Sender (Default)
+                                </option>
+                                <option value="override">
+                                    Override Style on This TV
+                                </option>
+                            </select>
+                        </div>
+
+                        <div
+                            id="subtitle-override-controls"
+                            class="subtitleOverrideGroup isDimmed"
+                        >
+                            <div class="fieldGridTwo">
+                                <div class="fieldGroup">
+                                    <label
+                                        class="fieldLabel"
+                                        for="pref-subtitle-font-size"
+                                    >
+                                        Subtitle Font Size
+                                    </label>
+                                    <select
+                                        id="pref-subtitle-font-size"
+                                        class="selectInput"
+                                        disabled
+                                    >
+                                        <option value="smaller">
+                                            Extra Small (75%)
+                                        </option>
+                                        <option value="small">
+                                            Small (90%)
+                                        </option>
+                                        <option value="normal" selected>
+                                            Normal (Default)
+                                        </option>
+                                        <option value="large">
+                                            Large (120%)
+                                        </option>
+                                        <option value="extralarge">
+                                            Extra Large (140%)
+                                        </option>
+                                    </select>
+                                </div>
+
+                                <div class="fieldGroup">
+                                    <label
+                                        class="fieldLabel"
+                                        for="pref-subtitle-text-color"
+                                    >
+                                        Subtitle Text Color
+                                    </label>
+                                    <select
+                                        id="pref-subtitle-text-color"
+                                        class="selectInput"
+                                        disabled
+                                    >
+                                        <option value="#FFFFFF" selected>
+                                            White (Default)
+                                        </option>
+                                        <option value="#FFE066">
+                                            Warm Yellow
+                                        </option>
+                                        <option value="#88C0D0">
+                                            Nord Frost Cyan
+                                        </option>
+                                        <option value="#D8DEE9">
+                                            Soft White (Snow)
+                                        </option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="fieldGridTwo">
+                                <div class="fieldGroup">
+                                    <label
+                                        class="fieldLabel"
+                                        for="pref-subtitle-edge-style"
+                                    >
+                                        Subtitle Edge Style
+                                    </label>
+                                    <select
+                                        id="pref-subtitle-edge-style"
+                                        class="selectInput"
+                                        disabled
+                                    >
+                                        <option value="dropshadow" selected>
+                                            Drop Shadow (Default)
+                                        </option>
+                                        <option value="uniform">Outline</option>
+                                        <option value="raised">Raised</option>
+                                        <option value="depressed">
+                                            Depressed
+                                        </option>
+                                        <option value="none">None</option>
+                                    </select>
+                                </div>
+
+                                <div class="fieldGroup">
+                                    <label
+                                        class="fieldLabel"
+                                        for="pref-subtitle-bg-opacity"
+                                    >
+                                        Subtitle Background Opacity
+                                    </label>
+                                    <select
+                                        id="pref-subtitle-bg-opacity"
+                                        class="selectInput"
+                                        disabled
+                                    >
+                                        <option value="0" selected>
+                                            0% (Transparent — Default)
+                                        </option>
+                                        <option value="40">
+                                            40% (Semi-Transparent)
+                                        </option>
+                                        <option value="75">
+                                            75% (Dark Backdrop)
+                                        </option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="fieldGroup">
+                                <label
+                                    class="fieldLabel"
+                                    for="pref-subtitle-vertical-offset"
+                                >
+                                    Subtitle Vertical Offset
+                                </label>
+                                <select
+                                    id="pref-subtitle-vertical-offset"
+                                    class="selectInput"
+                                    disabled
+                                >
+                                    <option value="-10">-10% (Lowest)</option>
+                                    <option value="-8">-8%</option>
+                                    <option value="-6">-6%</option>
+                                    <option value="-4">-4%</option>
+                                    <option value="-2">-2%</option>
+                                    <option value="0" selected>
+                                        0% (Default Position)
+                                    </option>
+                                    <option value="2">+2%</option>
+                                    <option value="4">+4%</option>
+                                    <option value="6">+6%</option>
+                                    <option value="8">+8%</option>
+                                    <option value="10">+10% (Highest)</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-subtitle-hdr-dimming"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Dim bright subtitles during HDR playback
+                                </span>
+                                <span class="toggleDesc">
+                                    Soften peak-white canvas subtitles on HDR10
+                                    and Dolby Vision displays to reduce eye
+                                    strain.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-subtitle-hdr-dimming"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-enable-client-subtitles"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Enable client-side canvas subtitles
+                                </span>
+                                <span class="toggleDesc">
+                                    Render ASS/SSA, PGS, and WebVTT subtitle
+                                    tracks on the receiver without burning into
+                                    video.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-enable-client-subtitles"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-enable-ass-subtitles"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Render ASS / SSA tracks on receiver
+                                </span>
+                                <span class="toggleDesc">
+                                    Draw styled ASS/SSA subtitle tracks and
+                                    embedded MKV fonts directly on the TV.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-enable-ass-subtitles"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-enable-pgs-subtitles"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Render PGS bitmap tracks on receiver
+                                </span>
+                                <span class="toggleDesc">
+                                    Decode Blu-ray PGS (.sup) image subtitles on
+                                    the receiver to preserve Direct Play.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-enable-pgs-subtitles"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
                     </fieldset>
 
                     <fieldset class="prefGroup">
                         <legend class="groupLegend">
-                            On-Screen Display &amp; Ambient
+                            Binge, Segments &amp; Audio
                         </legend>
 
-                        <label class="toggleRow" for="pref-show-codec-badges">
+                        <label class="toggleRow" for="pref-auto-play-next">
                             <span class="toggleCopy">
                                 <span class="toggleTitle">
-                                    Show codec &amp; HDR badges
+                                    Auto-play next episode
                                 </span>
                                 <span class="toggleDesc">
-                                    Briefly display resolution, HDR, and audio
-                                    badges when playback begins.
+                                    Automatically advance to the next episode in
+                                    your queue when playback ends.
                                 </span>
                             </span>
                             <input
-                                id="pref-show-codec-badges"
+                                id="pref-auto-play-next"
                                 class="toggleInput"
                                 type="checkbox"
                             />
                         </label>
 
-                        <label class="toggleRow" for="pref-show-stats-overlay">
+                        <label class="toggleRow" for="pref-show-up-next">
                             <span class="toggleCopy">
                                 <span class="toggleTitle">
-                                    Show telemetry stats overlay
+                                    Show Up-Next card
                                 </span>
                                 <span class="toggleDesc">
-                                    Display live codec, bitrate, dropped frame,
-                                    and stall diagnostics during playback.
+                                    Display the countdown overlay before the
+                                    next queued episode starts.
                                 </span>
                             </span>
                             <input
-                                id="pref-show-stats-overlay"
+                                id="pref-show-up-next"
                                 class="toggleInput"
                                 type="checkbox"
                             />
                         </label>
 
-                        <label class="toggleRow" for="pref-show-osd-toasts">
+                        <div class="fieldGroup">
+                            <label
+                                class="fieldLabel"
+                                for="pref-up-next-window-sec"
+                            >
+                                Up-Next Countdown Lead Time
+                            </label>
+                            <select
+                                id="pref-up-next-window-sec"
+                                class="selectInput"
+                            >
+                                <option value="15">
+                                    15 seconds before end
+                                </option>
+                                <option value="30" selected>
+                                    30 seconds before end (Default)
+                                </option>
+                                <option value="45">
+                                    45 seconds before end
+                                </option>
+                            </select>
+                        </div>
+
+                        <label class="toggleRow" for="pref-auto-skip-intro">
                             <span class="toggleCopy">
                                 <span class="toggleTitle">
-                                    Show on-screen confirmation toasts
+                                    Auto-skip intros
                                 </span>
                                 <span class="toggleDesc">
-                                    Briefly display confirmation pills for
-                                    audio, subtitle, speed, volume, and SyncPlay
-                                    changes.
+                                    Automatically jump past detected Intro
+                                    segments.
                                 </span>
                             </span>
                             <input
-                                id="pref-show-osd-toasts"
+                                id="pref-auto-skip-intro"
                                 class="toggleInput"
                                 type="checkbox"
                             />
                         </label>
+
+                        <label class="toggleRow" for="pref-auto-skip-recap">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Auto-skip recaps
+                                </span>
+                                <span class="toggleDesc">
+                                    Automatically jump past detected Recap
+                                    segments.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-auto-skip-recap"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label class="toggleRow" for="pref-auto-skip-outro">
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Auto-skip outros &amp; credits
+                                </span>
+                                <span class="toggleDesc">
+                                    Automatically skip detected Outro segments
+                                    into the next queued episode.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-auto-skip-outro"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-enable-cinema-intros"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Play Cinema Intros before movies
+                                </span>
+                                <span class="toggleDesc">
+                                    Play configured Jellyfin Cinema Intros and
+                                    pre-rolls ahead of feature movies.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-enable-cinema-intros"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-show-music-visualizer"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Show ambient music visualizer
+                                </span>
+                                <span class="toggleDesc">
+                                    Display subtle Nord frost equalizer motion
+                                    on the Now Playing music screen.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-show-music-visualizer"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <div class="fieldGroup">
+                            <label
+                                class="fieldLabel"
+                                for="pref-lyrics-font-size"
+                            >
+                                Synchronized Lyrics Font Size
+                            </label>
+                            <select
+                                id="pref-lyrics-font-size"
+                                class="selectInput"
+                            >
+                                <option value="normal" selected>
+                                    Normal (Default)
+                                </option>
+                                <option value="large">
+                                    Large (Living Room)
+                                </option>
+                            </select>
+                        </div>
+                    </fieldset>
+
+                    <fieldset class="prefGroup">
+                        <legend class="groupLegend">Ambient &amp; OLED</legend>
 
                         <label class="toggleRow" for="pref-show-ambient-fanart">
                             <span class="toggleCopy">
@@ -1281,6 +2114,74 @@
                             </span>
                             <input
                                 id="pref-show-ambient-fanart"
+                                class="toggleInput"
+                                type="checkbox"
+                            />
+                        </label>
+
+                        <div class="fieldGridTwo">
+                            <div class="fieldGroup">
+                                <label
+                                    class="fieldLabel"
+                                    for="pref-ambient-feed-source"
+                                >
+                                    Ambient Backdrop Feed
+                                </label>
+                                <select
+                                    id="pref-ambient-feed-source"
+                                    class="selectInput"
+                                >
+                                    <option value="resume" selected>
+                                        Continue Watching (Default)
+                                    </option>
+                                    <option value="latest">
+                                        Recently Added
+                                    </option>
+                                    <option value="favorites">Favorites</option>
+                                    <option value="random">
+                                        Random Library Mix
+                                    </option>
+                                    <option value="branded">
+                                        Branded Canvas Only
+                                    </option>
+                                </select>
+                            </div>
+
+                            <div class="fieldGroup">
+                                <label
+                                    class="fieldLabel"
+                                    for="pref-ambient-rotation-sec"
+                                >
+                                    Ambient Rotation Interval
+                                </label>
+                                <select
+                                    id="pref-ambient-rotation-sec"
+                                    class="selectInput"
+                                >
+                                    <option value="15">15 seconds</option>
+                                    <option value="30" selected>
+                                        30 seconds (Default)
+                                    </option>
+                                    <option value="60">60 seconds</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <label
+                            class="toggleRow"
+                            for="pref-ambient-minimal-mode"
+                        >
+                            <span class="toggleCopy">
+                                <span class="toggleTitle">
+                                    Minimal ambient screen
+                                </span>
+                                <span class="toggleDesc">
+                                    Hide ambient browse shelf details and show
+                                    clean artwork and clock only.
+                                </span>
+                            </span>
+                            <input
+                                id="pref-ambient-minimal-mode"
                                 class="toggleInput"
                                 type="checkbox"
                             />
@@ -1303,45 +2204,47 @@
                             />
                         </label>
 
-                        <div class="fieldGroup">
-                            <label
-                                class="fieldLabel"
-                                for="pref-pause-dim-delay"
-                            >
-                                OLED Pause Dimmer Delay
-                            </label>
-                            <select
-                                id="pref-pause-dim-delay"
-                                class="selectInput"
-                            >
-                                <option value="0">Off</option>
-                                <option value="60">1 minute</option>
-                                <option value="120">2 minutes (Default)</option>
-                                <option value="300">5 minutes</option>
-                            </select>
-                        </div>
-                    </fieldset>
+                        <div class="fieldGridTwo">
+                            <div class="fieldGroup">
+                                <label
+                                    class="fieldLabel"
+                                    for="pref-pause-dim-delay"
+                                >
+                                    OLED Pause Dimmer Delay
+                                </label>
+                                <select
+                                    id="pref-pause-dim-delay"
+                                    class="selectInput"
+                                >
+                                    <option value="0">Off</option>
+                                    <option value="60">1 minute</option>
+                                    <option value="120" selected>
+                                        2 minutes (Default)
+                                    </option>
+                                    <option value="300">5 minutes</option>
+                                </select>
+                            </div>
 
-                    <fieldset class="prefGroup">
-                        <legend class="groupLegend">Photo Slideshow</legend>
-
-                        <div class="fieldGroup">
-                            <label
-                                class="fieldLabel"
-                                for="pref-photo-slideshow-sec"
-                            >
-                                Slideshow Interval
-                            </label>
-                            <select
-                                id="pref-photo-slideshow-sec"
-                                class="selectInput"
-                            >
-                                <option value="0">Manual</option>
-                                <option value="5">5 seconds</option>
-                                <option value="8">8 seconds (Default)</option>
-                                <option value="12">12 seconds</option>
-                                <option value="20">20 seconds</option>
-                            </select>
+                            <div class="fieldGroup">
+                                <label
+                                    class="fieldLabel"
+                                    for="pref-photo-slideshow-sec"
+                                >
+                                    Photo Slideshow Interval
+                                </label>
+                                <select
+                                    id="pref-photo-slideshow-sec"
+                                    class="selectInput"
+                                >
+                                    <option value="0">Manual</option>
+                                    <option value="5">5 seconds</option>
+                                    <option value="8" selected>
+                                        8 seconds (Default)
+                                    </option>
+                                    <option value="12">12 seconds</option>
+                                    <option value="20">20 seconds</option>
+                                </select>
+                            </div>
                         </div>
 
                         <label class="toggleRow" for="pref-photo-ken-burns">
