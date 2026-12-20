@@ -8,6 +8,7 @@ import {
     createTimeoutSignal,
     DEFAULT_REQUEST_TIMEOUT_MS,
     encodeDeviceId,
+    HLS_PREWARM_SEGMENT_TIMEOUT_MS,
     isFontAttachment,
     isSameServerOrigin,
     JellyfinHttpError,
@@ -2289,6 +2290,11 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
             .mockImplementationOnce((url: string, init?: RequestInit) => {
                 calls.push({ init, url });
 
+                return Promise.resolve(jsonResponse([]));
+            })
+            .mockImplementationOnce((url: string, init?: RequestInit) => {
+                calls.push({ init, url });
+
                 return Promise.resolve(jsonResponse({ unexpected: true }));
             })
             .mockImplementationOnce((url: string, init?: RequestInit) => {
@@ -2340,6 +2346,9 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
         expect(calls[1]?.url).toBe(
             'https://jellyfin.example/Sessions?activeWithinSeconds=960&controllableByUserId=user%2F42'
         );
+        expect(calls[2]?.url).toBe(
+            'https://jellyfin.example/Sessions?activeWithinSeconds=960'
+        );
 
         const nonArraySessions = await client.getActiveCastSessions(
             undefined,
@@ -2348,13 +2357,13 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
 
         expect(Object.isFrozen(nonArraySessions)).toBe(true);
         expect(nonArraySessions).toStrictEqual([]);
-        expect(calls[2]?.url).toBe(
+        expect(calls[3]?.url).toBe(
             'https://jellyfin.example/Sessions?activeWithinSeconds=960'
         );
 
         await client.sendSessionCommand('', 'ReloadPreferences');
         await client.sendSessionCommand('   ', 'ReloadPreferences');
-        expect(calls).toHaveLength(3);
+        expect(calls).toHaveLength(4);
 
         await client.sendSessionCommand(
             ' sess/1 ',
@@ -2364,24 +2373,24 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
         );
         await client.sendSessionCommand('sess-2', 'ToggleStats');
 
-        expect(calls[3]?.url).toBe(
+        expect(calls[4]?.url).toBe(
             'https://jellyfin.example/Sessions/sess%2F1/Command'
         );
-        expect(calls[3]?.init?.method).toBe('POST');
-        expect(calls[3]?.init?.body).toBe(
+        expect(calls[4]?.init?.method).toBe('POST');
+        expect(calls[4]?.init?.body).toBe(
             JSON.stringify({
                 Arguments: { Minutes: '30' },
                 Name: 'SetSleepTimer'
             })
         );
-        expect(getRequestHeader(calls[3]?.init, 'Content-Type')).toBe(
+        expect(getRequestHeader(calls[4]?.init, 'Content-Type')).toBe(
             'application/json'
         );
 
-        expect(calls[4]?.url).toBe(
+        expect(calls[5]?.url).toBe(
             'https://jellyfin.example/Sessions/sess-2/Command'
         );
-        expect(calls[4]?.init?.body).toBe(
+        expect(calls[5]?.init?.body).toBe(
             JSON.stringify({
                 Arguments: {},
                 Name: 'ToggleStats'
@@ -2783,5 +2792,697 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
                 signal
             )
         );
+    });
+
+    test('falls back to read-only Chromecast session lookup strictly scoped to the requesting userId when controllable query returns empty', async () => {
+        const calls: string[] = [];
+        const fallbackPayload = [
+            {
+                ApplicationVersion: '4.5.1',
+                Client: 'Chromecast',
+                DeviceId: 'dev-living',
+                DeviceName: 'Living Room TV',
+                Id: 'sess-readonly-own',
+                NowPlayingItem: {
+                    Id: 'm-1',
+                    Name: 'Interstellar',
+                    RunTimeTicks: 100_000_000_000
+                },
+                PlayState: {
+                    IsPaused: false,
+                    PlayMethod: 'Transcode',
+                    PositionTicks: 12_000_000_000
+                },
+                SupportsRemoteControl: false,
+                TranscodingInfo: {
+                    Bitrate: 15_000_000,
+                    TranscodeReasons: ['AudioCodecNotSupported'],
+                    VideoCodec: 'h264'
+                },
+                UserId: 'user-42'
+            },
+            {
+                Client: 'Chromecast',
+                DeviceName: 'Other User TV',
+                Id: 'sess-other-user',
+                SupportsRemoteControl: false,
+                UserId: 'user-99'
+            },
+            {
+                Client: 'Chromecast',
+                DeviceName: 'No UserId TV',
+                Id: 'sess-no-user',
+                SupportsRemoteControl: false
+            },
+            {
+                Client: 'Jellyfin Web',
+                DeviceName: 'Laptop',
+                Id: 'sess-web-own',
+                SupportsRemoteControl: true,
+                UserId: 'user-42'
+            }
+        ];
+        const mockFetch = vi
+            .fn((url: string) => {
+                calls.push(url);
+
+                return Promise.resolve(jsonResponse([]));
+            })
+            .mockImplementationOnce((url: string) => {
+                calls.push(url);
+
+                // Primary controllableByUserId returns empty
+                return Promise.resolve(jsonResponse([]));
+            })
+            .mockImplementationOnce((url: string) => {
+                calls.push(url);
+
+                // Fallback /Sessions returns mixed-user + read-only sessions
+                return Promise.resolve(jsonResponse(fallbackPayload));
+            })
+            .mockImplementationOnce((url: string) => {
+                calls.push(url);
+
+                // Primary without userId returns empty -> must NOT trigger fallback
+                return Promise.resolve(jsonResponse([]));
+            })
+            .mockImplementationOnce((url: string) => {
+                calls.push(url);
+
+                // Primary with userId returns only read-only session -> filtered to 0 -> triggers fallback
+                return Promise.resolve(
+                    jsonResponse([
+                        {
+                            Client: 'Chromecast',
+                            Id: 'sess-ro',
+                            SupportsRemoteControl: false,
+                            UserId: 'user-42'
+                        }
+                    ])
+                );
+            })
+            .mockImplementationOnce((url: string) => {
+                calls.push(url);
+
+                // Non-array fallback response returns frozen empty array
+                return Promise.resolve(jsonResponse({ invalid: true }));
+            });
+
+        const client = createJellyfinClient(AUTH, mockFetch);
+        const controller = new AbortController();
+
+        const readOnlySessions = await client.getActiveCastSessions(
+            controller.signal,
+            ' user-42 '
+        );
+
+        expect(Object.isFrozen(readOnlySessions)).toBe(true);
+        expect(readOnlySessions).toHaveLength(1);
+        expect(readOnlySessions[0]?.Id).toBe('sess-readonly-own');
+        expect(readOnlySessions[0]?.SupportsRemoteControl).toBe(false);
+        expect(readOnlySessions[0]?.NowPlayingItem?.Name).toBe('Interstellar');
+        expect(readOnlySessions[0]?.transcodeReasons).toStrictEqual([
+            'AudioCodecNotSupported'
+        ]);
+        expect(calls.slice(0, 2)).toStrictEqual([
+            'https://jellyfin.example/Sessions?activeWithinSeconds=960&controllableByUserId=user-42',
+            'https://jellyfin.example/Sessions?activeWithinSeconds=960'
+        ]);
+
+        // Without userId, empty primary does NOT issue a second request
+        const noUserEmpty = await client.getActiveCastSessions(
+            controller.signal
+        );
+
+        expect(noUserEmpty).toStrictEqual([]);
+        expect(calls).toHaveLength(3);
+
+        // Non-array fallback returns empty frozen array cleanly
+        const malformedFallback = await client.getActiveCastSessions(
+            controller.signal,
+            'user-42'
+        );
+
+        expect(Object.isFrozen(malformedFallback)).toBe(true);
+        expect(malformedFallback).toStrictEqual([]);
+        expect(calls).toHaveLength(5);
+    });
+
+    test('normalizes hyphenated/uppercase GUIDs, merges controllable and read-only TVs deduplicated by Id, degrades cleanly on fallback HTTP 403/network errors, and rethrows fallback aborts', async () => {
+        const primaryControllable = {
+            ApplicationVersion: '4.5.1',
+            Client: 'Chromecast',
+            DeviceId: 'dev-living',
+            DeviceName: 'Living Room TV',
+            Id: 'sess-ctrl',
+            SupportsRemoteControl: true,
+            UserId: 'a1b2c3d4e5f67890abcdef1234567890'
+        };
+        const fallbackDuplicateControllable = {
+            ...primaryControllable,
+            DeviceName: 'Stale Duplicate Label'
+        };
+        const fallbackReadOnlyOwn = {
+            ApplicationVersion: '4.5.1',
+            Client: 'Chromecast',
+            DeviceId: 'dev-den',
+            DeviceName: 'Den Chromecast',
+            Id: 'sess-ro',
+            SupportsRemoteControl: false,
+            UserId: 'A1B2C3D4-E5F6-7890-ABCD-EF1234567890'
+        };
+        const fallbackNullIdOwn = {
+            Client: 'Chromecast',
+            DeviceId: 'dev-anon',
+            DeviceName: 'Unnamed Session',
+            Id: null,
+            SupportsRemoteControl: false,
+            UserId: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890'
+        };
+        const fallbackOtherUser = {
+            Client: 'Chromecast',
+            DeviceName: 'Bob TV',
+            Id: 'sess-bob',
+            SupportsRemoteControl: false,
+            UserId: 'ffffffffffffffffffffffffffffffff'
+        };
+
+        // 1. Mixed controllable + read-only TVs with GUID format normalization and deduplication
+        const mixedFetch = vi
+            .fn((url: string) => Promise.resolve(jsonResponse({ url })))
+            .mockImplementationOnce(() =>
+                Promise.resolve(jsonResponse([primaryControllable]))
+            )
+            .mockImplementationOnce(() =>
+                Promise.resolve(
+                    jsonResponse([
+                        fallbackDuplicateControllable,
+                        fallbackReadOnlyOwn,
+                        fallbackNullIdOwn,
+                        fallbackOtherUser
+                    ])
+                )
+            );
+        const mixedClient = createJellyfinClient(AUTH, mixedFetch);
+        const merged = await mixedClient.getActiveCastSessions(
+            undefined,
+            'a1b2c3d4e5f67890abcdef1234567890'
+        );
+
+        expect(Object.isFrozen(merged)).toBe(true);
+        expect(merged.map((s) => s.Id)).toStrictEqual([
+            'sess-ctrl',
+            'sess-ro',
+            null
+        ]);
+        // Primary controllable copy wins over fallback duplicate
+        expect(merged[0]?.DeviceName).toBe('Living Room TV');
+        expect(merged[0]?.SupportsRemoteControl).toBe(true);
+        expect(merged[1]?.DeviceName).toBe('Den Chromecast');
+        expect(merged[1]?.SupportsRemoteControl).toBe(false);
+
+        // 2. Hyphenated uppercase userId matches compact lowercase entry.UserId
+        const guidFetch = vi
+            .fn(() => Promise.resolve(jsonResponse([])))
+            .mockImplementationOnce(() => Promise.resolve(jsonResponse([])))
+            .mockImplementationOnce(() =>
+                Promise.resolve(
+                    jsonResponse([
+                        {
+                            Client: 'Chromecast',
+                            DeviceName: 'Compact GUID TV',
+                            Id: 'sess-compact-guid',
+                            SupportsRemoteControl: false,
+                            UserId: 'a1b2c3d4e5f67890abcdef1234567890'
+                        }
+                    ])
+                )
+            );
+        const guidMatched = await createJellyfinClient(
+            AUTH,
+            guidFetch
+        ).getActiveCastSessions(
+            undefined,
+            'A1B2C3D4-E5F6-7890-ABCD-EF1234567890'
+        );
+
+        expect(guidMatched.map((s) => s.Id)).toStrictEqual([
+            'sess-compact-guid'
+        ]);
+
+        // 3. HTTP 403 and network errors on fallback cleanly return primarySessions without throwing
+        const forbiddenFallbackFetch = vi
+            .fn(() => Promise.resolve(jsonResponse([])))
+            .mockImplementationOnce(() =>
+                Promise.resolve(jsonResponse([primaryControllable]))
+            )
+            .mockImplementationOnce(() =>
+                Promise.resolve(
+                    new Response('Forbidden', {
+                        status: 403,
+                        statusText: 'Forbidden'
+                    })
+                )
+            );
+        const degraded403 = await createJellyfinClient(
+            AUTH,
+            forbiddenFallbackFetch
+        ).getActiveCastSessions(undefined, 'a1b2c3d4e5f67890abcdef1234567890');
+
+        expect(Object.isFrozen(degraded403)).toBe(true);
+        expect(degraded403.map((s) => s.Id)).toStrictEqual(['sess-ctrl']);
+
+        const networkFallbackFetch = vi
+            .fn(() => Promise.resolve(jsonResponse([])))
+            .mockImplementationOnce(() =>
+                Promise.resolve(jsonResponse([primaryControllable]))
+            )
+            .mockImplementationOnce(() =>
+                Promise.reject(new TypeError('network down'))
+            );
+        const degradedNetwork = await createJellyfinClient(
+            AUTH,
+            networkFallbackFetch
+        ).getActiveCastSessions(undefined, 'a1b2c3d4e5f67890abcdef1234567890');
+
+        expect(degradedNetwork.map((s) => s.Id)).toStrictEqual(['sess-ctrl']);
+
+        // 4. Caller abort during fallback call rethrows abort error
+        const abortController = new AbortController();
+        const abortFallbackFetch = vi
+            .fn((_url: string, init?: RequestInit) => {
+                if (init?.signal?.aborted) {
+                    return Promise.reject(
+                        new DOMException('Aborted', 'AbortError')
+                    );
+                }
+
+                return Promise.resolve(jsonResponse([]));
+            })
+            .mockImplementationOnce(() =>
+                Promise.resolve(jsonResponse([primaryControllable]))
+            )
+            .mockImplementationOnce((_url: string, init?: RequestInit) => {
+                abortController.abort();
+
+                return new Promise<Response>((_resolve, reject) => {
+                    if (init?.signal?.aborted) {
+                        reject(new DOMException('Aborted', 'AbortError'));
+                    }
+                });
+            });
+
+        await expect(
+            createJellyfinClient(
+                AUTH,
+                abortFallbackFetch
+            ).getActiveCastSessions(
+                abortController.signal,
+                'a1b2c3d4e5f67890abcdef1234567890'
+            )
+        ).rejects.toMatchObject({ name: 'AbortError' });
+
+        // 5. Caller abort occurring as primary resolves short-circuits before issuing fallback fetch
+        const postPrimaryAbort = new AbortController();
+        const postPrimaryAbortFetch = vi.fn(() => {
+            postPrimaryAbort.abort();
+
+            return Promise.resolve(jsonResponse([primaryControllable]));
+        });
+        const postPrimaryResult = await createJellyfinClient(
+            AUTH,
+            postPrimaryAbortFetch
+        ).getActiveCastSessions(
+            postPrimaryAbort.signal,
+            'a1b2c3d4e5f67890abcdef1234567890'
+        );
+
+        expect(postPrimaryAbortFetch).toHaveBeenCalledTimes(1);
+        expect(postPrimaryResult.map((s) => s.Id)).toStrictEqual(['sess-ctrl']);
+    });
+
+    test('prewarmHlsResume fetches master -> variant -> 1-byte Range segment, cancels body, and fails open on every error or boundary', async () => {
+        const masterUrl =
+            'https://jellyfin.example/videos/m-1/master.m3u8?PlaySessionId=ps-1';
+        const variantUrl =
+            'https://jellyfin.example/videos/m-1/main.m3u8?PlaySessionId=ps-1';
+        const targetSegUrl =
+            'https://jellyfin.example/videos/m-1/seg_3.mp4?PlaySessionId=ps-1';
+        const masterText =
+            '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nmain.m3u8?PlaySessionId=ps-1\n';
+        const mediaText = [
+            '#EXTM3U',
+            '#EXT-X-MAP:URI="seg_-1.mp4?PlaySessionId=ps-1"',
+            '#EXTINF:3.0,',
+            'seg_0.mp4?PlaySessionId=ps-1',
+            '#EXTINF:3.0,',
+            'seg_1.mp4?PlaySessionId=ps-1',
+            '#EXTINF:3.0,',
+            'seg_2.mp4?PlaySessionId=ps-1',
+            '#EXTINF:3.0,',
+            'seg_3.mp4?PlaySessionId=ps-1',
+            '#EXTINF:3.0,',
+            'seg_4.mp4?PlaySessionId=ps-1',
+            '#EXT-X-ENDLIST'
+        ].join('\n');
+
+        // 1. Happy path with ReadableStream body -> cancels stream immediately and returns true
+        const calls: { readonly init?: RequestInit; readonly url: string }[] =
+            [];
+        const cancelSpy = vi.fn(() => Promise.resolve());
+        const happyFetch = vi.fn((url: string, init?: RequestInit) => {
+            calls.push({ init, url });
+
+            if (url === masterUrl) {
+                return Promise.resolve(
+                    new Response(masterText, { status: 200 })
+                );
+            }
+
+            if (url === variantUrl) {
+                return Promise.resolve(
+                    new Response(mediaText, { status: 200 })
+                );
+            }
+
+            const stream = new ReadableStream<Uint8Array>({
+                cancel: cancelSpy,
+                start(controller): void {
+                    controller.enqueue(new Uint8Array([0]));
+                }
+            });
+
+            return Promise.resolve(new Response(stream, { status: 206 }));
+        });
+
+        const client = createJellyfinClient(AUTH, happyFetch);
+        const ok = await client.prewarmHlsResume(masterUrl, 13.5);
+
+        expect(ok).toBe(true);
+        expect(cancelSpy).toHaveBeenCalledTimes(1);
+        expect(calls.map((c) => c.url)).toStrictEqual([
+            masterUrl,
+            variantUrl,
+            targetSegUrl
+        ]);
+        expect(getRequestHeader(calls[0]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+        expect(getRequestHeader(calls[1]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+        expect(getRequestHeader(calls[2]?.init, 'Authorization')).toContain(
+            'MediaBrowser '
+        );
+        expect(getRequestHeader(calls[2]?.init, 'Range')).toBe('bytes=0-0');
+
+        // 2. Null body and rejecting body.cancel() both resolve true for 200/206
+        const nullBodyFetch = vi.fn((url: string) => {
+            if (url === masterUrl) {
+                return Promise.resolve(
+                    new Response(masterText, { status: 200 })
+                );
+            }
+
+            if (url === variantUrl) {
+                return Promise.resolve(
+                    new Response(mediaText, { status: 200 })
+                );
+            }
+
+            return Promise.resolve(new Response(null, { status: 200 }));
+        });
+
+        expect(
+            await createJellyfinClient(AUTH, nullBodyFetch).prewarmHlsResume(
+                masterUrl,
+                14
+            )
+        ).toBe(true);
+
+        const rejectCancelFetch = vi.fn((url: string) => {
+            if (url === masterUrl) {
+                return Promise.resolve(
+                    new Response(masterText, { status: 200 })
+                );
+            }
+
+            if (url === variantUrl) {
+                return Promise.resolve(
+                    new Response(mediaText, { status: 200 })
+                );
+            }
+
+            const failingCancelStream = new ReadableStream<Uint8Array>({
+                cancel(): Promise<void> {
+                    return Promise.reject(new Error('cancel failed'));
+                }
+            });
+
+            return Promise.resolve(
+                new Response(failingCancelStream, { status: 206 })
+            );
+        });
+
+        expect(
+            await createJellyfinClient(
+                AUTH,
+                rejectCancelFetch
+            ).prewarmHlsResume(masterUrl, 14)
+        ).toBe(true);
+
+        // 3. Pre-checks short-circuit with 0 fetches
+        const zeroFetch = vi.fn(() => Promise.resolve(new Response('')));
+        const zeroClient = createJellyfinClient(AUTH, zeroFetch);
+        const aborted = new AbortController();
+
+        aborted.abort();
+        expect(
+            await zeroClient.prewarmHlsResume(masterUrl, 30, aborted.signal)
+        ).toBe(false);
+        expect(await zeroClient.prewarmHlsResume(masterUrl, 11.5)).toBe(false);
+        expect(await zeroClient.prewarmHlsResume(masterUrl, Number.NaN)).toBe(
+            false
+        );
+        expect(
+            await zeroClient.prewarmHlsResume(
+                'https://evil.example/videos/m-1/master.m3u8',
+                30
+            )
+        ).toBe(false);
+        expect(zeroFetch).not.toHaveBeenCalled();
+
+        // 4. Base-path boundary rejection on variant and segment URLs
+        const subPathAuth: JellyfinAuthContext = {
+            ...AUTH,
+            serverAddress: 'https://jellyfin.example/jellyfin'
+        };
+        const subMasterUrl =
+            'https://jellyfin.example/jellyfin/videos/m-1/master.m3u8';
+        const subVariantUrl =
+            'https://jellyfin.example/jellyfin/videos/m-1/main.m3u8';
+        const variantEscapeFetch = vi.fn(() =>
+            Promise.resolve(
+                new Response(
+                    '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\n/other-app/main.m3u8\n',
+                    { status: 200 }
+                )
+            )
+        );
+
+        expect(
+            await createJellyfinClient(
+                subPathAuth,
+                variantEscapeFetch
+            ).prewarmHlsResume(subMasterUrl, 15)
+        ).toBe(false);
+        expect(variantEscapeFetch).toHaveBeenCalledTimes(1);
+
+        const segmentEscapeFetch = vi.fn((url: string) => {
+            if (url === subMasterUrl) {
+                return Promise.resolve(
+                    new Response(
+                        '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nmain.m3u8\n',
+                        { status: 200 }
+                    )
+                );
+            }
+
+            return Promise.resolve(
+                new Response(
+                    [
+                        '#EXTM3U',
+                        '#EXT-X-MAP:URI="init.mp4"',
+                        '#EXTINF:6.0,',
+                        'seg0.mp4',
+                        '#EXTINF:6.0,',
+                        '/other-app/seg1.mp4',
+                        '#EXTINF:6.0,',
+                        'seg2.mp4'
+                    ].join('\n'),
+                    { status: 200 }
+                )
+            );
+        });
+
+        expect(
+            await createJellyfinClient(
+                subPathAuth,
+                segmentEscapeFetch
+            ).prewarmHlsResume(subMasterUrl, 15)
+        ).toBe(false);
+        expect(segmentEscapeFetch).toHaveBeenCalledTimes(2);
+        expect(segmentEscapeFetch).toHaveBeenNthCalledWith(
+            2,
+            subVariantUrl,
+            expect.any(Object)
+        );
+
+        // 5. Missing variant, missing init map, non-OK master/variant/segment, and network failure all return false
+        const emptyMasterFetch = vi.fn(() =>
+            Promise.resolve(new Response('#EXTM3U\n', { status: 200 }))
+        );
+
+        expect(
+            await createJellyfinClient(AUTH, emptyMasterFetch).prewarmHlsResume(
+                masterUrl,
+                15
+            )
+        ).toBe(false);
+
+        const tsMediaFetch = vi.fn((url: string) => {
+            if (url === masterUrl) {
+                return Promise.resolve(
+                    new Response(masterText, { status: 200 })
+                );
+            }
+
+            return Promise.resolve(
+                new Response('#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n', {
+                    status: 200
+                })
+            );
+        });
+
+        expect(
+            await createJellyfinClient(AUTH, tsMediaFetch).prewarmHlsResume(
+                masterUrl,
+                15
+            )
+        ).toBe(false);
+
+        const master500Fetch = vi.fn(() =>
+            Promise.resolve(new Response('fail', { status: 500 }))
+        );
+
+        expect(
+            await createJellyfinClient(AUTH, master500Fetch).prewarmHlsResume(
+                masterUrl,
+                15
+            )
+        ).toBe(false);
+
+        const seg500CancelSpy = vi.fn(() => Promise.resolve());
+        const seg500Fetch = vi.fn((url: string) => {
+            if (url === masterUrl) {
+                return Promise.resolve(
+                    new Response(masterText, { status: 200 })
+                );
+            }
+
+            if (url === variantUrl) {
+                return Promise.resolve(
+                    new Response(mediaText, { status: 200 })
+                );
+            }
+
+            const errStream = new ReadableStream<Uint8Array>({
+                cancel: seg500CancelSpy
+            });
+
+            return Promise.resolve(new Response(errStream, { status: 500 }));
+        });
+
+        expect(
+            await createJellyfinClient(AUTH, seg500Fetch).prewarmHlsResume(
+                masterUrl,
+                14
+            )
+        ).toBe(false);
+        expect(seg500CancelSpy).toHaveBeenCalledTimes(1);
+
+        const networkErrFetch = vi.fn(() =>
+            Promise.reject(new TypeError('offline'))
+        );
+
+        expect(
+            await createJellyfinClient(AUTH, networkErrFetch).prewarmHlsResume(
+                masterUrl,
+                14
+            )
+        ).toBe(false);
+
+        // 6. Segment timeout (25s) and mid-flight caller abort both return false with zero leaked timers
+        vi.useFakeTimers();
+
+        let notifySegmentStarted: (() => void) | undefined;
+        let segmentStarted = new Promise<void>((resolve) => {
+            notifySegmentStarted = resolve;
+        });
+        const hangingSegmentFetch = vi.fn((url: string, init?: RequestInit) => {
+            if (url === masterUrl) {
+                return Promise.resolve(
+                    new Response(masterText, { status: 200 })
+                );
+            }
+
+            if (url === variantUrl) {
+                return Promise.resolve(
+                    new Response(mediaText, { status: 200 })
+                );
+            }
+
+            notifySegmentStarted?.();
+
+            if (init?.signal?.aborted) {
+                return Promise.reject(
+                    new DOMException('Aborted', 'AbortError')
+                );
+            }
+
+            return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener(
+                    'abort',
+                    () => {
+                        reject(new DOMException('Aborted', 'AbortError'));
+                    },
+                    { once: true }
+                );
+            });
+        });
+
+        const timeoutClient = createJellyfinClient(AUTH, hangingSegmentFetch);
+        const timedOutPromise = timeoutClient.prewarmHlsResume(masterUrl, 14);
+
+        await segmentStarted;
+        await vi.advanceTimersByTimeAsync(HLS_PREWARM_SEGMENT_TIMEOUT_MS);
+        expect(await timedOutPromise).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+
+        segmentStarted = new Promise<void>((resolve) => {
+            notifySegmentStarted = resolve;
+        });
+
+        const abortController = new AbortController();
+        const abortedMidFlight = timeoutClient.prewarmHlsResume(
+            masterUrl,
+            14,
+            abortController.signal
+        );
+
+        await segmentStarted;
+        abortController.abort();
+        expect(await abortedMidFlight).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
     });
 });

@@ -14,7 +14,16 @@ import {
     TV_THEME_IDS
 } from '../../domain/preferences';
 import { buildConsoleInstallSnippet } from '../../domain/settingsDiagnostics';
-import type { FetchFn } from '../../jellyfin/client';
+import { ts } from '../../domain/settingsI18n';
+import {
+    createJellyfinClient,
+    type FetchFn,
+    type JellyfinClient
+} from '../../jellyfin/client';
+import type {
+    JellyfinPlaystateCommand,
+    JellyfinSessionSummary
+} from '../../jellyfin/types';
 import {
     applySettingsLocaleToDocument,
     buildSettingsAuthHeader,
@@ -389,7 +398,8 @@ describe('settingsApp pure helpers', () => {
                         isDefault: false,
                         language: 'eng'
                     }
-                ]
+                ],
+                SupportsRemoteControl: true
             },
             {
                 DeviceId: 'tv-2',
@@ -400,11 +410,18 @@ describe('settingsApp pure helpers', () => {
                     AudioStreamIndex: 1,
                     PositionTicks: 250_000_000,
                     SubtitleStreamIndex: 3
-                }
+                },
+                SupportsRemoteControl: null
             },
             {
                 DeviceId: 'tv-3',
                 Id: 'sess-minimal'
+            },
+            {
+                DeviceId: 'tv-ro-4',
+                DeviceName: 'Read-Only TV',
+                Id: 'sess-readonly',
+                SupportsRemoteControl: false
             },
             {
                 DeviceId: 'tinkernorth-cast-settings',
@@ -416,22 +433,26 @@ describe('settingsApp pure helpers', () => {
             }
         ]);
 
-        expect(normalized).toHaveLength(3);
+        expect(normalized).toHaveLength(4);
         expect(normalized[0]?.audioStreamIndex).toBe(2);
         expect(normalized[0]?.audioStreams).toHaveLength(1);
         expect(normalized[0]?.subtitleStreamIndex).toBe(4);
         expect(normalized[0]?.subtitleStreams).toHaveLength(1);
         expect(normalized[0]?.positionTicks).toBe(400_000_000);
         expect(normalized[0]?.runtimeTicks).toBe(1_200_000_000);
+        expect(normalized[0]?.supportsRemoteControl).toBe(true);
         expect(normalized[1]?.audioStreamIndex).toBe(1);
         expect(normalized[1]?.positionTicks).toBe(250_000_000);
         expect(normalized[1]?.runtimeTicks).toBe(900_000_000);
         expect(normalized[1]?.subtitleStreamIndex).toBe(3);
         expect(normalized[1]?.audioStreams).toStrictEqual([]);
+        expect(normalized[1]?.supportsRemoteControl).toBe(true);
         expect(normalized[2]?.audioStreamIndex).toBeNull();
         expect(normalized[2]?.positionTicks).toBeNull();
         expect(normalized[2]?.runtimeTicks).toBeNull();
         expect(normalized[2]?.subtitleStreamIndex).toBeNull();
+        expect(normalized[2]?.supportsRemoteControl).toBe(true);
+        expect(normalized[3]?.supportsRemoteControl).toBe(false);
 
         const testDoc = new DOMParser().parseFromString(
             '<html lang="en"><body><h1 data-i18n="heroTitle">Title</h1><span data-i18n="unknownKey">Keep</span><span data-i18n="">Blank</span><input data-i18n-placeholder="profileAddPlaceholder" /><div data-i18n-aria-label="themeGroupLabel"></div></body></html>',
@@ -5531,18 +5552,21 @@ describe('mountSettingsApp', () => {
         );
         await flushAsync();
 
-        // Multi-user scoping on initial connect
+        // Multi-user scoping on initial connect (primary controllableByUserId + user-scoped read-only fallback)
         expect(sessionUrls).toStrictEqual([
-            'https://jf.local/Sessions?activeWithinSeconds=960&controllableByUserId=user%2Fmulti-1'
+            'https://jf.local/Sessions?activeWithinSeconds=960&controllableByUserId=user%2Fmulti-1',
+            'https://jf.local/Sessions?activeWithinSeconds=960'
         ]);
 
-        // Manual refresh also passes activeSession.userId
+        // Manual refresh also passes activeSession.userId + user-scoped fallback
         getTypedEl('#remote-refresh-btn', HTMLButtonElement).click();
         await flushAsync();
-        expect(sessionUrls).toHaveLength(2);
-        expect(sessionUrls[1]).toBe(
-            'https://jf.local/Sessions?activeWithinSeconds=960&controllableByUserId=user%2Fmulti-1'
-        );
+        expect(sessionUrls).toStrictEqual([
+            'https://jf.local/Sessions?activeWithinSeconds=960&controllableByUserId=user%2Fmulti-1',
+            'https://jf.local/Sessions?activeWithinSeconds=960',
+            'https://jf.local/Sessions?activeWithinSeconds=960&controllableByUserId=user%2Fmulti-1',
+            'https://jf.local/Sessions?activeWithinSeconds=960'
+        ]);
 
         const sessionSelect = getTypedEl(
             '#remote-session-select',
@@ -6219,5 +6243,517 @@ describe('mountSettingsApp', () => {
         expect(document.documentElement.lang).toBe('de');
         detachedApp.dispose();
         defaultViewSpy.mockRestore();
+    });
+
+    test('renders read-only Chromecast sessions with live status, disables WebSocket remote controls while keeping Save to Jellyfin active, localizes guidance, and re-enables on controllable TVs', async () => {
+        const savedPayloads: Record<string, string>[] = [];
+        const sessionCommands: {
+            args: Readonly<Record<string, string>> | undefined;
+            name: string;
+            sessionId: string;
+        }[] = [];
+        const playstateCommands: {
+            command: string;
+            sessionId: string;
+        }[] = [];
+
+        const mixedSessions: readonly JellyfinSessionSummary[] = Object.freeze([
+            Object.freeze({
+                ApplicationVersion: '4.5.1',
+                audioStreamIndex: 1,
+                audioStreams: Object.freeze([
+                    Object.freeze({
+                        displayTitle: 'English 5.1',
+                        index: 1,
+                        isDefault: true,
+                        language: 'eng'
+                    }),
+                    Object.freeze({
+                        displayTitle: 'German Stereo',
+                        index: 2,
+                        isDefault: false,
+                        language: 'ger'
+                    })
+                ]),
+                Client: 'Chromecast',
+                DeviceId: 'tv-ro-1',
+                DeviceName: 'Living Room TV',
+                Id: 'sess-ro-1',
+                NowPlayingItem: Object.freeze({
+                    Name: 'Pilot',
+                    SeriesName: 'Severance'
+                }),
+                playMethod: 'Transcode',
+                PlayState: Object.freeze({
+                    AudioStreamIndex: 1,
+                    IsPaused: false,
+                    PlayMethod: 'Transcode',
+                    SubtitleStreamIndex: 3
+                }),
+                subtitleStreamIndex: 3,
+                subtitleStreams: Object.freeze([
+                    Object.freeze({
+                        displayTitle: 'English SDH',
+                        index: 3,
+                        isDefault: false,
+                        language: 'eng'
+                    }),
+                    Object.freeze({
+                        displayTitle: 'Deutsch',
+                        index: 4,
+                        isDefault: false,
+                        language: 'ger'
+                    })
+                ]),
+                SupportsRemoteControl: false,
+                transcodeReasons: Object.freeze([
+                    'ContainerNotSupported',
+                    'AudioCodecNotSupported'
+                ])
+            }),
+            Object.freeze({
+                ApplicationVersion: '4.5.1',
+                audioStreamIndex: 1,
+                audioStreams: Object.freeze([
+                    Object.freeze({
+                        displayTitle: 'English Atmos',
+                        index: 1,
+                        isDefault: true,
+                        language: 'eng'
+                    })
+                ]),
+                Client: 'Chromecast',
+                DeviceId: 'tv-ctrl-2',
+                DeviceName: 'Bedroom TV',
+                Id: 'sess-ctrl-2',
+                NowPlayingItem: Object.freeze({
+                    Name: 'Dune'
+                }),
+                playMethod: 'DirectPlay',
+                PlayState: Object.freeze({
+                    AudioStreamIndex: 1,
+                    IsPaused: false,
+                    PlayMethod: 'DirectPlay',
+                    SubtitleStreamIndex: 2
+                }),
+                subtitleStreamIndex: 2,
+                subtitleStreams: Object.freeze([
+                    Object.freeze({
+                        displayTitle: 'English',
+                        index: 2,
+                        isDefault: false,
+                        language: 'eng'
+                    })
+                ]),
+                SupportsRemoteControl: true,
+                transcodeReasons: Object.freeze([])
+            }),
+            Object.freeze({
+                Client: 'Chromecast',
+                DeviceId: 'tv-null-3',
+                DeviceName: 'Office TV',
+                Id: 'sess-null-3',
+                SupportsRemoteControl: null
+            })
+        ]);
+
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/Me')) {
+                return Promise.resolve(
+                    jsonResponse({ Id: 'u-ro-user', Name: 'ReadOnlyUser' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(
+                    jsonResponse({
+                        Client: RECEIVER_PREFERENCES_CLIENT,
+                        CustomPrefs: { showAmbientDate: 'false' },
+                        Id: RECEIVER_PREFERENCES_ID
+                    })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'POST'
+            ) {
+                const parsed = JSON.parse(
+                    typeof init.body === 'string' ? init.body : '{}'
+                ) as { CustomPrefs: Record<string, string> };
+
+                savedPayloads.push(parsed.CustomPrefs);
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const createStubClient: typeof createJellyfinClient = (
+            auth,
+            fetchFnArg,
+            nowMsArg,
+            opts
+        ): JellyfinClient => {
+            const baseClient = createJellyfinClient(
+                auth,
+                fetchFnArg,
+                nowMsArg,
+                opts
+            );
+
+            return Object.freeze({
+                ...baseClient,
+                getActiveCastSessions: (): Promise<
+                    readonly JellyfinSessionSummary[]
+                > => Promise.resolve(mixedSessions),
+                sendPlaystateCommand: (
+                    sessionId: string,
+                    command: JellyfinPlaystateCommand
+                ): Promise<void> => {
+                    playstateCommands.push({ command, sessionId });
+
+                    return Promise.resolve();
+                },
+                sendSessionCommand: (
+                    sessionId: string,
+                    name: string,
+                    args?: Readonly<Record<string, string>>
+                ): Promise<void> => {
+                    sessionCommands.push({ args, name, sessionId });
+
+                    return Promise.resolve();
+                }
+            });
+        };
+
+        const app = mountSettingsApp({
+            clientVersion: '4.5.1',
+            createClient: createStubClient,
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#live-remote-toggle', HTMLInputElement).checked = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-readonly';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        const sessionSelect = getTypedEl(
+            '#remote-session-select',
+            HTMLSelectElement
+        );
+        const readOnlyNotice = getEl('#remote-readonly-notice');
+        const audioSelect = getTypedEl(
+            '#remote-audio-select',
+            HTMLSelectElement
+        );
+        const subtitleSelect = getTypedEl(
+            '#remote-subtitle-select',
+            HTMLSelectElement
+        );
+        const remoteControlIds = [
+            '#remote-prev-btn',
+            '#remote-back-btn',
+            '#remote-play-pause-btn',
+            '#remote-stop-btn',
+            '#remote-fwd-btn',
+            '#remote-next-btn',
+            '#remote-sub-offset-back-btn',
+            '#remote-sub-offset-reset-btn',
+            '#remote-sub-offset-fwd-btn',
+            '#remote-preview-btn',
+            '#remote-revert-preview-btn',
+            '#remote-reload-btn',
+            '#remote-stats-btn',
+            '#remote-sleep-apply-btn'
+        ];
+
+        // Read-only TV appears in TV picker with localized tag and full live Now Playing / PlayMethod / TranscodeReasons readout
+        expect(sessionSelect.disabled).toBe(false);
+        expect(sessionSelect.value).toBe('sess-ro-1');
+        expect(
+            Array.from(sessionSelect.options).map((opt) => opt.textContent)
+        ).toStrictEqual([
+            'Living Room TV (v4.5.1) — Read-only',
+            'Bedroom TV (v4.5.1)',
+            'Office TV'
+        ]);
+        expect(getEl('#remote-session-info').textContent).toBe(
+            'Living Room TV · v4.5.1 · Playing: Severance — Pilot [Transcode: ContainerNotSupported, AudioCodecNotSupported]'
+        );
+        expect(readOnlyNotice.classList.contains('d-none')).toBe(false);
+        expect(readOnlyNotice.textContent).toBe(
+            ts('remoteReadOnlyNotice', 'en')
+        );
+
+        // Live track selections remain visible, while all WebSocket-dependent remote/preview controls are disabled
+        expect(audioSelect.value).toBe('1');
+        expect(audioSelect.disabled).toBe(true);
+        expect(subtitleSelect.value).toBe('3');
+        expect(subtitleSelect.disabled).toBe(true);
+        expect(
+            getTypedEl('#remote-sleep-select', HTMLSelectElement).disabled
+        ).toBe(true);
+
+        for (const id of remoteControlIds) {
+            expect(getTypedEl(id, HTMLButtonElement).disabled).toBe(true);
+        }
+
+        // Refresh, Disconnect, Create Profile, and Save to Jellyfin remain enabled
+        expect(
+            getTypedEl('#remote-refresh-btn', HTMLButtonElement).disabled
+        ).toBe(false);
+        expect(
+            getTypedEl('#remote-disconnect-btn', HTMLButtonElement).disabled
+        ).toBe(false);
+        expect(
+            getTypedEl('#remote-create-profile-btn', HTMLButtonElement).disabled
+        ).toBe(false);
+        expect(getTypedEl('#save-button', HTMLButtonElement).disabled).toBe(
+            false
+        );
+
+        // Synthetic events on disabled controls never issue WebSocket commands and revert track pickers
+        getTypedEl('#remote-preview-btn', HTMLButtonElement).dispatchEvent(
+            new Event('click')
+        );
+        getTypedEl('#remote-play-pause-btn', HTMLButtonElement).dispatchEvent(
+            new Event('click')
+        );
+        getTypedEl('#remote-stats-btn', HTMLButtonElement).dispatchEvent(
+            new Event('click')
+        );
+        getTypedEl(
+            '#remote-revert-preview-btn',
+            HTMLButtonElement
+        ).dispatchEvent(new Event('click'));
+        audioSelect.value = '2';
+        audioSelect.dispatchEvent(new Event('change'));
+        subtitleSelect.value = '4';
+        subtitleSelect.dispatchEvent(new Event('change'));
+        await flushAsync();
+        expect(sessionCommands).toHaveLength(0);
+        expect(playstateCommands).toHaveLength(0);
+        expect(audioSelect.value).toBe('1');
+        expect(subtitleSelect.value).toBe('3');
+
+        // Save to Jellyfin works cleanly without attempting a live reload command on the read-only TV
+        getTypedEl('#pref-show-ambient-date', HTMLInputElement).checked = true;
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(savedPayloads).toHaveLength(1);
+        expect(savedPayloads[0]).toMatchObject({ showAmbientDate: 'true' });
+        expect(sessionCommands).toHaveLength(0);
+        expect(getEl('#status-banner').textContent).toBe(
+            'Preferences saved to Jellyfin.'
+        );
+        expect(readOnlyNotice.classList.contains('d-none')).toBe(false);
+
+        // Switching locales live updates the Read-only picker tag and read-only guidance notice
+        const localeSelect = getTypedEl(
+            '#settings-locale-select',
+            HTMLSelectElement
+        );
+
+        for (const [locale, tag] of [
+            ['de', 'Nur Lesen'],
+            ['es', 'Solo lectura'],
+            ['fr', 'Lecture seule'],
+            ['en', 'Read-only']
+        ] as const) {
+            localeSelect.value = locale;
+            localeSelect.dispatchEvent(new Event('change'));
+            expect(sessionSelect.value).toBe('sess-ro-1');
+            expect(sessionSelect.options[0]?.textContent).toBe(
+                `Living Room TV (v4.5.1) — ${tag}`
+            );
+            expect(sessionSelect.options[1]?.textContent).toBe(
+                'Bedroom TV (v4.5.1)'
+            );
+            expect(readOnlyNotice.textContent).toBe(
+                ts('remoteReadOnlyNotice', locale)
+            );
+        }
+
+        // Switching to a controllable TV (SupportsRemoteControl: true) clears notice and re-enables all controls
+        sessionSelect.value = 'sess-ctrl-2';
+        sessionSelect.dispatchEvent(new Event('change'));
+        expect(readOnlyNotice.classList.contains('d-none')).toBe(true);
+        expect(readOnlyNotice.textContent).toBe('');
+        expect(getEl('#remote-session-info').textContent).toBe(
+            'Bedroom TV · v4.5.1 · Playing: Dune [DirectPlay]'
+        );
+        expect(audioSelect.disabled).toBe(false);
+        expect(subtitleSelect.disabled).toBe(false);
+        expect(
+            getTypedEl('#remote-sleep-select', HTMLSelectElement).disabled
+        ).toBe(false);
+
+        for (const id of remoteControlIds) {
+            expect(getTypedEl(id, HTMLButtonElement).disabled).toBe(false);
+        }
+
+        getTypedEl('#remote-preview-btn', HTMLButtonElement).click();
+        await flushAsync();
+        getTypedEl('#remote-play-pause-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(sessionCommands).toHaveLength(1);
+        expect(sessionCommands[0]?.sessionId).toBe('sess-ctrl-2');
+        expect(playstateCommands).toStrictEqual([
+            { command: 'PlayPause', sessionId: 'sess-ctrl-2' }
+        ]);
+
+        // Switching to a legacy/null TV (SupportsRemoteControl: null) keeps remote controls enabled and notice hidden
+        sessionSelect.value = 'sess-null-3';
+        sessionSelect.dispatchEvent(new Event('change'));
+        expect(readOnlyNotice.classList.contains('d-none')).toBe(true);
+        expect(
+            getTypedEl('#remote-preview-btn', HTMLButtonElement).disabled
+        ).toBe(false);
+        expect(
+            getTypedEl('#remote-play-pause-btn', HTMLButtonElement).disabled
+        ).toBe(false);
+        expect(audioSelect.disabled).toBe(true);
+        expect(subtitleSelect.disabled).toBe(true);
+
+        // Switching back to the read-only TV re-disables controls and re-shows guidance
+        sessionSelect.value = 'sess-ro-1';
+        sessionSelect.dispatchEvent(new Event('change'));
+        expect(readOnlyNotice.classList.contains('d-none')).toBe(false);
+        expect(
+            getTypedEl('#remote-preview-btn', HTMLButtonElement).disabled
+        ).toBe(true);
+
+        // Disconnecting hides and clears the read-only notice; dispose removes it from the DOM
+        getTypedEl('#remote-disconnect-btn', HTMLButtonElement).click();
+        await flushAsync();
+        expect(readOnlyNotice.classList.contains('d-none')).toBe(true);
+        expect(readOnlyNotice.textContent).toBe('');
+
+        app.dispose();
+        expect(document.querySelector('#remote-readonly-notice')).toBeNull();
+    });
+
+    test('integrates with real JellyfinClient fallback to display strictly user-scoped read-only Chromecast sessions on Jellyfin 10.10-12.4', async () => {
+        const requestedSessionUrls: string[] = [];
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/Me')) {
+                return Promise.resolve(
+                    jsonResponse({ Id: 'u-fallback', Name: 'FallbackUser' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }
+
+            if (url.includes('controllableByUserId=u-fallback')) {
+                requestedSessionUrls.push(url);
+
+                return Promise.resolve(jsonResponse([]));
+            }
+
+            if (url.endsWith('/Sessions?activeWithinSeconds=960')) {
+                requestedSessionUrls.push(url);
+
+                return Promise.resolve(
+                    jsonResponse([
+                        {
+                            ApplicationVersion: '4.5.1',
+                            Client: 'Chromecast',
+                            DeviceId: 'tv-own-ro',
+                            DeviceName: 'Den Chromecast',
+                            Id: 'sess-own-ro',
+                            NowPlayingItem: { Name: 'Blade Runner' },
+                            PlayState: {
+                                IsPaused: false,
+                                PlayMethod: 'Transcode'
+                            },
+                            SupportsRemoteControl: false,
+                            TranscodingInfo: {
+                                TranscodeReasons: ['VideoCodecNotSupported']
+                            },
+                            UserId: 'u-fallback'
+                        },
+                        {
+                            ApplicationVersion: '4.5.1',
+                            Client: 'Chromecast',
+                            DeviceId: 'tv-other-ro',
+                            DeviceName: 'Other User TV',
+                            Id: 'sess-other-ro',
+                            SupportsRemoteControl: false,
+                            UserId: 'u-someone-else'
+                        }
+                    ])
+                );
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.5.1',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#live-remote-toggle', HTMLInputElement).checked = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-fallback';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(requestedSessionUrls).toStrictEqual([
+            'https://jf.local/Sessions?activeWithinSeconds=960&controllableByUserId=u-fallback',
+            'https://jf.local/Sessions?activeWithinSeconds=960'
+        ]);
+
+        const sessionSelect = getTypedEl(
+            '#remote-session-select',
+            HTMLSelectElement
+        );
+
+        expect(
+            Array.from(sessionSelect.options).map((opt) => ({
+                text: opt.textContent,
+                value: opt.value
+            }))
+        ).toStrictEqual([
+            {
+                text: 'Den Chromecast (v4.5.1) — Read-only',
+                value: 'sess-own-ro'
+            }
+        ]);
+        expect(getEl('#remote-session-info').textContent).toBe(
+            'Den Chromecast · v4.5.1 · Playing: Blade Runner [Transcode: VideoCodecNotSupported]'
+        );
+        expect(
+            getEl('#remote-readonly-notice').classList.contains('d-none')
+        ).toBe(false);
+        expect(
+            getTypedEl('#remote-preview-btn', HTMLButtonElement).disabled
+        ).toBe(true);
+        expect(getTypedEl('#save-button', HTMLButtonElement).disabled).toBe(
+            false
+        );
+
+        app.dispose();
     });
 });

@@ -7812,4 +7812,805 @@ describe('createReceiver end-to-end integration', () => {
                 .breadcrumbs.some((entry) => entry.kind === 'subtitle_sync')
         ).toBe(true);
     });
+
+    test('pre-warms fMP4 HLS resume segment before castRuntime.loadMedia and includes WebSocket identity params', async () => {
+        const eventLog: string[] = [];
+        const rangeHeaders: (string | undefined)[] = [];
+        const masterPlaylist = [
+            '#EXTM3U',
+            '#EXT-X-STREAM-INF:BANDWIDTH=10000000',
+            'main.m3u8?PlaySessionId=ps-prewarm'
+        ].join('\n');
+        const mediaPlaylist = [
+            '#EXTM3U',
+            '#EXT-X-VERSION:7',
+            '#EXT-X-MAP:URI="seg_-1.mp4?PlaySessionId=ps-prewarm"',
+            '#EXTINF:3.0,',
+            'seg_0.mp4?PlaySessionId=ps-prewarm',
+            '#EXTINF:3.0,',
+            'seg_1.mp4?PlaySessionId=ps-prewarm',
+            '#EXTINF:3.0,',
+            'seg_2.mp4?PlaySessionId=ps-prewarm',
+            '#EXTINF:3.0,',
+            'seg_3.mp4?PlaySessionId=ps-prewarm',
+            '#EXTINF:3.0,',
+            'seg_4.mp4?PlaySessionId=ps-prewarm',
+            '#EXTINF:3.0,',
+            'seg_5.mp4?PlaySessionId=ps-prewarm',
+            '#EXT-X-ENDLIST'
+        ].join('\n');
+
+        const originalLoadMedia = runtime.loadMedia.bind(runtime);
+
+        vi.spyOn(runtime, 'loadMedia').mockImplementation((spec) => {
+            eventLog.push(`loadMedia:${spec.contentId}`);
+
+            return originalLoadMedia(spec);
+        });
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                Id: 'src-fmp4',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: false,
+                                SupportsDirectStream: false,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl:
+                                    '/videos/movie-a/master.m3u8?PlaySessionId=ps-prewarm'
+                            }
+                        ],
+                        PlaySessionId: 'ps-prewarm'
+                    })
+                );
+            }
+
+            if (url.includes('/videos/movie-a/master.m3u8')) {
+                eventLog.push('fetch:master');
+
+                return Promise.resolve(
+                    new Response(masterPlaylist, { status: 200 })
+                );
+            }
+
+            if (url.includes('/videos/movie-a/main.m3u8')) {
+                eventLog.push('fetch:variant');
+
+                return Promise.resolve(
+                    new Response(mediaPlaylist, { status: 200 })
+                );
+            }
+
+            if (url.includes('/videos/movie-a/seg_3.mp4')) {
+                const headers = init?.headers as
+                    Record<string, string> | undefined;
+
+                rangeHeaders.push(headers?.['Range']);
+                eventLog.push('fetch:seg_3');
+
+                return Promise.resolve(
+                    new Response(new Uint8Array([0]), { status: 206 })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.5.1',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-prewarm',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: {
+                items: [MOVIE_A],
+                startPositionTicks: 140_000_000
+            },
+            receiverName: 'Living Room TV',
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(eventLog).toStrictEqual([
+            'fetch:master',
+            'fetch:variant',
+            'fetch:seg_3',
+            'loadMedia:https://jellyfin.example/videos/movie-a/master.m3u8?PlaySessionId=ps-prewarm'
+        ]);
+        expect(rangeHeaders).toStrictEqual(['bytes=0-0']);
+        expect(runtime.loadSpecs).toHaveLength(1);
+        expect(runtime.loadSpecs[0]?.currentTime).toBe(14);
+        expect(document.body.className).toBe('playback');
+
+        // Verify WebSocket URL carries ApiKey, deviceId, client, %20-encoded device, and version
+        expect(sockets).toHaveLength(1);
+        expect(sockets[0]?.url).toBe(
+            'wss://jellyfin.example/socket?ApiKey=tok-prewarm&deviceId=TGl2aW5nIFJvb20gVFY%3D&client=Chromecast&device=Living%20Room%20TV&version=4.5.1'
+        );
+    });
+
+    test('falls through to loadMedia when pre-warm fails, skips ineligible loads, and cancels stale loads on stop/supersede/dispose/unauth', async () => {
+        let prewarmMode: 'hang' | 'malformed' | 'network' | 'ok' | 'server500' =
+            'server500';
+        let prewarmSignal: AbortSignal | undefined;
+        let resolveHangingPrewarm: ((res: Response) => void) | undefined;
+        let playlistFetchCount = 0;
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                Id: 'src-fmp4-a',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: false,
+                                SupportsDirectStream: false,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl:
+                                    '/videos/movie-a/master.m3u8?PlaySessionId=ps-a'
+                            }
+                        ],
+                        PlaySessionId: 'ps-a'
+                    })
+                );
+            }
+
+            if (url.includes('/Items/movie-b/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-dp-b',
+                                Protocol: 'Http',
+                                RunTimeTicks: 42_000_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-b'
+                    })
+                );
+            }
+
+            if (url.includes('/Items/ts-item')) {
+                if (url.includes('/PlaybackInfo')) {
+                    return Promise.resolve(
+                        jsonOk({
+                            MediaSources: [
+                                {
+                                    Container: 'mkv',
+                                    Id: 'src-ts',
+                                    RunTimeTicks: 36_000_000_000,
+                                    SupportsTranscoding: true,
+                                    TranscodingContainer: 'ts',
+                                    TranscodingSubProtocol: 'hls',
+                                    TranscodingUrl:
+                                        '/videos/ts-item/master.m3u8'
+                                }
+                            ],
+                            PlaySessionId: 'ps-ts'
+                        })
+                    );
+                }
+
+                return Promise.resolve(
+                    jsonOk({ ...MOVIE_A, Id: 'ts-item', Name: 'TS Movie' })
+                );
+            }
+
+            if (url.includes('/Items/live-item')) {
+                if (url.includes('/PlaybackInfo')) {
+                    return Promise.resolve(
+                        jsonOk({
+                            MediaSources: [
+                                {
+                                    Container: 'mkv',
+                                    Id: 'src-live',
+                                    IsInfiniteStream: true,
+                                    SupportsTranscoding: true,
+                                    TranscodingContainer: 'mp4',
+                                    TranscodingSubProtocol: 'hls',
+                                    TranscodingUrl:
+                                        '/videos/live-item/master.m3u8'
+                                }
+                            ],
+                            PlaySessionId: 'ps-live'
+                        })
+                    );
+                }
+
+                return Promise.resolve(
+                    jsonOk({
+                        Id: 'live-item',
+                        MediaType: 'Video',
+                        Name: 'Live Channel',
+                        Type: 'TvChannel'
+                    })
+                );
+            }
+
+            if (url.includes('.m3u8')) {
+                playlistFetchCount += 1;
+
+                if (prewarmMode === 'server500') {
+                    return Promise.resolve(
+                        new Response('error', { status: 500 })
+                    );
+                }
+
+                if (prewarmMode === 'network') {
+                    return Promise.reject(new TypeError('network down'));
+                }
+
+                if (prewarmMode === 'malformed') {
+                    return Promise.resolve(
+                        new Response('#EXTM3U\n# not a variant\n', {
+                            status: 200
+                        })
+                    );
+                }
+
+                if (prewarmMode === 'hang') {
+                    prewarmSignal = init?.signal ?? undefined;
+
+                    return new Promise<Response>((resolve, reject) => {
+                        resolveHangingPrewarm = resolve;
+                        init?.signal?.addEventListener(
+                            'abort',
+                            () => {
+                                reject(
+                                    new DOMException('Aborted', 'AbortError')
+                                );
+                            },
+                            { once: true }
+                        );
+                    });
+                }
+
+                return Promise.resolve(
+                    new Response('#EXTM3U\n', { status: 200 })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.5.1',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+
+        // Unauthenticated PlaybackReady with eligible fMP4 resume skips pre-warm cleanly (client === null)
+        receiver.dispatch({
+            currentMediaTimeSec: 0,
+            generation: receiver.getState().loadGeneration,
+            item: MOVIE_A,
+            loadSpec: {
+                activeTrackIds: [],
+                autoplay: true,
+                contentId:
+                    'https://jellyfin.example/videos/movie-a/master.m3u8',
+                contentType: 'application/x-mpegurl',
+                currentTime: 60,
+                customData: {
+                    audioStreamIndex: null,
+                    canClientSeek: true,
+                    itemId: 'movie-a',
+                    liveStreamId: null,
+                    mediaSourceId: 'src-unauth',
+                    playMethod: 'Transcode',
+                    playSessionId: 'ps-unauth',
+                    runtimeTicks: 36_000_000_000,
+                    startPositionTicks: 600_000_000,
+                    subtitleStreamIndex: null
+                },
+                hlsSegmentFormat: 'FMP4',
+                metadata: { kind: 'movie', posterUrl: null, title: 'Movie A' },
+                streamType: 'BUFFERED',
+                tracks: []
+            },
+            mediaSource: { Container: 'mkv', Id: 'src-unauth' },
+            type: 'PlaybackReady'
+        });
+        await flushAsync();
+        expect(playlistFetchCount).toBe(0);
+        expect(runtime.loadSpecs).toHaveLength(1);
+
+        receiver.start();
+
+        // 1. Pre-warm failures (500, network error, malformed playlist) gracefully fall through to loadMedia
+        for (const mode of ['server500', 'network', 'malformed'] as const) {
+            prewarmMode = mode;
+
+            const loadsBefore = runtime.loadSpecs.length;
+
+            runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+                accessToken: 'tok-1',
+                command: 'PlayNow',
+                maxBitrate: 20_000_000,
+                options: {
+                    items: [MOVIE_A],
+                    startPositionTicks: 200_000_000
+                },
+                serverAddress: 'https://jellyfin.example'
+            });
+            await flushAsync();
+            expect(runtime.loadSpecs).toHaveLength(loadsBefore + 1);
+            expect(document.body.className).toBe('playback');
+        }
+
+        // 2. DirectPlay >= 12s, Live TV, TS HLS >= 12s, and fMP4 HLS < 12s (0s and 9s) skip pre-warm completely
+        const playlistCountBeforeSkips = playlistFetchCount;
+
+        // DirectPlay at 60s
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_B], startPositionTicks: 600_000_000 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        // TS HLS at 60s
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: {
+                items: [{ Id: 'ts-item', Type: 'Movie' }],
+                startPositionTicks: 600_000_000
+            },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        // Live TV
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: {
+                items: [{ Id: 'live-item', Type: 'TvChannel' }],
+                startPositionTicks: 600_000_000
+            },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        // fMP4 HLS starting at 0s and 9s (< 12s)
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A], startPositionTicks: 0 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A], startPositionTicks: 90_000_000 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(playlistFetchCount).toBe(playlistCountBeforeSkips);
+
+        // 3a. Stopping during in-flight pre-warm aborts pre-warm and NEVER calls loadMedia
+        prewarmMode = 'hang';
+
+        const loadsBeforeStop = runtime.loadSpecs.length;
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A], startPositionTicks: 300_000_000 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(prewarmSignal?.aborted).toBe(false);
+        expect(runtime.loadSpecs).toHaveLength(loadsBeforeStop);
+
+        runtime.triggerStopInterceptor();
+        await flushAsync();
+        expect(prewarmSignal?.aborted).toBe(true);
+        expect(runtime.loadSpecs).toHaveLength(loadsBeforeStop);
+
+        // 3b. Direct PlaybackReady (activeLoadAbort was initially null) owns a fresh AbortController that aborts immediately on StopRequested
+        const loadsBeforeDirectStop = runtime.loadSpecs.length;
+        const previousPrewarmSignal = prewarmSignal;
+
+        receiver.dispatch({
+            currentMediaTimeSec: 0,
+            generation: receiver.getState().loadGeneration,
+            item: MOVIE_A,
+            loadSpec: {
+                activeTrackIds: [],
+                autoplay: true,
+                contentId:
+                    'https://jellyfin.example/videos/movie-a/master.m3u8',
+                contentType: 'application/x-mpegurl',
+                currentTime: 45,
+                customData: {
+                    audioStreamIndex: null,
+                    canClientSeek: true,
+                    itemId: 'movie-a',
+                    liveStreamId: null,
+                    mediaSourceId: 'src-gen',
+                    playMethod: 'Transcode',
+                    playSessionId: 'ps-gen',
+                    runtimeTicks: 36_000_000_000,
+                    startPositionTicks: 450_000_000,
+                    subtitleStreamIndex: null
+                },
+                hlsSegmentFormat: 'FMP4',
+                metadata: { kind: 'movie', posterUrl: null, title: 'Movie A' },
+                streamType: 'BUFFERED',
+                tracks: []
+            },
+            mediaSource: { Container: 'mkv', Id: 'src-gen' },
+            type: 'PlaybackReady'
+        });
+        await flushAsync();
+        expect(prewarmSignal).not.toBe(previousPrewarmSignal);
+        expect(prewarmSignal?.aborted).toBe(false);
+        runtime.triggerStopInterceptor();
+        expect(prewarmSignal?.aborted).toBe(true);
+        await flushAsync();
+        expect(runtime.loadSpecs).toHaveLength(loadsBeforeDirectStop);
+
+        // 3b2. Generation guard (state.loadGeneration !== effect.generation) when NextTrack gaplessly loads a prefetched DirectPlay item while pre-warm is still in flight
+        const loadsBeforePrefetchedNext = runtime.loadSpecs.length;
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: {
+                items: [MOVIE_A, MOVIE_B],
+                startPositionTicks: 300_000_000
+            },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(prewarmSignal?.aborted).toBe(false);
+
+        receiver.dispatch({
+            prefetched: {
+                item: MOVIE_B,
+                itemId: 'movie-b',
+                loadSpec: {
+                    activeTrackIds: [],
+                    autoplay: true,
+                    contentId:
+                        'https://jellyfin.example/videos/movie-b/stream.mp4',
+                    contentType: 'video/mp4',
+                    customData: {
+                        audioStreamIndex: null,
+                        canClientSeek: true,
+                        itemId: 'movie-b',
+                        liveStreamId: null,
+                        mediaSourceId: 'src-dp-b',
+                        playMethod: 'DirectPlay',
+                        playSessionId: 'ps-prefetched-b',
+                        runtimeTicks: 42_000_000_000,
+                        startPositionTicks: 0,
+                        subtitleStreamIndex: null
+                    },
+                    hlsSegmentFormat: null,
+                    metadata: {
+                        kind: 'movie',
+                        posterUrl: null,
+                        title: 'Movie B'
+                    },
+                    streamType: 'BUFFERED',
+                    tracks: []
+                },
+                mediaSource: { Container: 'mp4', Id: 'src-dp-b' }
+            },
+            type: 'NextItemPrefetched'
+        });
+        runtime.triggerQueueJumpInterceptor(1);
+        await flushAsync();
+        expect(receiver.getState().session.itemId).toBe('movie-b');
+        expect(runtime.loadSpecs).toHaveLength(loadsBeforePrefetchedNext + 1);
+        expect(prewarmSignal?.aborted).toBe(false);
+
+        resolveHangingPrewarm?.(new Response('#EXTM3U\n', { status: 200 }));
+        await flushAsync();
+        expect(runtime.loadSpecs).toHaveLength(loadsBeforePrefetchedNext + 1);
+        expect(runtime.loadSpecs.at(-1)?.customData.itemId).toBe('movie-b');
+
+        // 3c. Superseding PlayNow(B) during in-flight pre-warm cancels Movie A and loads only Movie B
+        const loadsBeforeSupersede = runtime.loadSpecs.length;
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A], startPositionTicks: 300_000_000 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_B] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(runtime.loadSpecs).toHaveLength(loadsBeforeSupersede + 1);
+        expect(runtime.loadSpecs.at(-1)?.customData.itemId).toBe('movie-b');
+
+        // 3d. Disposing during in-flight pre-warm aborts pre-warm and NEVER calls loadMedia
+        const loadsBeforeDispose = runtime.loadSpecs.length;
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A], startPositionTicks: 300_000_000 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        receiver.dispose();
+        await flushAsync();
+        expect(runtime.loadSpecs).toHaveLength(loadsBeforeDispose);
+    });
+
+    test('stops previous stream before prewarmHlsResume, suppresses stale CAF player events during pre-warm, and accepts live events after loadMedia', async () => {
+        const eventLog: string[] = [];
+        let resolvePrewarmSeg: ((response: Response) => void) | undefined;
+
+        const masterPlaylistB = [
+            '#EXTM3U',
+            '#EXT-X-STREAM-INF:BANDWIDTH=10000000',
+            'main.m3u8?PlaySessionId=ps-movie-b'
+        ].join('\n');
+        const mediaPlaylistB = [
+            '#EXTM3U',
+            '#EXT-X-VERSION:7',
+            '#EXT-X-MAP:URI="seg_-1.mp4?PlaySessionId=ps-movie-b"',
+            '#EXTINF:3.0,',
+            'seg_0.mp4?PlaySessionId=ps-movie-b',
+            '#EXTINF:3.0,',
+            'seg_1.mp4?PlaySessionId=ps-movie-b',
+            '#EXTINF:3.0,',
+            'seg_2.mp4?PlaySessionId=ps-movie-b',
+            '#EXTINF:3.0,',
+            'seg_3.mp4?PlaySessionId=ps-movie-b',
+            '#EXTINF:3.0,',
+            'seg_4.mp4?PlaySessionId=ps-movie-b',
+            '#EXTINF:3.0,',
+            'seg_5.mp4?PlaySessionId=ps-movie-b',
+            '#EXTINF:3.0,',
+            'seg_6.mp4?PlaySessionId=ps-movie-b',
+            '#EXTINF:3.0,',
+            'seg_7.mp4?PlaySessionId=ps-movie-b',
+            '#EXTINF:3.0,',
+            'seg_8.mp4?PlaySessionId=ps-movie-b',
+            '#EXT-X-ENDLIST'
+        ].join('\n');
+
+        runtime.autoEmitOnStop = true;
+
+        const originalStop = runtime.stop.bind(runtime);
+        const originalLoadMedia = runtime.loadMedia.bind(runtime);
+
+        vi.spyOn(runtime, 'stop').mockImplementation(() => {
+            eventLog.push('stop');
+            originalStop();
+        });
+        vi.spyOn(runtime, 'loadMedia').mockImplementation((spec) => {
+            eventLog.push(`loadMedia:${spec.customData.itemId}`);
+
+            return originalLoadMedia(spec);
+        });
+
+        const fetchFn = vi.fn((url: string) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/Items/movie-a/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-a',
+                                Protocol: 'Http',
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-movie-a'
+                    })
+                );
+            }
+
+            if (url.includes('/Items/movie-b/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                Id: 'src-b-fmp4',
+                                RunTimeTicks: 42_000_000_000,
+                                SupportsDirectPlay: false,
+                                SupportsDirectStream: false,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl:
+                                    '/videos/movie-b/master.m3u8?PlaySessionId=ps-movie-b'
+                            }
+                        ],
+                        PlaySessionId: 'ps-movie-b'
+                    })
+                );
+            }
+
+            if (url.includes('/videos/movie-b/master.m3u8')) {
+                eventLog.push('fetch:master');
+
+                return Promise.resolve(
+                    new Response(masterPlaylistB, { status: 200 })
+                );
+            }
+
+            if (url.includes('/videos/movie-b/main.m3u8')) {
+                eventLog.push('fetch:variant');
+
+                return Promise.resolve(
+                    new Response(mediaPlaylistB, { status: 200 })
+                );
+            }
+
+            if (url.includes('/videos/movie-b/seg_7.mp4')) {
+                eventLog.push('fetch:seg_7');
+
+                return new Promise<Response>((resolve) => {
+                    resolvePrewarmSeg = resolve;
+                });
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.5.1',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        // Start actively playing Movie A
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-bleed',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        runtime.emitTimeUpdate(120);
+        expect(receiver.getState().phase).toBe('playing');
+        expect(receiver.getState().session.itemId).toBe('movie-a');
+
+        // Clear eventLog before switching to resumed fMP4 HLS Movie B
+        eventLog.length = 0;
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-bleed',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: {
+                items: [MOVIE_B],
+                startPositionTicks: 240_000_000
+            },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        // castRuntime.stop() ran BEFORE prewarmHlsResume fetches, and synchronous STOPPED MediaFinished was suppressed
+        expect(eventLog).toStrictEqual([
+            'stop',
+            'fetch:master',
+            'fetch:variant',
+            'fetch:seg_7'
+        ]);
+        expect(receiver.getState().phase).toBe('loading');
+        expect(receiver.getState().session.itemId).toBe('movie-b');
+        expect(runtime.loadSpecs).toHaveLength(1);
+
+        // Emit every stale dying-stream CAF callback during in-flight pre-warm
+        runtime.emitError(false, 'STALE_MOVIE_A_ERROR');
+        runtime.emitTimeUpdate(999);
+        runtime.emitBuffering();
+        runtime.emitPaused(999);
+        runtime.emitPlaying(999);
+        runtime.emitRateChange(2, 999);
+        runtime.emitMediaFinished('END_OF_STREAM', 999, 'ps-movie-a');
+
+        // None of those stale events mutated Movie B's loading FSM state (resume position stays 24s, not 999s)
+        expect(receiver.getState().phase).toBe('loading');
+        expect(receiver.getState().session.itemId).toBe('movie-b');
+        expect(receiver.getState().errorBanner).toBeNull();
+        expect(receiver.getState().currentMediaTimeSec).toBe(24);
+        expect(receiver.getState().playbackRate).toBe(1);
+
+        // Complete pre-warm -> prewarmingLoadGeneration clears cleanly -> loadMedia(movie-b) runs
+        resolvePrewarmSeg?.(new Response(new Uint8Array([0]), { status: 206 }));
+        await flushAsync();
+
+        expect(eventLog).toStrictEqual([
+            'stop',
+            'fetch:master',
+            'fetch:variant',
+            'fetch:seg_7',
+            'loadMedia:movie-b'
+        ]);
+        expect(runtime.loadSpecs).toHaveLength(2);
+        expect(runtime.loadSpecs[1]?.customData.itemId).toBe('movie-b');
+        expect(runtime.loadSpecs[1]?.currentTime).toBe(24);
+        expect(receiver.getState().phase).toBe('playing');
+        expect(receiver.getState().session.itemId).toBe('movie-b');
+
+        // Live Movie B player events are now accepted normally
+        runtime.emitTimeUpdate(25);
+        expect(receiver.getState().currentMediaTimeSec).toBe(25);
+        runtime.emitPaused(26);
+        expect(receiver.getState().phase).toBe('paused');
+        runtime.emitPlaying(26);
+        expect(receiver.getState().phase).toBe('playing');
+    });
 });

@@ -1113,4 +1113,77 @@ describe('bindCastRuntime', () => {
 
         unbindNoText();
     });
+
+    test('suppresses all CAF player lifecycle callbacks when isPlayerEventSuppressed returns true while still forwarding system and stop events', () => {
+        const runtime = new FakeCastRuntime();
+        const events: ReceiverEvent[] = [];
+        let suppressed = true;
+
+        const unbind = bindCastRuntime({
+            castRuntime: runtime,
+            clientVersion: '4.5.1',
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getState: () => createInitialState(),
+            isPlayerEventSuppressed: () => suppressed,
+            nowMs: () => 10_000,
+            onReady: vi.fn(),
+            onShutdown: vi.fn()
+        });
+
+        runtime.autoEmitOnLoad = true;
+        runtime.emitBuffering();
+        runtime.emitError(false, 'STALE_ERR');
+        runtime.emitMediaFinished('STOPPED', 10, 'ps-old');
+        runtime.emitPaused(11);
+        runtime.emitPlaying(12);
+        runtime.emitRateChange(1.5, 13);
+        runtime.emitTimeUpdate(14);
+        void runtime.loadMedia({
+            activeTrackIds: [],
+            autoplay: false,
+            contentId: 'https://jf.example/v.mp4',
+            contentType: 'video/mp4',
+            customData: {
+                audioStreamIndex: null,
+                canClientSeek: true,
+                itemId: 'm-1',
+                liveStreamId: null,
+                mediaSourceId: 's-1',
+                playMethod: 'DirectPlay',
+                playSessionId: 'ps-1',
+                runtimeTicks: 100_000_000,
+                startPositionTicks: 0,
+                subtitleStreamIndex: null
+            },
+            hlsSegmentFormat: null,
+            metadata: { kind: 'movie', posterUrl: null, title: 'M' },
+            streamType: 'BUFFERED',
+            tracks: []
+        });
+
+        // All 8 player events were suppressed
+        expect(events).toStrictEqual([]);
+
+        // System events and interceptors are NOT suppressed
+        runtime.triggerStopInterceptor();
+        expect(events).toStrictEqual([
+            { fromNativeCaf: true, type: 'StopRequested' }
+        ]);
+
+        // Clearing suppression resumes normal player event dispatch
+        events.length = 0;
+        suppressed = false;
+        runtime.emitBuffering();
+        runtime.emitPlaying(15);
+        runtime.emitTimeUpdate(16);
+        expect(events.map((event) => event.type)).toStrictEqual([
+            'PlayerBuffering',
+            'PlayerPlaying',
+            'PlayerTimeUpdate'
+        ]);
+
+        unbind();
+    });
 });

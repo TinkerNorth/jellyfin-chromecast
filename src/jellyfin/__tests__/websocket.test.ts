@@ -252,6 +252,73 @@ describe('buildWebSocketUrl', () => {
             buildWebSocketUrl('https://jellyfin.example', 'token-1', '   ')
         ).toBe('');
     });
+
+    test('percent-encodes optional client, device, and version identity params with %20 and omits blank fields', () => {
+        expect(
+            buildWebSocketUrl(
+                'https://jellyfin.example/jellyfin/',
+                'token 1',
+                'dev+1',
+                {
+                    client: 'Chromecast',
+                    device: 'Living Room TV',
+                    version: '4.5.1'
+                }
+            )
+        ).toBe(
+            'wss://jellyfin.example/jellyfin/socket?ApiKey=token%201&deviceId=dev%2B1&client=Chromecast&device=Living%20Room%20TV&version=4.5.1'
+        );
+
+        expect(
+            buildWebSocketUrl('https://jellyfin.example', 'tok', 'dev-1', {
+                client: '  Chromecast  ',
+                device: 'Salón TV / 4K+',
+                version: ' 4.5.1-beta '
+            })
+        ).toBe(
+            'wss://jellyfin.example/socket?ApiKey=tok&deviceId=dev-1&client=Chromecast&device=Sal%C3%B3n%20TV%20%2F%204K%2B&version=4.5.1-beta'
+        );
+
+        // Partial identity & blank fields omitted cleanly
+        expect(
+            buildWebSocketUrl('https://jellyfin.example', 'tok', 'dev-1', {
+                client: '   ',
+                device: 'Kitchen Display',
+                version: ''
+            })
+        ).toBe(
+            'wss://jellyfin.example/socket?ApiKey=tok&deviceId=dev-1&device=Kitchen%20Display'
+        );
+        expect(
+            buildWebSocketUrl('https://jellyfin.example', 'tok', 'dev-1', {})
+        ).toBe('wss://jellyfin.example/socket?ApiKey=tok&deviceId=dev-1');
+    });
+
+    test('strictly RFC 3986 percent-encodes !, apostrophe, parentheses, and asterisk across all query values', () => {
+        const wsUrl = buildWebSocketUrl(
+            'https://jellyfin.example',
+            "tok!(1)*'",
+            "dev'(2)*!",
+            {
+                client: 'Chromecast*(1)',
+                device: "Emir's TV (4K)!",
+                version: "4.5.1*(beta)'!"
+            }
+        );
+
+        expect(wsUrl).toBe(
+            'wss://jellyfin.example/socket?ApiKey=tok%21%281%29%2A%27&deviceId=dev%27%282%29%2A%21&client=Chromecast%2A%281%29&device=Emir%27s%20TV%20%284K%29%21&version=4.5.1%2A%28beta%29%27%21'
+        );
+
+        const queryPart = wsUrl.split('?')[1] ?? '';
+        const rawValues = queryPart
+            .split('&')
+            .map((pair) => pair.split('=')[1] ?? '');
+
+        for (const encodedValue of rawValues) {
+            expect(encodedValue).toMatch(/^[A-Za-z0-9._~%-]+$/);
+        }
+    });
 });
 
 describe('createJellyfinWebSocket', () => {
@@ -282,7 +349,7 @@ describe('createJellyfinWebSocket', () => {
         client.connect(AUTH_A);
         expect(created).toHaveLength(1);
         expect(created[0]?.url).toBe(
-            'wss://jellyfin.example/socket?ApiKey=token-1&deviceId=device-1'
+            'wss://jellyfin.example/socket?ApiKey=token-1&deviceId=device-1&client=Chromecast&device=Living%20Room&version=4.2.0'
         );
         expect(client.isConnected()).toBe(false);
 
@@ -321,26 +388,47 @@ describe('createJellyfinWebSocket', () => {
         expect(sockets[0]?.closeCalls).toBe(1);
         expect(sockets[0]?.totalListeners()).toBe(0);
         expect(sockets[1]?.url).toBe(
-            'ws://192.168.1.50:8096/jellyfin/socket?ApiKey=token-2&deviceId=device-2'
+            'ws://192.168.1.50:8096/jellyfin/socket?ApiKey=token-2&deviceId=device-2&client=Chromecast&device=Bedroom&version=4.2.0'
+        );
+
+        // Updating deviceName or clientVersion triggers a clean reconnect with updated identity params
+        sockets[1]?.emitOpen();
+        client.connect({ ...AUTH_B, deviceName: 'Master Bedroom' });
+        expect(sockets).toHaveLength(3);
+        expect(sockets[1]?.closeCalls).toBe(1);
+        expect(sockets[2]?.url).toBe(
+            'ws://192.168.1.50:8096/jellyfin/socket?ApiKey=token-2&deviceId=device-2&client=Chromecast&device=Master%20Bedroom&version=4.2.0'
+        );
+
+        sockets[2]?.emitOpen();
+        client.connect({
+            ...AUTH_B,
+            clientVersion: '4.6.0',
+            deviceName: 'Master Bedroom'
+        });
+        expect(sockets).toHaveLength(4);
+        expect(sockets[2]?.closeCalls).toBe(1);
+        expect(sockets[3]?.url).toBe(
+            'ws://192.168.1.50:8096/jellyfin/socket?ApiKey=token-2&deviceId=device-2&client=Chromecast&device=Master%20Bedroom&version=4.6.0'
         );
 
         client.disconnect();
         client.disconnect();
-        expect(sockets[1]?.closeCalls).toBe(1);
-        expect(sockets[1]?.totalListeners()).toBe(0);
+        expect(sockets[3]?.closeCalls).toBe(1);
+        expect(sockets[3]?.totalListeners()).toBe(0);
         expect(client.isConnected()).toBe(false);
 
         client.connect(AUTH_B);
-        expect(sockets).toHaveLength(3);
+        expect(sockets).toHaveLength(5);
 
         client.connect({ ...AUTH_B, serverAddress: 'ftp://invalid.example' });
-        expect(sockets).toHaveLength(3);
-        expect(sockets[2]?.closeCalls).toBe(1);
-        expect(sockets[2]?.totalListeners()).toBe(0);
+        expect(sockets).toHaveLength(5);
+        expect(sockets[4]?.closeCalls).toBe(1);
+        expect(sockets[4]?.totalListeners()).toBe(0);
 
         client.dispose();
         client.connect(AUTH_A);
-        expect(sockets).toHaveLength(3);
+        expect(sockets).toHaveLength(5);
     });
 
     test('handles ForceKeepAlive immediately, schedules periodic heartbeats, replaces prior intervals, and guards closed/throwing sends', async () => {

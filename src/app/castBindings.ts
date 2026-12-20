@@ -22,6 +22,7 @@ export interface CastBindingsDependencies {
     readonly clientVersion: string;
     readonly dispatch: (event: ReceiverEvent) => void;
     readonly getState: () => ReceiverState;
+    readonly isPlayerEventSuppressed?: () => boolean;
     readonly nowMs: () => number;
     readonly onDeviceUiCapabilities?: (caps: CastDeviceUiCapabilities) => void;
     readonly onReady: () => void;
@@ -190,6 +191,18 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
         cleanups.length = 0;
     };
 
+    /**
+     * Dispatch a CAF player lifecycle event unless suppressed (for example while stopping a prior stream during HLS resume pre-warm).
+     * @param event - Incoming CAF player ReceiverEvent.
+     */
+    const dispatchPlayerEvent = (event: ReceiverEvent): void => {
+        if (deps.isPlayerEventSuppressed?.()) {
+            return;
+        }
+
+        deps.dispatch(event);
+    };
+
     cleanups.push(
         deps.castRuntime.subscribeSystemEvents({
             onReady: (): void => {
@@ -251,32 +264,38 @@ export function bindCastRuntime(deps: CastBindingsDependencies): () => void {
         }),
         deps.castRuntime.subscribePlayerEvents({
             onBuffering: (): void => {
-                deps.dispatch({ type: 'PlayerBuffering' });
+                dispatchPlayerEvent({ type: 'PlayerBuffering' });
             },
             onError: (payload): void => {
-                deps.dispatch({ ...payload, type: 'PlayerError' });
+                dispatchPlayerEvent({ ...payload, type: 'PlayerError' });
             },
             onLoadComplete: (): void => {
-                deps.dispatch({ type: 'PlayerLoadComplete' });
+                dispatchPlayerEvent({ type: 'PlayerLoadComplete' });
             },
             onMediaFinished: (payload): void => {
-                deps.dispatch({ ...payload, type: 'MediaFinished' });
+                dispatchPlayerEvent({ ...payload, type: 'MediaFinished' });
             },
             onPaused: (currentMediaTimeSec): void => {
-                deps.dispatch({ currentMediaTimeSec, type: 'PlayerPaused' });
+                dispatchPlayerEvent({
+                    currentMediaTimeSec,
+                    type: 'PlayerPaused'
+                });
             },
             onPlaying: (currentMediaTimeSec): void => {
-                deps.dispatch({ currentMediaTimeSec, type: 'PlayerPlaying' });
+                dispatchPlayerEvent({
+                    currentMediaTimeSec,
+                    type: 'PlayerPlaying'
+                });
             },
             onRateChange: (playbackRate, currentMediaTimeSec): void => {
-                deps.dispatch({
+                dispatchPlayerEvent({
                     currentMediaTimeSec,
                     playbackRate,
                     type: 'PlayerRateChanged'
                 });
             },
             onTimeUpdate: (currentMediaTimeSec): void => {
-                deps.dispatch({
+                dispatchPlayerEvent({
                     currentMediaTimeSec,
                     type: 'PlayerTimeUpdate'
                 });

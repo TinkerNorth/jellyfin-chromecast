@@ -61,6 +61,8 @@ export type SettingsMessageKey =
     | 'remotePlayPauseButton'
     | 'remotePreviewButton'
     | 'remotePreviousButton'
+    | 'remoteReadOnlyNotice'
+    | 'remoteReadOnlyTag'
     | 'remoteRefreshButton'
     | 'remoteRevertPreviewButton'
     | 'remoteSleepApplyButton'
@@ -151,6 +153,9 @@ const SETTINGS_MESSAGES: Readonly<
         remotePlayPauseButton: 'Wiedergabe / Pause',
         remotePreviewButton: 'Vorschau an TV senden',
         remotePreviousButton: 'Zurück',
+        remoteReadOnlyNotice:
+            'Nur-Lesen-Livestatus: Fernbedienung und Live-Vorschau erfordern das Weiterleiten des Authorization-Headers auf Jellyfin-/socket-WebSocket-Verbindungen (siehe docs/DEPLOYMENT.md). In Jellyfin speichern funktioniert weiterhin normal.',
+        remoteReadOnlyTag: 'Nur Lesen',
         remoteRefreshButton: 'TVs aktualisieren',
         remoteRevertPreviewButton: 'Vorschau zurücksetzen',
         remoteSleepApplyButton: 'Sleep-Timer anwenden',
@@ -235,6 +240,9 @@ const SETTINGS_MESSAGES: Readonly<
         remotePlayPauseButton: 'Play / Pause',
         remotePreviewButton: 'Push Preview to TV',
         remotePreviousButton: 'Previous',
+        remoteReadOnlyNotice:
+            'Read-only live status: remote control and live preview require forwarding the Authorization header on Jellyfin /socket WebSocket connections (see docs/DEPLOYMENT.md). Save to Jellyfin still works normally.',
+        remoteReadOnlyTag: 'Read-only',
         remoteRefreshButton: 'Refresh TVs',
         remoteRevertPreviewButton: 'Revert Preview',
         remoteSleepApplyButton: 'Apply Sleep Timer',
@@ -320,6 +328,9 @@ const SETTINGS_MESSAGES: Readonly<
         remotePlayPauseButton: 'Reproducir / Pausa',
         remotePreviewButton: 'Enviar vista previa al TV',
         remotePreviousButton: 'Anterior',
+        remoteReadOnlyNotice:
+            'Estado en vivo de solo lectura: el control remoto y la vista previa en vivo requieren reenviar la cabecera Authorization en las conexiones WebSocket /socket de Jellyfin (ver docs/DEPLOYMENT.md). Guardar en Jellyfin sigue funcionando con normalidad.',
+        remoteReadOnlyTag: 'Solo lectura',
         remoteRefreshButton: 'Actualizar TVs',
         remoteRevertPreviewButton: 'Revertir vista previa',
         remoteSleepApplyButton: 'Aplicar temporizador',
@@ -405,6 +416,9 @@ const SETTINGS_MESSAGES: Readonly<
         remotePlayPauseButton: 'Lecture / Pause',
         remotePreviewButton: 'Envoyer l’aperçu au TV',
         remotePreviousButton: 'Précédent',
+        remoteReadOnlyNotice:
+            'Statut en direct en lecture seule : la télécommande et l’aperçu en direct nécessitent de transmettre l’en-tête Authorization sur les connexions WebSocket /socket de Jellyfin (voir docs/DEPLOYMENT.md). Enregistrer sur Jellyfin fonctionne toujours normalement.',
+        remoteReadOnlyTag: 'Lecture seule',
         remoteRefreshButton: 'Actualiser les TV',
         remoteRevertPreviewButton: 'Annuler l’aperçu',
         remoteSleepApplyButton: 'Appliquer la minuterie',

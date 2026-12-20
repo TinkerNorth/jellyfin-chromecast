@@ -98,6 +98,7 @@ export interface CastReceiverAppEntry {
 export interface SettingsAppDependencies {
     readonly clientVersion: string;
     readonly copyText?: (text: string) => Promise<void>;
+    readonly createClient?: typeof createJellyfinClient;
     readonly doc: Document;
     readonly fetchFn?: FetchFn;
     readonly nowMs?: () => number;
@@ -141,6 +142,7 @@ export interface ActiveRemoteSession {
     readonly subtitleStreamIndex: number | null;
     readonly subtitleStreams: readonly JellyfinSessionTrackOption[];
     readonly summary: RemoteSessionDisplay;
+    readonly supportsRemoteControl: boolean;
 }
 
 type MutablePartialReceiverPreferences = {
@@ -231,6 +233,8 @@ const SETTINGS_MESSAGE_KEYS: ReadonlySet<string> = new Set<SettingsMessageKey>([
     'remotePlayPauseButton',
     'remotePreviewButton',
     'remotePreviousButton',
+    'remoteReadOnlyNotice',
+    'remoteReadOnlyTag',
     'remoteRefreshButton',
     'remoteRevertPreviewButton',
     'remoteSleepApplyButton',
@@ -687,9 +691,9 @@ export function buildSleepTimerCommandArgs(
 }
 
 /**
- * Normalize and filter active Jellyfin Cast session summaries to controllable remote receivers.
+ * Normalize and filter active Jellyfin Cast session summaries (both controllable and read-only live status).
  * @param sessions - Raw JellyfinSessionSummary list returned by JellyfinClient.getActiveCastSessions.
- * @returns Frozen array of ActiveRemoteSession items with valid non-empty IDs and track metadata.
+ * @returns Frozen array of ActiveRemoteSession items with valid non-empty IDs, track metadata, and remote-control capability.
  */
 export function normalizeRemoteSessions(
     sessions: readonly JellyfinSessionSummary[]
@@ -724,7 +728,8 @@ export function normalizeRemoteSessions(
                     entry.PlayState?.SubtitleStreamIndex ??
                     null,
                 subtitleStreams: entry.subtitleStreams ?? EMPTY_TRACK_OPTIONS,
-                summary: formatRemoteSessionSummary(entry)
+                summary: formatRemoteSessionSummary(entry),
+                supportsRemoteControl: entry.SupportsRemoteControl !== false
             })
         );
     }
@@ -1105,6 +1110,8 @@ export function mountSettingsApp(
     const copyText: (text: string) => Promise<void> =
         deps.copyText ??
         ((text: string): Promise<void> => copyWithDocumentClipboard(doc, text));
+    const createClient: typeof createJellyfinClient =
+        deps.createClient ?? createJellyfinClient;
     const nowMs: () => number = deps.nowMs ?? ((): number => Date.now());
     const pageProtocol =
         deps.pageProtocol ?? doc.defaultView?.location.protocol ?? '';
@@ -1436,6 +1443,7 @@ export function mountSettingsApp(
             '#remote-fwd-btn',
             HTMLButtonElement
         ),
+        remoteInfoBar: requireElement(doc, '.remoteInfoBar'),
         remoteNextButton: requireTypedElement(
             doc,
             '#remote-next-btn',
@@ -1662,6 +1670,16 @@ export function mountSettingsApp(
         ),
         username: requireTypedElement(doc, '#username', HTMLInputElement)
     };
+    const remoteReadOnlyNotice = doc.createElement('div');
+
+    remoteReadOnlyNotice.id = 'remote-readonly-notice';
+    remoteReadOnlyNotice.className = 'reachabilityItem reachabilityWarn d-none';
+    remoteReadOnlyNotice.setAttribute('role', 'status');
+    remoteReadOnlyNotice.setAttribute('aria-live', 'polite');
+    elements.remoteInfoBar.insertAdjacentElement(
+        'afterend',
+        remoteReadOnlyNotice
+    );
 
     let activeAbort: AbortController | null = null;
     let activeLocale: SupportedLocale = 'en';
@@ -1675,6 +1693,7 @@ export function mountSettingsApp(
     let loadedDto: DisplayPreferencesDto | null = null;
     let loadedServerConfig: Readonly<Record<string, unknown>> | null = null;
     let pageHideAttached = false;
+    let remoteSessionErrorNote: string | undefined;
     let remoteSessions: readonly ActiveRemoteSession[] = Object.freeze([]);
     let savedDeviceProfiles: DeviceProfileMap = Object.freeze({});
     let savedGlobalPrefs: ReceiverPreferences = DEFAULT_RECEIVER_PREFERENCES;
@@ -1839,7 +1858,7 @@ export function mountSettingsApp(
 
     const syncInteractiveControls = (): void => {
         const selectedRemote = getSelectedRemoteSession();
-        const hasRemoteSelection = selectedRemote !== null;
+        const canRemoteControl = selectedRemote?.supportsRemoteControl === true;
         const hasAudioStreams = (selectedRemote?.audioStreams.length ?? 0) > 0;
         const hasSubtitleStreams =
             (selectedRemote?.subtitleStreams.length ?? 0) > 0;
@@ -1866,27 +1885,26 @@ export function mountSettingsApp(
         elements.remoteDisconnectButton.disabled = busy;
         elements.remoteCreateProfileButton.disabled =
             busy || !(selectedRemote?.summary.hasDeviceName ?? false);
-        elements.remotePrevButton.disabled = busy || !hasRemoteSelection;
-        elements.remoteBackButton.disabled = busy || !hasRemoteSelection;
-        elements.remotePlayPauseButton.disabled = busy || !hasRemoteSelection;
-        elements.remoteStopButton.disabled = busy || !hasRemoteSelection;
-        elements.remoteFwdButton.disabled = busy || !hasRemoteSelection;
-        elements.remoteNextButton.disabled = busy || !hasRemoteSelection;
-        elements.remoteAudioSelect.disabled = busy || !hasAudioStreams;
-        elements.remoteSubtitleSelect.disabled = busy || !hasSubtitleStreams;
-        elements.remoteSubOffsetBackButton.disabled =
-            busy || !hasRemoteSelection;
+        elements.remotePrevButton.disabled = busy || !canRemoteControl;
+        elements.remoteBackButton.disabled = busy || !canRemoteControl;
+        elements.remotePlayPauseButton.disabled = busy || !canRemoteControl;
+        elements.remoteStopButton.disabled = busy || !canRemoteControl;
+        elements.remoteFwdButton.disabled = busy || !canRemoteControl;
+        elements.remoteNextButton.disabled = busy || !canRemoteControl;
+        elements.remoteAudioSelect.disabled =
+            busy || !canRemoteControl || !hasAudioStreams;
+        elements.remoteSubtitleSelect.disabled =
+            busy || !canRemoteControl || !hasSubtitleStreams;
+        elements.remoteSubOffsetBackButton.disabled = busy || !canRemoteControl;
         elements.remoteSubOffsetResetButton.disabled =
-            busy || !hasRemoteSelection;
-        elements.remoteSubOffsetFwdButton.disabled =
-            busy || !hasRemoteSelection;
-        elements.remotePreviewButton.disabled = busy || !hasRemoteSelection;
-        elements.remoteRevertPreviewButton.disabled =
-            busy || !hasRemoteSelection;
-        elements.remoteReloadButton.disabled = busy || !hasRemoteSelection;
-        elements.remoteStatsButton.disabled = busy || !hasRemoteSelection;
-        elements.remoteSleepSelect.disabled = busy || !hasRemoteSelection;
-        elements.remoteSleepApplyButton.disabled = busy || !hasRemoteSelection;
+            busy || !canRemoteControl;
+        elements.remoteSubOffsetFwdButton.disabled = busy || !canRemoteControl;
+        elements.remotePreviewButton.disabled = busy || !canRemoteControl;
+        elements.remoteRevertPreviewButton.disabled = busy || !canRemoteControl;
+        elements.remoteReloadButton.disabled = busy || !canRemoteControl;
+        elements.remoteStatsButton.disabled = busy || !canRemoteControl;
+        elements.remoteSleepSelect.disabled = busy || !canRemoteControl;
+        elements.remoteSleepApplyButton.disabled = busy || !canRemoteControl;
     };
 
     const setBusy = (nextBusy: boolean): void => {
@@ -2045,30 +2063,44 @@ export function mountSettingsApp(
             : '-1';
     };
 
+    const formatRemoteSessionOptionLabel = (
+        entry: ActiveRemoteSession
+    ): string =>
+        entry.supportsRemoteControl
+            ? entry.summary.label
+            : `${entry.summary.label} — ${ts('remoteReadOnlyTag', activeLocale)}`;
+
     const renderRemoteSessionInfo = (errorNote?: string): void => {
         const selectedRemote = getSelectedRemoteSession();
 
         if (selectedRemote) {
             elements.remoteSessionInfo.textContent =
                 selectedRemote.summary.detail;
+
+            if (selectedRemote.supportsRemoteControl) {
+                remoteReadOnlyNotice.textContent = '';
+                remoteReadOnlyNotice.classList.add('d-none');
+            } else {
+                remoteReadOnlyNotice.textContent = ts(
+                    'remoteReadOnlyNotice',
+                    activeLocale
+                );
+                remoteReadOnlyNotice.classList.remove('d-none');
+            }
         } else {
             elements.remoteSessionInfo.textContent =
                 errorNote ??
                 'Start casting with the TinkerNorth receiver on a Chromecast, then click Refresh TVs.';
+            remoteReadOnlyNotice.textContent = '';
+            remoteReadOnlyNotice.classList.add('d-none');
         }
 
         renderRemoteTrackPickers();
         syncInteractiveControls();
     };
 
-    const renderRemoteSessions = (
-        sessions: readonly JellyfinSessionSummary[],
-        errorNote?: string
-    ): void => {
+    const renderRemoteSessionOptions = (): void => {
         const previousId = elements.remoteSessionSelect.value;
-
-        remoteSessions = normalizeRemoteSessions(sessions);
-
         const [firstSession] = remoteSessions;
 
         if (!firstSession) {
@@ -2079,27 +2111,37 @@ export function mountSettingsApp(
             emptyOption.textContent = ts('remoteNoTvsOption', activeLocale);
             elements.remoteSessionSelect.replaceChildren(emptyOption);
             elements.remoteSessionSelect.value = '';
-        } else {
-            const options = remoteSessions.map((entry) => {
-                const option = doc.createElement('option');
 
-                option.value = entry.id;
-                option.textContent = entry.summary.label;
-
-                return option;
-            });
-
-            elements.remoteSessionSelect.replaceChildren(...options);
-
-            const stillPresent = remoteSessions.some(
-                (entry) => entry.id === previousId
-            );
-
-            elements.remoteSessionSelect.value = stillPresent
-                ? previousId
-                : firstSession.id;
+            return;
         }
 
+        const options = remoteSessions.map((entry) => {
+            const option = doc.createElement('option');
+
+            option.value = entry.id;
+            option.textContent = formatRemoteSessionOptionLabel(entry);
+
+            return option;
+        });
+
+        elements.remoteSessionSelect.replaceChildren(...options);
+
+        const stillPresent = remoteSessions.some(
+            (entry) => entry.id === previousId
+        );
+
+        elements.remoteSessionSelect.value = stillPresent
+            ? previousId
+            : firstSession.id;
+    };
+
+    const renderRemoteSessions = (
+        sessions: readonly JellyfinSessionSummary[],
+        errorNote?: string
+    ): void => {
+        remoteSessionErrorNote = errorNote;
+        remoteSessions = normalizeRemoteSessions(sessions);
+        renderRemoteSessionOptions();
         renderRemoteSessionInfo(errorNote);
     };
 
@@ -2223,6 +2265,8 @@ export function mountSettingsApp(
         applySettingsLocaleToDocument(doc, activeLocale);
         renderProfileSelector();
         renderServerSetup(loadedServerConfig);
+        renderRemoteSessionOptions();
+        renderRemoteSessionInfo(remoteSessionErrorNote);
 
         if (persist) {
             writeStoredLocale(doc, normalizedPref);
@@ -2886,7 +2930,7 @@ export function mountSettingsApp(
         activeSession: ConnectedSession
     ): LiveRemoteHandle =>
         Object.freeze({
-            client: createJellyfinClient(
+            client: createClient(
                 {
                     accessToken: activeSession.accessToken,
                     clientVersion,
@@ -3347,7 +3391,7 @@ export function mountSettingsApp(
 
                 renderProfileSelector();
 
-                if (activeLiveRemote && selectedRemote) {
+                if (activeLiveRemote && selectedRemote?.supportsRemoteControl) {
                     let reloadPushed = false;
 
                     try {
@@ -3476,7 +3520,7 @@ export function mountSettingsApp(
     ): void => {
         const selectedRemote = getSelectedRemoteSession();
 
-        if (busy || !liveRemote || !selectedRemote) {
+        if (busy || !liveRemote || !selectedRemote?.supportsRemoteControl) {
             callbacks?.onError?.();
 
             return;
@@ -3529,7 +3573,7 @@ export function mountSettingsApp(
     ): void => {
         const selectedRemote = getSelectedRemoteSession();
 
-        if (busy || !liveRemote || !selectedRemote) {
+        if (busy || !liveRemote || !selectedRemote?.supportsRemoteControl) {
             return;
         }
 
@@ -3764,7 +3808,11 @@ export function mountSettingsApp(
             : savedGlobalPrefs;
 
     const handleRemotePreviewClick = (): void => {
-        if (busy || !liveRemote || !getSelectedRemoteSession()) {
+        if (
+            busy ||
+            !liveRemote ||
+            !getSelectedRemoteSession()?.supportsRemoteControl
+        ) {
             return;
         }
 
@@ -4233,7 +4281,9 @@ export function mountSettingsApp(
             loadedServerConfig = null;
             savedGlobalPrefs = DEFAULT_RECEIVER_PREFERENCES;
             savedDeviceProfiles = Object.freeze({});
+            remoteSessionErrorNote = undefined;
             remoteSessions = Object.freeze([]);
+            remoteReadOnlyNotice.remove();
             hideQuickConnectCodeBox();
             renderDiagnosticList(elements.reachabilityResults, []);
             renderDiagnosticList(elements.preferencesDiagnostics, []);
