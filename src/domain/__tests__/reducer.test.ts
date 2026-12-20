@@ -1,10 +1,17 @@
 import { describe, expect, test } from 'vitest';
 import type { JellyfinAuthContext } from '../../jellyfin/client';
 import type { JellyfinItem, MediaSourceInfo } from '../../jellyfin/types';
+import { buildPlaybackStats } from '../formatting';
 import { buildStreamInfo } from '../mediaSource';
 import { buildMediaLoadSpec } from '../metadata';
 import { reduceReceiver } from '../reducer';
 import { createInitialState, type ReceiverState } from '../state';
+
+const CANCEL_ERROR_TIMERS = [
+    { timerId: 'error_return', type: 'CancelOverlayTimer' },
+    { timerId: 'network_retry', type: 'CancelOverlayTimer' },
+    { timerId: 'skip_next', type: 'CancelOverlayTimer' }
+] as const;
 
 const AUTH: JellyfinAuthContext = Object.freeze({
     accessToken: 'token-1',
@@ -412,10 +419,13 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(subOn.state.session.subtitleStreamIndex).toBe(2);
+        expect(subOn.state.osdToast?.kind).toBe('subtitle');
+        expect(subOn.state.osdToast?.label).toBe('English');
         expect(subOn.effects).toStrictEqual([
             { appearance: null, trackIndex: 2, type: 'ApplyTextTrack' },
             { type: 'ClearClientSubtitle' },
-            { type: 'ClearFontAttachments' }
+            { type: 'ClearFontAttachments' },
+            { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
         ]);
 
         const subOff = reduceReceiver(
@@ -429,10 +439,12 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(subOff.state.session.subtitleStreamIndex).toBe(-1);
+        expect(subOff.state.osdToast?.label).toBe('Subtitles Off');
         expect(subOff.effects).toStrictEqual([
             { appearance: null, trackIndex: null, type: 'ApplyTextTrack' },
             { type: 'ClearClientSubtitle' },
-            { type: 'ClearFontAttachments' }
+            { type: 'ClearFontAttachments' },
+            { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
         ]);
 
         const subBurn = reduceReceiver(
@@ -545,6 +557,7 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(detailsReq.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { itemId: 'movie-a', type: 'ResolveDetails' }
         ]);
 
@@ -598,7 +611,10 @@ describe('reduceReceiver FSM', () => {
                 { currentMediaTimeSec: 0, type: 'IdentifyRequested' },
                 100
             ).effects
-        ).toStrictEqual([{ type: 'StartBackdropRotation' }]);
+        ).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
+            { type: 'StartBackdropRotation' }
+        ]);
 
         expect(
             reduceReceiver(
@@ -655,7 +671,9 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(shuf.state.phase).toBe('resolving');
-        expect(shuf.effects[1]?.type).toBe('ResolveShuffle');
+        expect(shuf.effects.some((e) => e.type === 'ResolveShuffle')).toBe(
+            true
+        );
 
         const mix = reduceReceiver(
             authState,
@@ -667,7 +685,9 @@ describe('reduceReceiver FSM', () => {
             400
         );
 
-        expect(mix.effects[1]?.type).toBe('ResolveInstantMix');
+        expect(mix.effects.some((e) => e.type === 'ResolveInstantMix')).toBe(
+            true
+        );
 
         const emptyResolved = reduceReceiver(
             mix.state,
@@ -696,7 +716,10 @@ describe('reduceReceiver FSM', () => {
         expect(connFail.state.errorBanner).toBe(
             'HTTPS connection to Jellyfin failed. Verify a publicly trusted certificate (not self-signed) and CORS.'
         );
+        expect(connFail.state.recoveryError?.kind).toBe('network');
+        expect(connFail.state.recoveryError?.retryAttempt).toBe(1);
         expect(connFail.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -708,6 +731,11 @@ describe('reduceReceiver FSM', () => {
                     type: 'connectionerror'
                 },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 3_000,
+                timerId: 'network_retry',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
 
@@ -861,6 +889,11 @@ describe('reduceReceiver FSM', () => {
 
         activeState = reduceReceiver(
             activeState,
+            { itemId: 'movie-a', type: 'DisplayContentRequested' },
+            1_040
+        ).state;
+        activeState = reduceReceiver(
+            activeState,
             {
                 details: {
                     backdropUrl: 'https://jf/bd.jpg',
@@ -944,26 +977,30 @@ describe('reduceReceiver FSM', () => {
         expect(activeShutdown.state.queue.items).toStrictEqual([]);
         expect(activeShutdown.state.session.itemId).toBeNull();
         expect(activeShutdown.state.loadGeneration).toBe(preShutdownGen + 1);
-        expect(activeShutdown.effects).toHaveLength(8);
-        expect(activeShutdown.effects[0]).toStrictEqual({
+        expect(activeShutdown.effects).toHaveLength(12);
+        expect(activeShutdown.effects.slice(0, 4)).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
+            { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' }
+        ]);
+        expect(activeShutdown.effects[4]).toStrictEqual({
             type: 'StopBackdropRotation'
         });
-        expect(activeShutdown.effects[1]).toStrictEqual({
+        expect(activeShutdown.effects[5]).toStrictEqual({
             type: 'StopTranscoderPing'
         });
-        expect(activeShutdown.effects[2]).toStrictEqual({
+        expect(activeShutdown.effects[6]).toStrictEqual({
             type: 'ClearClientSubtitle'
         });
-        expect(activeShutdown.effects[3]).toStrictEqual({
+        expect(activeShutdown.effects[7]).toStrictEqual({
             type: 'ClearFontAttachments'
         });
-        expect(activeShutdown.effects[4]).toStrictEqual({
+        expect(activeShutdown.effects[8]).toStrictEqual({
             type: 'ClearTrickplayCache'
         });
-        expect(activeShutdown.effects[5]).toStrictEqual({
+        expect(activeShutdown.effects[9]).toStrictEqual({
             type: 'DisconnectWebSocket'
         });
-        expect(activeShutdown.effects[6]).toMatchObject({
+        expect(activeShutdown.effects[10]).toMatchObject({
             keepalive: true,
             params: {
                 IsPaused: false,
@@ -973,7 +1010,7 @@ describe('reduceReceiver FSM', () => {
             },
             type: 'ReportStopped'
         });
-        expect(activeShutdown.effects[7]).toStrictEqual({
+        expect(activeShutdown.effects[11]).toStrictEqual({
             keepalive: true,
             playSessionId: 'ps-prog-shutdown',
             type: 'StopActiveEncodings'
@@ -1006,12 +1043,12 @@ describe('reduceReceiver FSM', () => {
             3_100
         );
 
-        expect(pausedShutdown.effects[6]).toMatchObject({
+        expect(pausedShutdown.effects[10]).toMatchObject({
             keepalive: true,
             params: { IsPaused: true, PositionTicks: 400_000_000 },
             type: 'ReportStopped'
         });
-        expect(pausedShutdown.effects[7]).toStrictEqual({
+        expect(pausedShutdown.effects[11]).toStrictEqual({
             keepalive: true,
             playSessionId: 'ps-dp-shut',
             type: 'StopActiveEncodings'
@@ -1025,6 +1062,10 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(noSessionIdShutdown.effects.map((e) => e.type)).toStrictEqual([
+            'CancelOverlayTimer',
+            'CancelOverlayTimer',
+            'CancelOverlayTimer',
+            'CancelOverlayTimer',
             'StopBackdropRotation',
             'StopTranscoderPing',
             'ClearClientSubtitle',
@@ -1034,8 +1075,13 @@ describe('reduceReceiver FSM', () => {
             'ReportStopped'
         ]);
 
-        const idleWithDetails = reduceReceiver(
+        const idleWithDetailsReq = reduceReceiver(
             createInitialState(),
+            { itemId: 'movie-a', type: 'DisplayContentRequested' },
+            3_950
+        ).state;
+        const idleWithDetails = reduceReceiver(
+            idleWithDetailsReq,
             {
                 details: {
                     backdropUrl: null,
@@ -1060,6 +1106,8 @@ describe('reduceReceiver FSM', () => {
             idleWithDetails.loadGeneration + 1
         );
         expect(idleShutdown.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
+            { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
             { type: 'StopBackdropRotation' },
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
@@ -1089,6 +1137,8 @@ describe('reduceReceiver FSM', () => {
             resolving.loadGeneration + 1
         );
         expect(resolvingShutdown.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
+            { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
             { type: 'StopBackdropRotation' },
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
@@ -1282,6 +1332,10 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(nativeCafStop.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
+            { timerId: 'buffering', type: 'CancelOverlayTimer' },
+            { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
+            { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -1384,8 +1438,11 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(idlePlayingEvent.state.phase).toBe('playing');
+        expect(idlePlayingEvent.state.hasRenderedFirstFrame).toBe(true);
         expect(idlePlayingEvent.effects).toStrictEqual([
-            { type: 'StopBackdropRotation' }
+            { type: 'StopBackdropRotation' },
+            { timerId: 'buffering', type: 'CancelOverlayTimer' },
+            { timerId: 'pause_dim', type: 'CancelOverlayTimer' }
         ]);
 
         const idlePausedEvent = reduceReceiver(
@@ -1408,6 +1465,7 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(idleError.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -1415,6 +1473,11 @@ describe('reduceReceiver FSM', () => {
             {
                 message: { message: 'PlaybackError', type: 'playbackerror' },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 60_000,
+                timerId: 'error_return',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
         expect(idleError.state.errorBanner).toBe(
@@ -1546,7 +1609,7 @@ describe('reduceReceiver FSM', () => {
             260
         );
 
-        expect(emptyResolveWhileActive.state.phase).toBe('playing');
+        expect(emptyResolveWhileActive.state.phase).toBe('idle');
         expect(emptyResolveWhileActive.state.pendingItem).toBeNull();
 
         const switchDirectToDirect = reduceReceiver(
@@ -1738,6 +1801,7 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(directFallbackFailed.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -1746,11 +1810,17 @@ describe('reduceReceiver FSM', () => {
             {
                 message: { message: 'PlaybackError', type: 'playbackerror' },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 60_000,
+                timerId: 'error_return',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
         expect(directFallbackFailed.state.errorBanner).toBe(
             'Playback failed (MediaError)'
         );
+        expect(directFallbackFailed.state.recoveryError?.kind).toBe('fatal');
 
         const activePlaybackFail = reduceReceiver(
             fallbackFromDirectWithMeta.state,
@@ -1769,6 +1839,7 @@ describe('reduceReceiver FSM', () => {
         );
         expect(activePlaybackFail.state.session.isChangingStream).toBe(false);
         expect(activePlaybackFail.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -1780,6 +1851,11 @@ describe('reduceReceiver FSM', () => {
                     type: 'playbackerror'
                 },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 60_000,
+                timerId: 'error_return',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
 
@@ -2180,7 +2256,8 @@ describe('reduceReceiver FSM', () => {
                 type: 'LoadClientSubtitle',
                 url: 'https://jellyfin.example/subs/jp.ass'
             },
-            { type: 'ClearFontAttachments' }
+            { type: 'ClearFontAttachments' },
+            { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
         ]);
 
         const switchToVtt = reduceReceiver(
@@ -2197,7 +2274,8 @@ describe('reduceReceiver FSM', () => {
         expect(switchToVtt.effects).toStrictEqual([
             { appearance: null, trackIndex: 2, type: 'ApplyTextTrack' },
             { type: 'ClearClientSubtitle' },
-            { type: 'ClearFontAttachments' }
+            { type: 'ClearFontAttachments' },
+            { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
         ]);
 
         const loadCompleteVtt = reduceReceiver(
@@ -2586,7 +2664,12 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(manualSkipRecap.effects).toStrictEqual([
-            { positionSec: 150, type: 'PlayerSeek' }
+            { positionSec: 150, type: 'PlayerSeek' },
+            {
+                delayMs: 3_500,
+                timerId: 'segment_toast',
+                type: 'ScheduleOverlayTimer'
+            }
         ]);
         expect(manualSkipRecap.state.segmentToast).toStrictEqual({
             expiresAtMs: 7_000,
@@ -2753,7 +2836,12 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(skipLiveZeroDuration.effects).toStrictEqual([
-            { positionSec: 50, type: 'PlayerSeek' }
+            { positionSec: 50, type: 'PlayerSeek' },
+            {
+                delayMs: 3_500,
+                timerId: 'segment_toast',
+                type: 'ScheduleOverlayTimer'
+            }
         ]);
     });
 
@@ -2918,9 +3006,14 @@ describe('reduceReceiver FSM', () => {
 
         expect(progSeeked.state.trickplayPreview?.timestampSec).toBe(45);
         expect(progSeeked.state.trickplayVisibleUntilMs).toBe(9_000);
-        expect(progSeeked.effects.at(-1)).toStrictEqual({
+        expect(progSeeked.effects).toContainEqual({
             type: 'FetchTrickplayTile',
             url: tile0Url
+        });
+        expect(progSeeked.effects).toContainEqual({
+            delayMs: 3_000,
+            timerId: 'trickplay',
+            type: 'ScheduleOverlayTimer'
         });
 
         const progTileLoaded = reduceReceiver(
@@ -3034,6 +3127,7 @@ describe('reduceReceiver FSM', () => {
             'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.'
         );
         expect(loopbackFail.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -3045,6 +3139,11 @@ describe('reduceReceiver FSM', () => {
                     type: 'connectionerror'
                 },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 3_000,
+                timerId: 'network_retry',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
 
@@ -3067,6 +3166,7 @@ describe('reduceReceiver FSM', () => {
             'Timed out connecting to Jellyfin. Verify the server is reachable from your Chromecast.'
         );
         expect(timeoutFail.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -3078,6 +3178,11 @@ describe('reduceReceiver FSM', () => {
                     type: 'connectionerror'
                 },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 3_000,
+                timerId: 'network_retry',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
 
@@ -3100,6 +3205,7 @@ describe('reduceReceiver FSM', () => {
             'Jellyfin rejected authentication (HTTP 401). Reconnect in your Jellyfin app.'
         );
         expect(httpAuthFail.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -3110,6 +3216,11 @@ describe('reduceReceiver FSM', () => {
                     type: 'playbackerror'
                 },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 60_000,
+                timerId: 'error_return',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
 
@@ -3131,6 +3242,7 @@ describe('reduceReceiver FSM', () => {
             'Playback failed (NoCompatibleStream)'
         );
         expect(codeFail.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -3141,6 +3253,11 @@ describe('reduceReceiver FSM', () => {
                     type: 'playbackerror'
                 },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 60_000,
+                timerId: 'error_return',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
 
@@ -3195,6 +3312,7 @@ describe('reduceReceiver FSM', () => {
         expect(activeTxFail.state.segmentToast).toBeNull();
         expect(activeTxFail.state.upNextCountdownSec).toBeNull();
         expect(activeTxFail.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -3206,6 +3324,11 @@ describe('reduceReceiver FSM', () => {
                     type: 'playbackerror'
                 },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 60_000,
+                timerId: 'error_return',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
 
@@ -3230,6 +3353,7 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(txNoSessionFail.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -3240,6 +3364,11 @@ describe('reduceReceiver FSM', () => {
                     type: 'playbackerror'
                 },
                 type: 'BroadcastBus'
+            },
+            {
+                delayMs: 60_000,
+                timerId: 'error_return',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
     });
@@ -3768,10 +3897,12 @@ describe('reduceReceiver FSM', () => {
         expect(jumped.effects.some((e) => e.type === 'SyncCastQueue')).toBe(
             false
         );
-        expect(jumped.effects[0]).toStrictEqual({
+        expect(jumped.effects).toContainEqual({
             type: 'StopBackdropRotation'
         });
-        expect(jumped.effects[1]).toMatchObject({
+        expect(
+            jumped.effects.find((e) => e.type === 'ResolvePlayback')
+        ).toMatchObject({
             item: movieD,
             type: 'ResolvePlayback'
         });
@@ -3842,7 +3973,11 @@ describe('reduceReceiver FSM', () => {
         expect(
             removedActiveWithNext.state.queue.items.map((i) => i.Id)
         ).toStrictEqual(['movie-c', 'movie-d']);
-        expect(removedActiveWithNext.effects[2]).toMatchObject({
+        expect(
+            removedActiveWithNext.effects.find(
+                (e) => e.type === 'ResolvePlayback'
+            )
+        ).toMatchObject({
             item: movieC,
             type: 'ResolvePlayback'
         });
@@ -3882,7 +4017,9 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(wrappedPrev.state.queue.currentIndex).toBe(1);
-        expect(wrappedPrev.effects[1]).toMatchObject({
+        expect(
+            wrappedPrev.effects.find((e) => e.type === 'ResolvePlayback')
+        ).toMatchObject({
             item: MOVIE_B,
             type: 'ResolvePlayback'
         });
@@ -4161,6 +4298,11 @@ describe('reduceReceiver FSM', () => {
             {
                 type: 'FetchTrickplayTile',
                 url: 'https://jellyfin.example/Videos/movie-a/Trickplay/320/0.jpg?mediaSourceId=src-direct'
+            },
+            {
+                delayMs: 3_000,
+                timerId: 'trickplay',
+                type: 'ScheduleOverlayTimer'
             }
         ]);
 
@@ -4355,7 +4497,8 @@ describe('reduceReceiver FSM', () => {
         expect(clampedSlow.state.playbackRate).toBe(0.5);
         expect(clampedSlow.state.session.playbackRate).toBe(0.5);
         expect(clampedSlow.effects).toStrictEqual([
-            { playbackRate: 0.5, type: 'SetPlayerPlaybackRate' }
+            { playbackRate: 0.5, type: 'SetPlayerPlaybackRate' },
+            { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
         ]);
 
         const clampedFast = reduceReceiver(
@@ -4777,6 +4920,7 @@ describe('reduceReceiver FSM', () => {
         expect(resumed.state.statsVisible).toBe(true);
         expect(resumed.state.queue.currentIndex).toBe(1);
         expect(resumed.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { auth: AUTH, type: 'ConnectWebSocket' },
             {
                 serverKey: 'https://jellyfin.example|token-1',
@@ -4820,6 +4964,7 @@ describe('reduceReceiver FSM', () => {
 
         expect(resumedEmpty.state.phase).toBe('idle');
         expect(resumedEmpty.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { auth: AUTH, type: 'ConnectWebSocket' },
             {
                 serverKey: 'https://jellyfin.example|token-1',
@@ -4857,7 +5002,12 @@ describe('reduceReceiver FSM', () => {
 
         expect(nativeRate.state.playbackRate).toBe(1.5);
         expect(nativeRate.state.session.playbackRate).toBe(1.5);
-        expect(nativeRate.effects).toStrictEqual([]);
+        expect(
+            nativeRate.effects.some((e) => e.type === 'SetPlayerPlaybackRate')
+        ).toBe(false);
+        expect(nativeRate.effects).toStrictEqual([
+            { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
+        ]);
 
         const senderRate = reduceReceiver(
             nativeRate.state,
@@ -4871,7 +5021,8 @@ describe('reduceReceiver FSM', () => {
 
         expect(senderRate.state.playbackRate).toBe(2);
         expect(senderRate.effects).toStrictEqual([
-            { playbackRate: 2, type: 'SetPlayerPlaybackRate' }
+            { playbackRate: 2, type: 'SetPlayerPlaybackRate' },
+            { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
         ]);
 
         const prevPastDuplicate = reduceReceiver(
@@ -4907,7 +5058,11 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(startedFromInserted.state.queue.currentIndex).toBe(0);
-        expect(startedFromInserted.effects[1]).toMatchObject({
+        expect(
+            startedFromInserted.effects.find(
+                (e) => e.type === 'ResolvePlayback'
+            )
+        ).toMatchObject({
             item: MOVIE_A,
             type: 'ResolvePlayback'
         });
@@ -4983,7 +5138,9 @@ describe('reduceReceiver FSM', () => {
         expect(skipOutroNext.effects.some((e) => e.type === 'PlayerSeek')).toBe(
             false
         );
-        expect(skipOutroNext.effects[1]).toMatchObject({
+        expect(
+            skipOutroNext.effects.find((e) => e.type === 'ResolvePlayback')
+        ).toMatchObject({
             item: ep2,
             type: 'ResolvePlayback'
         });
@@ -5079,7 +5236,12 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(skipSoloDirect.effects).toStrictEqual([
-            { positionSec: 299.5, type: 'PlayerSeek' }
+            { positionSec: 299.5, type: 'PlayerSeek' },
+            {
+                delayMs: 3_500,
+                timerId: 'segment_toast',
+                type: 'ScheduleOverlayTimer'
+            }
         ]);
         expect(skipSoloDirect.state.segmentToast?.label).toBe(
             'Skipped Credits'
@@ -5113,7 +5275,12 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(skipSoloZero.effects).toStrictEqual([
-            { positionSec: 120, type: 'PlayerSeek' }
+            { positionSec: 120, type: 'PlayerSeek' },
+            {
+                delayMs: 3_500,
+                timerId: 'segment_toast',
+                type: 'ScheduleOverlayTimer'
+            }
         ]);
 
         const soloProgressive = reduceReceiver(
@@ -5323,8 +5490,31 @@ describe('reduceReceiver FSM', () => {
             false
         );
 
-        const resumedWithSubDisabled = reduceReceiver(
+        const reloadedWithSubDisabled = reduceReceiver(
             firstSubFail.state,
+            {
+                currentMediaTimeSec: 20,
+                generation: firstSubFail.state.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-dv-sub-reload',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        dvAssSource,
+                        200_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: dvAssSource,
+                type: 'PlaybackReady'
+            },
+            1_050
+        ).state;
+        const resumedWithSubDisabled = reduceReceiver(
+            reloadedWithSubDisabled,
             { currentMediaTimeSec: 20, type: 'PlayerPlaying' },
             1_100
         ).state;
@@ -5563,6 +5753,7 @@ describe('reduceReceiver FSM', () => {
         expect(resumeToIdleFromLiveTx.state.phase).toBe('idle');
         expect(resumeToIdleFromLiveTx.state.session.itemId).toBeNull();
         expect(resumeToIdleFromLiveTx.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -5596,7 +5787,8 @@ describe('reduceReceiver FSM', () => {
 
         expect(resumeToItemFromLiveTx.state.phase).toBe('resolving');
         expect(resumeToItemFromLiveTx.state.session.itemId).toBeNull();
-        expect(resumeToItemFromLiveTx.effects.slice(0, 6)).toStrictEqual([
+        expect(resumeToItemFromLiveTx.effects.slice(0, 9)).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -5666,6 +5858,7 @@ describe('reduceReceiver FSM', () => {
         );
 
         expect(resumeFromDirectNoTx.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
@@ -5677,5 +5870,2204 @@ describe('reduceReceiver FSM', () => {
             },
             { currentIndex: -1, items: [], type: 'SyncCastQueue' }
         ]);
+    });
+
+    test('handles BootStageChanged, DisplayContent skeleton & DetailsLoadFailed, auth error clearing, Identify cleanup, and Shutdown fade', () => {
+        const boot0 = createInitialState('starting');
+        const bootCheck = reduceReceiver(
+            boot0,
+            { stage: 'checking_tv', type: 'BootStageChanged' },
+            100
+        );
+
+        expect(bootCheck.state.bootStage).toBe('checking_tv');
+        expect(bootCheck.effects).toStrictEqual([]);
+
+        const bootReadyUnauth = reduceReceiver(
+            bootCheck.state,
+            { stage: 'ready', type: 'BootStageChanged' },
+            200
+        );
+
+        expect(bootReadyUnauth.state.bootStage).toBe('ready');
+        expect(bootReadyUnauth.effects).toStrictEqual([]);
+
+        const authedBooting = reduceReceiver(
+            bootCheck.state,
+            { auth: AUTH, type: 'Authenticate' },
+            250
+        ).state;
+        const bootReadyAuthed = reduceReceiver(
+            authedBooting,
+            { stage: 'ready', type: 'BootStageChanged' },
+            300
+        );
+
+        expect(bootReadyAuthed.state.bootStage).toBe('ready');
+        expect(bootReadyAuthed.effects).toStrictEqual([
+            { type: 'StartBackdropRotation' }
+        ]);
+
+        const bootReadyFanartOff = reduceReceiver(
+            {
+                ...authedBooting,
+                preferences: {
+                    ...authedBooting.preferences,
+                    showAmbientFanart: false
+                }
+            },
+            { stage: 'ready', type: 'BootStageChanged' },
+            310
+        );
+
+        expect(bootReadyFanartOff.effects).toStrictEqual([]);
+
+        const bootReadyWhilePlaying = reduceReceiver(
+            {
+                ...playingState(MOVIE_A, DIRECT_SOURCE, 'ps-boot'),
+                bootStage: 'contacting_jellyfin'
+            },
+            { stage: 'ready', type: 'BootStageChanged' },
+            320
+        );
+
+        expect(bootReadyWhilePlaying.effects).toStrictEqual([]);
+
+        const authFailPlay = reduceReceiver(
+            bootReadyAuthed.state,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            400
+        ).state;
+        const authFailed = reduceReceiver(
+            authFailPlay,
+            {
+                errorCode: 'Unauthorized',
+                generation: authFailPlay.loadGeneration,
+                httpStatus: 401,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            },
+            410
+        );
+
+        expect(authFailed.state.recoveryError?.kind).toBe('auth');
+
+        const reauthedSameKey = reduceReceiver(
+            authFailed.state,
+            { auth: AUTH, type: 'Authenticate' },
+            420
+        );
+
+        expect(reauthedSameKey.state.recoveryError).toBeNull();
+        expect(reauthedSameKey.state.errorBanner).toBeNull();
+        expect(reauthedSameKey.effects).toStrictEqual([...CANCEL_ERROR_TIMERS]);
+
+        const reauthedNewKey = reduceReceiver(
+            authFailed.state,
+            {
+                auth: { ...AUTH, accessToken: 'token-fresh' },
+                type: 'Authenticate'
+            },
+            430
+        );
+
+        expect(reauthedNewKey.state.recoveryError).toBeNull();
+        expect(reauthedNewKey.effects).toContainEqual({
+            timerId: 'error_return',
+            type: 'CancelOverlayTimer'
+        });
+        expect(reauthedNewKey.effects).toContainEqual({
+            auth: { ...AUTH, accessToken: 'token-fresh' },
+            type: 'ConnectWebSocket'
+        });
+
+        const detailsReqFromErr = reduceReceiver(
+            authFailed.state,
+            { itemId: 'movie-a', type: 'DisplayContentRequested' },
+            500
+        );
+
+        expect(detailsReqFromErr.state.detailsLoadingItemId).toBe('movie-a');
+        expect(detailsReqFromErr.state.overlayIntent).toBe('details');
+        expect(detailsReqFromErr.state.errorBanner).toBeNull();
+        expect(detailsReqFromErr.state.recoveryError).toBeNull();
+
+        const wrongDetailsFail = reduceReceiver(
+            detailsReqFromErr.state,
+            { itemId: 'other-id', type: 'DetailsLoadFailed' },
+            510
+        );
+
+        expect(wrongDetailsFail.state).toBe(detailsReqFromErr.state);
+
+        const skeletonFail = reduceReceiver(
+            detailsReqFromErr.state,
+            { itemId: 'movie-a', type: 'DetailsLoadFailed' },
+            520
+        );
+
+        expect(skeletonFail.state.detailsLoadingItemId).toBeNull();
+        expect(skeletonFail.state.overlayIntent).toBe('waiting');
+
+        const detailsLoaded = reduceReceiver(
+            detailsReqFromErr.state,
+            {
+                details: {
+                    backdropUrl: null,
+                    item: MOVIE_A,
+                    logoUrl: null,
+                    posterUrl: null
+                },
+                type: 'DetailsLoaded'
+            },
+            530
+        );
+
+        expect(detailsLoaded.state.detailsLoadingItemId).toBeNull();
+
+        const secondDetailsReq = reduceReceiver(
+            detailsLoaded.state,
+            { itemId: 'movie-b', type: 'DisplayContentRequested' },
+            540
+        );
+        const secondDetailsFail = reduceReceiver(
+            secondDetailsReq.state,
+            { itemId: 'movie-b', type: 'DetailsLoadFailed' },
+            550
+        );
+
+        expect(secondDetailsFail.state.detailsLoadingItemId).toBeNull();
+        expect(secondDetailsFail.state.overlayIntent).toBe('details');
+
+        const identifyClearsErr = reduceReceiver(
+            authFailed.state,
+            { currentMediaTimeSec: 0, type: 'IdentifyRequested' },
+            600
+        );
+
+        expect(identifyClearsErr.state.errorBanner).toBeNull();
+        expect(identifyClearsErr.state.recoveryError).toBeNull();
+        expect(identifyClearsErr.state.overlayIntent).toBe('waiting');
+        expect(identifyClearsErr.effects).toStrictEqual([
+            ...CANCEL_ERROR_TIMERS,
+            { type: 'StartBackdropRotation' }
+        ]);
+
+        const shutDown = reduceReceiver(
+            secondDetailsReq.state,
+            { currentMediaTimeSec: 0, type: 'ShutdownRequested' },
+            700
+        );
+
+        expect(shutDown.state.isShuttingDown).toBe(true);
+        expect(shutDown.state.detailsLoadingItemId).toBeNull();
+        expect(shutDown.state.syncPlay.groupId).toBeNull();
+    });
+
+    test('handles SenderConnected, SenderDisconnected, WebSocketStatusChanged, and active SystemVolumeChanged OSD toasts', () => {
+        const active = playingState(MOVIE_A, DIRECT_SOURCE, 'ps-conn');
+
+        const connected = reduceReceiver(
+            active,
+            { senderCount: 2, type: 'SenderConnected' },
+            1_000
+        );
+
+        expect(connected.state.connectedSenderCount).toBe(2);
+
+        const clampedNeg = reduceReceiver(
+            connected.state,
+            { senderCount: -3, type: 'SenderConnected' },
+            1_050
+        );
+
+        expect(clampedNeg.state.connectedSenderCount).toBe(0);
+
+        const partialDisconnect = reduceReceiver(
+            connected.state,
+            { senderCount: 1, type: 'SenderDisconnected' },
+            1_100
+        );
+
+        expect(partialDisconnect.state.connectedSenderCount).toBe(1);
+        expect(partialDisconnect.state.osdToast).toBeNull();
+        expect(partialDisconnect.effects).toStrictEqual([]);
+
+        const lastDisconnectPlaying = reduceReceiver(
+            partialDisconnect.state,
+            { senderCount: 0, type: 'SenderDisconnected' },
+            1_200
+        );
+
+        expect(lastDisconnectPlaying.state.connectedSenderCount).toBe(0);
+        expect(lastDisconnectPlaying.state.osdToast).toStrictEqual({
+            accent: 'frost',
+            expiresAtMs: 4_200,
+            kind: 'disconnect',
+            label: 'Controller disconnected · Playback continues'
+        });
+        expect(lastDisconnectPlaying.effects).toStrictEqual([
+            { delayMs: 3_000, timerId: 'osd', type: 'ScheduleOverlayTimer' }
+        ]);
+
+        const pausedState = reduceReceiver(
+            active,
+            { currentMediaTimeSec: 5, type: 'PlayerPaused' },
+            1_250
+        ).state;
+        const disconnectPaused = reduceReceiver(
+            pausedState,
+            { senderCount: 0, type: 'SenderDisconnected' },
+            1_300
+        );
+
+        expect(disconnectPaused.state.osdToast?.kind).toBe('disconnect');
+
+        const bufferingState = reduceReceiver(
+            active,
+            { type: 'PlayerBuffering' },
+            1_350
+        ).state;
+        const disconnectBuffering = reduceReceiver(
+            bufferingState,
+            { senderCount: 0, type: 'SenderDisconnected' },
+            1_400
+        );
+
+        expect(disconnectBuffering.state.osdToast?.kind).toBe('disconnect');
+
+        const disconnectIdle = reduceReceiver(
+            createInitialState(),
+            { senderCount: 0, type: 'SenderDisconnected' },
+            1_450
+        );
+
+        expect(disconnectIdle.state.osdToast).toBeNull();
+        expect(disconnectIdle.effects).toStrictEqual([]);
+
+        const wsReconnecting = reduceReceiver(
+            active,
+            {
+                attempt: 3,
+                status: 'reconnecting',
+                type: 'WebSocketStatusChanged'
+            },
+            1_500
+        );
+
+        expect(wsReconnecting.state.wsStatus).toBe('reconnecting');
+        expect(wsReconnecting.state.wsReconnectAttempt).toBe(3);
+
+        const wsConnected = reduceReceiver(
+            wsReconnecting.state,
+            {
+                attempt: -1,
+                status: 'connected',
+                type: 'WebSocketStatusChanged'
+            },
+            1_550
+        );
+
+        expect(wsConnected.state.wsStatus).toBe('connected');
+        expect(wsConnected.state.wsReconnectAttempt).toBe(0);
+
+        const volUnchanged = reduceReceiver(
+            active,
+            {
+                currentMediaTimeSec: 10,
+                level: 1,
+                muted: false,
+                type: 'SystemVolumeChanged'
+            },
+            1_600
+        );
+
+        expect(volUnchanged.state.osdToast).toBeNull();
+        expect(volUnchanged.effects).toHaveLength(1);
+        expect(volUnchanged.effects[0]?.type).toBe('ReportProgress');
+
+        const volChanged = reduceReceiver(
+            active,
+            {
+                currentMediaTimeSec: 10,
+                level: 0.75,
+                muted: false,
+                type: 'SystemVolumeChanged'
+            },
+            1_650
+        );
+
+        expect(volChanged.state.osdToast).toStrictEqual({
+            accent: 'frost',
+            expiresAtMs: 4_150,
+            kind: 'volume',
+            label: 'Volume 75%'
+        });
+        expect(volChanged.effects).toContainEqual({
+            delayMs: 2_500,
+            timerId: 'osd',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const volMutedUnauth = reduceReceiver(
+            { ...volChanged.state, auth: null },
+            {
+                currentMediaTimeSec: 10,
+                level: 0.75,
+                muted: true,
+                type: 'SystemVolumeChanged'
+            },
+            1_700
+        );
+
+        expect(volMutedUnauth.state.osdToast?.label).toBe('Muted');
+        expect(volMutedUnauth.effects).toStrictEqual([
+            { delayMs: 2_500, timerId: 'osd', type: 'ScheduleOverlayTimer' }
+        ]);
+    });
+
+    test('handles enhanced SyncPlayStateChanged join/update/leave and SyncPlayCommandPending actions', () => {
+        const base = createInitialState();
+        const joinedNamed = reduceReceiver(
+            base,
+            {
+                groupId: 'grp-1',
+                groupName: 'Friday Night',
+                groupState: 'waiting',
+                participants: ['Alice', 'Bob'],
+                type: 'SyncPlayStateChanged'
+            },
+            1_000
+        );
+
+        expect(joinedNamed.state.syncPlayGroupId).toBe('grp-1');
+        expect(joinedNamed.state.syncPlay).toStrictEqual({
+            groupId: 'grp-1',
+            groupName: 'Friday Night',
+            groupState: 'waiting',
+            participants: ['Alice', 'Bob'],
+            pendingSyncUntilMs: null
+        });
+        expect(joinedNamed.state.osdToast).toStrictEqual({
+            accent: 'violet',
+            expiresAtMs: 4_000,
+            kind: 'syncplay',
+            label: 'Joined SyncPlay · Friday Night'
+        });
+        expect(joinedNamed.effects).toStrictEqual([
+            { delayMs: 3_000, timerId: 'osd', type: 'ScheduleOverlayTimer' }
+        ]);
+
+        const pendingPause = reduceReceiver(
+            joinedNamed.state,
+            { action: 'pause', type: 'SyncPlayCommandPending', untilMs: 2_000 },
+            1_200
+        );
+
+        expect(pendingPause.state.syncPlay.pendingSyncUntilMs).toBe(2_000);
+        expect(pendingPause.state.osdToast?.label).toBe(
+            'Paused by watch party'
+        );
+        expect(pendingPause.effects).toStrictEqual([
+            { delayMs: 3_000, timerId: 'osd', type: 'ScheduleOverlayTimer' }
+        ]);
+
+        const pendingSeek = reduceReceiver(
+            pendingPause.state,
+            { action: 'seek', type: 'SyncPlayCommandPending', untilMs: 2_500 },
+            1_300
+        );
+
+        expect(pendingSeek.state.osdToast?.label).toBe('Seeked by watch party');
+
+        const pendingUnpauseFuture = reduceReceiver(
+            pendingSeek.state,
+            {
+                action: 'unpause',
+                type: 'SyncPlayCommandPending',
+                untilMs: 3_200
+            },
+            1_400
+        );
+
+        expect(pendingUnpauseFuture.state.syncPlay.pendingSyncUntilMs).toBe(
+            3_200
+        );
+        expect(pendingUnpauseFuture.effects).toStrictEqual([
+            {
+                delayMs: 1_800,
+                timerId: 'syncplay_resync',
+                type: 'ScheduleOverlayTimer'
+            }
+        ]);
+
+        const pendingUnpauseNow = reduceReceiver(
+            pendingUnpauseFuture.state,
+            {
+                action: 'unpause',
+                type: 'SyncPlayCommandPending',
+                untilMs: 3_200
+            },
+            3_200
+        );
+
+        expect(pendingUnpauseNow.state.syncPlay.pendingSyncUntilMs).toBeNull();
+        expect(pendingUnpauseNow.effects).toStrictEqual([]);
+
+        const sameGroupPartialUpdate = reduceReceiver(
+            pendingUnpauseFuture.state,
+            {
+                groupId: 'grp-1',
+                type: 'SyncPlayStateChanged'
+            },
+            1_500
+        );
+
+        expect(sameGroupPartialUpdate.state.syncPlay).toStrictEqual({
+            groupId: 'grp-1',
+            groupName: 'Friday Night',
+            groupState: 'waiting',
+            participants: ['Alice', 'Bob'],
+            pendingSyncUntilMs: 3_200
+        });
+        expect(sameGroupPartialUpdate.effects).toStrictEqual([]);
+
+        const leftGroup = reduceReceiver(
+            sameGroupPartialUpdate.state,
+            { groupId: null, type: 'SyncPlayStateChanged' },
+            1_600
+        );
+
+        expect(leftGroup.state.syncPlayGroupId).toBeNull();
+        expect(leftGroup.state.syncPlay).toStrictEqual({
+            groupId: null,
+            groupName: null,
+            groupState: 'idle',
+            participants: [],
+            pendingSyncUntilMs: null
+        });
+        expect(leftGroup.state.osdToast?.label).toBe('Left SyncPlay');
+        expect(leftGroup.effects).toStrictEqual([
+            { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
+            { delayMs: 3_000, timerId: 'osd', type: 'ScheduleOverlayTimer' }
+        ]);
+
+        const alreadyLeft = reduceReceiver(
+            leftGroup.state,
+            { groupId: null, type: 'SyncPlayStateChanged' },
+            1_700
+        );
+
+        expect(alreadyLeft.effects).toStrictEqual([]);
+
+        const joinedUnnamed = reduceReceiver(
+            leftGroup.state,
+            {
+                groupId: 'grp-2',
+                groupName: '   ',
+                type: 'SyncPlayStateChanged'
+            },
+            1_800
+        );
+
+        expect(joinedUnnamed.state.osdToast?.label).toBe(
+            'Joined SyncPlay · Watch Party'
+        );
+    });
+
+    test('holds Stage 4 loading until first frame, debounces mid-playback buffering, schedules pause dimmer, surfaces recovery reason toast, and prevents leaked stats', () => {
+        const authed = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            1_000
+        ).state;
+        const playReq = reduceReceiver(
+            authed,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            1_100
+        ).state;
+        const resolved = reduceReceiver(
+            playReq,
+            {
+                generation: playReq.loadGeneration,
+                items: [MOVIE_A],
+                options: { items: [MOVIE_A] },
+                type: 'PlayItemsResolved'
+            },
+            1_200
+        ).state;
+        const ready = reduceReceiver(
+            resolved,
+            {
+                currentMediaTimeSec: 0,
+                generation: resolved.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-hold',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            1_300
+        ).state;
+
+        expect(ready.hasRenderedFirstFrame).toBe(false);
+
+        const preFirstFrameBuffer = reduceReceiver(
+            ready,
+            { type: 'PlayerBuffering' },
+            1_350
+        );
+
+        expect(preFirstFrameBuffer.state.phase).toBe('buffering');
+        expect(preFirstFrameBuffer.state.bufferingSinceMs).toBeNull();
+        expect(preFirstFrameBuffer.effects).toStrictEqual([]);
+
+        const firstPlaying = reduceReceiver(
+            preFirstFrameBuffer.state,
+            { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+            1_500
+        );
+
+        expect(firstPlaying.state.hasRenderedFirstFrame).toBe(true);
+        expect(firstPlaying.state.bufferingSinceMs).toBeNull();
+        expect(firstPlaying.effects).toContainEqual({
+            timerId: 'buffering',
+            type: 'CancelOverlayTimer'
+        });
+        expect(firstPlaying.effects).toContainEqual({
+            timerId: 'pause_dim',
+            type: 'CancelOverlayTimer'
+        });
+
+        const midBuffer1 = reduceReceiver(
+            firstPlaying.state,
+            { type: 'PlayerBuffering' },
+            2_000
+        );
+
+        expect(midBuffer1.state.bufferingSinceMs).toBe(2_000);
+        expect(midBuffer1.effects).toStrictEqual([
+            {
+                delayMs: 300,
+                timerId: 'buffering',
+                type: 'ScheduleOverlayTimer'
+            }
+        ]);
+
+        const midBuffer2 = reduceReceiver(
+            midBuffer1.state,
+            { type: 'PlayerBuffering' },
+            2_100
+        );
+
+        expect(midBuffer2.state.bufferingSinceMs).toBe(2_000);
+
+        const pausedWithDim = reduceReceiver(
+            firstPlaying.state,
+            { currentMediaTimeSec: 15, type: 'PlayerPaused' },
+            3_000
+        );
+
+        expect(pausedWithDim.state.pausedSinceMs).toBe(3_000);
+        expect(pausedWithDim.effects).toContainEqual({
+            delayMs: 120_000,
+            timerId: 'pause_dim',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const pausedNoDim = reduceReceiver(
+            {
+                ...firstPlaying.state,
+                preferences: {
+                    ...firstPlaying.state.preferences,
+                    pauseDimDelaySec: 0
+                }
+            },
+            { currentMediaTimeSec: 15, type: 'PlayerPaused' },
+            3_100
+        );
+
+        expect(
+            pausedNoDim.effects.some(
+                (e) =>
+                    e.type === 'ScheduleOverlayTimer' &&
+                    e.timerId === 'pause_dim'
+            )
+        ).toBe(false);
+
+        const errRetry = reduceReceiver(
+            firstPlaying.state,
+            {
+                currentMediaTimeSec: 20,
+                detailedErrorCode: '905',
+                recoverable: false,
+                type: 'PlayerError'
+            },
+            4_000
+        );
+
+        expect(errRetry.state.recoveryReason).toBe(
+            'Switching to server transcode'
+        );
+        expect(errRetry.state.hasRenderedFirstFrame).toBe(true);
+
+        const recoveredReady = reduceReceiver(
+            errRetry.state,
+            {
+                currentMediaTimeSec: 20,
+                generation: errRetry.state.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-hold-tx',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        TRANSCODE_SOURCE,
+                        200_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: TRANSCODE_SOURCE,
+                type: 'PlaybackReady'
+            },
+            4_100
+        );
+
+        expect(recoveredReady.state.recoveryReason).toBe(
+            'Switching to server transcode'
+        );
+        expect(recoveredReady.state.hasRenderedFirstFrame).toBe(true);
+
+        const recoveredPlaying = reduceReceiver(
+            recoveredReady.state,
+            { currentMediaTimeSec: 20, type: 'PlayerPlaying' },
+            4_300
+        );
+
+        expect(recoveredPlaying.state.recoveryReason).toBeNull();
+        expect(recoveredPlaying.state.osdToast).toStrictEqual({
+            accent: 'amber',
+            detail: 'Switching to server transcode',
+            expiresAtMs: 8_300,
+            kind: 'recovery',
+            label: 'Playback optimized for this TV'
+        });
+        expect(recoveredPlaying.effects).toContainEqual({
+            delayMs: 4_000,
+            timerId: 'osd',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const withStatsOn = reduceReceiver(
+            recoveredPlaying.state,
+            { type: 'ToggleStatsRequested' },
+            4_400
+        ).state;
+
+        expect(
+            buildPlaybackStats(withStatsOn.session, withStatsOn.telemetry)
+        ).not.toBeNull();
+
+        const stoppedWithStats = reduceReceiver(
+            withStatsOn,
+            { fromNativeCaf: false, type: 'StopRequested' },
+            4_500
+        ).state;
+
+        expect(stoppedWithStats.session.mediaSource).toBeNull();
+        expect(
+            buildPlaybackStats(
+                stoppedWithStats.session,
+                stoppedWithStats.telemetry
+            )
+        ).toBeNull();
+    });
+
+    test('walks 4-step network retry backoff, 404/NoCompatibleStream auto-skip, ErrorScreenExpired, and OverlayTimerExpired while paused', () => {
+        const authed = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            1_000
+        ).state;
+        const playReq = reduceReceiver(
+            authed,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A, MOVIE_B] },
+                type: 'PlayRequested'
+            },
+            1_100
+        ).state;
+        const resolved = reduceReceiver(
+            playReq,
+            {
+                generation: playReq.loadGeneration,
+                items: [MOVIE_A, MOVIE_B],
+                options: { items: [MOVIE_A, MOVIE_B] },
+                type: 'PlayItemsResolved'
+            },
+            1_200
+        ).state;
+
+        expect(
+            reduceReceiver(resolved, { type: 'NetworkRetryTriggered' }, 1_210)
+                .state
+        ).toBe(resolved);
+
+        const expectedDelays = [3_000, 6_000, 12_000, 20_000];
+        let state = resolved;
+        let clock = 2_000;
+
+        for (let i = 0; i < expectedDelays.length; i += 1) {
+            const delay = expectedDelays[i] ?? 0;
+            const fail = reduceReceiver(
+                state,
+                {
+                    errorCode: 'ConnectionFailed',
+                    generation: state.loadGeneration,
+                    isConnectionError: true,
+                    type: 'PlaybackResolutionFailed'
+                },
+                clock
+            );
+
+            expect(fail.state.networkRetryAttempt).toBe(i + 1);
+            expect(fail.state.recoveryError?.kind).toBe('network');
+            expect(fail.state.recoveryError?.retryAttempt).toBe(i + 1);
+            expect(fail.state.recoveryError?.maxRetries).toBe(4);
+            expect(fail.state.recoveryError?.nextRetryAtMs).toBe(clock + delay);
+            expect(fail.effects).toContainEqual({
+                delayMs: delay,
+                timerId: 'network_retry',
+                type: 'ScheduleOverlayTimer'
+            });
+
+            clock += delay;
+
+            const retried = reduceReceiver(
+                fail.state,
+                { type: 'NetworkRetryTriggered' },
+                clock
+            );
+
+            expect(retried.state.phase).toBe('resolving');
+            expect(retried.state.recoveryError).toBeNull();
+            expect(retried.state.networkRetryAttempt).toBe(i + 1);
+            expect(retried.effects).toContainEqual({
+                type: 'StopBackdropRotation'
+            });
+            expect(
+                retried.effects.find((e) => e.type === 'ResolvePlayback')
+            ).toMatchObject({
+                generation: retried.state.loadGeneration,
+                item: MOVIE_A
+            });
+            state = retried.state;
+        }
+
+        const exhaustedNet = reduceReceiver(
+            state,
+            {
+                errorCode: 'ConnectionTimedOut',
+                generation: state.loadGeneration,
+                isConnectionError: false,
+                isTimeout: true,
+                type: 'PlaybackResolutionFailed'
+            },
+            clock + 100
+        );
+
+        expect(exhaustedNet.state.networkRetryAttempt).toBe(0);
+        expect(exhaustedNet.state.pendingItem).toBeNull();
+        expect(exhaustedNet.state.recoveryError?.kind).toBe('network');
+        expect(exhaustedNet.state.recoveryError?.nextRetryAtMs).toBeUndefined();
+        expect(exhaustedNet.state.recoveryError?.autoReturnAtMs).toBe(
+            clock + 100 + 60_000
+        );
+        expect(exhaustedNet.effects).toContainEqual({
+            delayMs: 60_000,
+            timerId: 'error_return',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const netRetryNoItem = reduceReceiver(
+            exhaustedNet.state,
+            { type: 'NetworkRetryTriggered' },
+            clock + 200
+        );
+
+        expect(netRetryNoItem.state.recoveryError).toBeNull();
+        expect(netRetryNoItem.state.errorBanner).toBeNull();
+        expect(netRetryNoItem.effects).toStrictEqual([]);
+
+        const netRetryFromSession = reduceReceiver(
+            {
+                ...exhaustedNet.state,
+                session: {
+                    ...exhaustedNet.state.session,
+                    item: MOVIE_B
+                }
+            },
+            { type: 'NetworkRetryTriggered' },
+            clock + 250
+        );
+
+        expect(netRetryFromSession.state.phase).toBe('resolving');
+        expect(netRetryFromSession.state.pendingItem).toBe(MOVIE_B);
+
+        const netFailNoPending = reduceReceiver(
+            {
+                ...resolved,
+                pendingItem: null
+            },
+            {
+                errorCode: 'Timeout',
+                generation: resolved.loadGeneration,
+                isConnectionError: false,
+                isTimeout: true,
+                type: 'PlaybackResolutionFailed'
+            },
+            clock + 300
+        );
+
+        expect(netFailNoPending.effects).toContainEqual({
+            delayMs: 60_000,
+            timerId: 'error_return',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const notFoundWithNext = reduceReceiver(
+            resolved,
+            {
+                errorCode: 'NotFound',
+                generation: resolved.loadGeneration,
+                httpStatus: 404,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            },
+            50_000
+        );
+
+        expect(notFoundWithNext.state.recoveryError?.kind).toBe('not_found');
+        expect(notFoundWithNext.state.recoveryError?.nextItemTitle).toBe(
+            'Movie B'
+        );
+        expect(notFoundWithNext.state.recoveryError?.skipNextAtMs).toBe(55_000);
+        expect(notFoundWithNext.effects).toContainEqual({
+            delayMs: 5_000,
+            timerId: 'skip_next',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const beforeSkip = reduceReceiver(
+            notFoundWithNext.state,
+            { type: 'OverlayTimerExpired' },
+            54_999
+        );
+
+        expect(beforeSkip.state).toBe(notFoundWithNext.state);
+
+        const autoSkipped = reduceReceiver(
+            notFoundWithNext.state,
+            { type: 'OverlayTimerExpired' },
+            55_000
+        );
+
+        expect(autoSkipped.state.phase).toBe('resolving');
+        expect(autoSkipped.state.recoveryError).toBeNull();
+        expect(autoSkipped.state.queue.currentIndex).toBe(1);
+        expect(
+            autoSkipped.effects.find((e) => e.type === 'ResolvePlayback')
+        ).toMatchObject({ item: MOVIE_B });
+
+        const skipWhenQueueCleared = reduceReceiver(
+            {
+                ...notFoundWithNext.state,
+                queue: { currentIndex: -1, items: [] }
+            },
+            { type: 'OverlayTimerExpired' },
+            55_000
+        );
+
+        expect(skipWhenQueueCleared.state.recoveryError).toBeNull();
+        expect(skipWhenQueueCleared.effects).toStrictEqual([
+            { type: 'StartBackdropRotation' }
+        ]);
+
+        const noSourceRepeatOne = reduceReceiver(
+            {
+                ...resolved,
+                repeatMode: 'RepeatOne'
+            },
+            {
+                errorCode: 'NO_PLAYABLE_SOURCE',
+                generation: resolved.loadGeneration,
+                isConnectionError: false,
+                type: 'PlaybackResolutionFailed'
+            },
+            56_000
+        );
+
+        expect(
+            noSourceRepeatOne.state.recoveryError?.skipNextAtMs
+        ).toBeUndefined();
+        expect(noSourceRepeatOne.effects).toContainEqual({
+            delayMs: 60_000,
+            timerId: 'error_return',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const expiredAuthed = reduceReceiver(
+            noSourceRepeatOne.state,
+            { type: 'ErrorScreenExpired' },
+            116_000
+        );
+
+        expect(expiredAuthed.state.recoveryError).toBeNull();
+        expect(expiredAuthed.state.errorBanner).toBeNull();
+        expect(expiredAuthed.effects).toStrictEqual([
+            { type: 'StartBackdropRotation' }
+        ]);
+
+        const expiredNoop = reduceReceiver(
+            expiredAuthed.state,
+            { type: 'ErrorScreenExpired' },
+            116_100
+        );
+
+        expect(expiredNoop.state).toBe(expiredAuthed.state);
+        expect(expiredNoop.effects).toStrictEqual([]);
+
+        const expiredUnauthBannerOnly = reduceReceiver(
+            {
+                ...createInitialState(),
+                errorBanner: 'Stale error'
+            },
+            { type: 'ErrorScreenExpired' },
+            116_200
+        );
+
+        expect(expiredUnauthBannerOnly.state.errorBanner).toBeNull();
+        expect(expiredUnauthBannerOnly.effects).toStrictEqual([]);
+
+        const activePlaying = playingState(MOVIE_A, DIRECT_SOURCE, 'ps-exp');
+
+        expect(
+            reduceReceiver(
+                { ...activePlaying, errorBanner: 'ignored' },
+                { type: 'ErrorScreenExpired' },
+                116_300
+            ).state.errorBanner
+        ).toBe('ignored');
+
+        const pausedWithOverlays: ReceiverState = {
+            ...activePlaying,
+            osdToast: Object.freeze({
+                accent: 'frost',
+                expiresAtMs: 120_000,
+                kind: 'volume',
+                label: 'Volume 50%'
+            }),
+            phase: 'paused',
+            photoCaptionVisibleUntilMs: 121_000,
+            segmentToast: Object.freeze({
+                expiresAtMs: 122_000,
+                label: 'Skipped Intro'
+            }),
+            syncPlay: Object.freeze({
+                ...activePlaying.syncPlay,
+                pendingSyncUntilMs: 123_000
+            }),
+            trickplayBlobUrl: 'blob:tile',
+            trickplayPreview: Object.freeze({
+                height: 180,
+                offsetX: 0,
+                offsetY: 0,
+                tileIndex: 0,
+                timestampSec: 10,
+                url: 'https://jf/tile.jpg',
+                width: 320
+            }),
+            trickplayVisibleUntilMs: 124_000
+        };
+
+        const tickBeforeAny = reduceReceiver(
+            pausedWithOverlays,
+            { type: 'OverlayTimerExpired' },
+            119_500
+        );
+
+        expect(tickBeforeAny.state).toBe(pausedWithOverlays);
+
+        const tickOsd = reduceReceiver(
+            pausedWithOverlays,
+            { type: 'OverlayTimerExpired' },
+            120_000
+        );
+
+        expect(tickOsd.state.osdToast).toBeNull();
+        expect(tickOsd.state.photoCaptionVisibleUntilMs).toBe(121_000);
+
+        const tickCaption = reduceReceiver(
+            tickOsd.state,
+            { type: 'OverlayTimerExpired' },
+            121_000
+        );
+
+        expect(tickCaption.state.photoCaptionVisibleUntilMs).toBe(0);
+        expect(tickCaption.state.segmentToast).not.toBeNull();
+
+        const tickSeg = reduceReceiver(
+            tickCaption.state,
+            { type: 'OverlayTimerExpired' },
+            122_000
+        );
+
+        expect(tickSeg.state.segmentToast).toBeNull();
+        expect(tickSeg.state.syncPlay.pendingSyncUntilMs).toBe(123_000);
+
+        const tickSync = reduceReceiver(
+            tickSeg.state,
+            { type: 'OverlayTimerExpired' },
+            123_000
+        );
+
+        expect(tickSync.state.syncPlay.pendingSyncUntilMs).toBeNull();
+        expect(tickSync.state.trickplayPreview).not.toBeNull();
+
+        const tickTrickplay = reduceReceiver(
+            tickSync.state,
+            { type: 'OverlayTimerExpired' },
+            124_000
+        );
+
+        expect(tickTrickplay.state.trickplayPreview).toBeNull();
+        expect(tickTrickplay.state.trickplayBlobUrl).toBeNull();
+        expect(tickTrickplay.state.trickplayVisibleUntilMs).toBe(0);
+    });
+
+    test('tracks Cinema Intros feature title across multi-intro playback and clears when reaching feature movie', () => {
+        const intro1: JellyfinItem = {
+            Id: 'intro-1',
+            MediaType: 'Video',
+            Name: 'Studio Bumper',
+            Type: 'Video'
+        };
+        const intro2: JellyfinItem = {
+            Id: 'intro-2',
+            MediaType: 'Video',
+            Name: 'Trailer',
+            Type: 'Trailer'
+        };
+        const authed = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            1_000
+        ).state;
+        const playReq = reduceReceiver(
+            authed,
+            {
+                mode: 'PlayNow',
+                options: { items: [intro1, intro2, MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            1_100
+        ).state;
+        const resolved = reduceReceiver(
+            playReq,
+            {
+                cinemaIntroCount: 2,
+                generation: playReq.loadGeneration,
+                items: [intro1, intro2, MOVIE_A],
+                options: { items: [intro1, intro2, MOVIE_A] },
+                type: 'PlayItemsResolved'
+            },
+            1_200
+        );
+
+        expect(resolved.state.cinemaIntroFeatureTitle).toBe('Movie A');
+
+        const intro2Step = reduceReceiver(
+            resolved.state,
+            { type: 'NextTrackRequested' },
+            1_300
+        );
+
+        expect(intro2Step.state.cinemaIntroFeatureTitle).toBe('Movie A');
+
+        const featureStep = reduceReceiver(
+            intro2Step.state,
+            { type: 'NextTrackRequested' },
+            1_400
+        );
+
+        expect(featureStep.state.cinemaIntroFeatureTitle).toBeNull();
+
+        const startAtFeature = reduceReceiver(
+            playReq,
+            {
+                cinemaIntroCount: 2,
+                generation: playReq.loadGeneration,
+                items: [intro1, intro2, MOVIE_A],
+                options: { items: [intro1, intro2, MOVIE_A], startIndex: 2 },
+                type: 'PlayItemsResolved'
+            },
+            1_500
+        );
+
+        expect(startAtFeature.state.cinemaIntroFeatureTitle).toBeNull();
+
+        const introCountOutOfBounds = reduceReceiver(
+            playReq,
+            {
+                cinemaIntroCount: 2,
+                generation: playReq.loadGeneration,
+                items: [intro1, intro2],
+                options: { items: [intro1, intro2] },
+                type: 'PlayItemsResolved'
+            },
+            1_600
+        );
+
+        expect(introCountOutOfBounds.state.cinemaIntroFeatureTitle).toBeNull();
+    });
+
+    test('handles Photo playback bypassing CAF video, PhotoLoaded prefetch/timers, PhotoAdvanceRequested, pause/resume/toggle, and StopRequested', () => {
+        const photo1: JellyfinItem = {
+            Id: 'photo-1',
+            ImageTags: { Primary: 'tag-p1' },
+            MediaType: 'Photo',
+            Name: 'Alps',
+            Type: 'Photo'
+        };
+        const photo2: JellyfinItem = {
+            Id: 'photo-2',
+            MediaType: 'Photo',
+            Name: 'Fjord',
+            Type: 'Photo'
+        };
+        const photoNoId: JellyfinItem = {
+            MediaType: 'Photo',
+            Name: 'NoId',
+            Type: 'Photo'
+        };
+
+        const authed = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            1_000
+        ).state;
+        const playReq = reduceReceiver(
+            authed,
+            {
+                mode: 'PlayNow',
+                options: { items: [photo1, photo2] },
+                type: 'PlayRequested'
+            },
+            1_100
+        ).state;
+        const resolved = reduceReceiver(
+            playReq,
+            {
+                generation: playReq.loadGeneration,
+                items: [photo1, photo2],
+                options: { items: [photo1, photo2] },
+                type: 'PlayItemsResolved'
+            },
+            1_200
+        ).state;
+        const readyPhoto1 = reduceReceiver(
+            resolved,
+            {
+                currentMediaTimeSec: 0,
+                generation: resolved.loadGeneration,
+                item: photo1,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-photo-1',
+                    photo1,
+                    buildStreamInfo(
+                        photo1,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            1_300
+        );
+
+        expect(readyPhoto1.state.phase).toBe('loading');
+        expect(
+            readyPhoto1.effects.some((e) => e.type === 'LoadMediaOnPlayer')
+        ).toBe(false);
+        expect(readyPhoto1.effects.some((e) => e.type === 'ReportStart')).toBe(
+            true
+        );
+        expect(
+            readyPhoto1.effects.some((e) => e.type === 'SyncCastQueue')
+        ).toBe(true);
+        expect(readyPhoto1.effects).toContainEqual({
+            type: 'PrefetchPhoto',
+            url: 'https://jellyfin.example/Items/photo-1/Images/Primary/0?tag=tag-p1&maxWidth=1920&quality=85'
+        });
+
+        expect(
+            reduceReceiver(
+                createInitialState(),
+                { itemId: 'photo-1', type: 'PhotoLoaded' },
+                1_350
+            ).effects
+        ).toStrictEqual([]);
+        expect(
+            reduceReceiver(
+                readyPhoto1.state,
+                { itemId: 'wrong-photo', type: 'PhotoLoaded' },
+                1_360
+            ).effects
+        ).toStrictEqual([]);
+        expect(
+            reduceReceiver(
+                playingState(MOVIE_A, DIRECT_SOURCE, 'ps-v'),
+                { itemId: 'movie-a', type: 'PhotoLoaded' },
+                1_370
+            ).effects
+        ).toStrictEqual([]);
+
+        const loadedPhoto1 = reduceReceiver(
+            readyPhoto1.state,
+            { itemId: 'photo-1', type: 'PhotoLoaded' },
+            2_000
+        );
+
+        expect(loadedPhoto1.state.phase).toBe('playing');
+        expect(loadedPhoto1.state.hasRenderedFirstFrame).toBe(true);
+        expect(loadedPhoto1.state.photoCaptionVisibleUntilMs).toBe(6_000);
+        expect(loadedPhoto1.effects).toStrictEqual([
+            { type: 'StopBackdropRotation' },
+            {
+                delayMs: 4_000,
+                timerId: 'photo_caption',
+                type: 'ScheduleOverlayTimer'
+            },
+            {
+                delayMs: 8_000,
+                timerId: 'photo_slide',
+                type: 'ScheduleOverlayTimer'
+            },
+            {
+                type: 'PrefetchPhoto',
+                url: 'https://jellyfin.example/Items/photo-2/Download?ApiKey=token-1'
+            }
+        ]);
+
+        const loadedNoSlideNoUrl = reduceReceiver(
+            {
+                ...readyPhoto1.state,
+                auth: null,
+                preferences: {
+                    ...readyPhoto1.state.preferences,
+                    photoSlideshowSec: 0
+                }
+            },
+            { itemId: 'photo-1', type: 'PhotoLoaded' },
+            2_100
+        );
+
+        expect(
+            loadedNoSlideNoUrl.effects.some(
+                (e) =>
+                    e.type === 'PrefetchPhoto' ||
+                    (e.type === 'ScheduleOverlayTimer' &&
+                        e.timerId === 'photo_slide')
+            )
+        ).toBe(false);
+
+        const loadedEndOfAlbum = reduceReceiver(
+            {
+                ...readyPhoto1.state,
+                queue: { currentIndex: 0, items: [photo1] }
+            },
+            { itemId: 'photo-1', type: 'PhotoLoaded' },
+            2_120
+        );
+
+        expect(
+            loadedEndOfAlbum.effects.some((e) => e.type === 'PrefetchPhoto')
+        ).toBe(false);
+
+        const loadedNextIsVideo = reduceReceiver(
+            {
+                ...readyPhoto1.state,
+                queue: { currentIndex: 0, items: [photo1, MOVIE_A] }
+            },
+            { itemId: 'photo-1', type: 'PhotoLoaded' },
+            2_130
+        );
+
+        expect(
+            loadedNextIsVideo.effects.some((e) => e.type === 'PrefetchPhoto')
+        ).toBe(false);
+
+        const pausedPhoto = reduceReceiver(
+            loadedPhoto1.state,
+            { type: 'PauseRequested' },
+            2_200
+        );
+
+        expect(pausedPhoto.state.phase).toBe('paused');
+        expect(pausedPhoto.state.pausedSinceMs).toBe(2_200);
+        expect(pausedPhoto.effects.some((e) => e.type === 'PlayerPause')).toBe(
+            false
+        );
+        expect(pausedPhoto.effects).toContainEqual({
+            timerId: 'photo_slide',
+            type: 'CancelOverlayTimer'
+        });
+        expect(pausedPhoto.effects).toContainEqual({
+            delayMs: 120_000,
+            timerId: 'pause_dim',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const pausedPhotoNoDim = reduceReceiver(
+            {
+                ...loadedPhoto1.state,
+                preferences: {
+                    ...loadedPhoto1.state.preferences,
+                    pauseDimDelaySec: 0
+                }
+            },
+            { type: 'PlayPauseRequested' },
+            2_250
+        );
+
+        expect(pausedPhotoNoDim.state.phase).toBe('paused');
+        expect(
+            pausedPhotoNoDim.effects.some(
+                (e) =>
+                    e.type === 'ScheduleOverlayTimer' &&
+                    e.timerId === 'pause_dim'
+            )
+        ).toBe(false);
+
+        const advanceWhilePaused = reduceReceiver(
+            pausedPhoto.state,
+            { type: 'PhotoAdvanceRequested' },
+            2_300
+        );
+
+        expect(advanceWhilePaused.state).toBe(pausedPhoto.state);
+
+        const unpausedPhoto = reduceReceiver(
+            pausedPhoto.state,
+            { type: 'UnpauseRequested' },
+            2_400
+        );
+
+        expect(unpausedPhoto.state.phase).toBe('playing');
+        expect(unpausedPhoto.state.pausedSinceMs).toBeNull();
+        expect(unpausedPhoto.effects.some((e) => e.type === 'PlayerPlay')).toBe(
+            false
+        );
+        expect(unpausedPhoto.effects).toContainEqual({
+            delayMs: 8_000,
+            timerId: 'photo_slide',
+            type: 'ScheduleOverlayTimer'
+        });
+
+        const toggledUnpauseNoSlide = reduceReceiver(
+            {
+                ...pausedPhoto.state,
+                preferences: {
+                    ...pausedPhoto.state.preferences,
+                    photoSlideshowSec: 0
+                }
+            },
+            { type: 'PlayPauseRequested' },
+            2_450
+        );
+
+        expect(toggledUnpauseNoSlide.state.phase).toBe('playing');
+        expect(
+            toggledUnpauseNoSlide.effects.some(
+                (e) =>
+                    e.type === 'ScheduleOverlayTimer' &&
+                    e.timerId === 'photo_slide'
+            )
+        ).toBe(false);
+
+        const playerPausedPhoto = reduceReceiver(
+            unpausedPhoto.state,
+            { currentMediaTimeSec: 0, type: 'PlayerPaused' },
+            2_500
+        );
+
+        expect(playerPausedPhoto.state.photoCaptionVisibleUntilMs).toBe(0);
+        expect(playerPausedPhoto.effects).toContainEqual({
+            timerId: 'photo_slide',
+            type: 'CancelOverlayTimer'
+        });
+
+        const advanced = reduceReceiver(
+            unpausedPhoto.state,
+            { type: 'PhotoAdvanceRequested' },
+            3_000
+        );
+
+        expect(advanced.state.phase).toBe('resolving');
+        expect(advanced.state.queue.currentIndex).toBe(1);
+        expect(
+            advanced.effects.find((e) => e.type === 'ResolvePlayback')
+        ).toMatchObject({ item: photo2 });
+
+        const endOfAlbumPause = reduceReceiver(
+            {
+                ...unpausedPhoto.state,
+                queue: { currentIndex: 1, items: [photo1, photo2] }
+            },
+            { type: 'PhotoAdvanceRequested' },
+            3_100
+        );
+
+        expect(endOfAlbumPause.state.phase).toBe('paused');
+        expect(endOfAlbumPause.effects).toContainEqual({
+            timerId: 'photo_slide',
+            type: 'CancelOverlayTimer'
+        });
+
+        const photoStoppedAuthed = reduceReceiver(
+            unpausedPhoto.state,
+            { fromNativeCaf: false, type: 'StopRequested' },
+            3_200
+        );
+
+        expect(photoStoppedAuthed.state.phase).toBe('idle');
+        expect(photoStoppedAuthed.state.session.itemId).toBeNull();
+        expect(
+            photoStoppedAuthed.effects.some((e) => e.type === 'PlayerStop')
+        ).toBe(false);
+        expect(
+            photoStoppedAuthed.effects.some((e) => e.type === 'ReportStopped')
+        ).toBe(true);
+        expect(
+            photoStoppedAuthed.effects.some(
+                (e) => e.type === 'StartBackdropRotation'
+            )
+        ).toBe(true);
+
+        const photoStoppedUnauthNoId = reduceReceiver(
+            {
+                ...unpausedPhoto.state,
+                auth: null,
+                session: {
+                    ...unpausedPhoto.state.session,
+                    itemId: null,
+                    playSessionId: null
+                }
+            },
+            { fromNativeCaf: true, type: 'StopRequested' },
+            3_300
+        );
+
+        expect(
+            photoStoppedUnauthNoId.effects.some(
+                (e) =>
+                    e.type === 'ReportStopped' ||
+                    e.type === 'StartBackdropRotation'
+            )
+        ).toBe(false);
+
+        const noIdPhotoReady = reduceReceiver(
+            { ...createInitialState(), loadGeneration: 1 },
+            {
+                currentMediaTimeSec: 0,
+                generation: 1,
+                item: photoNoId,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-noid',
+                    photoNoId,
+                    buildStreamInfo(
+                        photoNoId,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            3_400
+        );
+
+        expect(
+            noIdPhotoReady.effects.some((e) => e.type === 'PrefetchPhoto')
+        ).toBe(false);
+    });
+
+    test('covers track/chapter/repeat/rate OSD label fallbacks, idle SetMediaSourceIdRequested, and non-media PlaybackReady', () => {
+        expect(
+            reduceReceiver(
+                createInitialState(),
+                {
+                    currentMediaTimeSec: 0,
+                    mediaSourceId: 'src-idle',
+                    type: 'SetMediaSourceIdRequested'
+                },
+                100
+            ).effects
+        ).toStrictEqual([]);
+
+        const multiTrackSource: MediaSourceInfo = {
+            ...DIRECT_SOURCE,
+            MediaStreams: [
+                {
+                    DisplayTitle: 'English 5.1',
+                    Index: 1,
+                    Language: 'eng',
+                    Type: 'Audio'
+                },
+                { Index: 2, Language: 'jpn', Type: 'Audio' },
+                { Index: 3, Type: 'Audio' }
+            ]
+        };
+        const unnamedChaptersMovie: JellyfinItem = {
+            ...MOVIE_A,
+            Chapters: [
+                { StartPositionTicks: 0 },
+                { StartPositionTicks: 300_000_000 }
+            ]
+        };
+        const active = playingState(
+            unnamedChaptersMovie,
+            multiTrackSource,
+            'ps-osd'
+        );
+
+        const audioByTitle = reduceReceiver(
+            active,
+            {
+                currentMediaTimeSec: 5,
+                index: 1,
+                inPlaceTrackId: 10,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            1_000
+        );
+
+        expect(audioByTitle.state.osdToast?.label).toBe('English 5.1');
+
+        const audioByLang = reduceReceiver(
+            active,
+            {
+                currentMediaTimeSec: 5,
+                index: 2,
+                inPlaceTrackId: 20,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            1_100
+        );
+
+        expect(audioByLang.state.osdToast?.label).toBe('JPN');
+
+        const audioByFallback = reduceReceiver(
+            active,
+            {
+                currentMediaTimeSec: 5,
+                index: 3,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            1_200
+        );
+
+        expect(audioByFallback.state.osdToast?.label).toBe('Audio 3');
+
+        const nextUnnamedChapter = reduceReceiver(
+            active,
+            { currentMediaTimeSec: 5, type: 'NextChapterRequested' },
+            1_300
+        );
+
+        expect(nextUnnamedChapter.state.osdToast?.label).toBe('0:30');
+
+        const prevUnnamedChapter = reduceReceiver(
+            active,
+            { currentMediaTimeSec: 31, type: 'PreviousChapterRequested' },
+            1_400
+        );
+
+        expect(prevUnnamedChapter.state.osdToast?.label).toBe('0:00');
+
+        const repeatOff = reduceReceiver(
+            active,
+            {
+                currentMediaTimeSec: 5,
+                repeatMode: 'RepeatNone',
+                type: 'SetRepeatModeRequested'
+            },
+            1_500
+        );
+
+        expect(repeatOff.state.osdToast?.label).toBe('Repeat Off');
+
+        const sameRateCmd = reduceReceiver(
+            active,
+            {
+                fromNativeCaf: true,
+                playbackRate: 1,
+                type: 'SetPlaybackRateRequested'
+            },
+            1_600
+        );
+
+        expect(sameRateCmd.state.osdToast).toBeNull();
+        expect(sameRateCmd.effects).toStrictEqual([]);
+
+        const sameRateEvt = reduceReceiver(
+            active,
+            {
+                currentMediaTimeSec: 5,
+                playbackRate: 1,
+                type: 'PlayerRateChanged'
+            },
+            1_700
+        );
+
+        expect(sameRateEvt.state.osdToast).toBeNull();
+        expect(sameRateEvt.effects).toHaveLength(1);
+        expect(sameRateEvt.effects[0]?.type).toBe('ReportProgress');
+
+        const unknownMediaItem: JellyfinItem = {
+            Id: 'other-1',
+            MediaType: 'Unknown',
+            Name: 'Misc',
+            Type: 'Folder'
+        };
+        const otherReady = reduceReceiver(
+            { ...active, loadGeneration: 9 },
+            {
+                currentMediaTimeSec: 0,
+                generation: 9,
+                item: unknownMediaItem,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-other',
+                    unknownMediaItem,
+                    buildStreamInfo(
+                        unknownMediaItem,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            1_800
+        );
+
+        expect(
+            otherReady.effects.some(
+                (e) =>
+                    e.type === 'FetchLyrics' || e.type === 'FetchMediaSegments'
+            )
+        ).toBe(false);
+    });
+
+    test('guards stale CAF player events during resolving and post-stop teardown and marks first frame when paused before first frame', () => {
+        const active = playingState(MOVIE_A, DIRECT_SOURCE, 'ps-stale-guard');
+
+        const resolvingPlay = reduceReceiver(
+            active,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_B] },
+                type: 'PlayRequested'
+            },
+            2_000
+        );
+
+        expect(resolvingPlay.state.phase).toBe('resolving');
+        expect(resolvingPlay.effects).toContainEqual({
+            timerId: 'pause_dim',
+            type: 'CancelOverlayTimer'
+        });
+        expect(resolvingPlay.effects).toContainEqual({
+            timerId: 'buffering',
+            type: 'CancelOverlayTimer'
+        });
+        expect(resolvingPlay.effects).toContainEqual({
+            timerId: 'osd',
+            type: 'CancelOverlayTimer'
+        });
+
+        expect(
+            reduceReceiver(
+                resolvingPlay.state,
+                { type: 'PlayerBuffering' },
+                2_010
+            )
+        ).toStrictEqual({ effects: [], state: resolvingPlay.state });
+        expect(
+            reduceReceiver(
+                resolvingPlay.state,
+                { currentMediaTimeSec: 10, type: 'PlayerPaused' },
+                2_020
+            )
+        ).toStrictEqual({ effects: [], state: resolvingPlay.state });
+        expect(
+            reduceReceiver(
+                resolvingPlay.state,
+                { currentMediaTimeSec: 10, type: 'PlayerPlaying' },
+                2_030
+            )
+        ).toStrictEqual({ effects: [], state: resolvingPlay.state });
+
+        const stoppedTeardown = reduceReceiver(
+            active,
+            { fromNativeCaf: false, type: 'StopRequested' },
+            2_100
+        ).state;
+
+        expect(stoppedTeardown.phase).toBe('idle');
+        expect(stoppedTeardown.session.itemId).toBe('movie-a');
+        expect(stoppedTeardown.session.mediaSource).toBeNull();
+        expect(
+            reduceReceiver(stoppedTeardown, { type: 'PlayerBuffering' }, 2_110)
+        ).toStrictEqual({ effects: [], state: stoppedTeardown });
+        expect(
+            reduceReceiver(
+                stoppedTeardown,
+                { currentMediaTimeSec: 5, type: 'PlayerPaused' },
+                2_120
+            )
+        ).toStrictEqual({ effects: [], state: stoppedTeardown });
+        expect(
+            reduceReceiver(
+                stoppedTeardown,
+                { currentMediaTimeSec: 5, type: 'PlayerPlaying' },
+                2_130
+            )
+        ).toStrictEqual({ effects: [], state: stoppedTeardown });
+
+        const idleWithActiveMediaSource: ReceiverState = {
+            ...active,
+            phase: 'idle'
+        };
+        const nonStaleIdleBuffer = reduceReceiver(
+            idleWithActiveMediaSource,
+            { type: 'PlayerBuffering' },
+            2_140
+        );
+
+        expect(nonStaleIdleBuffer.state.phase).toBe('buffering');
+
+        const loadingBeforeFirstFrame = reduceReceiver(
+            resolvingPlay.state,
+            {
+                currentMediaTimeSec: 0,
+                generation: resolvingPlay.state.loadGeneration,
+                item: MOVIE_B,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-paused-on-load',
+                    MOVIE_B,
+                    buildStreamInfo(
+                        MOVIE_B,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            2_200
+        ).state;
+
+        expect(loadingBeforeFirstFrame.phase).toBe('loading');
+        expect(loadingBeforeFirstFrame.hasRenderedFirstFrame).toBe(false);
+
+        const pausedOnLoad = reduceReceiver(
+            loadingBeforeFirstFrame,
+            { currentMediaTimeSec: 0, type: 'PlayerPaused' },
+            2_250
+        );
+
+        expect(pausedOnLoad.state.phase).toBe('paused');
+        expect(pausedOnLoad.state.hasRenderedFirstFrame).toBe(true);
+        expect(pausedOnLoad.effects).toContainEqual({
+            timerId: 'buffering',
+            type: 'CancelOverlayTimer'
+        });
+
+        const bufferingOnUnpause = reduceReceiver(
+            pausedOnLoad.state,
+            { type: 'PlayerBuffering' },
+            2_300
+        );
+
+        expect(bufferingOnUnpause.state.hasRenderedFirstFrame).toBe(true);
+        expect(bufferingOnUnpause.state.bufferingSinceMs).toBe(2_300);
+
+        const bufferingBeforeFirstFrame = reduceReceiver(
+            loadingBeforeFirstFrame,
+            { type: 'PlayerBuffering' },
+            2_260
+        ).state;
+        const pausedFromInitialBuffer = reduceReceiver(
+            bufferingBeforeFirstFrame,
+            { currentMediaTimeSec: 0, type: 'PlayerPaused' },
+            2_270
+        );
+
+        expect(pausedFromInitialBuffer.state.phase).toBe('paused');
+        expect(pausedFromInitialBuffer.state.hasRenderedFirstFrame).toBe(true);
+        expect(pausedFromInitialBuffer.effects).toContainEqual({
+            timerId: 'buffering',
+            type: 'CancelOverlayTimer'
+        });
+    });
+
+    test('clears stale osdToast when starting a new item while preserving it on same-item reloads', () => {
+        const active = playingState(MOVIE_A, DIRECT_SOURCE, 'ps-osd-1', [
+            MOVIE_A,
+            MOVIE_B
+        ]);
+        const withSpeedToast = reduceReceiver(
+            active,
+            {
+                fromNativeCaf: false,
+                playbackRate: 1.25,
+                type: 'SetPlaybackRateRequested'
+            },
+            2_000
+        ).state;
+
+        expect(withSpeedToast.osdToast?.kind).toBe('speed');
+
+        const playNewItem = reduceReceiver(
+            withSpeedToast,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_B] },
+                type: 'PlayRequested'
+            },
+            2_100
+        );
+
+        expect(playNewItem.state.osdToast).toBeNull();
+        expect(playNewItem.effects).toContainEqual({
+            timerId: 'osd',
+            type: 'CancelOverlayTimer'
+        });
+
+        const steppedQueue = reduceReceiver(
+            withSpeedToast,
+            { type: 'NextTrackRequested' },
+            2_150
+        );
+
+        expect(steppedQueue.state.osdToast).toBeNull();
+        expect(steppedQueue.effects).toContainEqual({
+            timerId: 'osd',
+            type: 'CancelOverlayTimer'
+        });
+
+        const photoItem: JellyfinItem = {
+            Id: 'photo-fresh',
+            ImageTags: { Primary: 'pt' },
+            MediaType: 'Photo',
+            Name: 'Alps',
+            Type: 'Photo'
+        };
+        const readyPhoto = reduceReceiver(
+            withSpeedToast,
+            {
+                currentMediaTimeSec: 0,
+                generation: withSpeedToast.loadGeneration,
+                item: photoItem,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-photo-osd',
+                    photoItem,
+                    buildStreamInfo(
+                        photoItem,
+                        DIRECT_SOURCE,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            2_200
+        );
+
+        expect(readyPhoto.state.osdToast).toBeNull();
+        expect(readyPhoto.effects).toContainEqual({
+            timerId: 'osd',
+            type: 'CancelOverlayTimer'
+        });
+
+        const audioReload = reduceReceiver(
+            withSpeedToast,
+            {
+                currentMediaTimeSec: 10,
+                index: 1,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            2_250
+        ).state;
+
+        expect(audioReload.osdToast?.kind).toBe('audio');
+
+        const readySameItem = reduceReceiver(
+            audioReload,
+            {
+                currentMediaTimeSec: 10,
+                generation: audioReload.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-osd-same',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        DIRECT_SOURCE,
+                        100_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            2_300
+        );
+
+        expect(readySameItem.state.osdToast?.kind).toBe('audio');
+        expect(
+            readySameItem.effects.some(
+                (e) => e.type === 'CancelOverlayTimer' && e.timerId === 'osd'
+            )
+        ).toBe(false);
+    });
+
+    test('preserves pendingPlayOptions across network retries and guards stale DetailsLoaded after IdentifyRequested', () => {
+        const authed = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            1_000
+        ).state;
+        const richOptions = {
+            audioStreamIndex: 2,
+            items: [MOVIE_A, MOVIE_B],
+            mediaSourceId: 'src-direct',
+            startPositionTicks: 900_000_000,
+            subtitleStreamIndex: 4
+        };
+        const playReq = reduceReceiver(
+            authed,
+            {
+                mode: 'PlayNow',
+                options: richOptions,
+                type: 'PlayRequested'
+            },
+            1_100
+        );
+
+        expect(playReq.state.pendingPlayOptions).toBe(richOptions);
+
+        const itemsResolved = reduceReceiver(
+            playReq.state,
+            {
+                generation: playReq.state.loadGeneration,
+                items: [MOVIE_A, MOVIE_B],
+                options: richOptions,
+                type: 'PlayItemsResolved'
+            },
+            1_150
+        );
+
+        expect(itemsResolved.state.pendingPlayOptions).toStrictEqual(
+            richOptions
+        );
+
+        const netFail1 = reduceReceiver(
+            itemsResolved.state,
+            {
+                errorCode: 'ConnectionFailed',
+                generation: itemsResolved.state.loadGeneration,
+                isConnectionError: true,
+                type: 'PlaybackResolutionFailed'
+            },
+            1_200
+        );
+
+        expect(netFail1.state.pendingPlayOptions).toStrictEqual(richOptions);
+
+        const retry1 = reduceReceiver(
+            netFail1.state,
+            { type: 'NetworkRetryTriggered' },
+            4_200
+        );
+
+        expect(retry1.state.pendingPlayOptions).toStrictEqual(richOptions);
+        expect(
+            retry1.effects.find((e) => e.type === 'ResolvePlayback')
+        ).toMatchObject({
+            item: MOVIE_A,
+            options: richOptions
+        });
+
+        const netFail2 = reduceReceiver(
+            retry1.state,
+            {
+                errorCode: 'ConnectionTimedOut',
+                generation: retry1.state.loadGeneration,
+                isConnectionError: true,
+                isTimeout: true,
+                type: 'PlaybackResolutionFailed'
+            },
+            4_300
+        );
+
+        expect(netFail2.state.pendingPlayOptions).toStrictEqual(richOptions);
+
+        const stoppedFromRetry = reduceReceiver(
+            netFail2.state,
+            { fromNativeCaf: false, type: 'StopRequested' },
+            4_400
+        );
+
+        expect(stoppedFromRetry.state.pendingPlayOptions).toBeNull();
+        expect(stoppedFromRetry.effects).toContainEqual({
+            timerId: 'network_retry',
+            type: 'CancelOverlayTimer'
+        });
+
+        const expiredFromRetry = reduceReceiver(
+            netFail2.state,
+            { type: 'ErrorScreenExpired' },
+            4_500
+        );
+
+        expect(expiredFromRetry.state.pendingPlayOptions).toBeNull();
+
+        const shutdownFromRetry = reduceReceiver(
+            netFail2.state,
+            { currentMediaTimeSec: 0, type: 'ShutdownRequested' },
+            4_600
+        );
+
+        expect(shutdownFromRetry.state.pendingPlayOptions).toBeNull();
+
+        const readyFromRetry = reduceReceiver(
+            retry1.state,
+            {
+                currentMediaTimeSec: 0,
+                generation: retry1.state.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-retry-ok',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        DIRECT_SOURCE,
+                        900_000_000,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            4_700
+        );
+
+        expect(readyFromRetry.state.pendingPlayOptions).toBeNull();
+
+        const retryFallbackOptions = reduceReceiver(
+            {
+                ...netFail1.state,
+                pendingPlayOptions: null
+            },
+            { type: 'NetworkRetryTriggered' },
+            4_800
+        );
+
+        expect(
+            retryFallbackOptions.effects.find(
+                (e) => e.type === 'ResolvePlayback'
+            )
+        ).toMatchObject({
+            item: MOVIE_A,
+            options: { items: [MOVIE_A] }
+        });
+
+        const detailsReq = reduceReceiver(
+            authed,
+            { itemId: 'movie-a', type: 'DisplayContentRequested' },
+            5_000
+        );
+
+        expect(detailsReq.state.overlayIntent).toBe('details');
+
+        const cancelledByIdentify = reduceReceiver(
+            detailsReq.state,
+            { currentMediaTimeSec: 0, type: 'IdentifyRequested' },
+            5_100
+        );
+
+        expect(cancelledByIdentify.state.overlayIntent).toBe('waiting');
+
+        const staleDetailsLoaded = reduceReceiver(
+            cancelledByIdentify.state,
+            {
+                details: {
+                    backdropUrl: null,
+                    item: MOVIE_A,
+                    logoUrl: null,
+                    posterUrl: null
+                },
+                type: 'DetailsLoaded'
+            },
+            5_200
+        );
+
+        expect(staleDetailsLoaded.state).toBe(cancelledByIdentify.state);
+        expect(staleDetailsLoaded.state.overlayIntent).toBe('waiting');
+        expect(staleDetailsLoaded.state.details).toBeNull();
+        expect(staleDetailsLoaded.effects).toStrictEqual([]);
     });
 });

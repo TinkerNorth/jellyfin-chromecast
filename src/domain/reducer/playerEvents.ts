@@ -1,10 +1,17 @@
 import { resolveDeliveredStream } from '../deliveredStream';
+import { formatDisplayName } from '../formatting';
+import { t } from '../i18n';
 import {
     getStreamByIndex,
+    isPhotoItem,
     secondsToTicks,
     ticksToSeconds
 } from '../mediaSource';
-import { formatResolutionFailureBanner } from '../networkDiagnostics';
+import {
+    buildStructuredRecoveryError,
+    formatResolutionFailureBanner,
+    type RecoveryErrorState
+} from '../networkDiagnostics';
 import {
     advanceQueue,
     createEmptyQueue,
@@ -24,25 +31,58 @@ import {
     type PlaybackSession
 } from '../reporting';
 import { evaluateMediaSegments, formatSegmentSkipLabel } from '../segments';
-import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
+import type {
+    PlayOptions,
+    ReceiverEffect,
+    ReceiverEvent,
+    ReceiverState
+} from '../state';
 import { resolveClientSubtitleSpec } from '../subtitles';
 import {
+    beginQueueStep,
     beginStreamReload,
+    BUFFERING_DEBOUNCE_MS,
     buildProgressPair,
     buildReloadOptions,
+    cancelErrorTimers,
     clampPlaybackRate,
     commitPlaybackLoad,
     createClearedPlaybackFields,
+    createOsdToast,
+    createStartLoadingFields,
+    ERROR_AUTO_RETURN_MS,
+    ERROR_SKIP_NEXT_MS,
     maybeCloseLiveStreamEffect,
     MEDIA_BADGES_DURATION_MS,
+    NETWORK_RETRY_DELAYS_MS,
+    OSD_RECOVERY_TOAST_DURATION_MS,
+    OSD_TOAST_DURATION_MS,
+    PHOTO_CAPTION_DURATION_MS,
     type ReduceResult,
+    resolveNextCinemaIntroFeatureTitle,
+    resolvePhotoUrl,
+    SEGMENT_TOAST_DURATION_MS,
     transition
 } from './helpers';
 
-const SEGMENT_TOAST_DURATION_MS = 3_500;
 const STALL_NUDGE_OFFSET_SEC = 0.1;
 const UP_NEXT_MIN_DURATION_SEC = 60;
 const UP_NEXT_WINDOW_SEC = 30;
+
+/**
+ * Determine whether incoming CAF player phase events belong to a superseded resolution or tearing-down stop transition.
+ * Preserves native-CAF PlayerPlaying/PlayerPaused from clean idle (where session.itemId is null).
+ * @param state - Current ReceiverState.
+ * @returns True when player phase events should be ignored as stale.
+ */
+function isStalePlayerEvent(state: ReceiverState): boolean {
+    return (
+        state.phase === 'resolving' ||
+        (state.phase === 'idle' &&
+            state.session.itemId !== null &&
+            state.session.mediaSource === null)
+    );
+}
 
 /**
  * Check whether the session's active subtitle track is client-rendered (PGS/ASS/SSA).
@@ -108,19 +148,22 @@ function buildRecoveryContext(
 }
 
 /**
- * Clean up playback and broadcast a fatal playback error once recovery steps are exhausted.
+ * Clean up playback, build a structured fatal error card, schedule auto-return, and broadcast playbackerror once recovery is exhausted.
  * @param state - Current ReceiverState.
- * @param errorBanner - Human-readable error message for the TV error banner.
+ * @param errorBanner - Human-readable error message for the legacy TV error banner.
+ * @param nowMs - Current timestamp in milliseconds.
  * @param detailedErrorCode - Optional CAF error code broadcast to senders.
- * @returns Frozen ReduceResult returning to idle.
+ * @returns Frozen ReduceResult returning to idle with a structured RecoveryErrorState.
  */
 function buildExhaustedFailureResult(
     state: ReceiverState,
     errorBanner: string,
+    nowMs: number,
     detailedErrorCode?: string
 ): ReduceResult {
     const session = state.session;
     const effects: ReceiverEffect[] = [
+        ...cancelErrorTimers(),
         { type: 'StopTranscoderPing' },
         { type: 'ClearClientSubtitle' },
         { type: 'ClearFontAttachments' },
@@ -140,31 +183,40 @@ function buildExhaustedFailureResult(
         effects.push(closeLive);
     }
 
-    effects.push({
-        message: {
-            message: detailedErrorCode ?? 'PlaybackError',
-            type: 'playbackerror'
-        },
-        type: 'BroadcastBus'
+    const recoveryError = buildStructuredRecoveryError({
+        autoReturnAtMs: nowMs + ERROR_AUTO_RETURN_MS,
+        errorCode: detailedErrorCode ?? 'MediaError',
+        isStall: detailedErrorCode === 'PlaybackStalled',
+        itemTitle: session.item ? formatDisplayName(session.item) : undefined,
+        locale: state.locale,
+        serverAddress: state.auth?.serverAddress
     });
+
+    effects.push(
+        {
+            message: {
+                message: detailedErrorCode ?? 'PlaybackError',
+                type: 'playbackerror'
+            },
+            type: 'BroadcastBus'
+        },
+        {
+            delayMs: ERROR_AUTO_RETURN_MS,
+            timerId: 'error_return',
+            type: 'ScheduleOverlayTimer'
+        }
+    );
 
     return transition(
         {
             ...state,
+            ...createClearedPlaybackFields(),
             errorBanner,
             loadGeneration: state.loadGeneration + 1,
             pendingItem: null,
             phase: 'idle',
-            prefetchedNext: null,
-            segmentToast: null,
-            session: patchPlaybackSession(session, {
-                isChangingStream: false,
-                liveStreamId: null
-            }),
-            trickplayBlobUrl: null,
-            trickplayPreview: null,
-            trickplayVisibleUntilMs: 0,
-            upNextCountdownSec: null
+            recoveryError,
+            session: createEmptySession()
         },
         effects
     );
@@ -174,12 +226,14 @@ function buildExhaustedFailureResult(
  * Run surgical multi-step playback recovery or tear down playback when recovery is exhausted.
  * @param state - Current ReceiverState.
  * @param currentMediaTimeSec - Current CAF playback time in seconds.
+ * @param nowMs - Current timestamp in milliseconds.
  * @param detailedErrorCode - Optional CAF error code or stall marker.
  * @returns Frozen ReduceResult.
  */
 function runRecoveryOrFail(
     state: ReceiverState,
     currentMediaTimeSec: number,
+    nowMs: number,
     detailedErrorCode?: string
 ): ReduceResult {
     const session = state.session;
@@ -204,7 +258,9 @@ function runRecoveryOrFail(
                 {
                     ...state,
                     errorBanner: null,
-                    recovery: step.nextRecovery
+                    recovery: step.nextRecovery,
+                    recoveryError: null,
+                    recoveryReason: step.reason
                 },
                 buildReloadOptions(session, {
                     ...(step.forceTranscode ? { forceTranscode: true } : {}),
@@ -217,6 +273,7 @@ function runRecoveryOrFail(
         return buildExhaustedFailureResult(
             state,
             step.message,
+            nowMs,
             detailedErrorCode
         );
     }
@@ -224,7 +281,225 @@ function runRecoveryOrFail(
     return buildExhaustedFailureResult(
         state,
         `Playback failed (${detailedErrorCode ?? 'MediaError'})`,
+        nowMs,
         detailedErrorCode
+    );
+}
+
+/**
+ * Clear an active error screen after its auto-return timeout and resume ambient waiting rotation when authenticated.
+ * @param state - Current ReceiverState.
+ * @returns Frozen ReduceResult.
+ */
+export function handleErrorScreenExpired(state: ReceiverState): ReduceResult {
+    if (
+        state.phase !== 'idle' ||
+        (state.recoveryError === null && state.errorBanner === null)
+    ) {
+        return transition(state);
+    }
+
+    return transition(
+        {
+            ...state,
+            errorBanner: null,
+            networkRetryAttempt: 0,
+            overlayIntent: 'waiting',
+            pendingPlayOptions: null,
+            recoveryError: null
+        },
+        state.auth !== null ? [{ type: 'StartBackdropRotation' }] : []
+    );
+}
+
+/**
+ * Retry playback resolution automatically after a network retry backoff timer elapses.
+ * @param state - Current ReceiverState.
+ * @returns Frozen ReduceResult.
+ */
+export function handleNetworkRetryTriggered(
+    state: ReceiverState
+): ReduceResult {
+    if (state.recoveryError?.kind !== 'network') {
+        return transition(state);
+    }
+
+    const retryItem = state.pendingItem ?? state.session.item;
+
+    if (!retryItem) {
+        return transition({
+            ...state,
+            errorBanner: null,
+            networkRetryAttempt: 0,
+            pendingPlayOptions: null,
+            recoveryError: null
+        });
+    }
+
+    const generation = state.loadGeneration + 1;
+    const retryOptions: PlayOptions = state.pendingPlayOptions ?? {
+        items: [retryItem]
+    };
+
+    return transition(
+        {
+            ...state,
+            bufferingSinceMs: null,
+            errorBanner: null,
+            hasRenderedFirstFrame: false,
+            loadGeneration: generation,
+            pausedSinceMs: null,
+            pendingItem: retryItem,
+            phase: 'resolving',
+            recoveryError: null
+        },
+        [
+            { type: 'StopBackdropRotation' },
+            {
+                generation,
+                item: retryItem,
+                options: retryOptions,
+                skipItemLookup: false,
+                type: 'ResolvePlayback'
+            }
+        ]
+    );
+}
+
+/**
+ * Expire transient HUD overlays (toasts, trickplay, photo caption, SyncPlay resync) and advance skipped error items when overlay timers fire.
+ * @param state - Current ReceiverState.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handleOverlayTimerExpired(
+    state: ReceiverState,
+    nowMs: number
+): ReduceResult {
+    if (
+        state.recoveryError?.skipNextAtMs !== undefined &&
+        nowMs >= state.recoveryError.skipNextAtMs
+    ) {
+        const step = advanceQueue(state.queue, state.repeatMode);
+
+        if (step.item) {
+            return beginQueueStep(state, step);
+        }
+
+        return handleErrorScreenExpired(state);
+    }
+
+    const clearSegmentToast =
+        state.segmentToast !== null && nowMs >= state.segmentToast.expiresAtMs;
+    const clearOsdToast =
+        state.osdToast !== null && nowMs >= state.osdToast.expiresAtMs;
+    const clearTrickplay =
+        state.trickplayPreview !== null &&
+        nowMs >= state.trickplayVisibleUntilMs;
+    const clearPhotoCaption =
+        state.photoCaptionVisibleUntilMs > 0 &&
+        nowMs >= state.photoCaptionVisibleUntilMs;
+    const clearPendingSync =
+        state.syncPlay.pendingSyncUntilMs !== null &&
+        nowMs >= state.syncPlay.pendingSyncUntilMs;
+
+    if (
+        !clearSegmentToast &&
+        !clearOsdToast &&
+        !clearTrickplay &&
+        !clearPhotoCaption &&
+        !clearPendingSync
+    ) {
+        return transition(state);
+    }
+
+    return transition({
+        ...state,
+        ...(clearOsdToast ? { osdToast: null } : {}),
+        ...(clearPhotoCaption ? { photoCaptionVisibleUntilMs: 0 } : {}),
+        ...(clearSegmentToast ? { segmentToast: null } : {}),
+        ...(clearPendingSync
+            ? {
+                  syncPlay: Object.freeze({
+                      ...state.syncPlay,
+                      pendingSyncUntilMs: null
+                  })
+              }
+            : {}),
+        ...(clearTrickplay
+            ? {
+                  trickplayBlobUrl: null,
+                  trickplayPreview: null,
+                  trickplayVisibleUntilMs: 0
+              }
+            : {})
+    });
+}
+
+/**
+ * Mark an active photo as rendered, start caption fade and slideshow advance timers, and prefetch the next photo in the queue.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming PhotoLoaded event.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handlePhotoLoaded(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'PhotoLoaded' }>,
+    nowMs: number
+): ReduceResult {
+    const item = state.session.item;
+
+    if (!item || !isPhotoItem(item) || item.Id !== event.itemId) {
+        return transition(state);
+    }
+
+    const effects: ReceiverEffect[] = [
+        { type: 'StopBackdropRotation' },
+        {
+            delayMs: PHOTO_CAPTION_DURATION_MS,
+            timerId: 'photo_caption',
+            type: 'ScheduleOverlayTimer'
+        }
+    ];
+
+    if (state.preferences.photoSlideshowSec > 0) {
+        effects.push({
+            delayMs: state.preferences.photoSlideshowSec * 1_000,
+            timerId: 'photo_slide',
+            type: 'ScheduleOverlayTimer'
+        });
+    }
+
+    const nextEntry = getNextQueueItem(state.queue, state.repeatMode);
+
+    if (
+        nextEntry &&
+        nextEntry.index !== state.queue.currentIndex &&
+        isPhotoItem(nextEntry.item)
+    ) {
+        const nextUrl = resolvePhotoUrl(
+            nextEntry.item,
+            state.auth?.serverAddress ?? '',
+            state.auth?.accessToken
+        );
+
+        if (nextUrl) {
+            effects.push({ type: 'PrefetchPhoto', url: nextUrl });
+        }
+    }
+
+    return transition(
+        {
+            ...state,
+            bufferingSinceMs: null,
+            hasRenderedFirstFrame: true,
+            pausedSinceMs: null,
+            pendingItem: null,
+            phase: 'playing',
+            photoCaptionVisibleUntilMs: nowMs + PHOTO_CAPTION_DURATION_MS
+        },
+        effects
     );
 }
 
@@ -306,7 +581,7 @@ export function handleNextItemPrefetched(
 }
 
 /**
- * Populate the playback queue from resolved items and kick off PlaybackInfo resolution for the start item.
+ * Populate the playback queue from resolved items, capture optional Cinema Intro feature title, and resolve the start item.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlayItemsResolved event.
  * @returns Frozen ReduceResult.
@@ -325,15 +600,33 @@ export function handlePlayItemsResolved(
     if (!firstItem) {
         return transition({
             ...state,
+            ...createStartLoadingFields(),
+            cinemaIntroFeatureTitle: null,
             pendingItem: null,
-            phase: state.session.itemId ? 'playing' : 'idle'
+            phase: 'idle'
         });
     }
+
+    const introCount = event.cinemaIntroCount ?? 0;
+    const featureItem =
+        introCount > 0 && nextQueue.currentIndex < introCount
+            ? nextQueue.items[introCount]
+            : undefined;
+    const cinemaIntroFeatureTitle = featureItem
+        ? formatDisplayName(featureItem)
+        : null;
+    const resolvedOptions: PlayOptions = Object.freeze({
+        ...event.options,
+        items: event.items
+    });
 
     return transition(
         {
             ...state,
+            ...createStartLoadingFields(),
+            cinemaIntroFeatureTitle,
             pendingItem: firstItem,
+            pendingPlayOptions: resolvedOptions,
             phase: 'resolving',
             queue: nextQueue
         },
@@ -341,10 +634,7 @@ export function handlePlayItemsResolved(
             {
                 generation: event.generation,
                 item: firstItem,
-                options: {
-                    ...event.options,
-                    items: event.items
-                },
+                options: resolvedOptions,
                 skipItemLookup: false,
                 type: 'ResolvePlayback'
             }
@@ -372,20 +662,23 @@ export function handlePlaybackReady(
 }
 
 /**
- * Handle failed item or PlaybackInfo resolution for the active load generation.
+ * Handle failed item or PlaybackInfo resolution for the active load generation with structured error cards and backoff/skip timers.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlaybackResolutionFailed event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handlePlaybackResolutionFailed(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'PlaybackResolutionFailed' }>
+    event: Extract<ReceiverEvent, { type: 'PlaybackResolutionFailed' }>,
+    nowMs: number
 ): ReduceResult {
     if (event.generation !== state.loadGeneration) {
         return transition(state);
     }
 
     const effects: ReceiverEffect[] = [
+        ...cancelErrorTimers(),
         { type: 'StopTranscoderPing' },
         { type: 'ClearClientSubtitle' },
         { type: 'ClearFontAttachments' },
@@ -408,10 +701,6 @@ export function handlePlaybackResolutionFailed(
         effects.push(closeLive);
     }
 
-    const nextSession = patchPlaybackSession(state.session, {
-        isChangingStream: false,
-        liveStreamId: null
-    });
     const errorBanner = formatResolutionFailureBanner({
         errorCode: event.errorCode,
         httpStatus: event.httpStatus,
@@ -430,15 +719,131 @@ export function handlePlaybackResolutionFailed(
         type: 'BroadcastBus'
     });
 
+    const failedItem = state.pendingItem ?? state.session.item;
+    const itemTitle = failedItem ? formatDisplayName(failedItem) : undefined;
+    const isNetwork =
+        event.httpStatus === undefined &&
+        (event.isConnectionError || Boolean(event.isTimeout));
+    const isNotFound =
+        event.httpStatus === 404 ||
+        event.errorCode === 'NoCompatibleStream' ||
+        event.errorCode === 'NO_PLAYABLE_SOURCE';
+
+    let nextPendingItem: ReceiverState['pendingItem'] = null;
+    let nextRetryAttempt = 0;
+    let recoveryError: RecoveryErrorState;
+
+    if (isNetwork) {
+        const retryDelayMs =
+            failedItem !== null
+                ? NETWORK_RETRY_DELAYS_MS[state.networkRetryAttempt]
+                : undefined;
+
+        if (retryDelayMs !== undefined) {
+            nextRetryAttempt = state.networkRetryAttempt + 1;
+            nextPendingItem = failedItem;
+            recoveryError = buildStructuredRecoveryError({
+                errorCode: event.errorCode,
+                isConnectionError: event.isConnectionError,
+                isTimeout: event.isTimeout,
+                itemTitle,
+                locale: state.locale,
+                maxRetries: NETWORK_RETRY_DELAYS_MS.length,
+                nextRetryAtMs: nowMs + retryDelayMs,
+                retryAttempt: nextRetryAttempt,
+                serverAddress: state.auth?.serverAddress
+            });
+            effects.push({
+                delayMs: retryDelayMs,
+                timerId: 'network_retry',
+                type: 'ScheduleOverlayTimer'
+            });
+        } else {
+            recoveryError = buildStructuredRecoveryError({
+                autoReturnAtMs: nowMs + ERROR_AUTO_RETURN_MS,
+                errorCode: event.errorCode,
+                isConnectionError: event.isConnectionError,
+                isTimeout: event.isTimeout,
+                itemTitle,
+                locale: state.locale,
+                maxRetries: NETWORK_RETRY_DELAYS_MS.length,
+                retryAttempt: state.networkRetryAttempt,
+                serverAddress: state.auth?.serverAddress
+            });
+            effects.push({
+                delayMs: ERROR_AUTO_RETURN_MS,
+                timerId: 'error_return',
+                type: 'ScheduleOverlayTimer'
+            });
+        }
+    } else if (isNotFound) {
+        const nextEntry = getNextQueueItem(state.queue, state.repeatMode);
+        const hasDistinctNext =
+            nextEntry !== null && nextEntry.index !== state.queue.currentIndex;
+
+        if (hasDistinctNext) {
+            recoveryError = buildStructuredRecoveryError({
+                errorCode: event.errorCode,
+                httpStatus: event.httpStatus,
+                isConnectionError: false,
+                itemTitle,
+                locale: state.locale,
+                nextItemTitle: formatDisplayName(nextEntry.item),
+                serverAddress: state.auth?.serverAddress,
+                skipNextAtMs: nowMs + ERROR_SKIP_NEXT_MS
+            });
+            effects.push({
+                delayMs: ERROR_SKIP_NEXT_MS,
+                timerId: 'skip_next',
+                type: 'ScheduleOverlayTimer'
+            });
+        } else {
+            recoveryError = buildStructuredRecoveryError({
+                autoReturnAtMs: nowMs + ERROR_AUTO_RETURN_MS,
+                errorCode: event.errorCode,
+                httpStatus: event.httpStatus,
+                isConnectionError: false,
+                itemTitle,
+                locale: state.locale,
+                serverAddress: state.auth?.serverAddress
+            });
+            effects.push({
+                delayMs: ERROR_AUTO_RETURN_MS,
+                timerId: 'error_return',
+                type: 'ScheduleOverlayTimer'
+            });
+        }
+    } else {
+        recoveryError = buildStructuredRecoveryError({
+            autoReturnAtMs: nowMs + ERROR_AUTO_RETURN_MS,
+            errorCode: event.errorCode,
+            httpStatus: event.httpStatus,
+            isConnectionError: event.isConnectionError,
+            isTimeout: event.isTimeout,
+            itemTitle,
+            locale: state.locale,
+            serverAddress: state.auth?.serverAddress
+        });
+        effects.push({
+            delayMs: ERROR_AUTO_RETURN_MS,
+            timerId: 'error_return',
+            type: 'ScheduleOverlayTimer'
+        });
+    }
+
     return transition(
         {
             ...state,
             ...createClearedPlaybackFields(),
             errorBanner,
             loadGeneration: state.loadGeneration + 1,
-            pendingItem: null,
+            networkRetryAttempt: nextRetryAttempt,
+            pendingItem: nextPendingItem,
+            pendingPlayOptions:
+                nextPendingItem !== null ? state.pendingPlayOptions : null,
             phase: 'idle',
-            session: nextSession
+            recoveryError,
+            session: createEmptySession()
         },
         effects
     );
@@ -467,20 +872,46 @@ export function handlePlayerLoadComplete(state: ReceiverState): ReduceResult {
 }
 
 /**
- * Transition playback phase to buffering.
+ * Transition playback phase to buffering, scheduling the 300ms rebuffer debounce timer once the first frame has rendered.
  * @param state - Current ReceiverState.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
-export function handlePlayerBuffering(state: ReceiverState): ReduceResult {
+export function handlePlayerBuffering(
+    state: ReceiverState,
+    nowMs: number
+): ReduceResult {
+    if (isStalePlayerEvent(state)) {
+        return transition(state);
+    }
+
+    if (state.hasRenderedFirstFrame) {
+        return transition(
+            {
+                ...state,
+                bufferingSinceMs: state.bufferingSinceMs ?? nowMs,
+                pausedSinceMs: null,
+                phase: 'buffering'
+            },
+            [
+                {
+                    delayMs: BUFFERING_DEBOUNCE_MS,
+                    timerId: 'buffering',
+                    type: 'ScheduleOverlayTimer'
+                }
+            ]
+        );
+    }
+
     return transition({
         ...state,
+        bufferingSinceMs: null,
         phase: 'buffering'
     });
 }
 
 /**
- * Transition to playing, emitting ReportStart (and transcoder ping) once or playstatechange on resume.
- * Refreshes the transient media badge timer on initial playback start so badges remain visible after slow transcode spin-up.
+ * Transition to playing, mark first frame rendered, cancel pause/rebuffer timers, surface recovery confirmation toast, and report start/resume.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlayerPlaying event.
  * @param nowMs - Current timestamp in milliseconds.
@@ -491,32 +922,63 @@ export function handlePlayerPlaying(
     event: Extract<ReceiverEvent, { type: 'PlayerPlaying' }>,
     nowMs: number
 ): ReduceResult {
+    if (isStalePlayerEvent(state)) {
+        return transition(state);
+    }
+
     const effects: ReceiverEffect[] = [{ type: 'StopBackdropRotation' }];
     const clearedSession = patchPlaybackSession(state.session, {
         isChangingStream: false
     });
 
     if (!clearedSession.itemId) {
+        effects.push(
+            { timerId: 'buffering', type: 'CancelOverlayTimer' },
+            { timerId: 'pause_dim', type: 'CancelOverlayTimer' }
+        );
+
         return transition(
             {
                 ...state,
+                bufferingSinceMs: null,
                 currentMediaTimeSec: event.currentMediaTimeSec,
+                hasRenderedFirstFrame: true,
+                networkRetryAttempt: 0,
+                pausedSinceMs: null,
                 pendingItem: null,
                 phase: 'playing',
+                recoveryReason: null,
                 session: clearedSession
             },
             effects
         );
     }
 
+    const recoveryOsd =
+        state.recoveryReason !== null
+            ? createOsdToast(
+                  'recovery',
+                  'amber',
+                  t('playbackRecovered', state.locale),
+                  nowMs,
+                  OSD_RECOVERY_TOAST_DURATION_MS,
+                  state.recoveryReason
+              )
+            : null;
     const nextStateBase: ReceiverState = {
         ...state,
+        bufferingSinceMs: null,
         currentMediaTimeSec: event.currentMediaTimeSec,
+        hasRenderedFirstFrame: true,
         mediaBadgesVisibleUntilMs: clearedSession.hasReportedStart
             ? state.mediaBadgesVisibleUntilMs
             : nowMs + MEDIA_BADGES_DURATION_MS,
+        networkRetryAttempt: 0,
+        ...(recoveryOsd ? { osdToast: recoveryOsd.toast } : {}),
+        pausedSinceMs: null,
         pendingItem: null,
         phase: 'playing',
+        recoveryReason: null,
         session: clearedSession.hasReportedStart
             ? clearedSession
             : patchPlaybackSession(clearedSession, {
@@ -550,27 +1012,62 @@ export function handlePlayerPlaying(
         });
     }
 
+    effects.push(
+        { timerId: 'buffering', type: 'CancelOverlayTimer' },
+        { timerId: 'pause_dim', type: 'CancelOverlayTimer' }
+    );
+
+    if (recoveryOsd) {
+        effects.push(recoveryOsd.effect);
+    }
+
     return transition(nextStateBase, effects);
 }
 
 /**
- * Transition to paused and report playstatechange when an active stream is not mid-switch.
+ * Transition to paused, record pausedSinceMs for OLED dimmer timer, cancel photo slideshow timer when needed, and report playstatechange.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlayerPaused event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handlePlayerPaused(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'PlayerPaused' }>
+    event: Extract<ReceiverEvent, { type: 'PlayerPaused' }>,
+    nowMs: number
 ): ReduceResult {
+    if (isStalePlayerEvent(state)) {
+        return transition(state);
+    }
+
+    const isPhoto = isPhotoItem(state.session.item);
+    const wasLoadingOrBuffering =
+        state.phase === 'loading' || state.phase === 'buffering';
     const nextState: ReceiverState = {
         ...state,
+        bufferingSinceMs: null,
         currentMediaTimeSec: event.currentMediaTimeSec,
-        phase: 'paused'
+        hasRenderedFirstFrame:
+            state.hasRenderedFirstFrame || wasLoadingOrBuffering,
+        pausedSinceMs: nowMs,
+        phase: 'paused',
+        ...(isPhoto ? { photoCaptionVisibleUntilMs: 0 } : {})
     };
+    const effects: ReceiverEffect[] = [];
+
+    if (wasLoadingOrBuffering) {
+        effects.push({ timerId: 'buffering', type: 'CancelOverlayTimer' });
+    }
+
+    if (isPhoto) {
+        effects.push(
+            { timerId: 'photo_slide', type: 'CancelOverlayTimer' },
+            { timerId: 'photo_caption', type: 'CancelOverlayTimer' }
+        );
+    }
 
     if (state.session.isChangingStream || !state.session.itemId) {
-        return transition(nextState);
+        return transition(nextState, effects);
     }
 
     const { params, senderData } = buildProgressPair(
@@ -578,36 +1075,61 @@ export function handlePlayerPaused(
         event.currentMediaTimeSec
     );
 
-    return transition(nextState, [
-        {
-            broadcastType: 'playstatechange',
-            params,
-            reportToServer: true,
-            senderData,
-            type: 'ReportProgress'
-        }
-    ]);
+    effects.push({
+        broadcastType: 'playstatechange',
+        params,
+        reportToServer: true,
+        senderData,
+        type: 'ReportProgress'
+    });
+
+    if (state.preferences.pauseDimDelaySec > 0) {
+        effects.push({
+            delayMs: state.preferences.pauseDimDelaySec * 1_000,
+            timerId: 'pause_dim',
+            type: 'ScheduleOverlayTimer'
+        });
+    }
+
+    return transition(nextState, effects);
 }
 
 /**
- * Record a CAF playback rate change event and report playstatechange to server and senders when active.
+ * Record a CAF playback rate change event, emit a speed OSD toast when changed, and report playstatechange when active.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlayerRateChanged event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handlePlayerRateChanged(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'PlayerRateChanged' }>
+    event: Extract<ReceiverEvent, { type: 'PlayerRateChanged' }>,
+    nowMs: number
 ): ReduceResult {
     const playbackRate = clampPlaybackRate(event.playbackRate);
+    const isActive =
+        !state.session.isChangingStream && Boolean(state.session.itemId);
+    const osd =
+        isActive && playbackRate !== state.playbackRate
+            ? createOsdToast(
+                  'speed',
+                  'frost',
+                  t('speedLabel', state.locale, {
+                      rate: Number(playbackRate.toFixed(2))
+                  }),
+                  nowMs,
+                  OSD_TOAST_DURATION_MS
+              )
+            : null;
     const nextState: ReceiverState = {
         ...state,
         currentMediaTimeSec: event.currentMediaTimeSec,
+        ...(osd ? { osdToast: osd.toast } : {}),
         playbackRate,
         session: patchPlaybackSession(state.session, { playbackRate })
     };
 
-    if (state.session.isChangingStream || !state.session.itemId) {
+    if (!isActive) {
         return transition(nextState);
     }
 
@@ -615,8 +1137,7 @@ export function handlePlayerRateChanged(
         nextState,
         event.currentMediaTimeSec
     );
-
-    return transition(nextState, [
+    const effects: ReceiverEffect[] = [
         {
             broadcastType: 'playstatechange',
             params,
@@ -624,11 +1145,17 @@ export function handlePlayerRateChanged(
             senderData,
             type: 'ReportProgress'
         }
-    ]);
+    ];
+
+    if (osd) {
+        effects.push(osd.effect);
+    }
+
+    return transition(nextState, effects);
 }
 
 /**
- * Track current media time, auto-skip intro/recap segments, trigger Up-Next/prefetch, and throttle progress reports.
+ * Track current media time, auto-skip intro/recap segments with expiry timers, trigger Up-Next/prefetch, and throttle progress reports.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlayerTimeUpdate event.
  * @param nowMs - Current timestamp in milliseconds.
@@ -663,6 +1190,12 @@ export function handlePlayerTimeUpdate(
     let nextSegmentToast = state.segmentToast;
 
     if (evaluation.autoSkipSegment) {
+        const segmentTimerEffect: ReceiverEffect = {
+            delayMs: SEGMENT_TOAST_DURATION_MS,
+            timerId: 'segment_toast',
+            type: 'ScheduleOverlayTimer'
+        };
+
         nextSkippedIds = Object.freeze([
             ...state.skippedSegmentIds,
             evaluation.autoSkipSegment.id
@@ -676,7 +1209,7 @@ export function handlePlayerTimeUpdate(
         });
 
         if (!state.session.canClientSeek) {
-            return beginStreamReload(
+            const reload = beginStreamReload(
                 {
                     ...state,
                     currentMediaTimeSec,
@@ -689,12 +1222,20 @@ export function handlePlayerTimeUpdate(
                     )
                 })
             );
+
+            return transition(reload.state, [
+                ...reload.effects,
+                segmentTimerEffect
+            ]);
         }
 
-        effects.push({
-            positionSec: evaluation.autoSkipSegment.endSec,
-            type: 'PlayerSeek'
-        });
+        effects.push(
+            {
+                positionSec: evaluation.autoSkipSegment.endSec,
+                type: 'PlayerSeek'
+            },
+            segmentTimerEffect
+        );
     }
 
     const isVideo = state.session.item?.MediaType?.toLowerCase() !== 'audio';
@@ -761,14 +1302,16 @@ export function handlePlayerTimeUpdate(
 }
 
 /**
- * Handle player errors with surgical multi-step downgrade recovery before failing to idle with an error banner.
+ * Handle player errors with surgical multi-step downgrade recovery before failing to idle with a structured error card.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlayerError event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handlePlayerError(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'PlayerError' }>
+    event: Extract<ReceiverEvent, { type: 'PlayerError' }>,
+    nowMs: number
 ): ReduceResult {
     if (event.recoverable) {
         return transition(state);
@@ -777,6 +1320,7 @@ export function handlePlayerError(
     return runRecoveryOrFail(
         state,
         event.currentMediaTimeSec,
+        nowMs,
         event.detailedErrorCode
     );
 }
@@ -825,7 +1369,9 @@ export function handleClientSubtitleLoadFailed(
             {
                 ...state,
                 errorBanner: null,
-                recovery: nextRecovery
+                recovery: nextRecovery,
+                recoveryError: null,
+                recoveryReason: 'Falling back to server-rendered subtitles'
             },
             buildReloadOptions(state.session, {
                 startPositionTicks: positionTicks
@@ -842,11 +1388,13 @@ export function handleClientSubtitleLoadFailed(
  * Recover from playback stalls by first nudging the playhead by +0.1s on client-seekable streams, then running multi-step recovery.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlaybackStalled event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handlePlaybackStalled(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'PlaybackStalled' }>
+    event: Extract<ReceiverEvent, { type: 'PlaybackStalled' }>,
+    nowMs: number
 ): ReduceResult {
     if (!state.session.itemId) {
         return transition(state);
@@ -874,6 +1422,7 @@ export function handlePlaybackStalled(
     return runRecoveryOrFail(
         state,
         event.currentMediaTimeSec,
+        nowMs,
         'PlaybackStalled'
     );
 }
@@ -941,16 +1490,23 @@ export function handleMediaFinished(
 
         if (step.item) {
             const generation = state.loadGeneration + 1;
-
+            const nextCinemaIntroFeatureTitle =
+                resolveNextCinemaIntroFeatureTitle(
+                    state.cinemaIntroFeatureTitle,
+                    step.queue
+                );
             const prefetched = state.prefetchedNext;
 
             if (step.item.Id && prefetched?.itemId === step.item.Id) {
                 return commitPlaybackLoad(
                     {
                         ...state,
+                        cinemaIntroFeatureTitle: nextCinemaIntroFeatureTitle,
+                        hasRenderedFirstFrame: false,
                         loadGeneration: generation,
                         queue: step.queue,
                         recovery: createInitialRecoveryState(),
+                        recoveryReason: null,
                         session: createEmptySession()
                     },
                     {
@@ -982,6 +1538,7 @@ export function handleMediaFinished(
                 {
                     ...state,
                     ...createClearedPlaybackFields(),
+                    cinemaIntroFeatureTitle: nextCinemaIntroFeatureTitle,
                     loadGeneration: generation,
                     pendingItem: step.item,
                     phase: 'resolving',
@@ -1030,6 +1587,7 @@ export function handleMediaFinished(
                 phase: 'idle',
                 session: patchPlaybackSession(state.session, {
                     liveStreamId: null,
+                    mediaSource: null,
                     playNextItemBool: true
                 })
             },
@@ -1048,6 +1606,7 @@ export function handleMediaFinished(
             phase: 'idle',
             session: patchPlaybackSession(state.session, {
                 liveStreamId: null,
+                mediaSource: null,
                 playNextItemBool: false
             })
         },

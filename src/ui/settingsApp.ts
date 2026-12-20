@@ -7,10 +7,12 @@ import {
 } from '../domain/networkDiagnostics';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
+    LOADER_STYLE_IDS,
     parseReceiverPreferences,
     RECEIVER_PREFERENCES_CLIENT,
     RECEIVER_PREFERENCES_ID,
     serializeReceiverPreferences,
+    type LoaderStyleId,
     type ReceiverPreferences
 } from '../domain/preferences';
 import {
@@ -28,10 +30,13 @@ import type {
 
 export const TINKERNORTH_CAST_APP_ID = 'B6A716E6';
 export const TINKERNORTH_CAST_APP_NAME = 'TinkerNorth';
+export const THEME_STORAGE_KEY = 'tinkernorth-settings-theme';
 
 export type AuthMode = 'password' | 'quickconnect' | 'token';
 
 export type StatusTone = 'error' | 'info' | 'success';
+
+export type ThemeMode = 'dark' | 'light' | 'system';
 
 export interface CastReceiverAppEntry {
     readonly Id: string;
@@ -203,6 +208,38 @@ async function copyWithDocumentClipboard(
     }
 
     await clipboard.writeText(text);
+}
+
+/**
+ * Read the persisted color theme preference from localStorage safely.
+ * @param doc - Hosting Document instance.
+ * @returns Valid ThemeMode, defaulting to 'system'.
+ */
+function readStoredTheme(doc: Document): ThemeMode {
+    try {
+        const raw = doc.defaultView?.localStorage.getItem(THEME_STORAGE_KEY);
+
+        if (raw === 'dark' || raw === 'light' || raw === 'system') {
+            return raw;
+        }
+    } catch {
+        return 'system';
+    }
+
+    return 'system';
+}
+
+/**
+ * Persist the selected color theme preference to localStorage safely.
+ * @param doc - Hosting Document instance.
+ * @param theme - ThemeMode value to store.
+ */
+function writeStoredTheme(doc: Document, theme: ThemeMode): void {
+    try {
+        doc.defaultView?.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+        return;
+    }
 }
 
 /**
@@ -700,6 +737,11 @@ export function mountSettingsApp(
             '#disconnect-button',
             HTMLButtonElement
         ),
+        enableCinemaIntros: requireTypedElement(
+            doc,
+            '#pref-enable-cinema-intros',
+            HTMLInputElement
+        ),
         enableClientSubtitles: requireTypedElement(
             doc,
             '#pref-enable-client-subtitles',
@@ -720,6 +762,38 @@ export function mountSettingsApp(
             '#install-receiver-button',
             HTMLButtonElement
         ),
+        loaderRadios: Object.freeze<Record<LoaderStyleId, HTMLInputElement>>({
+            'dual-relay': requireTypedElement(
+                doc,
+                '#pref-loader-dual-relay',
+                HTMLInputElement
+            ),
+            'dual-swap': requireTypedElement(
+                doc,
+                '#pref-loader-dual-swap',
+                HTMLInputElement
+            ),
+            'pulse-tn': requireTypedElement(
+                doc,
+                '#pref-loader-pulse-tn',
+                HTMLInputElement
+            ),
+            'ring-nord': requireTypedElement(
+                doc,
+                '#pref-loader-ring-nord',
+                HTMLInputElement
+            ),
+            'shimmer-dual': requireTypedElement(
+                doc,
+                '#pref-loader-shimmer-dual',
+                HTMLInputElement
+            ),
+            'shimmer-nord': requireTypedElement(
+                doc,
+                '#pref-loader-shimmer-nord',
+                HTMLInputElement
+            )
+        }),
         maxBitrateSelect: requireTypedElement(
             doc,
             '#pref-max-bitrate',
@@ -728,6 +802,21 @@ export function mountSettingsApp(
         mixedContentHelper: requireElement(doc, '#mixed-content-helper'),
         password: requireTypedElement(doc, '#password', HTMLInputElement),
         passwordFields: requireElement(doc, '#password-fields'),
+        pauseDimDelaySelect: requireTypedElement(
+            doc,
+            '#pref-pause-dim-delay',
+            HTMLSelectElement
+        ),
+        photoKenBurns: requireTypedElement(
+            doc,
+            '#pref-photo-ken-burns',
+            HTMLInputElement
+        ),
+        photoSlideshowSecSelect: requireTypedElement(
+            doc,
+            '#pref-photo-slideshow-sec',
+            HTMLSelectElement
+        ),
         preferencesForm: requireTypedElement(
             doc,
             '#preferences-form',
@@ -764,9 +853,19 @@ export function mountSettingsApp(
         serverSetupSection: requireElement(doc, '#server-setup-section'),
         serverSetupStatus: requireElement(doc, '#server-setup-status'),
         serverUrl: requireTypedElement(doc, '#server-url', HTMLInputElement),
+        showAmbientFanart: requireTypedElement(
+            doc,
+            '#pref-show-ambient-fanart',
+            HTMLInputElement
+        ),
         showCodecBadges: requireTypedElement(
             doc,
             '#pref-show-codec-badges',
+            HTMLInputElement
+        ),
+        showOsdToasts: requireTypedElement(
+            doc,
+            '#pref-show-osd-toasts',
             HTMLInputElement
         ),
         showStatsOverlay: requireTypedElement(
@@ -780,6 +879,21 @@ export function mountSettingsApp(
             HTMLInputElement
         ),
         statusBanner: requireElement(doc, '#status-banner'),
+        themeModeDark: requireTypedElement(
+            doc,
+            '#theme-mode-dark',
+            HTMLButtonElement
+        ),
+        themeModeLight: requireTypedElement(
+            doc,
+            '#theme-mode-light',
+            HTMLButtonElement
+        ),
+        themeModeSystem: requireTypedElement(
+            doc,
+            '#theme-mode-system',
+            HTMLButtonElement
+        ),
         tokenFields: requireElement(doc, '#token-fields'),
         username: requireTypedElement(doc, '#username', HTMLInputElement)
     };
@@ -996,6 +1110,29 @@ export function mountSettingsApp(
         elements.tokenFields.classList.toggle('d-none', !isToken);
     };
 
+    const applyTheme = (nextTheme: ThemeMode, persist: boolean): void => {
+        if (nextTheme === 'system') {
+            doc.documentElement.removeAttribute('data-theme');
+        } else {
+            doc.documentElement.setAttribute('data-theme', nextTheme);
+        }
+
+        const isSystem = nextTheme === 'system';
+        const isDark = nextTheme === 'dark';
+        const isLight = nextTheme === 'light';
+
+        elements.themeModeSystem.classList.toggle('isActive', isSystem);
+        elements.themeModeSystem.setAttribute('aria-pressed', String(isSystem));
+        elements.themeModeDark.classList.toggle('isActive', isDark);
+        elements.themeModeDark.setAttribute('aria-pressed', String(isDark));
+        elements.themeModeLight.classList.toggle('isActive', isLight);
+        elements.themeModeLight.setAttribute('aria-pressed', String(isLight));
+
+        if (persist) {
+            writeStoredTheme(doc, nextTheme);
+        }
+    };
+
     const syncCustomBitrateVisibility = (): void => {
         const isCustom = elements.maxBitrateSelect.value === 'custom';
 
@@ -1006,12 +1143,25 @@ export function mountSettingsApp(
         elements.ambientClock24h.checked = prefs.ambientClock24h;
         elements.autoSkipIntro.checked = prefs.autoSkipIntro;
         elements.autoSkipRecap.checked = prefs.autoSkipRecap;
+        elements.enableCinemaIntros.checked = prefs.enableCinemaIntros;
         elements.enableClientSubtitles.checked = prefs.enableClientSubtitles;
         elements.enableHdr.checked = prefs.enableHdr;
         elements.enableSurroundSound.checked = prefs.enableSurroundSound;
+        elements.pauseDimDelaySelect.value = String(prefs.pauseDimDelaySec);
+        elements.photoKenBurns.checked = prefs.photoKenBurns;
+        elements.photoSlideshowSecSelect.value = String(
+            prefs.photoSlideshowSec
+        );
+        elements.showAmbientFanart.checked = prefs.showAmbientFanart;
         elements.showCodecBadges.checked = prefs.showCodecBadges;
+        elements.showOsdToasts.checked = prefs.showOsdToasts;
         elements.showStatsOverlay.checked = prefs.showStatsOverlay;
         elements.showUpNext.checked = prefs.showUpNext;
+
+        for (const styleId of LOADER_STYLE_IDS) {
+            elements.loaderRadios[styleId].checked =
+                styleId === prefs.loaderStyle;
+        }
 
         if (prefs.maxBitrateCap === null) {
             elements.maxBitrateSelect.value = '';
@@ -1030,6 +1180,11 @@ export function mountSettingsApp(
     };
 
     const readPreferencesFromForm = (): ReceiverPreferences | null => {
+        const parsedSelectPrefs = parseReceiverPreferences({
+            maxBitrateCap: elements.maxBitrateSelect.value,
+            pauseDimDelaySec: elements.pauseDimDelaySelect.value,
+            photoSlideshowSec: elements.photoSlideshowSecSelect.value
+        });
         let maxBitrateCap: number | null;
 
         if (elements.maxBitrateSelect.value === 'custom') {
@@ -1047,20 +1202,35 @@ export function mountSettingsApp(
 
             maxBitrateCap = Math.round(parsedMbps * 1_000_000);
         } else {
-            maxBitrateCap = parseReceiverPreferences({
-                maxBitrateCap: elements.maxBitrateSelect.value
-            }).maxBitrateCap;
+            maxBitrateCap = parsedSelectPrefs.maxBitrateCap;
+        }
+
+        let loaderStyle: LoaderStyleId =
+            DEFAULT_RECEIVER_PREFERENCES.loaderStyle;
+
+        for (const styleId of LOADER_STYLE_IDS) {
+            if (elements.loaderRadios[styleId].checked) {
+                loaderStyle = styleId;
+                break;
+            }
         }
 
         return Object.freeze({
             ambientClock24h: elements.ambientClock24h.checked,
             autoSkipIntro: elements.autoSkipIntro.checked,
             autoSkipRecap: elements.autoSkipRecap.checked,
+            enableCinemaIntros: elements.enableCinemaIntros.checked,
             enableClientSubtitles: elements.enableClientSubtitles.checked,
             enableHdr: elements.enableHdr.checked,
             enableSurroundSound: elements.enableSurroundSound.checked,
+            loaderStyle,
             maxBitrateCap,
+            pauseDimDelaySec: parsedSelectPrefs.pauseDimDelaySec,
+            photoKenBurns: elements.photoKenBurns.checked,
+            photoSlideshowSec: parsedSelectPrefs.photoSlideshowSec,
+            showAmbientFanart: elements.showAmbientFanart.checked,
             showCodecBadges: elements.showCodecBadges.checked,
+            showOsdToasts: elements.showOsdToasts.checked,
             showStatsOverlay: elements.showStatsOverlay.checked,
             showUpNext: elements.showUpNext.checked
         });
@@ -1879,7 +2049,20 @@ export function mountSettingsApp(
         setAuthMode('token');
     };
 
+    const onThemeSystemClick = (): void => {
+        applyTheme('system', true);
+    };
+
+    const onThemeDarkClick = (): void => {
+        applyTheme('dark', true);
+    };
+
+    const onThemeLightClick = (): void => {
+        applyTheme('light', true);
+    };
+
     elements.consoleSnippetCode.textContent = consoleSnippet;
+    applyTheme(readStoredTheme(doc), false);
     applyPreferencesToForm(DEFAULT_RECEIVER_PREFERENCES);
     setAuthMode('password');
 
@@ -1889,6 +2072,9 @@ export function mountSettingsApp(
         onQuickConnectModeClick
     );
     elements.authModeToken.addEventListener('click', onTokenModeClick);
+    elements.themeModeSystem.addEventListener('click', onThemeSystemClick);
+    elements.themeModeDark.addEventListener('click', onThemeDarkClick);
+    elements.themeModeLight.addEventListener('click', onThemeLightClick);
     elements.checkReachabilityButton.addEventListener(
         'click',
         handleCheckReachabilityClick
@@ -1943,6 +2129,18 @@ export function mountSettingsApp(
             elements.authModeToken.removeEventListener(
                 'click',
                 onTokenModeClick
+            );
+            elements.themeModeSystem.removeEventListener(
+                'click',
+                onThemeSystemClick
+            );
+            elements.themeModeDark.removeEventListener(
+                'click',
+                onThemeDarkClick
+            );
+            elements.themeModeLight.removeEventListener(
+                'click',
+                onThemeLightClick
             );
             elements.checkReachabilityButton.removeEventListener(
                 'click',

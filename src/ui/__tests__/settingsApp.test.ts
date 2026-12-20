@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { buildConsoleInstallSnippet } from '../../domain/networkDiagnostics';
 import {
     DEFAULT_RECEIVER_PREFERENCES,
+    LOADER_STYLE_IDS,
     RECEIVER_PREFERENCES_CLIENT,
     RECEIVER_PREFERENCES_ID
 } from '../../domain/preferences';
@@ -18,6 +19,7 @@ import {
     normalizeServerUrl,
     parseCastReceiverApplications,
     parseDisplayPreferencesDto,
+    THEME_STORAGE_KEY,
     TINKERNORTH_CAST_APP_ID,
     TINKERNORTH_CAST_APP_NAME
 } from '../settingsApp';
@@ -241,11 +243,15 @@ describe('settingsApp pure helpers', () => {
 
 describe('mountSettingsApp', () => {
     beforeEach(() => {
+        document.documentElement.removeAttribute('data-theme');
+        window.localStorage.removeItem(THEME_STORAGE_KEY);
         mountSettingsDom();
     });
 
     afterEach(() => {
         vi.restoreAllMocks();
+        document.documentElement.removeAttribute('data-theme');
+        window.localStorage.removeItem(THEME_STORAGE_KEY);
     });
 
     test('throws ReferenceError when a required settings DOM element or typed element is missing', () => {
@@ -3505,5 +3511,360 @@ describe('mountSettingsApp', () => {
         expect(statusBanner.classList.contains('statusInfo')).toBe(true);
 
         app.dispose();
+    });
+
+    test('wires loader picker and all 7 new ReceiverPreferences end-to-end including Reset to Defaults and fallback', async () => {
+        const savedPayloads: Record<string, string>[] = [];
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/Me')) {
+                return Promise.resolve(
+                    jsonResponse({ Id: 'u-prefs-v43', Name: 'NordUser' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(
+                    jsonResponse({
+                        Client: RECEIVER_PREFERENCES_CLIENT,
+                        CustomPrefs: {
+                            enableCinemaIntros: 'true',
+                            loaderStyle: 'dual-relay',
+                            pauseDimDelaySec: '300',
+                            photoKenBurns: 'false',
+                            photoSlideshowSec: '20',
+                            showAmbientFanart: 'false',
+                            showOsdToasts: 'false'
+                        },
+                        Id: RECEIVER_PREFERENCES_ID
+                    })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'POST'
+            ) {
+                const parsed = JSON.parse(
+                    typeof init.body === 'string' ? init.body : '{}'
+                ) as { CustomPrefs: Record<string, string> };
+
+                savedPayloads.push(parsed.CustomPrefs);
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.3.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        expect(
+            getTypedEl('#pref-loader-shimmer-nord', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-enable-cinema-intros', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-show-ambient-fanart', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-show-osd-toasts', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-pause-dim-delay', HTMLSelectElement).value
+        ).toBe('120');
+        expect(
+            getTypedEl('#pref-photo-slideshow-sec', HTMLSelectElement).value
+        ).toBe('8');
+        expect(
+            getTypedEl('#pref-photo-ken-burns', HTMLInputElement).checked
+        ).toBe(true);
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-v43';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(
+            getTypedEl('#pref-loader-dual-relay', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-loader-shimmer-nord', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-enable-cinema-intros', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-show-ambient-fanart', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-show-osd-toasts', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-pause-dim-delay', HTMLSelectElement).value
+        ).toBe('300');
+        expect(
+            getTypedEl('#pref-photo-slideshow-sec', HTMLSelectElement).value
+        ).toBe('20');
+        expect(
+            getTypedEl('#pref-photo-ken-burns', HTMLInputElement).checked
+        ).toBe(false);
+
+        getTypedEl('#pref-loader-dual-swap', HTMLInputElement).checked = true;
+        getTypedEl('#pref-loader-dual-relay', HTMLInputElement).checked = false;
+        getTypedEl('#pref-enable-cinema-intros', HTMLInputElement).checked =
+            true;
+        getTypedEl('#pref-show-ambient-fanart', HTMLInputElement).checked =
+            true;
+        getTypedEl('#pref-show-osd-toasts', HTMLInputElement).checked = true;
+        getTypedEl('#pref-pause-dim-delay', HTMLSelectElement).value = '60';
+        getTypedEl('#pref-photo-slideshow-sec', HTMLSelectElement).value = '0';
+        getTypedEl('#pref-photo-ken-burns', HTMLInputElement).checked = true;
+
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(savedPayloads).toHaveLength(1);
+        expect(savedPayloads[0]).toMatchObject({
+            enableCinemaIntros: 'true',
+            loaderStyle: 'dual-swap',
+            pauseDimDelaySec: '60',
+            photoKenBurns: 'true',
+            photoSlideshowSec: '0',
+            showAmbientFanart: 'true',
+            showOsdToasts: 'true'
+        });
+
+        for (const styleId of LOADER_STYLE_IDS) {
+            getTypedEl(`#pref-loader-${styleId}`, HTMLInputElement).checked =
+                false;
+        }
+
+        getTypedEl('#preferences-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        expect(savedPayloads).toHaveLength(2);
+        expect(savedPayloads[1]?.['loaderStyle']).toBe('shimmer-nord');
+
+        getTypedEl('#pref-loader-ring-nord', HTMLInputElement).checked = true;
+        getTypedEl('#pref-enable-cinema-intros', HTMLInputElement).checked =
+            true;
+        getTypedEl('#pref-show-ambient-fanart', HTMLInputElement).checked =
+            false;
+        getTypedEl('#pref-show-osd-toasts', HTMLInputElement).checked = false;
+        getTypedEl('#pref-pause-dim-delay', HTMLSelectElement).value = '0';
+        getTypedEl('#pref-photo-slideshow-sec', HTMLSelectElement).value = '5';
+        getTypedEl('#pref-photo-ken-burns', HTMLInputElement).checked = false;
+
+        getTypedEl('#reset-defaults-button', HTMLButtonElement).click();
+
+        expect(
+            getTypedEl('#pref-loader-shimmer-nord', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-loader-ring-nord', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-enable-cinema-intros', HTMLInputElement).checked
+        ).toBe(false);
+        expect(
+            getTypedEl('#pref-show-ambient-fanart', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-show-osd-toasts', HTMLInputElement).checked
+        ).toBe(true);
+        expect(
+            getTypedEl('#pref-pause-dim-delay', HTMLSelectElement).value
+        ).toBe('120');
+        expect(
+            getTypedEl('#pref-photo-slideshow-sec', HTMLSelectElement).value
+        ).toBe('8');
+        expect(
+            getTypedEl('#pref-photo-ken-burns', HTMLInputElement).checked
+        ).toBe(true);
+
+        app.dispose();
+    });
+
+    test('toggles Nord theme modes, persists to localStorage, restores stored values, and degrades cleanly when storage is unavailable', () => {
+        const app = mountSettingsApp({
+            clientVersion: '4.3.0',
+            doc: document
+        });
+
+        expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+        expect(getEl('#theme-mode-system').getAttribute('aria-pressed')).toBe(
+            'true'
+        );
+        expect(getEl('#theme-mode-dark').getAttribute('aria-pressed')).toBe(
+            'false'
+        );
+        expect(getEl('#theme-mode-light').getAttribute('aria-pressed')).toBe(
+            'false'
+        );
+
+        getTypedEl('#theme-mode-dark', HTMLButtonElement).click();
+        expect(document.documentElement.getAttribute('data-theme')).toBe(
+            'dark'
+        );
+        expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark');
+        expect(getEl('#theme-mode-dark').classList.contains('isActive')).toBe(
+            true
+        );
+        expect(getEl('#theme-mode-dark').getAttribute('aria-pressed')).toBe(
+            'true'
+        );
+
+        getTypedEl('#theme-mode-light', HTMLButtonElement).click();
+        expect(document.documentElement.getAttribute('data-theme')).toBe(
+            'light'
+        );
+        expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light');
+        expect(getEl('#theme-mode-light').classList.contains('isActive')).toBe(
+            true
+        );
+        expect(getEl('#theme-mode-light').getAttribute('aria-pressed')).toBe(
+            'true'
+        );
+
+        getTypedEl('#theme-mode-system', HTMLButtonElement).click();
+        expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+        expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('system');
+        expect(getEl('#theme-mode-system').classList.contains('isActive')).toBe(
+            true
+        );
+
+        app.dispose();
+
+        getTypedEl('#theme-mode-dark', HTMLButtonElement).click();
+        expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+
+        for (const [stored, expectedAttr, activeId] of [
+            ['dark', 'dark', '#theme-mode-dark'],
+            ['light', 'light', '#theme-mode-light'],
+            ['system', null, '#theme-mode-system'],
+            ['invalid-theme', null, '#theme-mode-system']
+        ] as const) {
+            mountSettingsDom();
+            window.localStorage.setItem(THEME_STORAGE_KEY, stored);
+
+            const restoredApp = mountSettingsApp({
+                clientVersion: '4.3.0',
+                doc: document
+            });
+
+            expect(document.documentElement.getAttribute('data-theme')).toBe(
+                expectedAttr
+            );
+            expect(getEl(activeId).getAttribute('aria-pressed')).toBe('true');
+            restoredApp.dispose();
+        }
+
+        mountSettingsDom();
+
+        const getItemSpy = vi
+            .spyOn(window.localStorage, 'getItem')
+            .mockImplementation(() => {
+                throw new DOMException('Blocked', 'SecurityError');
+            });
+        const setItemSpy = vi
+            .spyOn(window.localStorage, 'setItem')
+            .mockImplementation(() => {
+                throw new DOMException('Blocked', 'SecurityError');
+            });
+
+        const noStorageApp = mountSettingsApp({
+            clientVersion: '4.3.0',
+            doc: document
+        });
+
+        expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+        getTypedEl('#theme-mode-light', HTMLButtonElement).click();
+        expect(document.documentElement.getAttribute('data-theme')).toBe(
+            'light'
+        );
+        getTypedEl('#theme-mode-dark', HTMLButtonElement).click();
+        expect(document.documentElement.getAttribute('data-theme')).toBe(
+            'dark'
+        );
+        noStorageApp.dispose();
+        getItemSpy.mockRestore();
+        setItemSpy.mockRestore();
+
+        mountSettingsDom();
+
+        const defaultViewSpy = vi
+            .spyOn(document, 'defaultView', 'get')
+            .mockReturnValue(null);
+        const detachedApp = mountSettingsApp({
+            clientVersion: '4.3.0',
+            doc: document
+        });
+
+        expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+        getTypedEl('#theme-mode-light', HTMLButtonElement).click();
+        expect(document.documentElement.getAttribute('data-theme')).toBe(
+            'light'
+        );
+        detachedApp.dispose();
+        defaultViewSpy.mockRestore();
+    });
+
+    test('settings.html and settings.css uphold Nord branding, 6 unique loader cards, zero cross separator, and Chrome 90+ CSS rules', () => {
+        const parsedDoc = new DOMParser().parseFromString(
+            SETTINGS_HTML,
+            'text/html'
+        );
+        const headerText =
+            parsedDoc.querySelector('.brandLockup')?.textContent ?? '';
+        const loaderRadios = Array.from(
+            parsedDoc.querySelectorAll('input[name="loaderStyle"]')
+        );
+        const allIds = Array.from(parsedDoc.querySelectorAll('[id]')).map(
+            (el) => el.getAttribute('id')
+        );
+
+        expect(headerText).toContain('Jellyfin');
+        expect(headerText).toContain('TinkerNorth');
+        expect(headerText).not.toContain('×');
+        expect(parsedDoc.querySelector('#theme-toggle-group')).not.toBeNull();
+        expect(
+            loaderRadios.map((el) => el.getAttribute('value'))
+        ).toStrictEqual([...LOADER_STYLE_IDS]);
+        expect(loaderRadios[0]?.hasAttribute('checked')).toBe(true);
+        expect(new Set(allIds).size).toBe(allIds.length);
+        expect(parsedDoc.querySelectorAll('style')).toHaveLength(0);
+
+        expect(SETTINGS_CSS).toContain('#151a24');
+        expect(SETTINGS_CSS).toContain('#1b2230');
+        expect(SETTINGS_CSS).toContain('#0f131b');
+        expect(SETTINGS_CSS).toContain('#88c0d0');
+        expect(SETTINGS_CSS).toContain('#eceff4');
+        expect(SETTINGS_CSS).toContain('#5e81ac');
+        expect(SETTINGS_CSS).toMatch(/html\[data-theme='light'\]/);
+        expect(SETTINGS_CSS).toMatch(/\.themeButton:focus-visible/);
+        expect(SETTINGS_CSS).toMatch(
+            /\.loaderRadio:checked\s*\+\s*\.loaderCardSurface/
+        );
+        expect(SETTINGS_CSS).toMatch(
+            /\.loaderRadio:focus-visible\s*\+\s*\.loaderCardSurface/
+        );
+        expect(SETTINGS_CSS).not.toContain('color-mix(');
+        expect(SETTINGS_CSS).not.toContain(':has(');
+        expect(SETTINGS_CSS).not.toMatch(/\bcq[wh]\b/);
     });
 });

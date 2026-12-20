@@ -10,6 +10,7 @@ import type {
 import {
     buildWebSocketUrl,
     createJellyfinWebSocket,
+    type WebSocketConnectionStatus,
     type WebSocketEventListener,
     type WebSocketEventType,
     type WebSocketLike
@@ -681,5 +682,164 @@ describe('createJellyfinWebSocket', () => {
         client.dispose();
         expect(vi.getTimerCount()).toBe(0);
         expect(sockets.every((ws) => ws.totalListeners() === 0)).toBe(true);
+    });
+
+    test('emits onStatusChange transitions across open, reconnect backoff, active/reconnecting disconnect, and dispose', async () => {
+        vi.useFakeTimers();
+
+        const sockets: FakeWebSocket[] = [];
+        const events: {
+            readonly attempt: number;
+            readonly connectedAtEmit: boolean;
+            readonly status: WebSocketConnectionStatus;
+        }[] = [];
+        let shouldThrowOnCreate = false;
+        const client = createJellyfinWebSocket({
+            baseReconnectMs: 1_000,
+            createWebSocket: (url) => {
+                if (shouldThrowOnCreate) {
+                    throw new Error('Socket creation failed');
+                }
+
+                const ws = new FakeWebSocket(url);
+
+                sockets.push(ws);
+
+                return ws;
+            },
+            handlers: {
+                onStatusChange: (status, attempt) => {
+                    events.push({
+                        attempt,
+                        connectedAtEmit: client.isConnected(),
+                        status
+                    });
+                }
+            },
+            maxReconnectMs: 8_000
+        });
+
+        // Disconnecting before any connect attempt should not emit disconnected
+        client.disconnect();
+        expect(events).toStrictEqual([]);
+
+        client.connect(AUTH_A);
+        sockets[0]?.emitOpen();
+        expect(events).toStrictEqual([
+            { attempt: 0, connectedAtEmit: true, status: 'connected' }
+        ]);
+
+        // Socket closes -> reconnecting attempt 1
+        sockets[0]?.emitClose();
+        expect(events[1]).toStrictEqual({
+            attempt: 1,
+            connectedAtEmit: false,
+            status: 'reconnecting'
+        });
+
+        // First retry creates socket 1 which fails -> reconnecting attempt 2
+        await vi.advanceTimersByTimeAsync(1_000);
+        sockets[1]?.emitClose();
+        expect(events[2]).toStrictEqual({
+            attempt: 2,
+            connectedAtEmit: false,
+            status: 'reconnecting'
+        });
+
+        // Second retry throws in constructor -> reconnecting attempt 3
+        shouldThrowOnCreate = true;
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(events[3]).toStrictEqual({
+            attempt: 3,
+            connectedAtEmit: false,
+            status: 'reconnecting'
+        });
+
+        // Third retry succeeds and opens -> resets attempt and emits connected
+        shouldThrowOnCreate = false;
+        await vi.advanceTimersByTimeAsync(4_000);
+        sockets[2]?.emitOpen();
+        expect(events[4]).toStrictEqual({
+            attempt: 0,
+            connectedAtEmit: true,
+            status: 'connected'
+        });
+
+        // Explicit disconnect while open emits disconnected once with isConnected() === false
+        client.disconnect();
+        client.disconnect();
+        expect(events[5]).toStrictEqual({
+            attempt: 0,
+            connectedAtEmit: false,
+            status: 'disconnected'
+        });
+        expect(events).toHaveLength(6);
+
+        // Disconnect while waiting on a reconnect timer (active === null, activeAuthKey !== null)
+        client.connect(AUTH_A);
+        sockets[3]?.emitClose();
+        expect(events[6]).toStrictEqual({
+            attempt: 1,
+            connectedAtEmit: false,
+            status: 'reconnecting'
+        });
+        expect(vi.getTimerCount()).toBe(1);
+
+        client.disconnect();
+        expect(vi.getTimerCount()).toBe(0);
+        expect(events[7]).toStrictEqual({
+            attempt: 0,
+            connectedAtEmit: false,
+            status: 'disconnected'
+        });
+
+        // Re-entrant disconnect inside onStatusChange('reconnecting') cancels scheduled timer cleanly
+        const reentrantSockets: FakeWebSocket[] = [];
+        const reentrantStatuses: WebSocketConnectionStatus[] = [];
+        const reentrantClient = createJellyfinWebSocket({
+            baseReconnectMs: 1_000,
+            createWebSocket: (url) => {
+                const ws = new FakeWebSocket(url);
+
+                reentrantSockets.push(ws);
+
+                return ws;
+            },
+            handlers: {
+                onStatusChange: (status) => {
+                    reentrantStatuses.push(status);
+
+                    if (status === 'reconnecting') {
+                        reentrantClient.disconnect();
+                    }
+                }
+            }
+        });
+
+        reentrantClient.connect(AUTH_A);
+        reentrantSockets[0]?.emitClose();
+        expect(reentrantStatuses).toStrictEqual([
+            'reconnecting',
+            'disconnected'
+        ]);
+        expect(vi.getTimerCount()).toBe(0);
+
+        // dispose() emits disconnected once when connected
+        client.connect(AUTH_B);
+        sockets[4]?.emitOpen();
+        client.dispose();
+        client.dispose();
+        expect(events[8]).toStrictEqual({
+            attempt: 0,
+            connectedAtEmit: true,
+            status: 'connected'
+        });
+        expect(events[9]).toStrictEqual({
+            attempt: 0,
+            connectedAtEmit: false,
+            status: 'disconnected'
+        });
+        expect(events).toHaveLength(10);
+        reentrantClient.dispose();
     });
 });

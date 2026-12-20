@@ -10,13 +10,72 @@ import {
 const ALL_LOCALES: readonly SupportedLocale[] = ['de', 'en', 'es', 'fr'];
 const ALL_KEYS: readonly MessageKey[] = [
     'ambientContinueWatching',
+    'audiobookLabel',
+    'bootCheckingTv',
+    'bootContactingJellyfin',
+    'bootStartingUp',
+    'bufferingAudio',
+    'bufferingVideo',
+    'cinemaIntroUpNext',
+    'controllerDisconnected',
+    'errAuthExpiredHeadline',
+    'errAuthForbiddenHeadline',
+    'errAuthStep1',
+    'errAuthStep2',
+    'errFatalGuidance',
+    'errFatalHeadline',
+    'errNetworkExhausted',
+    'errNetworkHeadline',
+    'errNoStreamBody',
+    'errNotFoundBody',
+    'errNotFoundHeadline',
+    'errServerHeadline',
+    'errStallHeadline',
+    'liveBadge',
+    'loadingAudio',
+    'loadingAudiobook',
+    'loadingChannel',
+    'loadingDetails',
+    'loadingEpisode',
+    'loadingIntro',
+    'loadingMovie',
+    'loadingPhoto',
+    'loadingVideo',
+    'mutedBadge',
+    'noControllerConnected',
+    'optimizingStream',
+    'pausedBadge',
+    'playbackRecovered',
     'readyToCast',
+    'reconnectingJellyfin',
+    'remainingTime',
+    'repeatAll',
+    'repeatNone',
+    'repeatOne',
+    'retryingIn',
+    'returningToAmbient',
+    'shuffleOn',
+    'shuttingDown',
     'skippedCommercial',
     'skippedCredits',
     'skippedIntro',
     'skippedPreview',
     'skippedRecap',
-    'upNextIn'
+    'skippingNextIn',
+    'speedLabel',
+    'subtitlesOff',
+    'syncPlayActive',
+    'syncPlayJoined',
+    'syncPlayLeft',
+    'syncPlayLobbyTitle',
+    'syncPlayPausedByGroup',
+    'syncPlayResyncing',
+    'syncPlaySeekedByGroup',
+    'syncPlayWaiting',
+    'trackOf',
+    'upNextIn',
+    'upNextQueueLabel',
+    'volumeLabel'
 ];
 
 describe('resolveLocale', () => {
@@ -44,8 +103,11 @@ describe('resolveLocale', () => {
 });
 
 describe('t', () => {
-    test('returns non-empty localized copy for every key across all supported locales and defaults to en', () => {
+    test('returns non-empty living-room localized copy for every key across all supported locales without × or CAF jargon', () => {
         expect(t('ambientContinueWatching')).toBe('Continue Watching');
+        expect(t('bootStartingUp')).toBe('Starting up…');
+        expect(t('bootCheckingTv')).toBe('Checking TV capabilities…');
+        expect(t('bootContactingJellyfin')).toBe('Contacting Jellyfin…');
         expect(t('readyToCast')).toBe('Ready to cast');
         expect(t('skippedCommercial')).toBe('Skipped Ad');
         expect(t('skippedCredits')).toBe('Skipped Credits');
@@ -56,7 +118,11 @@ describe('t', () => {
 
         for (const locale of ALL_LOCALES) {
             for (const key of ALL_KEYS) {
-                expect(t(key, locale).length).toBeGreaterThan(0);
+                const text = t(key, locale);
+
+                expect(text.length).toBeGreaterThan(0);
+                expect(text).not.toContain('×');
+                expect(text).not.toMatch(/\bCAF\b/);
             }
         }
 
@@ -74,6 +140,23 @@ describe('t', () => {
             'A continuación en 8s'
         );
         expect(t('upNextIn', 'fr', { seconds: 5 })).toBe('À suivre dans 5s');
+        expect(t('retryingIn', 'en', { attempt: 2, max: 4, seconds: 6 })).toBe(
+            'Retrying automatically in 6s… (Attempt 2 of 4)'
+        );
+        expect(t('cinemaIntroUpNext', 'en', { title: 'Dune' })).toBe(
+            'Cinema Intro · Up next: Dune'
+        );
+        expect(t('trackOf', 'en', { current: 3, total: 12 })).toBe(
+            'Track 3 of 12'
+        );
+        expect(t('speedLabel', 'en', { rate: 1.25 })).toBe(
+            'Playback Speed · 1.25x'
+        );
+        expect(t('volumeLabel', 'en', { percent: 65 })).toBe('Volume 65%');
+        expect(t('remainingTime', 'en', { time: '42m' })).toBe('42m remaining');
+        expect(t('syncPlayJoined', 'en', { name: 'Movie Night' })).toBe(
+            'Joined SyncPlay · Movie Night'
+        );
         expect(t('upNextIn', 'en', { seconds: '$1' })).toBe('Up Next in $1s');
         expect(t('upNextIn', 'en', {})).toBe('Up Next in {seconds}s');
         expect(t('upNextIn', 'en', { other: 99 })).toBe(

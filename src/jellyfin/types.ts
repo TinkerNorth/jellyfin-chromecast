@@ -200,9 +200,12 @@ export interface JellyfinItem {
     readonly AlbumPrimaryImageTag?: string | null;
     readonly Artists?: readonly string[] | null;
     readonly BackdropImageTags?: readonly string[] | null;
+    readonly ChannelName?: string | null;
+    readonly ChannelNumber?: string | null;
     readonly Chapters?: readonly ChapterInfo[] | null;
     readonly CommunityRating?: number | null;
     readonly CriticRating?: number | null;
+    readonly CurrentProgram?: JellyfinItem | null;
     readonly EndDate?: string | null;
     readonly Genres?: readonly string[] | null;
     readonly Id?: string;
@@ -227,6 +230,7 @@ export interface JellyfinItem {
     readonly SeriesName?: string | null;
     readonly SeriesPrimaryImageTag?: string | null;
     readonly Status?: string | null;
+    readonly Taglines?: readonly string[] | null;
     readonly Trickplay?: Readonly<
         Record<string, Readonly<Record<string, TrickplayInfo>>>
     > | null;

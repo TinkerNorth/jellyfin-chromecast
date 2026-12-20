@@ -1,19 +1,30 @@
 import { describe, expect, test } from 'vitest';
 import type { JellyfinItem, MediaSourceInfo } from '../../jellyfin/types';
 import {
+    buildAudiobookViewModel,
+    buildLiveTvViewModel,
     buildMediaBadges,
     buildMusicViewModel,
+    buildPauseHudViewModel,
+    buildPhotoViewModel,
     buildPlaybackStats,
+    buildUpcomingTracks,
     formatClockTime,
     formatDisplayName,
     formatDurationMmSs,
     formatMiscInfo,
+    formatRemainingDuration,
     formatRunningTime,
+    formatTimestampLabel,
     resolveBackdropImageUrl,
     resolveCriticVerdict,
     resolveCurrentChapterName,
+    resolveItemLogoUrl,
+    resolveItemPosterUrl,
+    resolveLoadingStatusKey,
     resolveLogoImageUrl,
     resolvePlayedIndicator,
+    resolvePosterAspect,
     resolvePrimaryImageUrl,
     resolveProgressBarState,
     resolveThumbnailImageUrl
@@ -25,8 +36,11 @@ import {
     buildExternalSubtitleTracks,
     buildStreamInfo,
     getStreamByIndex,
+    isAudiobookItem,
     isDirectPlayEligible,
     isHlsMediaSource,
+    isLiveTvItem,
+    isPhotoItem,
     resolveHlsSegmentFormat,
     resolveInitialActiveTrackIds,
     secondsToTicks,
@@ -987,11 +1001,42 @@ describe('mediaSource and metadata modules', () => {
             'tok'
         );
 
-        expect(hlsLive.canClientSeek).toBe(true);
+        expect(hlsLive.canClientSeek).toBe(false);
         expect(hlsLive.isLive).toBe(true);
         expect(hlsLive.playerStartPositionTicks).toBe(0);
         expect(hlsLive.startPositionTicks).toBe(0);
         expect(hlsLive.url).toBe('');
+
+        const hlsLiveWithStart = buildStreamInfo(
+            { Id: 'ch-hls', Type: 'TvChannel' },
+            {
+                ...hlsSource,
+                IsInfiniteStream: true
+            },
+            600_000_000,
+            SERVER,
+            'tok'
+        );
+
+        expect(hlsLiveWithStart.canClientSeek).toBe(false);
+        expect(hlsLiveWithStart.playerStartPositionTicks).toBe(0);
+        expect(hlsLiveWithStart.startPositionTicks).toBe(600_000_000);
+
+        expect(isPhotoItem(null)).toBe(false);
+        expect(isPhotoItem({ Type: 'Photo' })).toBe(true);
+        expect(isPhotoItem({ MediaType: 'Photo' })).toBe(true);
+        expect(isPhotoItem(MOVIE)).toBe(false);
+
+        expect(isAudiobookItem(null)).toBe(false);
+        expect(isAudiobookItem({ Type: 'AudioBook' })).toBe(true);
+        expect(isAudiobookItem({ MediaType: 'Book' })).toBe(true);
+        expect(isAudiobookItem(MOVIE)).toBe(false);
+
+        expect(isLiveTvItem(null)).toBe(false);
+        expect(isLiveTvItem({ Type: 'TvChannel' })).toBe(true);
+        expect(isLiveTvItem({ Type: 'LiveTvChannel' })).toBe(true);
+        expect(isLiveTvItem(MOVIE, { IsInfiniteStream: true })).toBe(true);
+        expect(isLiveTvItem(MOVIE, { IsInfiniteStream: false })).toBe(false);
 
         const progressiveSeeked = buildStreamInfo(
             MOVIE,
@@ -2065,9 +2110,19 @@ describe('reporting, formatting, and viewModel modules', () => {
         });
 
         expect(loadingEmpty.loading).toStrictEqual({
+            aspect: 'portrait',
             backdropUrl: null,
+            badges: [],
+            isCinemaIntro: false,
+            isLiveTv: false,
+            logoUrl: null,
+            mediaNoun: 'VIDEO',
+            posterUrl: null,
+            recoveryReason: null,
+            statusLabel: 'Loading video…',
             subtitle: '',
-            title: 'Loading…'
+            tagline: '',
+            title: 'Loading video…'
         });
 
         const detailsFull = deriveViewModel({
@@ -2143,11 +2198,20 @@ describe('reporting, formatting, and viewModel modules', () => {
         expect(playingVm.stats?.playMethod).toBe('DirectPlay');
         expect(playingVm.playerBackdropUrl).toContain('bd-1');
 
-        for (const phase of ['loading', 'buffering', 'paused'] as const) {
-            expect(deriveViewModel({ ...initial, phase }).mode).toBe(
-                'playback'
-            );
+        for (const phase of ['loading', 'buffering'] as const) {
+            expect(deriveViewModel({ ...initial, phase }).mode).toBe('loading');
+            expect(
+                deriveViewModel({
+                    ...initial,
+                    hasRenderedFirstFrame: true,
+                    phase
+                }).mode
+            ).toBe('playback');
         }
+
+        expect(deriveViewModel({ ...initial, phase: 'paused' }).mode).toBe(
+            'playback'
+        );
     });
 
     test('formats media badges, HDR labels, clock times, durations, music view model, and all v4 viewModel overlays', () => {
@@ -2436,6 +2500,9 @@ describe('reporting, formatting, and viewModel modules', () => {
                 'https://jellyfin.example/Items/alb-ram/Images/Primary/0?tag=tag-ram&maxWidth=600&quality=85',
             audioBadge: 'FLAC · 24-bit / 96 kHz',
             durationLabel: '06:09',
+            isBuffering: false,
+            isDimmed: false,
+            isPaused: false,
             lyrics: {
                 active: 'Like the legend of the phoenix',
                 next: 'All ends with beginnings',
@@ -2444,7 +2511,11 @@ describe('reporting, formatting, and viewModel modules', () => {
             },
             positionLabel: '00:15',
             progressPercent: 4,
-            title: 'Get Lucky'
+            repeatMode: 'RepeatNone',
+            title: 'Get Lucky',
+            trackCounter: null,
+            upcomingTracks: [],
+            year: ''
         });
 
         const unsyncedLyrics = normalizeLyrics([
@@ -2515,10 +2586,17 @@ describe('reporting, formatting, and viewModel modules', () => {
                 'https://jellyfin.example/Items/trk-min/Images/Primary/0?tag=p-min&maxWidth=600&quality=85',
             audioBadge: 'MP3',
             durationLabel: '00:00',
+            isBuffering: false,
+            isDimmed: false,
+            isPaused: false,
             lyrics: null,
             positionLabel: '00:10',
             progressPercent: 0,
-            title: ''
+            repeatMode: 'RepeatNone',
+            title: '',
+            trackCounter: null,
+            upcomingTracks: [],
+            year: ''
         });
 
         const noMetaMusicSession = patchPlaybackSession(createEmptySession(), {
@@ -2568,7 +2646,7 @@ describe('reporting, formatting, and viewModel modules', () => {
         expect(musicStateVm.ambientClock).toBe('8:15 PM');
         expect(musicStateVm.errorBanner).toBe('Notice');
         expect(musicStateVm.music?.title).toBe('Get Lucky');
-        expect(musicStateVm.mediaBadges).toStrictEqual(['FLAC']);
+        expect(musicStateVm.mediaBadges).toStrictEqual([]);
 
         const nextEpisodeWithPoster: JellyfinItem = {
             Id: 'ep-2',
@@ -2697,5 +2775,1225 @@ describe('reporting, formatting, and viewModel modules', () => {
             subtitle: '2016  •  PG-13  •  1h 56m',
             title: 'Arrival'
         });
+    });
+
+    test('covers v4.3 formatting helpers (poster aspect, logo/poster URLs, timestamps, remaining, loading keys, upcoming tracks, audiobook, photo, live TV, pause HUD)', () => {
+        expect(resolvePosterAspect(null)).toBe('portrait');
+        expect(resolvePosterAspect(MOVIE)).toBe('portrait');
+        expect(resolvePosterAspect({ Type: 'Episode' })).toBe('wide');
+        expect(resolvePosterAspect({ Type: 'TvChannel' })).toBe('wide');
+        expect(resolvePosterAspect({ Type: 'LiveTvChannel' })).toBe('wide');
+        expect(resolvePosterAspect({ Type: 'MusicVideo' })).toBe('wide');
+        expect(resolvePosterAspect({ Type: 'Video' })).toBe('wide');
+        expect(resolvePosterAspect({ Type: 'AudioBook' })).toBe('square');
+        expect(resolvePosterAspect({ MediaType: 'Book' })).toBe('square');
+        expect(resolvePosterAspect({ Type: 'Audio' })).toBe('square');
+        expect(resolvePosterAspect({ Type: 'MusicAlbum' })).toBe('square');
+        expect(resolvePosterAspect({ Type: 'MusicArtist' })).toBe('square');
+        expect(resolvePosterAspect({ Type: 'Playlist' })).toBe('square');
+        expect(resolvePosterAspect({ MediaType: 'Audio' })).toBe('square');
+
+        expect(resolveItemLogoUrl(null, SERVER)).toBeNull();
+        expect(resolveItemLogoUrl(MOVIE, SERVER)).toContain(
+            '/Logo/0?tag=logo-1'
+        );
+        expect(
+            resolveItemLogoUrl(
+                { ParentLogoImageTag: 'pl-2', ParentLogoItemId: 'series-2' },
+                SERVER
+            )
+        ).toContain('/Items/series-2/Images/Logo/0?tag=pl-2');
+
+        expect(resolveItemPosterUrl(null, SERVER)).toBeNull();
+        expect(resolveItemPosterUrl({}, SERVER)).toBeNull();
+        expect(resolveItemPosterUrl(MOVIE, SERVER)).toContain(
+            '/Items/m-1/Images/Primary/0?tag=pri-1&maxWidth=600&quality=85'
+        );
+        expect(
+            resolveItemPosterUrl(
+                { Id: 'ep-th', ImageTags: { Thumb: 'th-1' } },
+                SERVER
+            )
+        ).toBe(
+            'https://jellyfin.example/Items/ep-th/Images/Thumb/0?tag=th-1&maxWidth=600&quality=85'
+        );
+        expect(
+            resolveItemPosterUrl(
+                { AlbumId: 'al-2', AlbumPrimaryImageTag: 'ap-2' },
+                SERVER
+            )
+        ).toContain('/Items/al-2/Images/Primary/0?tag=ap-2&maxWidth=600');
+        expect(
+            resolveItemPosterUrl(
+                { SeriesId: 'sr-2', SeriesPrimaryImageTag: 'sp-2' },
+                SERVER
+            )
+        ).toContain('/Items/sr-2/Images/Primary/0?tag=sp-2&maxWidth=600');
+
+        expect(formatTimestampLabel(-10)).toBe('0:00');
+        expect(formatTimestampLabel(Number.NaN)).toBe('0:00');
+        expect(formatTimestampLabel(252)).toBe('4:12');
+        expect(formatTimestampLabel(3852)).toBe('1:04:12');
+
+        expect(formatRemainingDuration(Number.NaN)).toBe('< 1m');
+        expect(formatRemainingDuration(0)).toBe('< 1m');
+        expect(formatRemainingDuration(45)).toBe('< 1m');
+        expect(formatRemainingDuration(2520)).toBe('42m');
+        expect(formatRemainingDuration(3600)).toBe('1h');
+        expect(formatRemainingDuration(26_580)).toBe('7h 23m');
+        expect(formatRemainingDuration(7200, 2)).toBe('1h');
+        expect(formatRemainingDuration(7200, 0)).toBe('2h');
+
+        expect(resolveLoadingStatusKey(MOVIE, true)).toBe('loadingIntro');
+        expect(resolveLoadingStatusKey(null)).toBe('loadingVideo');
+        expect(resolveLoadingStatusKey({ Type: 'Photo' })).toBe('loadingPhoto');
+        expect(resolveLoadingStatusKey({ Type: 'AudioBook' })).toBe(
+            'loadingAudiobook'
+        );
+        expect(resolveLoadingStatusKey({ Type: 'TvChannel' })).toBe(
+            'loadingChannel'
+        );
+        expect(resolveLoadingStatusKey(MOVIE)).toBe('loadingMovie');
+        expect(resolveLoadingStatusKey({ Type: 'Episode' })).toBe(
+            'loadingEpisode'
+        );
+        expect(resolveLoadingStatusKey({ Type: 'Audio' })).toBe('loadingAudio');
+        expect(resolveLoadingStatusKey({ MediaType: 'Audio' })).toBe(
+            'loadingAudio'
+        );
+        expect(resolveLoadingStatusKey({ Type: 'Video' })).toBe('loadingVideo');
+
+        const trkA: JellyfinItem = {
+            AlbumId: 'al-a',
+            AlbumPrimaryImageTag: 'ap-a',
+            Artists: ['Artist A'],
+            Id: 't-a',
+            Name: 'Track A',
+            RunTimeTicks: 1_800_000_000
+        };
+        const trkB: JellyfinItem = {
+            AlbumArtist: 'Artist B',
+            Id: 't-b',
+            Name: 'Track B',
+            RunTimeTicks: 2_400_000_000
+        };
+        const trkC: JellyfinItem = {
+            Id: 't-c'
+        };
+
+        expect(
+            buildUpcomingTracks(createEmptyQueue(), 'RepeatNone', SERVER)
+        ).toStrictEqual([]);
+        expect(
+            buildUpcomingTracks(createQueue([trkA], 0), 'RepeatAll', SERVER)
+        ).toStrictEqual([]);
+        expect(
+            buildUpcomingTracks(
+                { currentIndex: -1, items: [trkA, trkB] },
+                'RepeatNone',
+                SERVER
+            )
+        ).toStrictEqual([]);
+        expect(
+            buildUpcomingTracks(
+                { currentIndex: 5, items: [trkA, trkB] },
+                'RepeatAll',
+                SERVER
+            )
+        ).toStrictEqual([]);
+        expect(
+            buildUpcomingTracks(
+                createQueue([trkA, trkB], 0),
+                'RepeatNone',
+                SERVER,
+                0
+            )
+        ).toStrictEqual([]);
+
+        const trackQueueAtTail = createQueue([trkA, trkB, trkC], 2);
+
+        expect(
+            buildUpcomingTracks(trackQueueAtTail, 'RepeatNone', SERVER)
+        ).toStrictEqual([]);
+        expect(
+            buildUpcomingTracks(trackQueueAtTail, 'RepeatAll', SERVER)
+        ).toStrictEqual([
+            {
+                artist: 'Artist A',
+                artworkUrl:
+                    'https://jellyfin.example/Items/al-a/Images/Primary/0?tag=ap-a&maxWidth=600&quality=85',
+                durationLabel: '03:00',
+                title: 'Track A'
+            },
+            {
+                artist: 'Artist B',
+                artworkUrl: null,
+                durationLabel: '04:00',
+                title: 'Track B'
+            }
+        ]);
+
+        const trackQueueAtHead = createQueue([trkA, trkB, trkC], 0);
+
+        expect(
+            buildUpcomingTracks(trackQueueAtHead, 'RepeatNone', SERVER, 2)
+        ).toStrictEqual([
+            {
+                artist: 'Artist B',
+                artworkUrl: null,
+                durationLabel: '04:00',
+                title: 'Track B'
+            },
+            {
+                artist: '',
+                artworkUrl: null,
+                durationLabel: '',
+                title: ''
+            }
+        ]);
+
+        expect(
+            buildAudiobookViewModel(createEmptySession(), 0, SERVER)
+        ).toBeNull();
+
+        const bookItem: JellyfinItem = {
+            Album: 'Dune',
+            Artists: ['Frank Herbert'],
+            Chapters: [
+                { Name: 'Chapter 2', StartPositionTicks: 3_600_000_000 },
+                { Name: 'Chapter 1', StartPositionTicks: 600_000_000 }
+            ],
+            Id: 'book-1',
+            ImageTags: { Primary: 'bk-1' },
+            MediaType: 'Audio',
+            Name: 'Dune Unabridged',
+            RunTimeTicks: 36_000_000_000,
+            Type: 'AudioBook'
+        };
+        const bookSession = patchPlaybackSession(createEmptySession(), {
+            canClientSeek: true,
+            item: bookItem,
+            itemId: 'book-1',
+            playbackRate: 1.5,
+            runtimeTicks: 36_000_000_000
+        });
+
+        expect(
+            buildAudiobookViewModel(bookSession, 210, SERVER, {
+                isBuffering: true,
+                isDimmed: true,
+                isPaused: true,
+                locale: 'en',
+                playbackRate: 1.5
+            })
+        ).toStrictEqual({
+            author: 'Frank Herbert',
+            chapterName: 'Chapter 1',
+            chapterProgressPercent: 50,
+            coverUrl:
+                'https://jellyfin.example/Items/book-1/Images/Primary/0?tag=bk-1&maxWidth=600&quality=85',
+            durationLabel: '1:00:00',
+            isBuffering: true,
+            isDimmed: true,
+            isPaused: true,
+            positionLabel: '3:30',
+            progressPercent: 6,
+            remainingLabel: '38m remaining',
+            speedLabel: '1.5x',
+            title: 'Dune Unabridged'
+        });
+
+        expect(
+            buildAudiobookViewModel(bookSession, 10, SERVER)
+                ?.chapterProgressPercent
+        ).toBeNull();
+
+        const minimalBookSession = patchPlaybackSession(createEmptySession(), {
+            item: {
+                Album: 'Fallback Book',
+                AlbumArtist: 'Narrator',
+                Chapters: [{ Name: 'Only', StartPositionTicks: 0 }],
+                Type: 'AudioBook'
+            },
+            runtimeTicks: 0
+        });
+        const minimalBookVm = buildAudiobookViewModel(
+            minimalBookSession,
+            0,
+            SERVER
+        );
+
+        expect(minimalBookVm).toMatchObject({
+            author: 'Narrator',
+            chapterProgressPercent: null,
+            remainingLabel: '',
+            speedLabel: '1x',
+            title: 'Fallback Book'
+        });
+
+        const emptyBookSession = patchPlaybackSession(createEmptySession(), {
+            item: {
+                RunTimeTicks: 600_000_000,
+                Type: 'AudioBook'
+            },
+            runtimeTicks: 0
+        });
+
+        expect(
+            buildAudiobookViewModel(emptyBookSession, 0, SERVER, {
+                playbackRate: 0
+            })
+        ).toMatchObject({
+            author: '',
+            chapterProgressPercent: null,
+            speedLabel: '1x',
+            title: ''
+        });
+
+        expect(
+            buildPhotoViewModel(null, SERVER, {
+                captionVisible: false,
+                isPaused: false,
+                kenBurns: true,
+                queue: createEmptyQueue(),
+                repeatMode: 'RepeatNone'
+            })
+        ).toBeNull();
+
+        const photo1: JellyfinItem = {
+            Album: 'Alps Trip',
+            Id: 'ph-1',
+            ImageTags: { Primary: 'phtag-1' },
+            MediaType: 'Photo',
+            Name: 'Summit View',
+            PremiereDate: '2025-08-14T10:00:00Z',
+            Type: 'Photo'
+        };
+        const photo2: JellyfinItem = {
+            Id: 'ph-2',
+            MediaType: 'Photo',
+            ProductionYear: 2024,
+            Type: 'Photo'
+        };
+        const photo3: JellyfinItem = {
+            Id: 'ph-3',
+            PremiereDate: 'not-a-date',
+            Type: 'Photo'
+        };
+        const photoQueue = createQueue([photo1, photo2, photo3], 0);
+
+        expect(
+            buildPhotoViewModel(photo1, SERVER, {
+                accessToken: 'tok',
+                captionVisible: true,
+                isPaused: false,
+                kenBurns: true,
+                queue: photoQueue,
+                repeatMode: 'RepeatNone'
+            })
+        ).toStrictEqual({
+            album: 'Alps Trip',
+            captionVisible: true,
+            dateTaken: 'Aug 14, 2025',
+            imageUrl:
+                'https://jellyfin.example/Items/ph-1/Images/Primary/0?tag=phtag-1&maxWidth=1920&quality=85',
+            indexLabel: '1 / 3',
+            isPaused: false,
+            kenBurns: true,
+            nextImageUrl:
+                'https://jellyfin.example/Items/ph-2/Download?ApiKey=tok',
+            title: 'Summit View'
+        });
+
+        const photoNoToken = buildPhotoViewModel(photo2, SERVER, {
+            captionVisible: false,
+            isPaused: true,
+            kenBurns: false,
+            queue: createQueue([photo2, photo3], 0),
+            repeatMode: 'RepeatNone'
+        });
+
+        expect(photoNoToken).toStrictEqual({
+            album: '',
+            captionVisible: false,
+            dateTaken: '2024',
+            imageUrl: '',
+            indexLabel: '1 / 2',
+            isPaused: true,
+            kenBurns: false,
+            nextImageUrl: null,
+            title: ''
+        });
+
+        const photoNoIdEmptyQueue = buildPhotoViewModel(
+            { PremiereDate: 'invalid', Type: 'Photo' },
+            SERVER,
+            {
+                captionVisible: false,
+                isPaused: false,
+                kenBurns: false,
+                queue: createEmptyQueue(),
+                repeatMode: 'RepeatOne'
+            }
+        );
+
+        expect(photoNoIdEmptyQueue).toMatchObject({
+            dateTaken: '',
+            imageUrl: '',
+            indexLabel: '',
+            nextImageUrl: null
+        });
+
+        expect(buildLiveTvViewModel(null, SERVER, 0)).toBeNull();
+
+        const progStartMs = Date.UTC(2026, 0, 1, 18, 0, 0);
+        const progMidMs = Date.UTC(2026, 0, 1, 18, 30, 0);
+        const progEndMs = Date.UTC(2026, 0, 1, 19, 0, 0);
+        const liveChannel: JellyfinItem = {
+            ChannelName: 'ABC 7 HD',
+            ChannelNumber: ' 7.1 ',
+            CurrentProgram: {
+                EndDate: new Date(progEndMs).toISOString(),
+                Name: 'Evening News',
+                PremiereDate: new Date(progStartMs).toISOString()
+            },
+            Id: 'ch-7',
+            ImageTags: { Logo: 'ch-logo' },
+            Name: 'Fallback Channel',
+            Type: 'TvChannel'
+        };
+        const liveTvVm = buildLiveTvViewModel(
+            liveChannel,
+            SERVER,
+            progMidMs,
+            true,
+            'en'
+        );
+
+        expect(liveTvVm).toMatchObject({
+            channelLogoUrl:
+                'https://jellyfin.example/Items/ch-7/Images/Logo/0?tag=ch-logo&maxWidth=800&quality=85',
+            channelName: 'ABC 7 HD',
+            channelNumber: '7.1',
+            isLive: true,
+            programProgressPercent: 50,
+            programTitle: 'Evening News'
+        });
+        expect(liveTvVm?.programTimeRange).toContain('–');
+
+        const liveMinimal = buildLiveTvViewModel(
+            {
+                ChannelNumber: '   ',
+                Id: 'ch-min',
+                ImageTags: { Primary: 'ch-pri' },
+                Type: 'TvChannel'
+            },
+            SERVER,
+            progMidMs
+        );
+
+        expect(liveMinimal).toStrictEqual({
+            channelLogoUrl:
+                'https://jellyfin.example/Items/ch-min/Images/Primary/0?tag=ch-pri&maxWidth=600&quality=85',
+            channelName: '',
+            channelNumber: null,
+            isLive: true,
+            programProgressPercent: null,
+            programTimeRange: '',
+            programTitle: ''
+        });
+
+        expect(
+            buildPauseHudViewModel(createEmptySession(), 0, SERVER, {
+                isDimmed: false,
+                isSyncPlay: false,
+                playbackRate: 1
+            })
+        ).toBeNull();
+
+        const pauseMovieSession = patchPlaybackSession(createEmptySession(), {
+            canClientSeek: true,
+            item: {
+                ...MOVIE,
+                Chapters: [{ Name: 'Opening', StartPositionTicks: 0 }]
+            },
+            runtimeTicks: 69_600_000_000
+        });
+
+        expect(
+            buildPauseHudViewModel(pauseMovieSession, 1740, SERVER, {
+                cinemaIntroFeatureTitle: 'Arrival',
+                isDimmed: true,
+                isSyncPlay: true,
+                locale: 'en',
+                playbackRate: 1.25
+            })
+        ).toStrictEqual({
+            chapterName: 'Opening',
+            cinemaIntroLabel: 'Cinema Intro · Up next: Arrival',
+            durationLabel: '1:56:00',
+            isDimmed: true,
+            isLive: false,
+            isSyncPlay: true,
+            logoUrl:
+                'https://jellyfin.example/Items/m-1/Images/Logo/0?tag=logo-1&maxWidth=800&quality=85',
+            playbackRateLabel: '1.25x',
+            positionLabel: '29:00',
+            progressPercent: 25,
+            subtitle: '2016  •  PG-13  •  1h 56m',
+            title: 'Arrival'
+        });
+
+        const pauseEpisodeSession = patchPlaybackSession(createEmptySession(), {
+            item: {
+                IndexNumber: 4,
+                Name: 'Lies',
+                ParentIndexNumber: 1,
+                SeriesName: 'Dark',
+                Type: 'Episode'
+            },
+            runtimeTicks: 0
+        });
+
+        expect(
+            buildPauseHudViewModel(pauseEpisodeSession, 0, SERVER, {
+                isDimmed: false,
+                isSyncPlay: false,
+                playbackRate: 1
+            })
+        ).toMatchObject({
+            cinemaIntroLabel: null,
+            isLive: false,
+            playbackRateLabel: null,
+            progressPercent: 0,
+            subtitle: 'Dark',
+            title: 'S1:E4: Lies'
+        });
+
+        const pauseLiveSession = patchPlaybackSession(createEmptySession(), {
+            item: liveChannel,
+            mediaSource: { IsInfiniteStream: true }
+        });
+
+        expect(
+            buildPauseHudViewModel(pauseLiveSession, 30, SERVER, {
+                isDimmed: false,
+                isSyncPlay: false,
+                playbackRate: 1
+            })
+        ).toMatchObject({
+            durationLabel: '',
+            isLive: true,
+            positionLabel: '',
+            progressPercent: 0
+        });
+
+        const fullMusicVm = buildMusicViewModel(
+            patchPlaybackSession(createEmptySession(), {
+                item: { ...trkA, ProductionYear: 2021 },
+                runtimeTicks: 1_800_000_000
+            }),
+            30,
+            [],
+            SERVER,
+            {
+                isBuffering: true,
+                isDimmed: true,
+                isPaused: true,
+                locale: 'en',
+                queue: createQueue([trkA, trkB], 0),
+                repeatMode: 'RepeatAll'
+            }
+        );
+
+        expect(fullMusicVm).toMatchObject({
+            isBuffering: true,
+            isDimmed: true,
+            isPaused: true,
+            repeatMode: 'RepeatAll',
+            trackCounter: 'Track 1 of 2',
+            year: '2021'
+        });
+        expect(fullMusicVm?.upcomingTracks).toHaveLength(1);
+    });
+
+    test('derives all 10 ReceiverViewModel modes and v4.3 overlays deterministically', () => {
+        const bootStarting = createInitialState('starting');
+
+        expect(deriveViewModel(bootStarting).mode).toBe('boot');
+        expect(deriveViewModel(bootStarting).boot).toStrictEqual({
+            stage: 'starting',
+            statusLabel: 'Starting up…'
+        });
+        expect(
+            deriveViewModel({ ...bootStarting, bootStage: 'checking_tv' }).boot
+        ).toStrictEqual({
+            stage: 'checking_tv',
+            statusLabel: 'Checking TV capabilities…'
+        });
+        expect(
+            deriveViewModel({
+                ...bootStarting,
+                bootStage: 'contacting_jellyfin'
+            }).boot
+        ).toStrictEqual({
+            stage: 'contacting_jellyfin',
+            statusLabel: 'Contacting Jellyfin…'
+        });
+
+        const initial = createInitialState();
+        const auth = {
+            accessToken: 'tok',
+            clientVersion: '4.3.0',
+            deviceId: 'dev',
+            deviceName: 'TV',
+            serverAddress: SERVER
+        };
+
+        const errorState = {
+            ...bootStarting,
+            errorBanner: 'Offline',
+            recoveryError: {
+                guidance: 'Check network.',
+                headline: 'Having trouble reaching Jellyfin',
+                kind: 'network' as const,
+                techCode: 'ConnectionError'
+            }
+        };
+        const errorVm = deriveViewModel(errorState);
+
+        expect(errorVm.mode).toBe('error');
+        expect(errorVm.recoveryError?.kind).toBe('network');
+        expect(errorVm.errorBanner).toBe('Offline');
+        expect(errorVm.boot).toBeNull();
+
+        const photoItem: JellyfinItem = {
+            Id: 'p-1',
+            ImageTags: { Primary: 'pt-1' },
+            MediaType: 'Photo',
+            Name: 'Sunset',
+            Type: 'Photo'
+        };
+
+        expect(
+            deriveViewModel({
+                ...initial,
+                auth,
+                pendingItem: photoItem,
+                phase: 'resolving'
+            })
+        ).toMatchObject({
+            loading: { mediaNoun: 'PHOTO', statusLabel: 'Loading photo…' },
+            mode: 'loading',
+            photo: null
+        });
+
+        const photoPlayingVm = deriveViewModel(
+            {
+                ...initial,
+                auth,
+                phase: 'playing',
+                photoCaptionVisibleUntilMs: 5_000,
+                queue: createQueue([photoItem], 0),
+                session: patchPlaybackSession(createEmptySession(), {
+                    item: photoItem,
+                    itemId: 'p-1'
+                })
+            },
+            3_000
+        );
+
+        expect(photoPlayingVm.mode).toBe('photo');
+        expect(photoPlayingVm.photo?.captionVisible).toBe(true);
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    auth,
+                    phase: 'paused',
+                    photoCaptionVisibleUntilMs: 0,
+                    queue: createQueue([photoItem], 0),
+                    session: patchPlaybackSession(createEmptySession(), {
+                        item: photoItem,
+                        itemId: 'p-1'
+                    })
+                },
+                10_000
+            ).photo?.captionVisible
+        ).toBe(true);
+
+        const audiobookItem: JellyfinItem = {
+            Id: 'ab-1',
+            MediaType: 'Audio',
+            Name: 'Dune',
+            RunTimeTicks: 36_000_000_000,
+            Type: 'AudioBook'
+        };
+        const audiobookVm = deriveViewModel(
+            {
+                ...initial,
+                auth,
+                bufferingSinceMs: 1_000,
+                phase: 'buffering',
+                session: patchPlaybackSession(createEmptySession(), {
+                    item: audiobookItem,
+                    itemId: 'ab-1'
+                })
+            },
+            1_500
+        );
+
+        expect(audiobookVm.mode).toBe('audiobook');
+        expect(audiobookVm.audiobook?.isBuffering).toBe(true);
+        expect(audiobookVm.mediaBadges).toStrictEqual([]);
+
+        expect(
+            deriveViewModel({
+                ...initial,
+                pendingItem: audiobookItem,
+                phase: 'resolving'
+            }).loading?.mediaNoun
+        ).toBe('AUDIOBOOK');
+
+        expect(
+            deriveViewModel({
+                ...initial,
+                pendingItem: { ...MOVIE, Taglines: ['  Why are they here?  '] },
+                phase: 'resolving'
+            }).loading
+        ).toMatchObject({
+            mediaNoun: 'MOVIE',
+            tagline: 'Why are they here?'
+        });
+
+        expect(
+            deriveViewModel({
+                ...initial,
+                pendingItem: { Name: 'Ep 1', Type: 'Episode' },
+                phase: 'resolving'
+            }).loading?.mediaNoun
+        ).toBe('EPISODE');
+
+        expect(
+            deriveViewModel({
+                ...initial,
+                pendingItem: {
+                    MediaType: 'Audio',
+                    Name: 'Song',
+                    Type: 'Audio'
+                },
+                phase: 'resolving'
+            }).loading?.mediaNoun
+        ).toBe('TRACK');
+
+        expect(
+            deriveViewModel({
+                ...initial,
+                pendingItem: { Name: 'Clip', Type: 'Video' },
+                phase: 'resolving'
+            }).loading?.mediaNoun
+        ).toBe('VIDEO');
+
+        expect(
+            deriveViewModel({
+                ...initial,
+                cinemaIntroFeatureTitle: 'Arrival',
+                pendingItem: MOVIE,
+                phase: 'resolving',
+                recoveryReason: 'Switching to SDR'
+            }).loading
+        ).toMatchObject({
+            isCinemaIntro: true,
+            mediaNoun: 'CINEMA INTRO',
+            recoveryReason: 'Switching to SDR',
+            statusLabel: 'Optimizing stream for this TV…'
+        });
+
+        expect(
+            deriveViewModel({
+                ...initial,
+                pendingItem: { Name: 'News', Type: 'TvChannel' },
+                phase: 'resolving',
+                session: patchPlaybackSession(createEmptySession(), {
+                    itemId: 'ch-live',
+                    mediaSource: {
+                        MediaStreams: [
+                            { Height: 1080, Type: 'Video', Width: 1920 }
+                        ]
+                    }
+                })
+            }).loading
+        ).toMatchObject({
+            badges: ['1080p'],
+            isLiveTv: true,
+            mediaNoun: 'LIVE TV'
+        });
+
+        const basePlaying = {
+            ...initial,
+            auth,
+            cinemaIntroFeatureTitle: 'Arrival',
+            connectedSenderCount: 2,
+            hasRenderedFirstFrame: true,
+            isShuttingDown: true,
+            mediaBadgesVisibleUntilMs: 5_000,
+            osdToast: {
+                accent: 'frost' as const,
+                expiresAtMs: 5_000,
+                kind: 'volume' as const,
+                label: 'Volume 60%'
+            },
+            phase: 'playing' as const,
+            session: patchPlaybackSession(createEmptySession(), {
+                item: MOVIE,
+                itemId: 'm-1'
+            }),
+            volume: { level: 0.6, muted: true },
+            wsReconnectAttempt: 2,
+            wsStatus: 'reconnecting' as const
+        };
+
+        const playingRichVm = deriveViewModel(basePlaying, 2_000);
+
+        expect(playingRichVm.mode).toBe('playback');
+        expect(playingRichVm.cinemaIntroBanner).toBe(
+            'Cinema Intro · Up next: Arrival'
+        );
+        expect(playingRichVm.osdToast?.label).toBe('Volume 60%');
+        expect(playingRichVm.wsReconnecting).toBe(true);
+        expect(playingRichVm.isMuted).toBe(true);
+        expect(playingRichVm.isShuttingDown).toBe(true);
+        expect(playingRichVm.connectedSenderCount).toBe(2);
+        expect(playingRichVm.loaderStyle).toBe('shimmer-nord');
+        expect(playingRichVm.showAmbientFanart).toBe(true);
+        expect(playingRichVm.rebufferCapsule).toBeNull();
+        expect(playingRichVm.pauseHud).toBeNull();
+        expect(playingRichVm.liveTv).toBeNull();
+
+        expect(
+            deriveViewModel({ ...basePlaying, wsReconnectAttempt: 1 }, 6_000)
+        ).toMatchObject({
+            cinemaIntroBanner: null,
+            osdToast: null,
+            wsReconnecting: false
+        });
+
+        expect(
+            deriveViewModel(
+                {
+                    ...basePlaying,
+                    recoveryReason: 'Falling back to SDR video'
+                },
+                2_000
+            ).rebufferCapsule
+        ).toStrictEqual({
+            accent: 'amber',
+            badge: null,
+            label: 'Optimizing stream for this TV…',
+            sublabel: 'Falling back to SDR video'
+        });
+
+        expect(
+            deriveViewModel(
+                {
+                    ...basePlaying,
+                    syncPlay: {
+                        groupId: 'sp-1',
+                        groupName: 'Movie Night',
+                        groupState: 'playing',
+                        participants: ['Alex'],
+                        pendingSyncUntilMs: 4_000
+                    }
+                },
+                2_000
+            ).rebufferCapsule
+        ).toStrictEqual({
+            accent: 'violet',
+            badge: 'SYNCPLAY',
+            label: 'Syncing with watch party…',
+            sublabel: null
+        });
+
+        expect(
+            deriveViewModel(
+                {
+                    ...basePlaying,
+                    syncPlay: {
+                        groupId: 'sp-1',
+                        groupName: 'Movie Night',
+                        groupState: 'waiting',
+                        participants: ['Alex'],
+                        pendingSyncUntilMs: null
+                    }
+                },
+                2_000
+            ).rebufferCapsule
+        ).toStrictEqual({
+            accent: 'violet',
+            badge: 'SYNCPLAY',
+            label: 'Waiting for watch party…',
+            sublabel: null
+        });
+
+        expect(
+            deriveViewModel(
+                {
+                    ...basePlaying,
+                    bufferingSinceMs: 1_500,
+                    phase: 'buffering'
+                },
+                1_700
+            ).rebufferCapsule
+        ).toBeNull();
+
+        expect(
+            deriveViewModel(
+                {
+                    ...basePlaying,
+                    bufferingSinceMs: 1_500,
+                    phase: 'buffering'
+                },
+                1_800
+            ).rebufferCapsule
+        ).toStrictEqual({
+            accent: 'frost',
+            badge: null,
+            label: 'Buffering…',
+            sublabel: null
+        });
+
+        expect(
+            deriveViewModel(
+                {
+                    ...basePlaying,
+                    hasRenderedFirstFrame: false,
+                    pausedSinceMs: 1_000,
+                    phase: 'paused'
+                },
+                121_000
+            )
+        ).toMatchObject({
+            mode: 'playback',
+            pauseHud: { isDimmed: true, title: 'Arrival' },
+            rebufferCapsule: null
+        });
+
+        const liveTvPlayingVm = deriveViewModel(
+            {
+                ...basePlaying,
+                session: patchPlaybackSession(createEmptySession(), {
+                    item: {
+                        ChannelName: 'CNN',
+                        Id: 'ch-cnn',
+                        Type: 'TvChannel'
+                    },
+                    mediaSource: { IsInfiniteStream: true }
+                })
+            },
+            2_000
+        );
+
+        expect(liveTvPlayingVm.liveTv?.channelName).toBe('CNN');
+
+        const syncPlayLobbyNamed = deriveViewModel({
+            ...initial,
+            auth,
+            pendingItem: MOVIE,
+            phase: 'idle',
+            syncPlay: {
+                groupId: 'sp-1',
+                groupName: 'Friday Night',
+                groupState: 'waiting',
+                participants: ['Alex', 'Sam'],
+                pendingSyncUntilMs: null
+            }
+        });
+
+        expect(syncPlayLobbyNamed.mode).toBe('syncplay_lobby');
+        expect(syncPlayLobbyNamed.syncPlayLobby).toStrictEqual({
+            backdropUrl:
+                'https://jellyfin.example/Items/m-1/Images/Backdrop/0?tag=bd-1&maxWidth=1920&quality=85',
+            groupName: 'Friday Night',
+            itemSubtitle: '2016  •  PG-13  •  1h 56m',
+            itemTitle: 'Arrival',
+            participants: ['Alex', 'Sam'],
+            statusLabel: 'Waiting for watch party…'
+        });
+
+        const syncPlayLobbyFallback = deriveViewModel({
+            ...initial,
+            phase: 'idle',
+            syncPlay: {
+                groupId: 'sp-2',
+                groupName: '   ',
+                groupState: 'idle',
+                participants: [],
+                pendingSyncUntilMs: null
+            }
+        });
+
+        expect(syncPlayLobbyFallback.syncPlayLobby).toStrictEqual({
+            backdropUrl: null,
+            groupName: 'Watch Party',
+            itemSubtitle: '',
+            itemTitle: null,
+            participants: [],
+            statusLabel: 'Waiting for watch party…'
+        });
+        expect(
+            deriveViewModel({
+                ...initial,
+                phase: 'idle',
+                syncPlay: {
+                    groupId: 'sp-3',
+                    groupName: null,
+                    groupState: 'idle',
+                    participants: [],
+                    pendingSyncUntilMs: null
+                }
+            }).syncPlayLobby?.groupName
+        ).toBe('Watch Party');
+
+        const detailsSkeletonVm = deriveViewModel({
+            ...initial,
+            details: null,
+            detailsLoadingItemId: 'item-loading',
+            overlayIntent: 'details',
+            phase: 'idle'
+        });
+
+        expect(detailsSkeletonVm.mode).toBe('details');
+        expect(detailsSkeletonVm.details).toBeNull();
+        expect(detailsSkeletonVm.detailsLoading).toBe(true);
+
+        const trickplayTimeVm = deriveViewModel(
+            {
+                ...basePlaying,
+                trickplayBlobUrl: 'blob:tile',
+                trickplayPreview: {
+                    height: 180,
+                    offsetX: 0,
+                    offsetY: 0,
+                    tileIndex: 0,
+                    timestampSec: 252,
+                    url: 'https://jellyfin.example/t.jpg',
+                    width: 320
+                },
+                trickplayVisibleUntilMs: 5_000
+            },
+            2_000
+        );
+
+        expect(trickplayTimeVm.trickplayTimeLabel).toBe('4:12');
+    });
+
+    test('protects OLED pause dimming, suppresses Live TV bar while paused, and derives pure errorCountdownSec', () => {
+        const initial = createInitialState();
+        const auth = {
+            accessToken: 'tok',
+            clientVersion: '4.3.0',
+            deviceId: 'dev',
+            deviceName: 'TV',
+            serverAddress: SERVER
+        };
+        const movieWithVideo = patchPlaybackSession(createEmptySession(), {
+            item: MOVIE,
+            itemId: 'm-1',
+            mediaSource: {
+                MediaStreams: [{ Height: 1080, Type: 'Video', Width: 1920 }]
+            }
+        });
+
+        const pausedActiveVm = deriveViewModel(
+            {
+                ...initial,
+                auth,
+                hasRenderedFirstFrame: true,
+                mediaBadgesVisibleUntilMs: 5_000,
+                pausedSinceMs: 10_000,
+                phase: 'paused',
+                session: movieWithVideo
+            },
+            20_000
+        );
+
+        expect(pausedActiveVm.pauseHud?.isDimmed).toBe(false);
+        expect(pausedActiveVm.mediaBadges).toStrictEqual(['1080p']);
+        expect(pausedActiveVm.errorCountdownSec).toBeNull();
+
+        const pausedDimmedVm = deriveViewModel(
+            {
+                ...initial,
+                auth,
+                hasRenderedFirstFrame: true,
+                mediaBadgesVisibleUntilMs: 5_000,
+                pausedSinceMs: 10_000,
+                phase: 'paused',
+                session: movieWithVideo
+            },
+            130_000
+        );
+
+        expect(pausedDimmedVm.pauseHud?.isDimmed).toBe(true);
+        expect(pausedDimmedVm.mediaBadges).toStrictEqual([]);
+
+        const liveTvSession = patchPlaybackSession(createEmptySession(), {
+            item: {
+                ChannelName: 'BBC One',
+                Id: 'ch-bbc',
+                Type: 'TvChannel'
+            },
+            itemId: 'ch-bbc',
+            mediaSource: {
+                IsInfiniteStream: true,
+                MediaStreams: [{ Height: 1080, Type: 'Video', Width: 1920 }]
+            }
+        });
+
+        const liveTvPlayingVm = deriveViewModel(
+            {
+                ...initial,
+                auth,
+                hasRenderedFirstFrame: true,
+                mediaBadgesVisibleUntilMs: 5_000,
+                phase: 'playing',
+                session: liveTvSession
+            },
+            2_000
+        );
+
+        expect(liveTvPlayingVm.pauseHud).toBeNull();
+        expect(liveTvPlayingVm.liveTv?.channelName).toBe('BBC One');
+
+        const liveTvPausedVm = deriveViewModel(
+            {
+                ...initial,
+                auth,
+                hasRenderedFirstFrame: true,
+                mediaBadgesVisibleUntilMs: 5_000,
+                pausedSinceMs: 2_000,
+                phase: 'paused',
+                session: liveTvSession
+            },
+            3_000
+        );
+
+        expect(liveTvPausedVm.pauseHud?.isLive).toBe(true);
+        expect(liveTvPausedVm.pauseHud?.isDimmed).toBe(false);
+        expect(liveTvPausedVm.liveTv).toBeNull();
+        expect(liveTvPausedVm.mediaBadges).toStrictEqual(['1080p']);
+
+        const liveTvDimmedVm = deriveViewModel(
+            {
+                ...initial,
+                auth,
+                hasRenderedFirstFrame: true,
+                mediaBadgesVisibleUntilMs: 5_000,
+                pausedSinceMs: 2_000,
+                phase: 'paused',
+                session: liveTvSession
+            },
+            122_000
+        );
+
+        expect(liveTvDimmedVm.pauseHud?.isDimmed).toBe(true);
+        expect(liveTvDimmedVm.liveTv).toBeNull();
+        expect(liveTvDimmedVm.mediaBadges).toStrictEqual([]);
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    recoveryError: {
+                        guidance: 'Check network.',
+                        headline: 'Network error',
+                        kind: 'network',
+                        techCode: 'ERR'
+                    }
+                },
+                10_000
+            ).errorCountdownSec
+        ).toBeNull();
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    recoveryError: {
+                        autoReturnAtMs: 70_000,
+                        guidance: 'Check network.',
+                        headline: 'Network error',
+                        kind: 'network',
+                        nextRetryAtMs: 13_200,
+                        techCode: 'ERR'
+                    }
+                },
+                10_000
+            ).errorCountdownSec
+        ).toBe(4);
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    recoveryError: {
+                        guidance: 'Not found.',
+                        headline: 'Missing',
+                        kind: 'not_found',
+                        skipNextAtMs: 10_001,
+                        techCode: '404'
+                    }
+                },
+                10_000
+            ).errorCountdownSec
+        ).toBe(1);
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    recoveryError: {
+                        autoReturnAtMs: 70_000,
+                        guidance: 'Fatal.',
+                        headline: 'Failed',
+                        kind: 'fatal',
+                        techCode: '500'
+                    }
+                },
+                10_000
+            ).errorCountdownSec
+        ).toBe(60);
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    recoveryError: {
+                        autoReturnAtMs: 10_000,
+                        guidance: 'Fatal.',
+                        headline: 'Failed',
+                        kind: 'fatal',
+                        techCode: '500'
+                    }
+                },
+                10_000
+            ).errorCountdownSec
+        ).toBe(0);
+
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    recoveryError: {
+                        guidance: 'Network.',
+                        headline: 'Offline',
+                        kind: 'network',
+                        nextRetryAtMs: 9_000,
+                        techCode: 'ERR'
+                    }
+                },
+                10_000
+            ).errorCountdownSec
+        ).toBe(0);
     });
 });

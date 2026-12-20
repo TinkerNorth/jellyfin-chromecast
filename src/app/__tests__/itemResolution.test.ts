@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { createJellyfinClient } from '../../jellyfin/client';
 import {
     resolveRequestedItems,
+    resolveRequestedItemsWithMeta,
     resolveShuffleItems,
     resolveWithCinemaIntros
 } from '../itemResolution';
@@ -395,5 +396,64 @@ describe('itemResolution', () => {
         expect(
             await resolveRequestedItems(client, [movie], true, undefined, true)
         ).toStrictEqual([movie]);
+    });
+
+    test('resolveRequestedItemsWithMeta reports exact cinemaIntroCount alongside resolved items', async () => {
+        const intro1 = { Id: 'intro-1', Name: 'Trailer 1', Type: 'Trailer' };
+        const intro2 = { Id: 'intro-2', Name: 'Codec Intro', Type: 'Video' };
+        const movie = { Id: 'movie-1', Name: 'Dune', Type: 'Movie' };
+        let intros: readonly { Id: string; Name: string; Type: string }[] = [
+            intro1,
+            intro2
+        ];
+
+        const client = createJellyfinClient(AUTH, (url) => {
+            if (url.includes('/Intros')) {
+                return Promise.resolve(jsonOk({ Items: intros }));
+            }
+
+            return Promise.resolve(jsonOk({ Items: [movie] }));
+        });
+
+        const withoutIntros = await resolveRequestedItemsWithMeta(
+            client,
+            [movie],
+            true
+        );
+
+        expect(Object.isFrozen(withoutIntros)).toBe(true);
+        expect(withoutIntros).toStrictEqual({
+            cinemaIntroCount: 0,
+            items: [movie]
+        });
+
+        const withIntros = await resolveRequestedItemsWithMeta(
+            client,
+            [movie],
+            true,
+            undefined,
+            true
+        );
+
+        expect(Object.isFrozen(withIntros)).toBe(true);
+        expect(withIntros).toStrictEqual({
+            cinemaIntroCount: 2,
+            items: [intro1, intro2, movie]
+        });
+
+        intros = [];
+
+        const withEmptyIntros = await resolveRequestedItemsWithMeta(
+            client,
+            [movie],
+            true,
+            undefined,
+            true
+        );
+
+        expect(withEmptyIntros).toStrictEqual({
+            cinemaIntroCount: 0,
+            items: [movie]
+        });
     });
 });

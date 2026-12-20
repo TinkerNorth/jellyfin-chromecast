@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-20
+
+### Added
+
+- Rebuilt the TV Cast receiver with a cohesive Polar Night & Nord Frost design system across all 10 UI modes (`boot`, `waiting`, `details`, `loading`, `playback`, `music`, `audiobook`, `photo`, `syncplay_lobby`, and `error`) and Chrome 90–safe CSS (`vw`/`vh`/`clamp()`, zero container queries, `:has()`, or `color-mix()`).
+- Added a zero-network-request Stage 1–3 boot sequence (`Starting up…` → `Checking TV capabilities…` → `Contacting Jellyfin…`) featuring the Merged Dual-Brand Aura (`Jellyfin` + `TinkerNorth`, inline vector SVGs, zero `×`), `defer` on `cast_receiver_framework.js`, dynamically loaded receiver stylesheet, and Vite production HTML whitespace minification for instant first paint.
+- Added the app-wide **Nord Shimmer** (`shimmer-nord`) default indeterminate loader plus 5 selectable companion variants (`shimmer-dual`, `ring-nord`, `pulse-tn`, `dual-relay`, `dual-swap`), persisted via Jellyfin `DisplayPreferences`.
+- Added the Stage 4 **Poster & Spec Split** loading screen with full Jellyfin backdrop, aspect-adaptive poster/episode-still/album cards, skeleton loading shimmer held until image load, ClearLogo `onerror` title fallback, quality badges, top-right frosted Corner Lockup pill, and a **0 ms hard drop** upon the first rendered playback frame (`hasRenderedFirstFrame`).
+- Added dedicated TV modes for **Photo Viewer / Slideshow** (bypassing CAF `<video>` with dual-layer 900 ms crossfade, blurred ambient pillarbox, Ken Burns on landscape photos, auto-hiding captions, and next-photo prefetching), **Audiobook Playback** (chapter card, playback speed pill, rate-adjusted remaining time), **SyncPlay Watch Party** (Lobby card + synchronized countdown resync capsule & toasts), **Live TV Program EPG Bar**, and **Cinema Intros** pre-roll framing.
+- Added a **Branded Pause HUD** with configurable **OLED Pause Dimmer** and pixel-orbit burn-in protection, 300 ms debounced mid-playback **Rebuffer / Stream-Switch / Recovery Capsule**, unified single-slot top-center **OSD toasts**, dynamic **subtitle canvas bottom-inset lift** (`-15vh`), Music **Up-Next Queue Preview** when lyrics are absent, structured **Polar Night Recovery & Auto-Reconnect Error Cards** with live 1-second ticking countdowns, **Nord Telemetry Nerd Card**, and device capability adaptation (`is-lite`, `is-touch`, `is-dpad`, plus `SENDER_CONNECTED`/`SENDER_DISCONNECTED` tracking).
+- Upgraded the Companion Settings page (`src/settings.html`, `src/css/settings.css`, `src/ui/settingsApp.ts`) with Nord Polar Night Dark & Snow Storm Light palettes, a `System / Dark / Light` theme toggle, a live 2×3 **Default TV Loading Indicator** picker, and controls for Cinema Intros, ambient fanart, OSD toasts, OLED pause dim delay, and photo slideshow interval/Ken Burns while preserving strict `style-src 'self'` CSP.
+- Added localized living-room strings across `de`, `en`, `es`, and `fr` (`src/domain/i18n.ts`), wiring `readyToCast` and all new TV states.
+
+### Fixed
+
+- Fixed premature `#loading-overlay` dismissal during `resolving` → `loading` → initial `buffering`, holding the branded Stage 4 card cleanly until `PlayerPlaying` renders frame 1 (and guarding against stale outgoing-item CAF events during `resolving` or post-`StopRequested` teardown).
+- Fixed the waiting screensaver `#000` dip-to-black flash by retaining outgoing layers in `DomRenderer`'s dual-layer crossfade engine until the CSS dissolve finishes before clearing textures, and eliminated Ken Burns scale snaps on photo transitions.
+- Fixed Live TV HLS transcode `canClientSeek` / `playerStartPositionTicks` (`src/domain/mediaSource.ts`), Live TV Pause HUD / OLED dimmer overlap, frozen ambient clocks during Music/Audiobook/Paused modes, and `LoadMediaOnPlayer` rejection bypassing the surgical recovery ladder.
+- Fixed stuck Trickplay / segment / OSD toasts while paused, stale cross-transition error/pause/SyncPlay timer races, dropped `PlayOptions` across automatic network retries, `DisplayContent` loading skeleton / stale fetch races, shutdown fade-to-black teardown, missing `viewBox` on `src/img/rotten.svg`, and `#media-badges` overlapping Music mode.
+
 ## [4.2.1] - 2026-12-19
 
 ### Fixed

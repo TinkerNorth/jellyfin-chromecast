@@ -74,6 +74,8 @@ describe('bindCastRuntime', () => {
         });
 
         expect(events.map((e) => e.type)).toStrictEqual([
+            'BootStageChanged',
+            'BootStageChanged',
             'SystemVolumeChanged',
             'PlayerBuffering',
             'PlayerError',
@@ -84,7 +86,15 @@ describe('bindCastRuntime', () => {
             'MediaFinished',
             'PlayerLoadComplete'
         ]);
-        expect(events[5]).toStrictEqual({
+        expect(events[0]).toStrictEqual({
+            stage: 'checking_tv',
+            type: 'BootStageChanged'
+        });
+        expect(events[1]).toStrictEqual({
+            stage: 'ready',
+            type: 'BootStageChanged'
+        });
+        expect(events[7]).toStrictEqual({
             currentMediaTimeSec: 21.5,
             playbackRate: 1.5,
             type: 'PlayerRateChanged'
@@ -779,5 +789,101 @@ describe('bindCastRuntime', () => {
         expect(events[1]).toStrictEqual({ type: 'ToggleStatsRequested' });
 
         unbind();
+    });
+
+    test('wires sender connect/disconnect, device UI capabilities, and boot stage progression on READY', () => {
+        const runtime = new FakeCastRuntime();
+        let capturedSystemCallbacks:
+            Parameters<FakeCastRuntime['subscribeSystemEvents']>[0] | undefined;
+        let connectedSenders = 2;
+        const uiCaps = Object.freeze({
+            castLiteOnly: false,
+            dpadInputSupported: true,
+            touchInputSupported: false
+        });
+        const originalSubscribe = runtime.subscribeSystemEvents.bind(runtime);
+        const runtimeWithExtras = Object.assign(runtime, {
+            getConnectedSenderCount: (): number => connectedSenders,
+            getDeviceUiCapabilities: () => uiCaps
+        });
+
+        vi.spyOn(runtimeWithExtras, 'subscribeSystemEvents').mockImplementation(
+            (callbacks) => {
+                capturedSystemCallbacks = callbacks;
+
+                return originalSubscribe(callbacks);
+            }
+        );
+
+        const trace: string[] = [];
+        const events: ReceiverEvent[] = [];
+        const onDeviceUiCapabilities = vi.fn(() => {
+            trace.push('uiCaps');
+        });
+        const onReady = vi.fn(() => {
+            trace.push('onReady');
+        });
+
+        const unbind = bindCastRuntime({
+            castRuntime: runtimeWithExtras,
+            clientVersion: '4.3.0',
+            dispatch: (event) => {
+                events.push(event);
+
+                if (event.type === 'BootStageChanged') {
+                    trace.push(`boot:${event.stage}`);
+                } else if (event.type === 'SenderConnected') {
+                    trace.push(`sender:${event.senderCount}`);
+                }
+            },
+            getState: () => createInitialState('starting'),
+            nowMs: () => 10_000,
+            onDeviceUiCapabilities,
+            onReady,
+            onShutdown: vi.fn()
+        });
+
+        runtimeWithExtras.emitReady();
+
+        expect(onDeviceUiCapabilities).toHaveBeenCalledWith(uiCaps);
+        expect(trace).toStrictEqual([
+            'boot:checking_tv',
+            'uiCaps',
+            'sender:2',
+            'onReady',
+            'boot:ready'
+        ]);
+
+        capturedSystemCallbacks?.onSenderConnected?.(3);
+        capturedSystemCallbacks?.onSenderDisconnected?.(1);
+        expect(events.slice(-2)).toStrictEqual([
+            { senderCount: 3, type: 'SenderConnected' },
+            { senderCount: 1, type: 'SenderDisconnected' }
+        ]);
+
+        connectedSenders = 0;
+        events.length = 0;
+
+        const unbindNoCallback = bindCastRuntime({
+            castRuntime: runtimeWithExtras,
+            clientVersion: '4.3.0',
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getState: () => createInitialState('starting'),
+            nowMs: () => 10_000,
+            onReady: vi.fn(),
+            onShutdown: vi.fn()
+        });
+
+        unbind();
+        runtimeWithExtras.emitReady();
+
+        expect(events).toStrictEqual([
+            { stage: 'checking_tv', type: 'BootStageChanged' },
+            { stage: 'ready', type: 'BootStageChanged' }
+        ]);
+
+        unbindNoCallback();
     });
 });

@@ -74,6 +74,28 @@ class FakeWebSocket implements WebSocketLike {
     }
 
     /**
+     * Emit a WebSocket close event to registered close listeners.
+     */
+    public emitClose(): void {
+        this.readyState = 3;
+
+        for (const listener of [...(this.listeners.get('close') ?? [])]) {
+            listener({});
+        }
+    }
+
+    /**
+     * Emit a WebSocket open event to registered open listeners.
+     */
+    public emitOpen(): void {
+        this.readyState = 1;
+
+        for (const listener of [...(this.listeners.get('open') ?? [])]) {
+            listener({});
+        }
+    }
+
+    /**
      * Emit a serialized JSON message event to registered message listeners.
      * @param payload - Serializable Jellyfin WebSocket frame.
      */
@@ -775,7 +797,7 @@ describe('createReceiver end-to-end integration', () => {
             runtime.sentMessages.some(
                 (m) =>
                     m.message.type === 'playbackerror' &&
-                    m.message.message === 'LoadFailed'
+                    m.message.message === 'LOAD_FAILED'
             )
         ).toBe(true);
 
@@ -883,8 +905,10 @@ describe('createReceiver end-to-end integration', () => {
 
         runtime.currentTimeSec = 120;
         runtime.emitShutdown();
+        expect(document.body.classList.contains('is-shutting-down')).toBe(true);
         receiver.shutdown();
         receiver.dispose();
+        expect(document.body.classList.contains('is-shutting-down')).toBe(true);
 
         const keepaliveStopCalls = recordedCalls.filter(
             (c) =>
@@ -932,6 +956,7 @@ describe('createReceiver end-to-end integration', () => {
         await flushAsync();
 
         receiver2.shutdown();
+        expect(document.body.classList.contains('is-shutting-down')).toBe(true);
         receiver2.shutdown();
         receiver2.start();
         receiver2.dispatch({ type: 'ToggleStatsRequested' });
@@ -1619,7 +1644,11 @@ describe('createReceiver end-to-end integration', () => {
             }
         });
         receiver.start();
+        expect(receiver.getState().bootStage).toBe('starting');
+        expect(document.body.className).toBe('boot');
 
+        runtime.emitReady();
+        expect(receiver.getState().bootStage).toBe('ready');
         expect(document.getElementById('waiting-clock')?.textContent).toBe(
             formatClockTime(now, false)
         );
@@ -2212,12 +2241,16 @@ describe('createReceiver end-to-end integration', () => {
 
         runtime.emitError(false, 'TRANSCODE_FATAL');
         expect(receiver.getState().phase).toBe('idle');
-        expect(document.getElementById('error-toast')?.textContent).toBe(
+        expect(receiver.getState().errorBanner).toBe(
             'Playback failed (TRANSCODE_FATAL)'
         );
+        expect(document.body.classList.contains('error')).toBe(true);
+        expect(
+            document.getElementById('error-tech-footer')?.textContent
+        ).toContain('TRANSCODE_FATAL');
         expect(
             document.getElementById('error-toast')?.classList.contains('d-none')
-        ).toBe(false);
+        ).toBe(true);
 
         // Disposing while buffering cancels any armed stall watchdog cleanly
         const seeksBeforeDispose = runtime.seekCalls.length;
@@ -2333,7 +2366,7 @@ describe('createReceiver end-to-end integration', () => {
             'Live: 25.0 Mbps'
         );
         expect(document.getElementById('stats-overlay')?.textContent).toContain(
-            'Dropped 2 / 300'
+            '2 / 300'
         );
 
         // Telemetry returning to null clears stale telemetry
@@ -2629,18 +2662,15 @@ describe('createReceiver end-to-end integration', () => {
         const statsText =
             document.getElementById('stats-overlay')?.textContent ?? '';
 
+        expect(statsText).toContain('Transcode (Audio codec, Bitrate limit)');
         expect(statsText).toContain(
-            'Play Method: Transcode (Audio codec, Bitrate limit)'
+            'HEVC • HDR10 → SDR (Tone-mapped) • 3840×2160'
         );
-        expect(statsText).toContain(
-            'Video: HEVC • HDR10 → SDR (Tone-mapped) • 3840×2160'
-        );
-        expect(statsText).toContain('Audio: TrueHD 7.1 → AAC 2.0 • MKV → MP4');
-        expect(statsText).toContain(
-            'Bitrate: 65.4 → 40.0 Mbps (Live: 35.9 Mbps)'
-        );
-        expect(statsText).toContain('TV Output: 3840×2160 • SDR • Stereo 2.0');
-        expect(statsText).toContain('Frames: Dropped 0 / 1500 • Stalls 0');
+        expect(statsText).toContain('TrueHD 7.1 → AAC 2.0 • MKV → MP4');
+        expect(statsText).toContain('65.4 → 40.0 Mbps (Live: 35.9 Mbps)');
+        expect(statsText).toContain('3840×2160 • SDR • Stereo 2.0');
+        expect(statsText).toContain('0 / 1500');
+        expect(statsText).toContain('Stalls0');
 
         runtime.telemetry = null;
         runtime.emitTimeUpdate(46);
@@ -2832,8 +2862,12 @@ describe('createReceiver end-to-end integration', () => {
         });
         await flushAsync();
 
-        expect(document.getElementById('error-toast')?.textContent).toBe(
+        expect(receiver.getState().errorBanner).toBe(
             'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.'
+        );
+        expect(document.body.classList.contains('error')).toBe(true);
+        expect(document.getElementById('error-guidance')?.textContent).toBe(
+            "Chromecast can't reach localhost. Connect using your server's LAN IP or domain."
         );
         expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
             message:
@@ -2851,8 +2885,11 @@ describe('createReceiver end-to-end integration', () => {
         });
         await flushAsync();
 
-        expect(document.getElementById('error-toast')?.textContent).toBe(
+        expect(receiver.getState().errorBanner).toBe(
             'Jellyfin rejected authentication (HTTP 401). Reconnect in your Jellyfin app.'
+        );
+        expect(document.getElementById('error-headline')?.textContent).toBe(
+            'Your Jellyfin sign-in expired'
         );
         expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
             message: 'ConnectionFailed',
@@ -2868,8 +2905,11 @@ describe('createReceiver end-to-end integration', () => {
         });
         await flushAsync();
 
-        expect(document.getElementById('error-toast')?.textContent).toBe(
+        expect(receiver.getState().errorBanner).toBe(
             'HTTPS connection to Jellyfin failed. Verify a publicly trusted certificate (not self-signed) and CORS.'
+        );
+        expect(document.getElementById('error-guidance')?.textContent).toBe(
+            'Secure connection failed. Check that your server uses a publicly trusted HTTPS certificate.'
         );
         expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
             message:
@@ -2886,8 +2926,11 @@ describe('createReceiver end-to-end integration', () => {
         });
         await flushAsync();
 
-        expect(document.getElementById('error-toast')?.textContent).toBe(
+        expect(receiver.getState().errorBanner).toBe(
             'Jellyfin server error (HTTP 500). Check your server logs.'
+        );
+        expect(document.getElementById('error-headline')?.textContent).toBe(
+            'Your Jellyfin server ran into an error'
         );
         expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
             message: 'InstantMixFailed',
@@ -3414,9 +3457,13 @@ describe('createReceiver end-to-end integration', () => {
                 .getElementById('trickplay-preview')
                 ?.classList.contains('d-none')
         ).toBe(true);
-        expect(document.getElementById('error-toast')?.textContent).toBe(
-            'Playback failed (LoadFailed)'
+        expect(receiver.getState().errorBanner).toBe(
+            'Playback failed (LOAD_FAILED)'
         );
+        expect(document.body.classList.contains('error')).toBe(true);
+        expect(
+            document.getElementById('error-tech-footer')?.textContent
+        ).toContain('LOAD_FAILED');
     });
 
     test('inserts PlayNext immediately after active item, appends PlayLast to end, reports Photo capabilities, updates bandwidth hint, and avoids redundant telemetry re-render', async () => {
@@ -3562,7 +3609,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(renderSpy).toHaveBeenCalledTimes(1);
         expect(receiver.getState().telemetry?.decodedFrames).toBe(100);
         expect(document.getElementById('stats-overlay')?.textContent).toContain(
-            'Dropped 1 / 100'
+            '1 / 100'
         );
     });
 
@@ -3925,6 +3972,11 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(runtime.playbackRateCalls).toStrictEqual([2]);
 
+        // Verify FakeCastRuntime clamps playback rate to CAF v3 [0.5, 2.0] bounds
+        runtime.setPlaybackRate(0.25);
+        runtime.setPlaybackRate(4);
+        expect(runtime.playbackRateCalls).toStrictEqual([2, 0.5, 2]);
+
         runtime.emitRateChange(1.75, 20);
         expect(receiver.getState().playbackRate).toBe(1.75);
         expect(progressBodies.at(-1)?.['PlaybackRate']).toBe(1.75);
@@ -4174,7 +4226,12 @@ describe('createReceiver end-to-end integration', () => {
         const trickplayEl = document.getElementById('trickplay-preview');
 
         expect(trickplayEl?.classList.contains('d-none')).toBe(false);
-        expect(trickplayEl?.textContent).toBe('The Heist');
+        expect(document.getElementById('trickplay-time')?.textContent).toBe(
+            '1:35'
+        );
+        expect(document.getElementById('trickplay-chapter')?.textContent).toBe(
+            'The Heist'
+        );
     });
 
     test('supports NextChapter/PreviousChapter, Outro credits skip (client-seek and reload), SetMediaSourceId multi-version switch, and music gapless prefetch', async () => {
@@ -5373,5 +5430,1023 @@ describe('createReceiver end-to-end integration', () => {
             callsBeforeDispose + 1
         );
         expect(setVideoAspectRatio).toHaveBeenLastCalledWith(null);
+    });
+
+    test('tracks boot stages, device UI capabilities, sender connect/disconnect, DetailsLoadFailed, and live showAmbientFanart toggles', async () => {
+        const uiCaps = Object.freeze({
+            castLiteOnly: false,
+            dpadInputSupported: true,
+            touchInputSupported: true
+        });
+        let capturedSystemCallbacks:
+            Parameters<FakeCastRuntime['subscribeSystemEvents']>[0] | undefined;
+        const originalSubscribe = runtime.subscribeSystemEvents.bind(runtime);
+        const extendedRuntime = Object.assign(runtime, {
+            getConnectedSenderCount: (): number => 1,
+            getDeviceUiCapabilities: () => uiCaps
+        });
+
+        vi.spyOn(extendedRuntime, 'subscribeSystemEvents').mockImplementation(
+            (callbacks) => {
+                capturedSystemCallbacks = callbacks;
+
+                return originalSubscribe(callbacks);
+            }
+        );
+
+        let failItemFetch = false;
+        let backdropFetches = 0;
+
+        const fetchFn = vi.fn((url: string) => {
+            if (url.includes('/UserItems/Resume')) {
+                backdropFetches += 1;
+
+                return Promise.resolve(jsonOk({ Items: [MOVIE_A] }));
+            }
+
+            if (url.includes('/Items?')) {
+                backdropFetches += 1;
+
+                return Promise.resolve(jsonOk({ Items: [MOVIE_A] }));
+            }
+
+            if (url.endsWith('/Items/missing-item') && failItemFetch) {
+                return Promise.resolve(
+                    new Response('Not Found', { status: 404 })
+                );
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        const setDeviceUiCapabilities = vi.fn();
+        const baseRenderer = createDomRenderer(document, true);
+
+        receiver = createReceiver({
+            castRuntime: extendedRuntime,
+            clientVersion: '4.3.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: {
+                ...baseRenderer,
+                preloadImage: (url) => Promise.resolve(url),
+                setDeviceUiCapabilities
+            }
+        });
+        receiver.start();
+
+        expect(setDeviceUiCapabilities).toHaveBeenCalledWith(uiCaps);
+        expect(receiver.getState().bootStage).toBe('starting');
+
+        extendedRuntime.emitReady();
+        expect(setDeviceUiCapabilities).toHaveBeenCalledTimes(2);
+        expect(receiver.getState().bootStage).toBe('ready');
+        expect(receiver.getState().connectedSenderCount).toBe(1);
+
+        capturedSystemCallbacks?.onSenderConnected?.(2);
+        expect(receiver.getState().connectedSenderCount).toBe(2);
+        capturedSystemCallbacks?.onSenderDisconnected?.(0);
+        expect(receiver.getState().connectedSenderCount).toBe(0);
+
+        // DisplayContent failure dispatches DetailsLoadFailed and clears detailsLoadingItemId
+        failItemFetch = true;
+        extendedRuntime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-boot',
+            command: 'DisplayContent',
+            options: { ItemId: 'missing-item' },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(receiver.getState().detailsLoadingItemId).toBeNull();
+        expect(receiver.getState().overlayIntent).toBe('waiting');
+
+        // Start fanart rotation, toggle showAmbientFanart off then on while idle in waiting
+        extendedRuntime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-boot',
+            command: 'Identify',
+            options: {},
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        const fetchesAfterIdentify = backdropFetches;
+
+        expect(fetchesAfterIdentify).toBeGreaterThan(0);
+
+        extendedRuntime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UpdatePreferences',
+            preferences: { showAmbientFanart: false }
+        });
+        expect(receiver.getState().preferences.showAmbientFanart).toBe(false);
+
+        extendedRuntime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UpdatePreferences',
+            preferences: { showAmbientFanart: true }
+        });
+        await flushAsync();
+        expect(receiver.getState().preferences.showAmbientFanart).toBe(true);
+
+        // Toggle off, enter details overlay, then toggle back on -> stays in details without rotating
+        extendedRuntime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UpdatePreferences',
+            preferences: { showAmbientFanart: false }
+        });
+        extendedRuntime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-boot',
+            command: 'DisplayContent',
+            options: { ItemId: 'movie-a' },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(receiver.getState().overlayIntent).toBe('details');
+
+        extendedRuntime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UpdatePreferences',
+            preferences: { showAmbientFanart: true }
+        });
+        await flushAsync();
+        expect(receiver.getState().overlayIntent).toBe('details');
+    });
+
+    test('recovers from LoadMediaOnPlayer rejection via surgical recovery ladder, ignores stale rejections, and wires Cinema Intros', async () => {
+        const introItem: JellyfinItem = {
+            Id: 'intro-1',
+            MediaType: 'Video',
+            Name: 'Cinema Trailer',
+            RunTimeTicks: 300_000_000,
+            Type: 'Trailer'
+        };
+        const playbackReqs: PlaybackInfoRequest[] = [];
+        let loadAttempts = 0;
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.includes('/Items/movie-a/Intros')) {
+                return Promise.resolve(jsonOk({ Items: [introItem] }));
+            }
+
+            if (url.endsWith('/Items/intro-1')) {
+                return Promise.resolve(jsonOk(introItem));
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                const body = JSON.parse(
+                    typeof init?.body === 'string' ? init.body : '{}'
+                ) as PlaybackInfoRequest;
+
+                playbackReqs.push(body);
+
+                const forceTx = body.EnableDirectPlay === false;
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            forceTx
+                                ? {
+                                      Container: 'mkv',
+                                      Id: 'src-tx-fallback',
+                                      SupportsDirectPlay: false,
+                                      SupportsDirectStream: false,
+                                      SupportsTranscoding: true,
+                                      TranscodingContainer: 'mp4',
+                                      TranscodingSubProtocol: 'hls',
+                                      TranscodingUrl:
+                                          '/videos/movie-a/fallback.m3u8'
+                                  }
+                                : {
+                                      Container: 'mp4',
+                                      Id: 'src-dp',
+                                      Protocol: 'Http',
+                                      SupportsDirectPlay: true
+                                  }
+                        ],
+                        PlaySessionId: `ps-rec-${playbackReqs.length}`
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        let rejectStaleLoad: ((err: Error) => void) | undefined;
+        const originalLoadMedia = runtime.loadMedia.bind(runtime);
+
+        vi.spyOn(runtime, 'loadMedia').mockImplementation((spec) => {
+            loadAttempts += 1;
+
+            if (loadAttempts === 1) {
+                return Promise.reject(new Error('CAF refused DirectPlay load'));
+            }
+
+            if (spec.customData.itemId === 'movie-b' && !rejectStaleLoad) {
+                return new Promise<void>((_resolve, reject) => {
+                    rejectStaleLoad = reject;
+                });
+            }
+
+            return originalLoadMedia(spec);
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.3.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        // DirectPlay loadMedia rejects -> PlayerError triggers surgical recovery to forceTranscode -> succeeds!
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-rec',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        await flushAsync();
+
+        expect(loadAttempts).toBe(2);
+        expect(playbackReqs[1]?.EnableDirectPlay).toBe(false);
+        expect(receiver.getState().phase).toBe('playing');
+        expect(receiver.getState().session.playMethod).toBe('Transcode');
+
+        // Stale loadMedia rejection after superseding item is ignored
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-rec',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_B] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-rec',
+            command: 'Stop',
+            options: {},
+            serverAddress: 'https://jellyfin.example'
+        });
+        rejectStaleLoad?.(new Error('stale rejection'));
+        await flushAsync();
+        expect(receiver.getState().phase).toBe('idle');
+        expect(receiver.getState().recoveryError).toBeNull();
+
+        // Enable Cinema Intros and play a single Movie -> prepends intro and tracks feature title
+        runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
+            command: 'UpdatePreferences',
+            preferences: { enableCinemaIntros: true }
+        });
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-rec',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+
+        expect(receiver.getState().queue.items.map((i) => i.Id)).toStrictEqual([
+            'intro-1',
+            'movie-a'
+        ]);
+        expect(receiver.getState().cinemaIntroFeatureTitle).toBe('Movie A');
+    });
+
+    test('orchestrates Photo slideshow PrefetchPhoto, PhotoLoaded, photo_slide/photo_caption timers, error/abort guards, and overlay timer cleanup', async () => {
+        vi.useFakeTimers();
+
+        const photo1: JellyfinItem = {
+            Id: 'photo-1',
+            ImageTags: { Primary: 'ptag-1' },
+            MediaType: 'Photo',
+            Name: 'Sunset',
+            Type: 'Photo'
+        };
+        const photo2: JellyfinItem = {
+            Id: 'photo-2',
+            ImageTags: { Primary: 'ptag-2' },
+            MediaType: 'Photo',
+            Name: 'Mountains',
+            Type: 'Photo'
+        };
+        const photo3: JellyfinItem = {
+            Id: 'photo-3',
+            ImageTags: { Primary: 'ptag-3' },
+            MediaType: 'Photo',
+            Name: 'Ocean',
+            Type: 'Photo'
+        };
+
+        const fetchFn = vi.fn((url: string) => {
+            if (url.endsWith('/Items/photo-1')) {
+                return Promise.resolve(jsonOk(photo1));
+            }
+
+            if (url.endsWith('/Items/photo-2')) {
+                return Promise.resolve(jsonOk(photo2));
+            }
+
+            if (url.endsWith('/Items/photo-3')) {
+                return Promise.resolve(jsonOk(photo3));
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'jpg',
+                                Id: 'src-photo',
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-photo'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        let preloadMode: 'defer' | 'null' | 'reject' | 'resolve' = 'resolve';
+        let resolveDeferredPreload: ((url: string | null) => void) | undefined;
+        let lastPreloadSignal: AbortSignal | undefined;
+        const preloadedUrls: string[] = [];
+        const baseRenderer = createDomRenderer(document, true);
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.3.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: {
+                ...baseRenderer,
+                preloadImage: (url, signal) => {
+                    lastPreloadSignal = signal;
+
+                    if (url) {
+                        preloadedUrls.push(url);
+                    }
+
+                    if (preloadMode === 'null') {
+                        return Promise.resolve(null);
+                    }
+
+                    if (preloadMode === 'reject') {
+                        return Promise.reject(new Error('decode failed'));
+                    }
+
+                    if (preloadMode === 'defer') {
+                        return new Promise<string | null>((resolve) => {
+                            resolveDeferredPreload = resolve;
+                        });
+                    }
+
+                    return Promise.resolve(url);
+                }
+            }
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [photo1, photo2, photo3] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(lastPreloadSignal).toBeInstanceOf(AbortSignal);
+        expect(receiver.getState().phase).toBe('playing');
+        expect(receiver.getState().session.itemId).toBe('photo-1');
+        expect(receiver.getState().photoCaptionVisibleUntilMs).toBeGreaterThan(
+            0
+        );
+        // Current photo loaded AND next photo prefetched silently in background
+        expect(preloadedUrls.some((u) => u.includes('/Items/photo-1/'))).toBe(
+            true
+        );
+        expect(preloadedUrls.some((u) => u.includes('/Items/photo-2/'))).toBe(
+            true
+        );
+
+        // photo_caption timer fires -> OverlayTimerExpired clears caption
+        now += 4_000;
+        await vi.advanceTimersByTimeAsync(4_000);
+        expect(receiver.getState().photoCaptionVisibleUntilMs).toBe(0);
+
+        // photo_slide timer fires -> PhotoAdvanceRequested advances to photo-2
+        now += 4_000;
+        await vi.advanceTimersByTimeAsync(4_000);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().session.itemId).toBe('photo-2');
+        expect(receiver.getState().phase).toBe('playing');
+
+        // Rejecting preloadImage fails cleanly into HTTP 404 recovery card on last photo
+        preloadMode = 'reject';
+        now += 8_000;
+        await vi.advanceTimersByTimeAsync(8_000);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('idle');
+        expect(receiver.getState().recoveryError).toMatchObject({
+            kind: 'not_found',
+            techCode: 'HTTP 404 · PhotoLoadFailed'
+        });
+
+        // Broken photo returning null (404) with another slide queued shows skip countdown and auto-skips to photo-2
+        preloadMode = 'null';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [photo1, photo2] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('idle');
+        expect(receiver.getState().recoveryError).toMatchObject({
+            kind: 'not_found',
+            nextItemTitle: 'Mountains',
+            techCode: 'HTTP 404 · PhotoLoadFailed'
+        });
+        expect(document.getElementById('error-countdown')?.textContent).toBe(
+            'Skipping to next item in 5s…'
+        );
+
+        // 1-second live error countdown tick updates DOM text
+        now += 1_000;
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(document.getElementById('error-countdown')?.textContent).toBe(
+            'Skipping to next item in 4s…'
+        );
+
+        // After remaining 4s, skip_next fires and loads photo-2
+        preloadMode = 'resolve';
+        now += 4_000;
+        await vi.advanceTimersByTimeAsync(4_000);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().session.itemId).toBe('photo-2');
+        expect(receiver.getState().phase).toBe('playing');
+
+        // Deferred preloadImage superseded by Stop aborts signal and does not dispatch stale PhotoLoaded
+        preloadMode = 'defer';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [photo1] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('loading');
+
+        const stopSignal = lastPreloadSignal;
+
+        expect(stopSignal?.aborted).toBe(false);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'Stop',
+            options: {},
+            serverAddress: 'https://jellyfin.example'
+        });
+        expect(stopSignal?.aborted).toBe(true);
+        resolveDeferredPreload?.('https://jellyfin.example/photo-1.jpg');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('idle');
+
+        // Deferred preloadImage superseded by PlayNow aborts previous photo prefetch signal
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [photo1, MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        const playSignal = lastPreloadSignal;
+
+        expect(playSignal?.aborted).toBe(false);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [photo1, MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        expect(playSignal?.aborted).toBe(true);
+        resolveDeferredPreload?.('https://jellyfin.example/photo-1.jpg');
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Stale preload resolving while phase is no longer 'loading' (paused mid-load) is ignored
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'Pause',
+            options: {},
+            serverAddress: 'https://jellyfin.example'
+        });
+        expect(receiver.getState().phase).toBe('paused');
+        resolveDeferredPreload?.('https://jellyfin.example/photo-1.jpg');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('paused');
+
+        // Stale preload resolving after NextTrack switches to a loading Video (itemId mismatch) is ignored
+        runtime.autoEmitOnLoad = false;
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [photo1, MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('loading');
+        expect(receiver.getState().session.itemId).toBe('photo-1');
+
+        const stalePhotoResolver = resolveDeferredPreload;
+
+        runtime.triggerQueueJumpInterceptor(1);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('loading');
+        expect(receiver.getState().session.itemId).toBe('movie-a');
+
+        stalePhotoResolver?.('https://jellyfin.example/photo-1.jpg');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('loading');
+        expect(receiver.getState().session.itemId).toBe('movie-a');
+
+        // Also cover overlay timer cleanup and pending photo prefetch abort on dispose()
+        runtime.autoEmitOnLoad = true;
+        preloadMode = 'resolve';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [photo1, photo2] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('playing');
+
+        // Pausing cancels active photo_slide & photo_caption timers
+        runtime.emitPaused(0);
+        expect(receiver.getState().phase).toBe('paused');
+
+        // Deferred photo preload aborted when dispose() runs
+        preloadMode = 'defer';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-photo',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [photo1] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        const disposeSignal = lastPreloadSignal;
+
+        receiver.dispose();
+        expect(disposeSignal?.aborted).toBe(true);
+        resolveDeferredPreload?.('https://jellyfin.example/photo-1.jpg');
+        await vi.advanceTimersByTimeAsync(200_000);
+    });
+
+    test('handles WebSocket status changes, rich SyncPlayGroupUpdate metadata, SyncPlayCommandPending countdowns, and error/network retry timers', async () => {
+        vi.useFakeTimers();
+
+        let playbackMode: 'http500' | 'networkFail' | 'ok' = 'networkFail';
+        const fetchFn = vi.fn((url: string) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                if (playbackMode === 'networkFail') {
+                    return Promise.reject(new TypeError('Failed to fetch'));
+                }
+
+                if (playbackMode === 'http500') {
+                    return Promise.resolve(
+                        new Response('Server Error', { status: 500 })
+                    );
+                }
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-ok',
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-ws-sync'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.3.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        // Trigger network failure -> network_retry timer fires -> retries and succeeds!
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-ws-sync',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().recoveryError?.kind).toBe('network');
+
+        playbackMode = 'ok';
+        now += 3_000;
+        await vi.advanceTimersByTimeAsync(3_000);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('playing');
+
+        // WebSocket status transitions: connected -> reconnecting -> connected
+        const ws = sockets[0];
+
+        ws?.emitOpen();
+        expect(receiver.getState().wsStatus).toBe('connected');
+        expect(receiver.getState().wsReconnectAttempt).toBe(0);
+
+        ws?.emitClose();
+        expect(receiver.getState().wsStatus).toBe('reconnecting');
+        expect(receiver.getState().wsReconnectAttempt).toBe(1);
+
+        now += 2_000;
+        await vi.advanceTimersByTimeAsync(2_000);
+
+        const activeWs = sockets[1];
+
+        activeWs?.emitOpen();
+        expect(receiver.getState().wsStatus).toBe('connected');
+        expect(receiver.getState().wsReconnectAttempt).toBe(0);
+
+        // Rich SyncPlayGroupUpdate parsing (GroupJoined + StateUpdate across all states + no-group guard)
+        activeWs?.emitMessage({
+            Data: { Data: { State: 'Playing' }, Type: 'StateUpdate' },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+        expect(receiver.getState().syncPlayGroupId).toBeNull();
+
+        activeWs?.emitMessage({
+            Data: {
+                Data: {
+                    GroupName: 'Friday Watch Party',
+                    Participants: [' Alice ', '', 42, 'Bob'],
+                    State: 'Waiting'
+                },
+                GroupId: 'grp-rich-1',
+                Type: 'GroupJoined'
+            },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+        expect(receiver.getState().syncPlay).toMatchObject({
+            groupId: 'grp-rich-1',
+            groupName: 'Friday Watch Party',
+            groupState: 'waiting',
+            participants: ['Alice', 'Bob']
+        });
+
+        for (const [serverState, expected] of [
+            ['Idle', 'idle'],
+            ['Paused', 'paused'],
+            ['Playing', 'playing'],
+            ['UnknownState', 'playing']
+        ] as const) {
+            activeWs?.emitMessage({
+                Data: {
+                    Data: { State: serverState },
+                    Type: 'StateUpdate'
+                },
+                MessageType: 'SyncPlayGroupUpdate'
+            });
+            expect(receiver.getState().syncPlay.groupState).toBe(expected);
+        }
+
+        activeWs?.emitMessage({
+            Data: {
+                Data: { Participants: 'not-an-array', State: 'Waiting' },
+                GroupId: 'grp-rich-1',
+                Type: 'StateUpdate'
+            },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+        expect(receiver.getState().syncPlay.groupState).toBe('waiting');
+
+        // SyncPlayCommandPending thresholds: <=250ms skips pending, >250ms dispatches for Pause/Seek/Unpause and skips Stop
+        activeWs?.emitMessage({
+            Data: {
+                Command: 'Pause',
+                When: new Date(now + 200).toISOString()
+            },
+            MessageType: 'SyncPlayCommand'
+        });
+        expect(receiver.getState().syncPlay.pendingSyncUntilMs).toBeNull();
+
+        activeWs?.emitMessage({
+            Data: {
+                Command: 'Seek',
+                PositionTicks: 300_000_000,
+                When: new Date(now + 1_000).toISOString()
+            },
+            MessageType: 'SyncPlayCommand'
+        });
+        expect(receiver.getState().syncPlay.pendingSyncUntilMs).toBe(
+            now + 1_000
+        );
+
+        activeWs?.emitMessage({
+            Data: {
+                Command: 'Unpause',
+                When: new Date(now + 1_200).toISOString()
+            },
+            MessageType: 'SyncPlayCommand'
+        });
+        expect(receiver.getState().syncPlay.pendingSyncUntilMs).toBe(
+            now + 1_200
+        );
+
+        activeWs?.emitMessage({
+            Data: {
+                Command: 'Stop',
+                When: new Date(now + 1_500).toISOString()
+            },
+            MessageType: 'SyncPlayCommand'
+        });
+        now += 1_500;
+        await vi.advanceTimersByTimeAsync(1_500);
+        expect(receiver.getState().phase).toBe('idle');
+
+        // Trigger HTTP 500 error -> error_return timer (60s) ticks every second then fires ErrorScreenExpired
+        playbackMode = 'http500';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-ws-sync',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().recoveryError).not.toBeNull();
+        expect(document.getElementById('error-countdown')?.textContent).toBe(
+            'Returning to ambient screen in 60s'
+        );
+
+        // Live 1s countdown ticks down smoothly and stays idempotent across unrelated dispatches
+        now += 1_000;
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(document.getElementById('error-countdown')?.textContent).toBe(
+            'Returning to ambient screen in 59s'
+        );
+        runtime.emitVolumeChanged(0.5, false);
+        now += 1_000;
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(document.getElementById('error-countdown')?.textContent).toBe(
+            'Returning to ambient screen in 58s'
+        );
+
+        now += 58_000;
+        await vi.advanceTimersByTimeAsync(58_000);
+        expect(receiver.getState().recoveryError).toBeNull();
+        expect(receiver.getState().errorBanner).toBeNull();
+    });
+
+    test('keeps ambient clock live across OLED Pause Dimmer, Music, Audiobook, and locale changes without ticking during active video', async () => {
+        vi.useFakeTimers();
+
+        now = new Date(2026, 3, 15, 20, 10, 0, 0).getTime();
+
+        const track: JellyfinItem = {
+            Album: 'Discovery',
+            Artists: ['Daft Punk'],
+            Id: 'track-clock-1',
+            MediaType: 'Audio',
+            Name: 'Aerodynamic',
+            RunTimeTicks: 2_120_000_000,
+            Type: 'Audio'
+        };
+        const audiobook: JellyfinItem = {
+            Artists: ['Frank Herbert'],
+            Id: 'book-clock-1',
+            MediaType: 'Audio',
+            Name: 'Dune Audiobook',
+            RunTimeTicks: 72_000_000_000,
+            Type: 'AudioBook'
+        };
+        const untypedVideo: JellyfinItem = {
+            Id: 'untyped-vid-1',
+            Name: 'Clip Without MediaType',
+            RunTimeTicks: 600_000_000,
+            Type: 'Video'
+        };
+
+        const fetchFn = vi.fn((url: string) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/track-clock-1')) {
+                return Promise.resolve(jsonOk(track));
+            }
+
+            if (url.endsWith('/Items/book-clock-1')) {
+                return Promise.resolve(jsonOk(audiobook));
+            }
+
+            if (url.endsWith('/Items/untyped-vid-1')) {
+                return Promise.resolve(jsonOk(untypedVideo));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-clock',
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-clock'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.3.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.emitReady();
+
+        expect(receiver.getState().ambientClock).toBe(
+            formatClockTime(now, false, 'en')
+        );
+
+        // Locale change on Authenticate immediately refreshes ambient clock
+        receiver.dispatch({
+            auth: {
+                accessToken: 'tok-clock',
+                clientVersion: '4.3.0',
+                deviceId: 'dev-clock',
+                deviceName: 'Cast',
+                serverAddress: 'https://jellyfin.example'
+            },
+            locale: 'es',
+            type: 'Authenticate'
+        });
+        expect(receiver.getState().ambientClock).toBe(
+            formatClockTime(now, false, 'es')
+        );
+
+        // Start video playback -> clock does NOT tick while video is actively playing
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-clock',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('playing');
+
+        const frozenVideoClock = receiver.getState().ambientClock;
+
+        now += 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(receiver.getState().ambientClock).toBe(frozenVideoClock);
+
+        // Entering pause refreshes clock immediately and ticks live on OLED Pause Dimmer
+        runtime.emitPaused(15);
+        expect(receiver.getState().phase).toBe('paused');
+        expect(receiver.getState().ambientClock).toBe(
+            formatClockTime(now, false, 'es')
+        );
+
+        now += 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(receiver.getState().ambientClock).toBe(
+            formatClockTime(now, false, 'es')
+        );
+        expect(document.getElementById('pause-dim-clock')?.textContent).toBe(
+            formatClockTime(now, false, 'es')
+        );
+
+        // Music playback refreshes clock immediately and ticks live every minute
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-clock',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [track] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('playing');
+
+        now += 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(receiver.getState().ambientClock).toBe(
+            formatClockTime(now, false, 'es')
+        );
+
+        // Audiobook playback also keeps clock ticking live every minute
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-clock',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [audiobook] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(receiver.getState().phase).toBe('playing');
+
+        now += 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(receiver.getState().ambientClock).toBe(
+            formatClockTime(now, false, 'es')
+        );
+
+        // Video item without MediaType does not tick clock during active playback
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-clock',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [untypedVideo] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        const frozenUntypedClock = receiver.getState().ambientClock;
+
+        now += 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(receiver.getState().ambientClock).toBe(frozenUntypedClock);
     });
 });

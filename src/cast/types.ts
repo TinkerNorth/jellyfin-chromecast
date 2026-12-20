@@ -12,6 +12,12 @@ import type {
 
 export type { PlaybackTelemetry };
 
+export interface CastDeviceUiCapabilities {
+    readonly castLiteOnly: boolean;
+    readonly dpadInputSupported: boolean;
+    readonly touchInputSupported: boolean;
+}
+
 export interface CastQueueSyncItem {
     readonly contentId: string;
     readonly contentType: string;
@@ -54,6 +60,8 @@ export interface CastInterceptorHandlers {
 
 export interface CastSystemEventCallbacks {
     readonly onReady: () => void;
+    readonly onSenderConnected?: (senderCount: number) => void;
+    readonly onSenderDisconnected?: (senderCount: number) => void;
     readonly onShutdown: () => void;
     readonly onVolumeChanged: (level: number, muted: boolean) => void;
 }
@@ -83,7 +91,9 @@ export interface CastRuntimePort {
         audioStreamIndex: number,
         language?: string | null
     ) => number | undefined;
+    readonly getConnectedSenderCount?: () => number;
     readonly getCurrentTimeSec: () => number;
+    readonly getDeviceUiCapabilities?: () => CastDeviceUiCapabilities;
     readonly getPlaybackRate: () => number;
     readonly getPlaybackTelemetry: () => PlaybackTelemetry | null;
     readonly getPrimarySenderId: () => string | null;

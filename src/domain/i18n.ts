@@ -2,13 +2,72 @@ export type SupportedLocale = 'de' | 'en' | 'es' | 'fr';
 
 export type MessageKey =
     | 'ambientContinueWatching'
+    | 'audiobookLabel'
+    | 'bootCheckingTv'
+    | 'bootContactingJellyfin'
+    | 'bootStartingUp'
+    | 'bufferingAudio'
+    | 'bufferingVideo'
+    | 'cinemaIntroUpNext'
+    | 'controllerDisconnected'
+    | 'errAuthExpiredHeadline'
+    | 'errAuthForbiddenHeadline'
+    | 'errAuthStep1'
+    | 'errAuthStep2'
+    | 'errFatalGuidance'
+    | 'errFatalHeadline'
+    | 'errNetworkExhausted'
+    | 'errNetworkHeadline'
+    | 'errNoStreamBody'
+    | 'errNotFoundBody'
+    | 'errNotFoundHeadline'
+    | 'errServerHeadline'
+    | 'errStallHeadline'
+    | 'liveBadge'
+    | 'loadingAudio'
+    | 'loadingAudiobook'
+    | 'loadingChannel'
+    | 'loadingDetails'
+    | 'loadingEpisode'
+    | 'loadingIntro'
+    | 'loadingMovie'
+    | 'loadingPhoto'
+    | 'loadingVideo'
+    | 'mutedBadge'
+    | 'noControllerConnected'
+    | 'optimizingStream'
+    | 'pausedBadge'
+    | 'playbackRecovered'
     | 'readyToCast'
+    | 'reconnectingJellyfin'
+    | 'remainingTime'
+    | 'repeatAll'
+    | 'repeatNone'
+    | 'repeatOne'
+    | 'retryingIn'
+    | 'returningToAmbient'
+    | 'shuffleOn'
+    | 'shuttingDown'
     | 'skippedCommercial'
     | 'skippedCredits'
     | 'skippedIntro'
     | 'skippedPreview'
     | 'skippedRecap'
-    | 'upNextIn';
+    | 'skippingNextIn'
+    | 'speedLabel'
+    | 'subtitlesOff'
+    | 'syncPlayActive'
+    | 'syncPlayJoined'
+    | 'syncPlayLeft'
+    | 'syncPlayLobbyTitle'
+    | 'syncPlayPausedByGroup'
+    | 'syncPlayResyncing'
+    | 'syncPlaySeekedByGroup'
+    | 'syncPlayWaiting'
+    | 'trackOf'
+    | 'upNextIn'
+    | 'upNextQueueLabel'
+    | 'volumeLabel';
 
 type MessageCatalog = Readonly<Record<MessageKey, string>>;
 
@@ -16,43 +75,316 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
     Object.freeze({
         de: Object.freeze({
             ambientContinueWatching: 'Weiterschauen',
+            audiobookLabel: 'Hörbuch',
+            bootCheckingTv: 'TV-Funktionen werden geprüft…',
+            bootContactingJellyfin: 'Verbindung zu Jellyfin…',
+            bootStartingUp: 'Wird gestartet…',
+            bufferingAudio: 'Audio wird gepuffert…',
+            bufferingVideo: 'Wird gepuffert…',
+            cinemaIntroUpNext: 'Kino-Intro · Als Nächstes: {title}',
+            controllerDisconnected:
+                'Steuerung getrennt · Wiedergabe läuft weiter',
+            errAuthExpiredHeadline: 'Deine Jellyfin-Anmeldung ist abgelaufen',
+            errAuthForbiddenHeadline:
+                'Dieses Konto kann diesen Titel nicht abspielen',
+            errAuthStep1:
+                'Öffne die Jellyfin-App auf deinem Smartphone oder Computer',
+            errAuthStep2: 'Trenne die Verbindung und tippe erneut auf Cast',
+            errFatalGuidance:
+                'Starte die Wiedergabe erneut über die Jellyfin-App. Senke bei Bedarf die Streaming-Bitrate in den Einstellungen.',
+            errFatalHeadline: 'Bei der Wiedergabe ist ein Fehler aufgetreten',
+            errNetworkExhausted:
+                'Jellyfin ist weiterhin nicht erreichbar. Versuche es erneut, sobald dein Server wieder online ist.',
+            errNetworkHeadline: 'Jellyfin ist momentan nicht erreichbar',
+            errNoStreamBody:
+                'Dein Jellyfin-Server konnte keinen kompatiblen Stream für diesen Fernseher erstellen.',
+            errNotFoundBody:
+                'Der Titel wurde möglicherweise verschoben, umbenannt oder aus deiner Bibliothek entfernt.',
+            errNotFoundHeadline: 'Dieser Titel ist derzeit nicht verfügbar',
+            errServerHeadline:
+                'Auf deinem Jellyfin-Server ist ein Fehler aufgetreten',
+            errStallHeadline:
+                'Die Wiedergabe stockte und konnte nicht fortgesetzt werden',
+            liveBadge: 'LIVE',
+            loadingAudio: 'Titel wird geladen…',
+            loadingAudiobook: 'Hörbuch wird geladen…',
+            loadingChannel: 'Sender wird eingestellt…',
+            loadingDetails: 'Details werden geladen…',
+            loadingEpisode: 'Folge wird geladen…',
+            loadingIntro: 'Kino-Intro wird gestartet…',
+            loadingMovie: 'Film wird geladen…',
+            loadingPhoto: 'Foto wird geladen…',
+            loadingVideo: 'Video wird geladen…',
+            mutedBadge: 'Stumm',
+            noControllerConnected:
+                'Keine Steuerung verbunden · Bereit zum Verbinden',
+            optimizingStream: 'Stream wird für diesen TV optimiert…',
+            pausedBadge: 'Pausiert',
+            playbackRecovered: 'Wiedergabe für diesen TV optimiert',
             readyToCast: 'Bereit zum Streamen',
+            reconnectingJellyfin:
+                'Verbindung zu Jellyfin wird wiederhergestellt…',
+            remainingTime: 'Noch {time}',
+            repeatAll: 'Alle wiederholen',
+            repeatNone: 'Wiederholen aus',
+            repeatOne: 'Titel wiederholen',
+            retryingIn:
+                'Automatischer Neuversuch in {seconds}s… (Versuch {attempt} von {max})',
+            returningToAmbient: 'Zurück zum Ruhebildschirm in {seconds}s',
+            shuffleOn: 'Wiedergabeliste gemischt',
+            shuttingDown: 'Jellyfin wird beendet…',
             skippedCommercial: 'Werbung übersprungen',
             skippedCredits: 'Abspann übersprungen',
             skippedIntro: 'Intro übersprungen',
             skippedPreview: 'Vorschau übersprungen',
             skippedRecap: 'Rückblick übersprungen',
-            upNextIn: 'Als Nächstes in {seconds}s'
+            skippingNextIn: 'Weiter zum nächsten Titel in {seconds}s…',
+            speedLabel: 'Geschwindigkeit · {rate}x',
+            subtitlesOff: 'Untertitel aus',
+            syncPlayActive: 'SyncPlay aktiv',
+            syncPlayJoined: 'SyncPlay beigetreten · {name}',
+            syncPlayLeft: 'SyncPlay verlassen',
+            syncPlayLobbyTitle: 'Watch Party',
+            syncPlayPausedByGroup: 'Von der Watch Party pausiert',
+            syncPlayResyncing: 'Wird mit Watch Party synchronisiert…',
+            syncPlaySeekedByGroup: 'Von der Watch Party gespult',
+            syncPlayWaiting: 'Warten auf Watch Party…',
+            trackOf: 'Titel {current} von {total}',
+            upNextIn: 'Als Nächstes in {seconds}s',
+            upNextQueueLabel: 'Als Nächstes',
+            volumeLabel: 'Lautstärke {percent}%'
         }),
         en: Object.freeze({
             ambientContinueWatching: 'Continue Watching',
+            audiobookLabel: 'Audiobook',
+            bootCheckingTv: 'Checking TV capabilities…',
+            bootContactingJellyfin: 'Contacting Jellyfin…',
+            bootStartingUp: 'Starting up…',
+            bufferingAudio: 'Buffering audio…',
+            bufferingVideo: 'Buffering…',
+            cinemaIntroUpNext: 'Cinema Intro · Up next: {title}',
+            controllerDisconnected:
+                'Controller disconnected · Playback continues',
+            errAuthExpiredHeadline: 'Your Jellyfin sign-in expired',
+            errAuthForbiddenHeadline: "This account can't play this title",
+            errAuthStep1: 'Open your Jellyfin app on your phone or computer',
+            errAuthStep2: 'Disconnect and tap Cast again to sign back in',
+            errFatalGuidance:
+                'Try casting again from your Jellyfin app. If this keeps happening, lower the streaming bitrate in Receiver Settings.',
+            errFatalHeadline: 'Something went wrong during playback',
+            errNetworkExhausted:
+                'Still unable to reach Jellyfin. Try casting again once your server is back online.',
+            errNetworkHeadline: 'Having trouble reaching Jellyfin',
+            errNoStreamBody:
+                "Your Jellyfin server couldn't prepare a compatible stream for this TV.",
+            errNotFoundBody:
+                'It may have been moved, renamed, or removed from your Jellyfin library.',
+            errNotFoundHeadline: "This title isn't available right now",
+            errServerHeadline: 'Your Jellyfin server ran into an error',
+            errStallHeadline: "Playback stalled and couldn't recover",
+            liveBadge: 'LIVE',
+            loadingAudio: 'Loading track…',
+            loadingAudiobook: 'Loading audiobook…',
+            loadingChannel: 'Tuning channel…',
+            loadingDetails: 'Loading details…',
+            loadingEpisode: 'Loading episode…',
+            loadingIntro: 'Starting cinema intro…',
+            loadingMovie: 'Loading movie…',
+            loadingPhoto: 'Loading photo…',
+            loadingVideo: 'Loading video…',
+            mutedBadge: 'Muted',
+            noControllerConnected:
+                'No controller connected · Ready to reconnect',
+            optimizingStream: 'Optimizing stream for this TV…',
+            pausedBadge: 'Paused',
+            playbackRecovered: 'Playback optimized for this TV',
             readyToCast: 'Ready to cast',
+            reconnectingJellyfin: 'Reconnecting to Jellyfin…',
+            remainingTime: '{time} remaining',
+            repeatAll: 'Repeat All',
+            repeatNone: 'Repeat Off',
+            repeatOne: 'Repeat One',
+            retryingIn:
+                'Retrying automatically in {seconds}s… (Attempt {attempt} of {max})',
+            returningToAmbient: 'Returning to ambient screen in {seconds}s',
+            shuffleOn: 'Queue Shuffled',
+            shuttingDown: 'Closing Jellyfin…',
             skippedCommercial: 'Skipped Ad',
             skippedCredits: 'Skipped Credits',
             skippedIntro: 'Skipped Intro',
             skippedPreview: 'Skipped Preview',
             skippedRecap: 'Skipped Recap',
-            upNextIn: 'Up Next in {seconds}s'
+            skippingNextIn: 'Skipping to next item in {seconds}s…',
+            speedLabel: 'Playback Speed · {rate}x',
+            subtitlesOff: 'Subtitles Off',
+            syncPlayActive: 'SyncPlay Active',
+            syncPlayJoined: 'Joined SyncPlay · {name}',
+            syncPlayLeft: 'Left SyncPlay',
+            syncPlayLobbyTitle: 'Watch Party',
+            syncPlayPausedByGroup: 'Paused by watch party',
+            syncPlayResyncing: 'Syncing with watch party…',
+            syncPlaySeekedByGroup: 'Seeked by watch party',
+            syncPlayWaiting: 'Waiting for watch party…',
+            trackOf: 'Track {current} of {total}',
+            upNextIn: 'Up Next in {seconds}s',
+            upNextQueueLabel: 'Up Next',
+            volumeLabel: 'Volume {percent}%'
         }),
         es: Object.freeze({
             ambientContinueWatching: 'Seguir viendo',
+            audiobookLabel: 'Audiolibro',
+            bootCheckingTv: 'Comprobando capacidades del TV…',
+            bootContactingJellyfin: 'Conectando con Jellyfin…',
+            bootStartingUp: 'Iniciando…',
+            bufferingAudio: 'Cargando audio…',
+            bufferingVideo: 'Cargando…',
+            cinemaIntroUpNext: 'Intro de cine · A continuación: {title}',
+            controllerDisconnected:
+                'Control desconectado · La reproducción continúa',
+            errAuthExpiredHeadline: 'Tu sesión de Jellyfin ha caducado',
+            errAuthForbiddenHeadline:
+                'Esta cuenta no puede reproducir este título',
+            errAuthStep1:
+                'Abre la app de Jellyfin en tu teléfono o computadora',
+            errAuthStep2:
+                'Desconéctate y vuelve a tocar Transmitir para iniciar sesión',
+            errFatalGuidance:
+                'Intenta transmitir de nuevo desde Jellyfin. Si continúa ocurriendo, reduce la tasa de bits en los ajustes.',
+            errFatalHeadline: 'Algo salió mal durante la reproducción',
+            errNetworkExhausted:
+                'Sigue sin poder conectarse a Jellyfin. Intenta transmitir cuando tu servidor vuelva a estar en línea.',
+            errNetworkHeadline: 'Problemas para conectar con Jellyfin',
+            errNoStreamBody:
+                'Tu servidor Jellyfin no pudo preparar una transmisión compatible para este TV.',
+            errNotFoundBody:
+                'Es posible que se haya movido, renombrado o eliminado de tu biblioteca de Jellyfin.',
+            errNotFoundHeadline: 'Este título no está disponible ahora mismo',
+            errServerHeadline: 'Tu servidor Jellyfin encontró un error',
+            errStallHeadline: 'La reproducción se detuvo y no pudo recuperarse',
+            liveBadge: 'EN VIVO',
+            loadingAudio: 'Cargando pista…',
+            loadingAudiobook: 'Cargando audiolibro…',
+            loadingChannel: 'Sintonizando canal…',
+            loadingDetails: 'Cargando detalles…',
+            loadingEpisode: 'Cargando episodio…',
+            loadingIntro: 'Iniciando intro de cine…',
+            loadingMovie: 'Cargando película…',
+            loadingPhoto: 'Cargando foto…',
+            loadingVideo: 'Cargando video…',
+            mutedBadge: 'Silenciado',
+            noControllerConnected:
+                'Sin control conectado · Listo para reconectar',
+            optimizingStream: 'Optimizando transmisión para este TV…',
+            pausedBadge: 'En pausa',
+            playbackRecovered: 'Reproducción optimizada para este TV',
             readyToCast: 'Listo para transmitir',
+            reconnectingJellyfin: 'Reconectando con Jellyfin…',
+            remainingTime: '{time} restantes',
+            repeatAll: 'Repetir todo',
+            repeatNone: 'Repetición desactivada',
+            repeatOne: 'Repetir uno',
+            retryingIn:
+                'Reintentando automáticamente en {seconds}s… (Intento {attempt} de {max})',
+            returningToAmbient:
+                'Volviendo a la pantalla ambiente en {seconds}s',
+            shuffleOn: 'Cola mezclada',
+            shuttingDown: 'Cerrando Jellyfin…',
             skippedCommercial: 'Anuncio omitido',
             skippedCredits: 'Créditos omitidos',
             skippedIntro: 'Intro omitida',
             skippedPreview: 'Avance omitido',
             skippedRecap: 'Resumen omitido',
-            upNextIn: 'A continuación en {seconds}s'
+            skippingNextIn: 'Pasando al siguiente elemento en {seconds}s…',
+            speedLabel: 'Velocidad · {rate}x',
+            subtitlesOff: 'Subtítulos desactivados',
+            syncPlayActive: 'SyncPlay activo',
+            syncPlayJoined: 'Unido a SyncPlay · {name}',
+            syncPlayLeft: 'Saliste de SyncPlay',
+            syncPlayLobbyTitle: 'Watch Party',
+            syncPlayPausedByGroup: 'Pausado por el grupo',
+            syncPlayResyncing: 'Sincronizando con el grupo…',
+            syncPlaySeekedByGroup: 'Posición cambiada por el grupo',
+            syncPlayWaiting: 'Esperando al grupo…',
+            trackOf: 'Pista {current} de {total}',
+            upNextIn: 'A continuación en {seconds}s',
+            upNextQueueLabel: 'A continuación',
+            volumeLabel: 'Volumen {percent}%'
         }),
         fr: Object.freeze({
             ambientContinueWatching: 'Reprendre la lecture',
+            audiobookLabel: 'Livre audio',
+            bootCheckingTv: 'Vérification des capacités du TV…',
+            bootContactingJellyfin: 'Connexion à Jellyfin…',
+            bootStartingUp: 'Démarrage…',
+            bufferingAudio: 'Mise en mémoire tampon audio…',
+            bufferingVideo: 'Mise en mémoire tampon…',
+            cinemaIntroUpNext: 'Intro cinéma · À suivre : {title}',
+            controllerDisconnected:
+                'Télécommande déconnectée · Lecture en cours',
+            errAuthExpiredHeadline: 'Votre session Jellyfin a expiré',
+            errAuthForbiddenHeadline: 'Ce compte ne peut pas lire ce titre',
+            errAuthStep1:
+                'Ouvrez votre application Jellyfin sur téléphone ou ordinateur',
+            errAuthStep2: 'Déconnectez-vous puis appuyez à nouveau sur Caster',
+            errFatalGuidance:
+                'Relancez la diffusion depuis Jellyfin. Si le problème persiste, réduisez le débit dans les réglages.',
+            errFatalHeadline: 'Un problème est survenu pendant la lecture',
+            errNetworkExhausted:
+                'Impossible de joindre Jellyfin. Réessayez dès que votre serveur sera de nouveau en ligne.',
+            errNetworkHeadline: 'Difficulté à joindre Jellyfin',
+            errNoStreamBody:
+                'Votre serveur Jellyfin n’a pas pu préparer un flux compatible pour ce TV.',
+            errNotFoundBody:
+                'Il a peut-être été déplacé, renommé ou supprimé de votre bibliothèque Jellyfin.',
+            errNotFoundHeadline: 'Ce titre n’est pas disponible pour le moment',
+            errServerHeadline: 'Votre serveur Jellyfin a rencontré une erreur',
+            errStallHeadline: 'La lecture s’est figée et n’a pas pu reprendre',
+            liveBadge: 'DIRECT',
+            loadingAudio: 'Chargement du titre…',
+            loadingAudiobook: 'Chargement du livre audio…',
+            loadingChannel: 'Syntonisation de la chaîne…',
+            loadingDetails: 'Chargement des détails…',
+            loadingEpisode: 'Chargement de l’épisode…',
+            loadingIntro: 'Démarrage de l’intro cinéma…',
+            loadingMovie: 'Chargement du film…',
+            loadingPhoto: 'Chargement de la photo…',
+            loadingVideo: 'Chargement de la vidéo…',
+            mutedBadge: 'Muet',
+            noControllerConnected: 'Aucune télécommande · Prêt à reconnecter',
+            optimizingStream: 'Optimisation du flux pour ce TV…',
+            pausedBadge: 'En pause',
+            playbackRecovered: 'Lecture optimisée pour ce TV',
             readyToCast: 'Prêt à diffuser',
+            reconnectingJellyfin: 'Reconnexion à Jellyfin…',
+            remainingTime: '{time} restantes',
+            repeatAll: 'Tout répéter',
+            repeatNone: 'Répétition désactivée',
+            repeatOne: 'Répéter un titre',
+            retryingIn:
+                'Nouvelle tentative dans {seconds}s… (Essai {attempt} sur {max})',
+            returningToAmbient: 'Retour à l’écran ambiant dans {seconds}s',
+            shuffleOn: 'File mélangée',
+            shuttingDown: 'Fermeture de Jellyfin…',
             skippedCommercial: 'Publicité ignorée',
             skippedCredits: 'Générique ignoré',
             skippedIntro: 'Intro ignorée',
             skippedPreview: 'Aperçu ignoré',
             skippedRecap: 'Résumé ignoré',
-            upNextIn: 'À suivre dans {seconds}s'
+            skippingNextIn: 'Passage au titre suivant dans {seconds}s…',
+            speedLabel: 'Vitesse · {rate}x',
+            subtitlesOff: 'Sous-titres désactivés',
+            syncPlayActive: 'SyncPlay actif',
+            syncPlayJoined: 'SyncPlay rejoint · {name}',
+            syncPlayLeft: 'SyncPlay quitté',
+            syncPlayLobbyTitle: 'Watch Party',
+            syncPlayPausedByGroup: 'Mis en pause par le groupe',
+            syncPlayResyncing: 'Synchronisation avec le groupe…',
+            syncPlaySeekedByGroup: 'Position modifiée par le groupe',
+            syncPlayWaiting: 'En attente du groupe…',
+            trackOf: 'Piste {current} sur {total}',
+            upNextIn: 'À suivre dans {seconds}s',
+            upNextQueueLabel: 'À suivre',
+            volumeLabel: 'Volume {percent} %'
         })
     });
 

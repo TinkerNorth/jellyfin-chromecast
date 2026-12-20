@@ -1,22 +1,49 @@
-import { resolveLocale } from '../i18n';
+import { resolveLocale, t } from '../i18n';
 import {
     parseReceiverPreferences,
     type ReceiverPreferences
 } from '../preferences';
 import { createEmptyQueue, createQueue, getCurrentQueueItem } from '../queue';
 import { createEmptySession } from '../reporting';
-import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
+import type {
+    PlayOptions,
+    ReceiverEffect,
+    ReceiverEvent,
+    ReceiverState,
+    SyncPlayUiState
+} from '../state';
 import {
     buildProgressPair,
+    cancelErrorTimers,
     clampPlaybackRate,
     createClearedPlaybackFields,
+    createOsdToast,
     maybeCloseLiveStreamEffect,
+    OSD_STATUS_TOAST_DURATION_MS,
+    OSD_TOAST_DURATION_MS,
     type ReduceResult,
     transition
 } from './helpers';
 
+const EMPTY_SYNC_PLAY: SyncPlayUiState = Object.freeze({
+    groupId: null,
+    groupName: null,
+    groupState: 'idle',
+    participants: Object.freeze([]),
+    pendingSyncUntilMs: null
+});
+
 /**
- * Store Jellyfin auth credentials, optional overrides, and report capabilities/fetch preferences/connect WebSocket once per server/token pair.
+ * Determine whether the receiver is currently in an active playback phase (playing, paused, or buffering).
+ * @param phase - Current ReceiverState phase.
+ * @returns True when playback is active.
+ */
+function isActivePlaybackPhase(phase: ReceiverState['phase']): boolean {
+    return phase === 'playing' || phase === 'paused' || phase === 'buffering';
+}
+
+/**
+ * Store Jellyfin auth credentials, optional overrides, clear stale auth errors, and report capabilities/fetch preferences/connect WebSocket once per server/token pair.
  * @param state - Current ReceiverState.
  * @param event - Incoming Authenticate event.
  * @returns Frozen ReduceResult.
@@ -27,10 +54,12 @@ export function handleAuthenticate(
 ): ReduceResult {
     const serverKey = `${event.auth.serverAddress}|${event.auth.accessToken}`;
     const needsCapabilities = state.capabilitiesReportedKey !== serverKey;
+    const clearAuthError = state.recoveryError?.kind === 'auth';
     const nextState: ReceiverState = {
         ...state,
         auth: event.auth,
         capabilitiesReportedKey: serverKey,
+        ...(clearAuthError ? { errorBanner: null, recoveryError: null } : {}),
         ...(event.locale !== undefined
             ? { locale: resolveLocale(event.locale) }
             : {}),
@@ -40,17 +69,48 @@ export function handleAuthenticate(
                 : state.maxBitrateOverride,
         subtitleAppearance: event.subtitleAppearance ?? state.subtitleAppearance
     };
+    const effects: ReceiverEffect[] = [];
 
-    return transition(
-        nextState,
-        needsCapabilities
-            ? [
-                  { serverKey, type: 'ReportCapabilities' },
-                  { type: 'FetchPreferences' },
-                  { auth: event.auth, type: 'ConnectWebSocket' }
-              ]
-            : []
-    );
+    if (needsCapabilities) {
+        effects.push(
+            { serverKey, type: 'ReportCapabilities' },
+            { type: 'FetchPreferences' },
+            { auth: event.auth, type: 'ConnectWebSocket' }
+        );
+    }
+
+    if (clearAuthError) {
+        effects.push(...cancelErrorTimers());
+    }
+
+    return transition(nextState, effects);
+}
+
+/**
+ * Update the receiver startup boot stage, starting ambient backdrop rotation once ready if idle and authenticated.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming BootStageChanged event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleBootStageChanged(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'BootStageChanged' }>
+): ReduceResult {
+    const nextState: ReceiverState = {
+        ...state,
+        bootStage: event.stage
+    };
+
+    if (
+        event.stage === 'ready' &&
+        state.auth !== null &&
+        state.phase === 'idle' &&
+        state.preferences.showAmbientFanart
+    ) {
+        return transition(nextState, [{ type: 'StartBackdropRotation' }]);
+    }
+
+    return transition(nextState);
 }
 
 /**
@@ -186,7 +246,7 @@ export function handleTelemetryUpdated(
 }
 
 /**
- * Request item details resolution when idle.
+ * Request item details resolution when idle, showing the details loading skeleton and clearing stale errors.
  * @param state - Current ReceiverState.
  * @param event - Incoming DisplayContentRequested event.
  * @returns Frozen ReduceResult.
@@ -199,13 +259,23 @@ export function handleDisplayContentRequested(
         return transition(state);
     }
 
-    return transition(state, [
-        { itemId: event.itemId, type: 'ResolveDetails' }
-    ]);
+    return transition(
+        {
+            ...state,
+            detailsLoadingItemId: event.itemId,
+            errorBanner: null,
+            overlayIntent: 'details',
+            recoveryError: null
+        },
+        [
+            ...cancelErrorTimers(),
+            { itemId: event.itemId, type: 'ResolveDetails' }
+        ]
+    );
 }
 
 /**
- * Display loaded item details overlay while idle.
+ * Display loaded item details overlay while idle with an active details overlay intent and clear the loading skeleton flag.
  * @param state - Current ReceiverState.
  * @param event - Incoming DetailsLoaded event.
  * @returns Frozen ReduceResult.
@@ -214,14 +284,36 @@ export function handleDetailsLoaded(
     state: ReceiverState,
     event: Extract<ReceiverEvent, { type: 'DetailsLoaded' }>
 ): ReduceResult {
-    if (state.phase !== 'idle') {
+    if (state.phase !== 'idle' || state.overlayIntent !== 'details') {
         return transition(state);
     }
 
     return transition({
         ...state,
         details: event.details,
+        detailsLoadingItemId: null,
         overlayIntent: 'details'
+    });
+}
+
+/**
+ * Clear the matching details loading skeleton on fetch failure and revert to waiting if no details are loaded.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming DetailsLoadFailed event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleDetailsLoadFailed(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'DetailsLoadFailed' }>
+): ReduceResult {
+    if (state.detailsLoadingItemId !== event.itemId) {
+        return transition(state);
+    }
+
+    return transition({
+        ...state,
+        detailsLoadingItemId: null,
+        overlayIntent: state.details === null ? 'waiting' : state.overlayIntent
     });
 }
 
@@ -242,7 +334,7 @@ export function handleWaitingBackdropLoaded(
 }
 
 /**
- * Respond to a sender Identify handshake by starting backdrops when idle or reporting current play state.
+ * Respond to a sender Identify handshake by clearing errors and starting backdrops when idle, or reporting current play state.
  * @param state - Current ReceiverState.
  * @param event - Incoming IdentifyRequested event.
  * @returns Frozen ReduceResult.
@@ -255,9 +347,12 @@ export function handleIdentifyRequested(
         return transition(
             {
                 ...state,
-                overlayIntent: 'waiting'
+                detailsLoadingItemId: null,
+                errorBanner: null,
+                overlayIntent: 'waiting',
+                recoveryError: null
             },
-            [{ type: 'StartBackdropRotation' }]
+            [...cancelErrorTimers(), { type: 'StartBackdropRotation' }]
         );
     }
 
@@ -282,41 +377,64 @@ export function handleIdentifyRequested(
 }
 
 /**
- * Record CAF system volume updates and report to senders and server when authenticated.
+ * Record CAF system volume updates, emit a volume OSD toast during active playback when changed, and report to senders and server when authenticated.
  * @param state - Current ReceiverState.
  * @param event - Incoming SystemVolumeChanged event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleSystemVolumeChanged(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'SystemVolumeChanged' }>
+    event: Extract<ReceiverEvent, { type: 'SystemVolumeChanged' }>,
+    nowMs: number
 ): ReduceResult {
+    const volumeChanged =
+        event.level !== state.volume.level ||
+        event.muted !== state.volume.muted;
+    const shouldShowToast = isActivePlaybackPhase(state.phase) && volumeChanged;
+    const osd = shouldShowToast
+        ? createOsdToast(
+              'volume',
+              'frost',
+              event.muted
+                  ? t('mutedBadge', state.locale)
+                  : t('volumeLabel', state.locale, {
+                        percent: Math.round(event.level * 100)
+                    }),
+              nowMs,
+              OSD_TOAST_DURATION_MS
+          )
+        : null;
     const nextState: ReceiverState = {
         ...state,
+        ...(osd ? { osdToast: osd.toast } : {}),
         volume: Object.freeze({
             level: event.level,
             muted: event.muted
         })
     };
+    const effects: ReceiverEffect[] = [];
 
-    if (!nextState.auth) {
-        return transition(nextState);
-    }
+    if (nextState.auth) {
+        const { params, senderData } = buildProgressPair(
+            nextState,
+            event.currentMediaTimeSec
+        );
 
-    const { params, senderData } = buildProgressPair(
-        nextState,
-        event.currentMediaTimeSec
-    );
-
-    return transition(nextState, [
-        {
+        effects.push({
             broadcastType: 'volumechange',
             params,
             reportToServer: Boolean(nextState.session.itemId),
             senderData,
             type: 'ReportProgress'
-        }
-    ]);
+        });
+    }
+
+    if (osd) {
+        effects.push(osd.effect);
+    }
+
+    return transition(nextState, effects);
 }
 
 /**
@@ -332,18 +450,215 @@ export function handleToggleStatsRequested(state: ReceiverState): ReduceResult {
 }
 
 /**
- * Track active Jellyfin SyncPlay group membership changes.
+ * Update the count of connected Cast senders when a sender joins.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SenderConnected event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSenderConnected(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SenderConnected' }>
+): ReduceResult {
+    return transition({
+        ...state,
+        connectedSenderCount: Math.max(0, event.senderCount)
+    });
+}
+
+/**
+ * Update connected Cast sender count on disconnect and show a subtle frost OSD toast if the last controller left during active playback.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SenderDisconnected event.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSenderDisconnected(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SenderDisconnected' }>,
+    nowMs: number
+): ReduceResult {
+    const count = Math.max(0, event.senderCount);
+
+    if (count === 0 && isActivePlaybackPhase(state.phase)) {
+        const osd = createOsdToast(
+            'disconnect',
+            'frost',
+            t('controllerDisconnected', state.locale),
+            nowMs,
+            OSD_STATUS_TOAST_DURATION_MS
+        );
+
+        return transition(
+            {
+                ...state,
+                connectedSenderCount: 0,
+                osdToast: osd.toast
+            },
+            [osd.effect]
+        );
+    }
+
+    return transition({
+        ...state,
+        connectedSenderCount: count
+    });
+}
+
+/**
+ * Track active Jellyfin SyncPlay group membership, lobby state, and emit join/leave violet OSD toasts.
  * @param state - Current ReceiverState.
  * @param event - Incoming SyncPlayStateChanged event.
+ * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult.
  */
 export function handleSyncPlayStateChanged(
     state: ReceiverState,
-    event: Extract<ReceiverEvent, { type: 'SyncPlayStateChanged' }>
+    event: Extract<ReceiverEvent, { type: 'SyncPlayStateChanged' }>,
+    nowMs: number
+): ReduceResult {
+    const prevGroupId = state.syncPlayGroupId;
+    const groupId = event.groupId;
+    const nextGroupName =
+        groupId !== null ? (event.groupName ?? state.syncPlay.groupName) : null;
+    const nextGroupState =
+        groupId !== null
+            ? (event.groupState ?? state.syncPlay.groupState)
+            : 'idle';
+    const nextParticipants =
+        groupId !== null
+            ? event.participants
+                ? Object.freeze([...event.participants])
+                : state.syncPlay.participants
+            : Object.freeze([]);
+    const nextPendingSyncUntilMs =
+        groupId !== null ? state.syncPlay.pendingSyncUntilMs : null;
+    const nextSyncPlay: SyncPlayUiState = Object.freeze({
+        groupId,
+        groupName: nextGroupName,
+        groupState: nextGroupState,
+        participants: nextParticipants,
+        pendingSyncUntilMs: nextPendingSyncUntilMs
+    });
+    const baseState: ReceiverState = {
+        ...state,
+        syncPlay: nextSyncPlay,
+        syncPlayGroupId: groupId
+    };
+
+    if (prevGroupId !== groupId && groupId !== null) {
+        const trimmedName = nextGroupName?.trim() ?? '';
+        const groupLabel = trimmedName || t('syncPlayLobbyTitle', state.locale);
+        const osd = createOsdToast(
+            'syncplay',
+            'violet',
+            t('syncPlayJoined', state.locale, { name: groupLabel }),
+            nowMs,
+            OSD_STATUS_TOAST_DURATION_MS
+        );
+
+        return transition({ ...baseState, osdToast: osd.toast }, [osd.effect]);
+    }
+
+    if (prevGroupId !== null && groupId === null) {
+        const osd = createOsdToast(
+            'syncplay',
+            'violet',
+            t('syncPlayLeft', state.locale),
+            nowMs,
+            OSD_STATUS_TOAST_DURATION_MS
+        );
+
+        return transition({ ...baseState, osdToast: osd.toast }, [
+            { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
+            osd.effect
+        ]);
+    }
+
+    return transition(baseState);
+}
+
+/**
+ * Record an upcoming SyncPlay group command timestamp and emit a violet OSD toast for group pauses or seeks.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming SyncPlayCommandPending event.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult.
+ */
+export function handleSyncPlayCommandPending(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'SyncPlayCommandPending' }>,
+    nowMs: number
+): ReduceResult {
+    if (event.action === 'unpause') {
+        const delayMs = event.untilMs - nowMs;
+
+        if (delayMs > 0) {
+            return transition(
+                {
+                    ...state,
+                    syncPlay: Object.freeze({
+                        ...state.syncPlay,
+                        pendingSyncUntilMs: event.untilMs
+                    })
+                },
+                [
+                    {
+                        delayMs,
+                        timerId: 'syncplay_resync',
+                        type: 'ScheduleOverlayTimer'
+                    }
+                ]
+            );
+        }
+
+        return transition({
+            ...state,
+            syncPlay: Object.freeze({
+                ...state.syncPlay,
+                pendingSyncUntilMs: null
+            })
+        });
+    }
+
+    const label =
+        event.action === 'pause'
+            ? t('syncPlayPausedByGroup', state.locale)
+            : t('syncPlaySeekedByGroup', state.locale);
+    const osd = createOsdToast(
+        'syncplay',
+        'violet',
+        label,
+        nowMs,
+        OSD_STATUS_TOAST_DURATION_MS
+    );
+
+    return transition(
+        {
+            ...state,
+            osdToast: osd.toast,
+            syncPlay: Object.freeze({
+                ...state.syncPlay,
+                pendingSyncUntilMs: event.untilMs
+            })
+        },
+        [osd.effect]
+    );
+}
+
+/**
+ * Record Jellyfin WebSocket connectivity status and reconnection attempt counter.
+ * @param state - Current ReceiverState.
+ * @param event - Incoming WebSocketStatusChanged event.
+ * @returns Frozen ReduceResult.
+ */
+export function handleWebSocketStatusChanged(
+    state: ReceiverState,
+    event: Extract<ReceiverEvent, { type: 'WebSocketStatusChanged' }>
 ): ReduceResult {
     return transition({
         ...state,
-        syncPlayGroupId: event.groupId
+        wsReconnectAttempt: Math.max(0, event.attempt),
+        wsStatus: event.status
     });
 }
 
@@ -400,6 +715,7 @@ export function handleResumeSessionRequested(
     }
 
     const baseEffects: ReceiverEffect[] = [
+        ...cancelErrorTimers(),
         ...teardownEffects,
         { auth: transferState.auth, type: 'ConnectWebSocket' },
         { serverKey, type: 'ReportCapabilities' },
@@ -418,6 +734,7 @@ export function handleResumeSessionRequested(
                 ...createClearedPlaybackFields(),
                 auth: transferState.auth,
                 capabilitiesReportedKey: serverKey,
+                detailsLoadingItemId: null,
                 loadGeneration: generation,
                 pendingItem: null,
                 phase: 'idle',
@@ -432,14 +749,22 @@ export function handleResumeSessionRequested(
         );
     }
 
+    const resumeOptions: PlayOptions = Object.freeze({
+        items: transferState.queueItems,
+        startIndex: nextQueue.currentIndex,
+        startPositionTicks
+    });
+
     return transition(
         {
             ...state,
             ...createClearedPlaybackFields(),
             auth: transferState.auth,
             capabilitiesReportedKey: serverKey,
+            detailsLoadingItemId: null,
             loadGeneration: generation,
             pendingItem: activeItem,
+            pendingPlayOptions: resumeOptions,
             phase: 'resolving',
             playbackRate,
             preferences: transferState.preferences,
@@ -454,11 +779,7 @@ export function handleResumeSessionRequested(
             {
                 generation,
                 item: activeItem,
-                options: {
-                    items: transferState.queueItems,
-                    startIndex: nextQueue.currentIndex,
-                    startPositionTicks
-                },
+                options: resumeOptions,
                 skipItemLookup: false,
                 type: 'ResolvePlayback'
             }
@@ -467,7 +788,7 @@ export function handleResumeSessionRequested(
 }
 
 /**
- * Gracefully shut down the receiver, flushing keepalive stop/encoding/live-stream requests if a session is active.
+ * Gracefully shut down the receiver with shutdown fade state, flushing keepalive stop/encoding/live-stream requests if a session is active.
  * @param state - Current ReceiverState.
  * @param event - Incoming ShutdownRequested event.
  * @returns Frozen ReduceResult returning to idle with invalidated loadGeneration.
@@ -477,6 +798,8 @@ export function handleShutdownRequested(
     event: Extract<ReceiverEvent, { type: 'ShutdownRequested' }>
 ): ReduceResult {
     const effects: ReceiverEffect[] = [
+        ...cancelErrorTimers(),
+        { timerId: 'syncplay_resync', type: 'CancelOverlayTimer' },
         { type: 'StopBackdropRotation' },
         { type: 'StopTranscoderPing' },
         { type: 'ClearClientSubtitle' },
@@ -521,6 +844,8 @@ export function handleShutdownRequested(
             ...state,
             ...createClearedPlaybackFields(),
             details: null,
+            detailsLoadingItemId: null,
+            isShuttingDown: true,
             loadGeneration: state.loadGeneration + 1,
             overlayIntent: 'waiting',
             pendingItem: null,
@@ -528,6 +853,7 @@ export function handleShutdownRequested(
             playbackRate: 1,
             queue: createEmptyQueue(),
             session: createEmptySession(),
+            syncPlay: EMPTY_SYNC_PLAY,
             syncPlayGroupId: null
         },
         effects

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import {
     createServer,
     type IncomingMessage,
@@ -90,8 +90,27 @@ interface E2eTransferSnapshot {
     readonly startPositionTicks?: number;
 }
 
+interface TestServerOptions {
+    readonly customPrefs?: Readonly<Record<string, string>>;
+    readonly delayMovieAMs?: number;
+    readonly delayMovieStage4Ms?: number;
+}
+
+interface ParsedStatsCard {
+    readonly hasGrid: boolean;
+    readonly hasHeader: boolean;
+    readonly methodBadge: string;
+    readonly rows: Readonly<Record<string, string>>;
+    readonly title: string;
+    readonly visible: boolean;
+}
+
 interface E2eBridge {
+    readonly emitBuffering: () => void;
+    readonly emitError: (detailedErrorCode: string) => void;
     readonly emitMediaFinished: (endedReason: string) => void;
+    readonly emitPause: () => void;
+    readonly emitPlaying: () => void;
     readonly emitShutdown: () => void;
     readonly emitTimeUpdate: (sec: number) => void;
     readonly getActiveTrackIds: () => number[];
@@ -103,13 +122,16 @@ interface E2eBridge {
     readonly invokeResumeSession: (state: unknown) => unknown;
     readonly invokeStoreSession: () => E2eTransferSnapshot | null;
     readonly probeManifestAuth: (url: string) => string | null;
+    readonly releaseReady: () => void;
     readonly sendLegacy: (payload: Record<string, unknown>) => void;
     readonly sendTinkerNorth: (payload: Record<string, unknown>) => void;
+    readonly setHoldPlaying: (hold: boolean) => void;
 }
 
 declare global {
     interface Window {
         __cspViolations?: CspViolationEntry[];
+        __holdCafReady?: boolean;
         __testCast?: E2eBridge;
         __xss?: boolean;
     }
@@ -166,6 +188,7 @@ const CAF_BROWSER_STUB = `
     let loadedTracks = [];
     let activeAudioTrackId = null;
     let activeTrackIds = [];
+    let holdPlaying = false;
     let startOptions = null;
 
     class SimpleBox {}
@@ -316,7 +339,7 @@ const CAF_BROWSER_STUB = `
             emitPlayer('PLAYER_LOADING', { media: mediaInfo });
             emitPlayer('BUFFERING', { isBuffering: true });
             emitPlayer('PLAYER_LOAD_COMPLETE', { media: mediaInfo });
-            if (req.autoplay !== false) {
+            if (req.autoplay !== false && !holdPlaying) {
                 playerState = 'PLAYING';
                 emitPlayer('PLAYING', { currentMediaTime: currentTimeSec });
             }
@@ -410,8 +433,10 @@ const CAF_BROWSER_STUB = `
         },
         start: (options) => {
             startOptions = options ?? null;
-            for (const fn of [...(systemListeners.get('ready') ?? [])]) {
-                fn({ type: 'ready' });
+            if (!window.__holdCafReady) {
+                for (const fn of [...(systemListeners.get('ready') ?? [])]) {
+                    fn({ type: 'ready' });
+                }
             }
             return context;
         }
@@ -509,6 +534,8 @@ const CAF_BROWSER_STUB = `
                 },
                 EventType: {
                     READY: 'ready',
+                    SENDER_CONNECTED: 'senderconnected',
+                    SENDER_DISCONNECTED: 'senderdisconnected',
                     SHUTDOWN: 'shutdown',
                     SYSTEM_VOLUME_CHANGED: 'systemvolumechanged'
                 }
@@ -533,12 +560,31 @@ const CAF_BROWSER_STUB = `
     };
 
     window.__testCast = {
+        emitBuffering: () => {
+            playerState = 'BUFFERING';
+            emitPlayer('BUFFERING', { isBuffering: true });
+        },
+        emitError: (detailedErrorCode) => {
+            emitPlayer('ERROR', {
+                currentMediaTime: currentTimeSec,
+                detailedErrorCode,
+                severity: 2
+            });
+        },
         emitMediaFinished: (endedReason) => {
             playerState = 'IDLE';
             emitPlayer('MEDIA_FINISHED', {
                 currentMediaTime: currentTimeSec,
                 endedReason
             });
+        },
+        emitPause: () => {
+            playerState = 'PAUSED';
+            emitPlayer('PAUSE', { currentMediaTime: currentTimeSec });
+        },
+        emitPlaying: () => {
+            playerState = 'PLAYING';
+            emitPlayer('PLAYING', { currentMediaTime: currentTimeSec });
         },
         emitShutdown: () => {
             for (const fn of [...(systemListeners.get('shutdown') ?? [])]) {
@@ -575,6 +621,11 @@ const CAF_BROWSER_STUB = `
             startOptions?.playbackConfig?.manifestRequestHandler?.(req);
             return req.headers.Authorization ?? null;
         },
+        releaseReady: () => {
+            for (const fn of [...(systemListeners.get('ready') ?? [])]) {
+                fn({ type: 'ready' });
+            }
+        },
         sendLegacy: (payload) => {
             const listeners = [
                 ...(customListeners.get('urn:x-cast:com.connectsdk') ?? [])
@@ -590,6 +641,9 @@ const CAF_BROWSER_STUB = `
             for (const fn of listeners) {
                 fn({ data: payload, senderId: 'phone-sender', type: 'message' });
             }
+        },
+        setHoldPlaying: (hold) => {
+            holdPlaying = Boolean(hold);
         }
     };
 })();
@@ -716,6 +770,217 @@ function readDocumentSecurityMeta(page: Page): Promise<DocumentSecurityMeta> {
                 .querySelector('meta[name="referrer"]')
                 ?.getAttribute('content') ?? ''
     }));
+}
+
+/**
+ * Assert that a target element is rendered visibly with expected computed opacity and visibility.
+ * Uses Playwright auto-retrying poll so short CSS entrance animations settle deterministically.
+ * @param page - Playwright Page instance.
+ * @param selector - CSS selector of the element to inspect.
+ * @param expectedOpacity - Expected computed opacity string (defaults to '1').
+ */
+async function expectComputedVisible(
+    page: Page,
+    selector: string,
+    expectedOpacity = '1'
+): Promise<void> {
+    await expect
+        .poll(async () =>
+            page.evaluate((sel: string) => {
+                const el = document.querySelector(sel);
+
+                if (!el) {
+                    return null;
+                }
+
+                const style = getComputedStyle(el);
+
+                return {
+                    isDisplayed: style.display !== 'none',
+                    opacity: style.opacity,
+                    visibility: style.visibility
+                };
+            }, selector)
+        )
+        .toStrictEqual({
+            isDisplayed: true,
+            opacity: expectedOpacity,
+            visibility: 'visible'
+        });
+}
+
+/**
+ * Capture a visual verification screenshot when E2E_SHOTS_DIR is configured; no-op in standard CI runs.
+ * @param page - Playwright Page instance.
+ * @param name - Base filename without extension.
+ * @param fullPage - Whether to capture full scrollable document height.
+ */
+async function maybeCaptureShot(
+    page: Page,
+    name: string,
+    fullPage = false
+): Promise<void> {
+    const shotsDir = process.env['E2E_SHOTS_DIR']?.trim();
+
+    if (!shotsDir) {
+        return;
+    }
+
+    mkdirSync(shotsDir, { recursive: true });
+    await page.screenshot({
+        fullPage,
+        path: join(shotsDir, `${name}.png`)
+    });
+}
+
+/**
+ * Parse the structured Nord Telemetry Nerd Card DOM from #stats-overlay.
+ * @param page - Playwright Page instance.
+ * @returns Parsed header, method badge, and label/value telemetry rows.
+ */
+function readStatsCard(page: Page): Promise<ParsedStatsCard> {
+    return page.evaluate(() => {
+        const container = document.getElementById('stats-overlay');
+        const header = container?.querySelector('.statsHeader') ?? null;
+        const titleEl = container?.querySelector('.statsTitle') ?? null;
+        const badgeEl = container?.querySelector('.statsMethodBadge') ?? null;
+        const grid = container?.querySelector('.statsGrid') ?? null;
+        const labels = Array.from(
+            container?.querySelectorAll('.statsLabel') ?? []
+        );
+        const values = Array.from(
+            container?.querySelectorAll('.statsValue') ?? []
+        );
+        const rows: Record<string, string> = {};
+
+        for (let i = 0; i < Math.min(labels.length, values.length); i += 1) {
+            const label = labels[i]?.textContent.trim() ?? '';
+            const value = values[i]?.textContent.trim() ?? '';
+
+            if (label) {
+                rows[label] = value;
+            }
+        }
+
+        return {
+            hasGrid: grid !== null,
+            hasHeader: header !== null,
+            methodBadge: badgeEl?.textContent.trim() ?? '',
+            rows,
+            title: titleEl?.textContent.trim() ?? '',
+            visible:
+                container !== null && !container.classList.contains('d-none')
+        };
+    });
+}
+
+/**
+ * Generate a lightweight Nord-styled SVG artwork image for mock Jellyfin /Images/ responses.
+ * @param pathname - Requested image pathname.
+ * @returns Crisp SVG markup with explicit dimensions.
+ */
+function buildMockArtworkSvg(pathname: string): string {
+    if (pathname.includes('/photo-1/')) {
+        return [
+            '<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1200" viewBox="0 0 900 1200">',
+            '<defs>',
+            '<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">',
+            '<stop offset="0%" stop-color="#0d1522"/>',
+            '<stop offset="48%" stop-color="#1d3549"/>',
+            '<stop offset="100%" stop-color="#111926"/>',
+            '</linearGradient>',
+            '<linearGradient id="aurora" x1="0" y1="0" x2="1" y2="1">',
+            '<stop offset="0%" stop-color="#a3be8c" stop-opacity="0.72"/>',
+            '<stop offset="50%" stop-color="#88c0d0" stop-opacity="0.68"/>',
+            '<stop offset="100%" stop-color="#b48ead" stop-opacity="0.55"/>',
+            '</linearGradient>',
+            '</defs>',
+            '<rect width="900" height="1200" fill="url(#sky)"/>',
+            '<path d="M0 440 Q260 220 460 360 T900 280 L900 540 Q640 620 420 490 T0 610 Z" fill="url(#aurora)"/>',
+            '<polygon points="0,1200 240,680 480,960 690,620 900,1200" fill="#182231"/>',
+            '<polygon points="120,1200 410,740 720,1200" fill="#233044"/>',
+            '<circle cx="710" cy="210" r="46" fill="#eceff4" opacity="0.82"/>',
+            '</svg>'
+        ].join('');
+    }
+
+    if (pathname.includes('/photo-2/')) {
+        return [
+            '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">',
+            '<defs><linearGradient id="sunrise" x1="0" y1="0" x2="1" y2="1">',
+            '<stop offset="0%" stop-color="#2e3440"/>',
+            '<stop offset="52%" stop-color="#5e81ac"/>',
+            '<stop offset="100%" stop-color="#ebcb8b"/>',
+            '</linearGradient></defs>',
+            '<rect width="1600" height="900" fill="url(#sunrise)"/>',
+            '<polygon points="0,900 440,480 860,720 1240,420 1600,900" fill="#1b2230"/>',
+            '</svg>'
+        ].join('');
+    }
+
+    if (pathname.includes('/Images/Backdrop')) {
+        const isAlt =
+            pathname.includes('ambient-2') || pathname.includes('details');
+        const c1 = isAlt ? '#1a2335' : '#141c2c';
+        const c2 = isAlt ? '#3b4e6b' : '#2b4560';
+        const glow = isAlt ? '#b48ead' : '#88c0d0';
+
+        return [
+            '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">',
+            '<defs>',
+            '<linearGradient id="bd" x1="0" y1="0" x2="1" y2="1">',
+            `<stop offset="0%" stop-color="${c1}"/>`,
+            `<stop offset="55%" stop-color="${c2}"/>`,
+            '<stop offset="100%" stop-color="#0d121b"/>',
+            '</linearGradient>',
+            '<radialGradient id="orb" cx="72%" cy="32%" r="48%">',
+            `<stop offset="0%" stop-color="${glow}" stop-opacity="0.45"/>`,
+            '<stop offset="100%" stop-color="#0d121b" stop-opacity="0"/>',
+            '</radialGradient>',
+            '</defs>',
+            '<rect width="1280" height="720" fill="url(#bd)"/>',
+            '<rect width="1280" height="720" fill="url(#orb)"/>',
+            '<polygon points="0,720 360,410 720,560 1020,340 1280,720" fill="#101723" opacity="0.72"/>',
+            '</svg>'
+        ].join('');
+    }
+
+    if (
+        pathname.includes('album') ||
+        pathname.includes('track') ||
+        pathname.includes('audiobook')
+    ) {
+        const isBook = pathname.includes('audiobook');
+        const startColor = isBook ? '#2b3446' : '#1e2c3e';
+        const accentColor = isBook ? '#ebcb8b' : '#88c0d0';
+
+        return [
+            '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600" viewBox="0 0 600 600">',
+            '<defs><linearGradient id="sq" x1="0" y1="0" x2="1" y2="1">',
+            `<stop offset="0%" stop-color="${startColor}"/>`,
+            `<stop offset="100%" stop-color="#131924"/>`,
+            '</linearGradient></defs>',
+            '<rect width="600" height="600" fill="url(#sq)"/>',
+            `<circle cx="300" cy="270" r="145" fill="none" stroke="${accentColor}" stroke-width="14" opacity="0.78"/>`,
+            `<circle cx="300" cy="270" r="64" fill="${accentColor}" opacity="0.24"/>`,
+            `<rect x="110" y="470" width="380" height="16" rx="8" fill="${accentColor}" opacity="0.52"/>`,
+            '</svg>'
+        ].join('');
+    }
+
+    return [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900" viewBox="0 0 600 900">',
+        '<defs><linearGradient id="poster" x1="0" y1="0" x2="1" y2="1">',
+        '<stop offset="0%" stop-color="#1d2b40"/>',
+        '<stop offset="50%" stop-color="#2e4563"/>',
+        '<stop offset="100%" stop-color="#121824"/>',
+        '</linearGradient></defs>',
+        '<rect width="600" height="900" fill="url(#poster)"/>',
+        '<circle cx="300" cy="340" r="135" fill="#88c0d0" opacity="0.22"/>',
+        '<circle cx="300" cy="340" r="88" fill="#8fbcbb" opacity="0.34"/>',
+        '<polygon points="0,900 220,560 410,690 600,480 600,900" fill="#0f1520" opacity="0.82"/>',
+        '</svg>'
+    ].join('');
 }
 
 /**
@@ -931,17 +1196,28 @@ function attachWebSocketHandler(
 
 /**
  * Start a local HTTP server serving compiled dist/ assets and mock Jellyfin API routes.
- * @param delayMovieAMs - Optional artificial delay on /Items/movie-a for race testing.
+ * @param options - Optional delays and initial custom DisplayPreferences overrides.
  * @returns Running TestServerHandle.
  */
-async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
+async function startTestServer(
+    options: TestServerOptions = {}
+): Promise<TestServerHandle> {
+    const delayMovieAMs = options.delayMovieAMs ?? 0;
+    const delayMovieStage4Ms = options.delayMovieStage4Ms ?? 0;
     const requests: RecordedApiRequest[] = [];
     const savedPreferences: unknown[] = [];
     const savedServerConfigs: unknown[] = [];
     const wsConnections: string[] = [];
     const wsReceivedMessages: unknown[] = [];
     const wsSockets = new Set<Duplex>();
+    let currentCustomPrefs: Readonly<Record<string, string | null>> =
+        options.customPrefs ?? {
+            autoSkipIntro: 'true',
+            showCodecBadges: 'true',
+            showUpNext: 'true'
+        };
     let quickConnectPolls = 0;
+    let resumeCalls = 0;
     const server: Server = createServer((req, res) => {
         void (async (): Promise<void> => {
             const url = req.url ?? '/';
@@ -1023,9 +1299,9 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
             if (method === 'GET' && pathname.includes('/Images/')) {
                 res.writeHead(200, {
                     'Access-Control-Allow-Origin': '*',
-                    'Content-Type': 'image/png'
+                    'Content-Type': 'image/svg+xml; charset=utf-8'
                 });
-                res.end(TRANSPARENT_PIXEL_PNG);
+                res.end(buildMockArtworkSvg(pathname));
 
                 return;
             }
@@ -1069,11 +1345,7 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 pathname === '/api/DisplayPreferences/usersettings'
             ) {
                 sendJson(res, {
-                    CustomPrefs: {
-                        autoSkipIntro: 'true',
-                        showCodecBadges: 'true',
-                        showUpNext: 'true'
-                    },
+                    CustomPrefs: currentCustomPrefs,
                     Id: 'usersettings'
                 });
 
@@ -1085,6 +1357,24 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 pathname === '/api/DisplayPreferences/usersettings'
             ) {
                 savedPreferences.push(parsedBody);
+
+                if (
+                    isRecord(parsedBody) &&
+                    isRecord(parsedBody['CustomPrefs'])
+                ) {
+                    const nextPrefs: Record<string, string | null> = {};
+
+                    for (const [key, value] of Object.entries(
+                        parsedBody['CustomPrefs']
+                    )) {
+                        if (typeof value === 'string' || value === null) {
+                            nextPrefs[key] = value;
+                        }
+                    }
+
+                    currentCustomPrefs = nextPrefs;
+                }
+
                 sendNoContent(res);
 
                 return;
@@ -1265,19 +1555,44 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
+            if (
+                method === 'GET' &&
+                pathname === '/api/Audio/track-nolyrics-1/Lyrics'
+            ) {
+                sendJson(res, { Lyrics: [] });
+
+                return;
+            }
+
             if (method === 'GET' && pathname === '/api/UserItems/Resume') {
+                resumeCalls += 1;
+
+                const ambientItems = [
+                    {
+                        BackdropImageTags: ['resume-bd-tag'],
+                        Id: 'resume-movie',
+                        MediaType: 'Video',
+                        Name: 'Blade Runner 2049',
+                        Type: 'Movie',
+                        UserData: { PlayedPercentage: 42 }
+                    },
+                    {
+                        BackdropImageTags: ['ambient-bd-2'],
+                        Id: 'ambient-2',
+                        MediaType: 'Video',
+                        Name: 'Arrival',
+                        Type: 'Movie',
+                        UserData: { PlayedPercentage: 18 }
+                    }
+                ];
+                const orderedItems =
+                    resumeCalls % 2 === 1
+                        ? ambientItems
+                        : [...ambientItems].reverse();
+
                 sendJson(res, {
-                    Items: [
-                        {
-                            BackdropImageTags: ['resume-bd-tag'],
-                            Id: 'resume-movie',
-                            MediaType: 'Video',
-                            Name: 'Resume Feature',
-                            Type: 'Movie',
-                            UserData: { PlayedPercentage: 42 }
-                        }
-                    ],
-                    TotalRecordCount: 1
+                    Items: orderedItems,
+                    TotalRecordCount: orderedItems.length
                 });
 
                 return;
@@ -1712,6 +2027,416 @@ async function startTestServer(delayMovieAMs = 0): Promise<TestServerHandle> {
                 return;
             }
 
+            if (pathname === '/api/Items/movie-stage4/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 42_000_000,
+                            Container: 'mp4',
+                            DefaultAudioStreamIndex: 1,
+                            DefaultSubtitleStreamIndex: null,
+                            Id: 'src-stage4',
+                            MediaStreams: [
+                                {
+                                    Codec: 'hevc',
+                                    Height: 2160,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    VideoRange: 'HDR',
+                                    VideoRangeType: 'HDR10',
+                                    Width: 3840
+                                },
+                                {
+                                    Channels: 6,
+                                    Codec: 'eac3',
+                                    DisplayTitle: 'English 5.1 E-AC-3',
+                                    Index: 1,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                }
+                            ],
+                            Protocol: 'Http',
+                            RunTimeTicks: 101_400_000_000,
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-stage4'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-stage4') {
+                if (delayMovieStage4Ms > 0) {
+                    await new Promise((resolve) =>
+                        setTimeout(resolve, delayMovieStage4Ms)
+                    );
+                }
+
+                sendJson(res, {
+                    BackdropImageTags: ['stage4-bd'],
+                    Id: 'movie-stage4',
+                    ImageTags: { Primary: 'stage4-poster' },
+                    MediaType: 'Video',
+                    Name: 'Interstellar',
+                    OfficialRating: 'PG-13',
+                    ProductionYear: 2014,
+                    RunTimeTicks: 101_400_000_000,
+                    Taglines: [
+                        'Mankind was born on Earth. It was never meant to die here.'
+                    ],
+                    Type: 'Movie'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/details-movie') {
+                sendJson(res, {
+                    BackdropImageTags: ['details-bd'],
+                    CommunityRating: 8.7,
+                    CriticRating: 94,
+                    Genres: ['Sci-Fi', 'Adventure', 'Drama'],
+                    Id: 'details-movie',
+                    ImageTags: { Primary: 'details-poster' },
+                    MediaType: 'Video',
+                    Name: 'Interstellar',
+                    OfficialRating: 'PG-13',
+                    Overview:
+                        'A team of explorers travel through a wormhole in space in an attempt to ensure humanity survives beyond a dying Earth.',
+                    ProductionYear: 2014,
+                    RunTimeTicks: 101_400_000_000,
+                    Taglines: [
+                        'Mankind was born on Earth. It was never meant to die here.'
+                    ],
+                    Type: 'Movie',
+                    UserData: { PlayedPercentage: 45 }
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/live-tv-epg/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Container: 'ts',
+                            Id: 'src-live-epg',
+                            IsInfiniteStream: true,
+                            MediaStreams: [
+                                {
+                                    Codec: 'h264',
+                                    Height: 1080,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    Width: 1920
+                                },
+                                {
+                                    Channels: 2,
+                                    Codec: 'aac',
+                                    Index: 1,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                }
+                            ],
+                            Protocol: 'Http',
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-live-epg'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/live-tv-epg') {
+                const now = Date.now();
+
+                sendJson(res, {
+                    ChannelName: 'Nordic News HD',
+                    ChannelNumber: '4.1',
+                    CurrentProgram: {
+                        EndDate: new Date(now + 30 * 60_000).toISOString(),
+                        Name: 'Evening World Report',
+                        PremiereDate: new Date(now - 30 * 60_000).toISOString()
+                    },
+                    Id: 'live-tv-epg',
+                    ImageTags: { Primary: 'livetv-logo' },
+                    MediaType: 'Video',
+                    Name: 'Nordic News HD',
+                    Type: 'TvChannel'
+                });
+
+                return;
+            }
+
+            if (
+                method === 'GET' &&
+                pathname === '/api/Items/movie-cinema/Intros'
+            ) {
+                sendJson(res, {
+                    Items: [
+                        {
+                            Id: 'cinema-intro-1',
+                            MediaType: 'Video',
+                            Name: 'TinkerNorth Theater Intro',
+                            RunTimeTicks: 180_000_000,
+                            Type: 'Video'
+                        }
+                    ]
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/cinema-intro-1/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Container: 'mp4',
+                            Id: 'src-cinema-intro-1',
+                            MediaStreams: [
+                                {
+                                    Codec: 'h264',
+                                    Height: 1080,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    Width: 1920
+                                }
+                            ],
+                            Protocol: 'Http',
+                            RunTimeTicks: 180_000_000,
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-cinema-intro-1'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/cinema-intro-1') {
+                sendJson(res, {
+                    Id: 'cinema-intro-1',
+                    MediaType: 'Video',
+                    Name: 'TinkerNorth Theater Intro',
+                    RunTimeTicks: 180_000_000,
+                    Type: 'Video'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-cinema/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Container: 'mp4',
+                            Id: 'src-movie-cinema',
+                            MediaStreams: [],
+                            Protocol: 'Http',
+                            RunTimeTicks: 99_600_000_000,
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-movie-cinema'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/movie-cinema') {
+                sendJson(res, {
+                    Id: 'movie-cinema',
+                    MediaType: 'Video',
+                    Name: 'Dune: Part Two',
+                    RunTimeTicks: 99_600_000_000,
+                    Type: 'Movie'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/track-nolyrics-1/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 3_100_000,
+                            Container: 'flac',
+                            DefaultAudioStreamIndex: 0,
+                            Id: 'src-track-nl-1',
+                            MediaStreams: [
+                                {
+                                    BitDepth: 24,
+                                    Channels: 2,
+                                    Codec: 'flac',
+                                    Index: 0,
+                                    SampleRate: 96_000,
+                                    Type: 'Audio'
+                                }
+                            ],
+                            Protocol: 'Http',
+                            RunTimeTicks: 2_650_000_000,
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-track-nl-1'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/track-nolyrics-1') {
+                sendJson(res, {
+                    Album: 'Polar Drift',
+                    AlbumArtist: 'Fjord Collective',
+                    AlbumId: 'album-polar',
+                    AlbumPrimaryImageTag: 'album-polar-tag',
+                    Artists: ['Fjord Collective'],
+                    Id: 'track-nolyrics-1',
+                    ImageTags: { Primary: 'track-nl1-tag' },
+                    MediaType: 'Audio',
+                    Name: 'Aurora Nocturne',
+                    ProductionYear: 2025,
+                    RunTimeTicks: 2_650_000_000,
+                    Type: 'Audio'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/audiobook-1/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 128_000,
+                            Container: 'm4b',
+                            DefaultAudioStreamIndex: 0,
+                            Id: 'src-audiobook-1',
+                            MediaStreams: [
+                                {
+                                    Channels: 2,
+                                    Codec: 'aac',
+                                    Index: 0,
+                                    SampleRate: 44_100,
+                                    Type: 'Audio'
+                                }
+                            ],
+                            Protocol: 'Http',
+                            RunTimeTicks: 579_600_000_000,
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: true
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-audiobook-1'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/audiobook-1') {
+                sendJson(res, {
+                    AlbumArtist: 'Andy Weir',
+                    Artists: ['Andy Weir'],
+                    Chapters: [
+                        { Name: 'Chapter 1: Awakening', StartPositionTicks: 0 },
+                        {
+                            Name: 'Chapter 2: The Lab',
+                            StartPositionTicks: 36_000_000_000
+                        },
+                        {
+                            Name: 'Chapter 3: Rocky',
+                            StartPositionTicks: 72_000_000_000
+                        }
+                    ],
+                    Id: 'audiobook-1',
+                    ImageTags: { Primary: 'audiobook1-cover' },
+                    MediaType: 'Audio',
+                    Name: 'Project Hail Mary',
+                    RunTimeTicks: 579_600_000_000,
+                    Type: 'AudioBook'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/photo-1/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Container: 'jpg',
+                            Id: 'src-photo-1',
+                            MediaStreams: [],
+                            Protocol: 'Http',
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: false
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-photo-1'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/photo-2/PlaybackInfo') {
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Container: 'jpg',
+                            Id: 'src-photo-2',
+                            MediaStreams: [],
+                            Protocol: 'Http',
+                            SupportsDirectPlay: true,
+                            SupportsDirectStream: true,
+                            SupportsTranscoding: false
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-photo-2'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/photo-1') {
+                sendJson(res, {
+                    Album: 'Arctic Expedition',
+                    Id: 'photo-1',
+                    ImageTags: { Primary: 'photo-1-tag' },
+                    MediaType: 'Photo',
+                    Name: 'Northern Lights over Tromsø',
+                    PremiereDate: '2025-02-14T22:00:00Z',
+                    Type: 'Photo'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/photo-2') {
+                sendJson(res, {
+                    Album: 'Arctic Expedition',
+                    Id: 'photo-2',
+                    ImageTags: { Primary: 'photo-2-tag' },
+                    MediaType: 'Photo',
+                    Name: 'Fjord Sunrise',
+                    PremiereDate: '2025-02-15T08:30:00Z',
+                    Type: 'Photo'
+                });
+
+                return;
+            }
+
             if (pathname === '/api/Items/xss-item') {
                 sendJson(res, {
                     Id: 'xss-item',
@@ -1821,11 +2546,28 @@ test('compiled dist/ bundle keeps player visible across movie switch, uses auth 
 
         const initialHit = await page.evaluate(() => {
             const topEl = document.elementFromPoint(640, 360);
+            const brandedCenter = document.getElementById(
+                'waiting-branded-center'
+            );
+            const brandedStyle = brandedCenter
+                ? getComputedStyle(brandedCenter)
+                : null;
 
-            return { bodyClass: document.body.className, topId: topEl?.id };
+            return {
+                bodyClass: document.body.className,
+                brandedOpacity: brandedStyle?.opacity ?? '',
+                brandedText: brandedCenter?.textContent ?? '',
+                brandedVisibility: brandedStyle?.visibility ?? '',
+                topId: topEl?.id
+            };
         });
 
-        expect(initialHit.bodyClass).toBe('waiting');
+        expect(initialHit.bodyClass).toContain('waiting');
+        expect(initialHit.bodyClass).toContain('is-branded-idle');
+        expect(initialHit.brandedVisibility).toBe('visible');
+        expect(initialHit.brandedText).toContain('Jellyfin');
+        expect(initialHit.brandedText).toContain('TinkerNorth');
+        expect(initialHit.brandedText).not.toContain('\u00d7');
 
         await page.evaluate((apiBaseUrl: string) => {
             window.__testCast?.sendLegacy({
@@ -1947,7 +2689,7 @@ test('compiled dist/ bundle keeps player visible across movie switch, uses auth 
 test('rapid PlayNow(A) followed by PlayNow(B) cancels A and loads only B with player visible', async ({
     page
 }) => {
-    const server = await startTestServer(250);
+    const server = await startTestServer({ delayMovieAMs: 250 });
     const diagnostics = await attachBrowserDiagnostics(page);
 
     try {
@@ -2246,6 +2988,7 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
 
         expect(skipToast.visible).toBe(true);
         expect(skipToast.text).toBe('Skipped Intro');
+        await expectComputedVisible(page, '#segment-toast');
 
         await page.evaluate((apiBaseUrl: string) => {
             window.__testCast?.emitTimeUpdate(120);
@@ -2339,9 +3082,14 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
 
             return {
                 backgroundImage: preview?.style.backgroundImage ?? '',
-                chapterLabel: preview?.textContent ?? '',
+                chapterLabel:
+                    document.getElementById('trickplay-chapter')?.textContent ??
+                    '',
                 height: preview?.style.height ?? '',
                 seekCalls: window.__testCast?.getSeekCalls() ?? [],
+                timeLabel:
+                    document.getElementById('trickplay-time')?.textContent ??
+                    '',
                 visible:
                     preview !== null && !preview.classList.contains('d-none'),
                 width: preview?.style.width ?? ''
@@ -2353,9 +3101,11 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
             /^url\("blob:http:\/\/127\.0\.0\.1:/
         );
         expect(trickplayCheck.chapterLabel).toBe('Act One');
+        expect(trickplayCheck.timeLabel).toBe('2:30');
         expect(trickplayCheck.width).toBe('320px');
         expect(trickplayCheck.height).toBe('180px');
         expect(trickplayCheck.seekCalls).toContain(150);
+        await expectComputedVisible(page, '#trickplay-preview');
 
         await page.evaluate(() => {
             window.__testCast?.emitTimeUpdate(340);
@@ -2382,6 +3132,7 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
         expect(upNextView.title).toContain('Into the Nebula');
         expect(upNextView.subtitle).toBe('Cosmic Frontier');
         expect(upNextView.countdown).toBe('Up Next in 20s');
+        await expectComputedVisible(page, '#up-next-overlay');
 
         await expect
             .poll(() =>
@@ -2540,17 +3291,22 @@ test('v4.0.0 music now playing: FLAC badge, synchronized LRC lyrics, and TinkerN
             return text.includes('35.0 Mbps') && text.includes('1 / 600');
         });
 
-        const statsText = await page.evaluate(
-            () => document.getElementById('stats-overlay')?.textContent ?? ''
-        );
+        const statsCard = await readStatsCard(page);
 
-        expect(statsText.split('\n').length).toBeGreaterThanOrEqual(6);
-        expect(statsText).toContain('Play Method: DirectPlay');
-        expect(statsText).toContain('Audio: FLAC');
-        expect(statsText).toContain('35.0 Mbps');
-        expect(statsText).toContain('Dropped 1 / 600');
-        expect(statsText).toContain('Stalls 0');
-        expect(statsText).toContain('3840\u00d72160');
+        expect(statsCard.visible).toBe(true);
+        expect(statsCard.hasHeader).toBe(true);
+        expect(statsCard.hasGrid).toBe(true);
+        expect(statsCard.methodBadge).toBe('DirectPlay');
+        expect(statsCard.rows['Audio']).toContain('FLAC');
+        expect(statsCard.rows['Bitrate']).toContain('35.0 Mbps');
+        expect(statsCard.rows['Dropped']).toBe('1 / 600');
+        expect(statsCard.rows['Stalls']).toBe('0');
+        expect(statsCard.rows['Subtitle']).toBe('Off');
+        expect(statsCard.rows['TV Output']).toBe(
+            '3840\u00d72160 • Dolby Vision • Surround'
+        );
+        await expectComputedVisible(page, '#top-left-stack');
+        await expectComputedVisible(page, '#stats-overlay');
 
         await expectZeroBrowserErrors(diagnostics);
     } finally {
@@ -2710,36 +3466,45 @@ test('v4.0.3 transcode transparency: shows Source → Stream codec badges and 3-
             window.__testCast?.sendTinkerNorth({ command: 'ToggleStats' });
         });
 
-        const view = await page.evaluate(() => ({
-            badges: Array.from(
+        const badges = await page.evaluate(() =>
+            Array.from(
                 document.querySelectorAll('#media-badges .mediaBadge')
-            ).map((el) => el.textContent),
-            statsText:
-                document.getElementById('stats-overlay')?.textContent ?? ''
-        }));
+            ).map((el) => el.textContent)
+        );
+        const statsCard = await readStatsCard(page);
 
-        expect(view.badges).toStrictEqual([
+        expect(badges).toStrictEqual([
             '4K',
             'HDR10 → SDR',
             'HEVC',
             '7.1 TrueHD → 2.0 AAC',
             'Transcode'
         ]);
-        expect(view.badges).not.toContain('HDR10');
-        expect(view.badges).not.toContain('7.1 TrueHD');
-        expect(view.statsText).toContain(
-            'Play Method: Transcode (Audio codec, Bitrate limit)'
+        expect(badges).not.toContain('HDR10');
+        expect(badges).not.toContain('7.1 TrueHD');
+        expect(statsCard.visible).toBe(true);
+        expect(statsCard.hasHeader).toBe(true);
+        expect(statsCard.hasGrid).toBe(true);
+        expect(statsCard.methodBadge).toBe(
+            'Transcode (Audio codec, Bitrate limit)'
         );
-        expect(view.statsText).toContain(
-            'Video: HEVC • HDR10 → SDR (Tone-mapped) • 3840×2160'
+        expect(statsCard.rows['Video']).toBe(
+            'HEVC • HDR10 → SDR (Tone-mapped) • 3840×2160'
         );
-        expect(view.statsText).toContain(
-            'Audio: TrueHD 7.1 → AAC 2.0 • MKV → MP4'
+        expect(statsCard.rows['Audio']).toBe(
+            'TrueHD 7.1 → AAC 2.0 • MKV → MP4'
         );
-        expect(view.statsText).toContain(
-            'Bitrate: 65.4 → 40.0 Mbps (Live: 35.0 Mbps)'
+        expect(statsCard.rows['Bitrate']).toBe(
+            '65.4 → 40.0 Mbps (Live: 35.0 Mbps)'
         );
-        expect(view.statsText).toContain('TV Output: 3840×2160 •');
+        expect(statsCard.rows['TV Output']).toBe(
+            '3840×2160 • Dolby Vision • Surround'
+        );
+        expect(statsCard.rows['Dropped']).toBe('1 / 600');
+        expect(statsCard.rows['Stalls']).toBe('0');
+        expect(statsCard.rows['Subtitle']).toBe('Off');
+        await expectComputedVisible(page, '#top-left-stack');
+        await expectComputedVisible(page, '#stats-overlay');
 
         await expectZeroBrowserErrors(diagnostics);
     } finally {
@@ -2747,7 +3512,7 @@ test('v4.0.3 transcode transparency: shows Source → Stream codec badges and 3-
     }
 });
 
-test('TV error toast surfaces actionable diagnostics for HTTP 401, localhost, and local hostnames', async ({
+test('TV error screen surfaces structured Polar Night diagnostics for HTTP 401, localhost, and local hostnames', async ({
     page
 }) => {
     const server = await startTestServer();
@@ -2760,8 +3525,6 @@ test('TV error toast surfaces actionable diagnostics for HTTP 401, localhost, an
     try {
         await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
 
-        const errorToast = page.locator('#error-toast');
-
         await page.evaluate((apiBaseUrl: string) => {
             window.__testCast?.sendLegacy({
                 accessToken: 'e2e-token',
@@ -2773,10 +3536,28 @@ test('TV error toast surfaces actionable diagnostics for HTTP 401, localhost, an
             });
         }, server.apiBaseUrl);
 
-        await expect(errorToast).toHaveText(
-            'Jellyfin rejected authentication (HTTP 401). Reconnect in your Jellyfin app.'
+        await expect(page.locator('body')).toHaveClass(/\berror\b/);
+        await expect(page.locator('#error-screen')).toHaveClass(/\berr-auth\b/);
+        await expect(page.locator('#error-headline')).toHaveText(
+            'Your Jellyfin sign-in expired'
         );
-        await expect(errorToast).not.toHaveClass(/d-none/);
+        await expect(page.locator('#error-guidance')).toHaveText(
+            'Disconnect and tap Cast again to sign back in'
+        );
+        await expect(page.locator('#error-steps')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#error-steps li')).toHaveCount(2);
+        await expect(page.locator('#error-tech-footer')).toContainText(
+            'HTTP 401'
+        );
+
+        await page.waitForFunction(() => {
+            const screen = document.getElementById('error-screen');
+
+            return screen !== null && getComputedStyle(screen).opacity === '1';
+        });
+        await expectComputedVisible(page, '#corner-anchor');
+        await expectComputedVisible(page, '#corner-lockup');
+        await maybeCaptureShot(page, '12-error-auth');
 
         await page.evaluate(() => {
             window.__testCast?.sendLegacy({
@@ -2789,10 +3570,20 @@ test('TV error toast surfaces actionable diagnostics for HTTP 401, localhost, an
             });
         });
 
-        await expect(errorToast).toHaveText(
-            'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.'
+        await expect(page.locator('body')).toHaveClass(/\berror\b/);
+        await expect(page.locator('#error-screen')).toHaveClass(
+            /\berr-network\b/
         );
-        await expect(errorToast).not.toHaveClass(/d-none/);
+        await expect(page.locator('#error-headline')).toHaveText(
+            'Having trouble reaching Jellyfin'
+        );
+        await expect(page.locator('#error-guidance')).toContainText(
+            "Chromecast can't reach localhost."
+        );
+        await expect(page.locator('#error-steps')).toHaveClass(/d-none/);
+        await expect(page.locator('#error-tech-footer')).toContainText(
+            'localhost'
+        );
 
         await page.evaluate(() => {
             window.__testCast?.sendLegacy({
@@ -2805,10 +3596,19 @@ test('TV error toast surfaces actionable diagnostics for HTTP 401, localhost, an
             });
         });
 
-        await expect(errorToast).toHaveText(
-            'Cannot resolve local hostname from Chromecast (uses Google DNS 8.8.8.8). Use a LAN IP or public domain.'
+        await expect(page.locator('body')).toHaveClass(/\berror\b/);
+        await expect(page.locator('#error-screen')).toHaveClass(
+            /\berr-network\b/
         );
-        await expect(errorToast).not.toHaveClass(/d-none/);
+        await expect(page.locator('#error-headline')).toHaveText(
+            'Having trouble reaching Jellyfin'
+        );
+        await expect(page.locator('#error-guidance')).toContainText(
+            "Chromecast can't look up local hostnames."
+        );
+        await expect(page.locator('#error-tech-footer')).toContainText(
+            'jellyfin.local'
+        );
 
         expect(await diagnostics.getCspViolations()).toStrictEqual([]);
         expect(diagnostics.pageErrors).toStrictEqual([]);
@@ -3295,6 +4095,1329 @@ test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, play
                 )
             )
             .toBe(true);
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer ambient crossfade, Stage 4 hold + 0 ms hard drop, and Nord details', async ({
+    page
+}) => {
+    const indexHtml = readFileSync(join(DIST_DIR, 'index.html'), 'utf8');
+    const settingsHtml = readFileSync(join(DIST_DIR, 'settings.html'), 'utf8');
+    const cafScriptTagRe =
+        /<script\b(?=[^>]*\bdefer\b)(?=[^>]*\bsrc="https:\/\/www\.gstatic\.com\/cast\/sdk\/libs\/caf_receiver\/v3\/cast_receiver_framework\.js")[^>]*><\/script>/i;
+    const inlineScriptBodyRe = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+    const inlineHandlerRe = /\bon(?:error|click)\s*=/i;
+
+    expect(indexHtml).toMatch(cafScriptTagRe);
+
+    for (const html of [indexHtml, settingsHtml]) {
+        const inlineBodies = Array.from(html.matchAll(inlineScriptBodyRe))
+            .map((match) => (match[1] ?? '').trim())
+            .filter((body) => body.length > 0);
+
+        expect(inlineBodies).toStrictEqual([]);
+        expect(html).not.toMatch(inlineHandlerRe);
+        expect(html).not.toContain('\u00d7');
+    }
+
+    const assetsDir = join(DIST_DIR, 'assets');
+    const assetFiles = readdirSync(assetsDir)
+        .filter((name) => name.endsWith('.js') || name.endsWith('.css'))
+        .map((name) => join(assetsDir, name));
+
+    expect(assetFiles.some((file) => file.endsWith('.js'))).toBe(true);
+    expect(assetFiles.some((file) => file.endsWith('.css'))).toBe(true);
+
+    const chrome90ForbiddenTokens: readonly string[] = [
+        'Object.hasOwn',
+        'structuredClone',
+        '.findLast(',
+        'cqw',
+        'cqh',
+        'container-type',
+        'color-mix(',
+        ':has('
+    ];
+    const bundleFiles = [
+        join(DIST_DIR, 'index.html'),
+        join(DIST_DIR, 'settings.html'),
+        ...assetFiles
+    ];
+
+    for (const filePath of bundleFiles) {
+        const content = readFileSync(filePath, 'utf8');
+
+        for (const token of chrome90ForbiddenTokens) {
+            expect(
+                content.includes(token),
+                `Chrome 90 incompatible token "${token}" found in ${filePath}`
+            ).toBe(false);
+        }
+    }
+
+    const server = await startTestServer({ delayMovieStage4Ms: 120 });
+    const diagnostics = await attachBrowserDiagnostics(page);
+    let releaseCafScript: (() => void) | null = null;
+    const cafScriptGate = new Promise<void>((resolve) => {
+        releaseCafScript = resolve;
+    });
+
+    await page.addInitScript(() => {
+        window.__holdCafReady = true;
+    });
+    await page.route('**/caf-stub.js', async (route) => {
+        await cafScriptGate;
+        await route.continue();
+    });
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'commit' });
+        await page.waitForSelector('#boot-stage');
+
+        const preSdkFirstPaint = await page.evaluate(() => {
+            const bootStage = document.getElementById('boot-stage');
+            const bootStatus = document.getElementById('boot-status');
+
+            return {
+                bodyHasBoot: document.body.classList.contains('boot'),
+                bootOpacity: bootStage
+                    ? getComputedStyle(bootStage).opacity
+                    : '',
+                bootStatus: bootStatus?.textContent.trim() ?? '',
+                hasCastStub: typeof window.__testCast !== 'undefined',
+                loader: document.body.dataset['loader'] ?? ''
+            };
+        });
+
+        expect(preSdkFirstPaint.hasCastStub).toBe(false);
+        expect(preSdkFirstPaint.bodyHasBoot).toBe(true);
+        expect(preSdkFirstPaint.loader).toBe('shimmer-nord');
+        expect(preSdkFirstPaint.bootStatus).toBe('Starting up…');
+        expect(preSdkFirstPaint.bootOpacity).toBe('1');
+
+        const unblockCafScript = releaseCafScript as (() => void) | null;
+
+        unblockCafScript?.();
+        await page.waitForFunction(
+            () =>
+                typeof window.__testCast !== 'undefined' &&
+                document.readyState === 'complete'
+        );
+
+        const holdingBeforeReady = await page.evaluate(() => {
+            const bootStage = document.getElementById('boot-stage');
+
+            return {
+                bodyHasBoot: document.body.classList.contains('boot'),
+                bootOpacity: bootStage
+                    ? getComputedStyle(bootStage).opacity
+                    : '',
+                bootStatus:
+                    document
+                        .getElementById('boot-status')
+                        ?.textContent.trim() ?? '',
+                loader: document.body.dataset['loader'] ?? ''
+            };
+        });
+
+        expect(holdingBeforeReady.bodyHasBoot).toBe(true);
+        expect(holdingBeforeReady.loader).toBe('shimmer-nord');
+        expect(holdingBeforeReady.bootStatus).toBe('Starting up…');
+        expect(holdingBeforeReady.bootOpacity).toBe('1');
+
+        await maybeCaptureShot(page, '01-boot-stage1');
+
+        await page.evaluate(() => {
+            window.__testCast?.releaseReady();
+        });
+
+        await page.waitForFunction(() => {
+            const center = document.getElementById('waiting-branded-center');
+
+            return (
+                document.body.classList.contains('waiting') &&
+                document.body.classList.contains('is-branded-idle') &&
+                center !== null &&
+                getComputedStyle(center).opacity === '1'
+            );
+        });
+
+        const brandedIdle = await page.evaluate(() => {
+            const cornerLockup = document.getElementById('corner-lockup');
+
+            return {
+                bodyClasses: document.body.className,
+                cornerDisplay: cornerLockup
+                    ? getComputedStyle(cornerLockup).display
+                    : '',
+                readyText:
+                    document
+                        .getElementById('waiting-ready-text')
+                        ?.textContent.trim() ?? ''
+            };
+        });
+
+        expect(brandedIdle.bodyClasses).toContain('waiting');
+        expect(brandedIdle.bodyClasses).toContain('is-branded-idle');
+        expect(brandedIdle.readyText).toBe('Ready to cast');
+        expect(brandedIdle.cornerDisplay).toBe('none');
+
+        await maybeCaptureShot(page, '02-branded-idle');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'Identify',
+                options: {},
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => {
+            const backdropA = document.getElementById(
+                'waiting-container-backdrop'
+            );
+
+            return (
+                document.body.classList.contains('waiting') &&
+                !document.body.classList.contains('is-branded-idle') &&
+                backdropA !== null &&
+                backdropA.classList.contains('backdropActive') &&
+                Number(getComputedStyle(backdropA).opacity) > 0.98
+            );
+        });
+
+        const ambientState = await page.evaluate(() => {
+            const cornerLockup = document.getElementById('corner-lockup');
+
+            return {
+                backdropA:
+                    document.getElementById('waiting-container-backdrop')?.style
+                        .backgroundImage ?? '',
+                clockText:
+                    document
+                        .getElementById('waiting-clock')
+                        ?.textContent.trim() ?? '',
+                cornerDisplay: cornerLockup
+                    ? getComputedStyle(cornerLockup).display
+                    : '',
+                description:
+                    document
+                        .getElementById('waiting-description')
+                        ?.textContent.trim() ?? '',
+                label:
+                    document
+                        .getElementById('waiting-label')
+                        ?.textContent.trim() ?? ''
+            };
+        });
+
+        expect(ambientState.cornerDisplay).not.toBe('none');
+        expect(ambientState.clockText.length).toBeGreaterThan(0);
+        expect(ambientState.label).toBe('Continue Watching');
+        expect(ambientState.description).toBe('Blade Runner 2049');
+        expect(ambientState.backdropA).toContain('resume-movie');
+        await expectComputedVisible(page, '#corner-anchor');
+        await expectComputedVisible(page, '#corner-lockup', '0.88');
+        await expectComputedVisible(page, '#top-left-stack');
+        await expectComputedVisible(page, '#status-chip');
+
+        await maybeCaptureShot(page, '03-ambient-screensaver');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'Identify',
+                options: {},
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => {
+            const backdropB = document.getElementById('waiting-backdrop-alt');
+
+            return backdropB?.classList.contains('backdropActive') ?? false;
+        });
+
+        const crossfadeLayers = await page.evaluate(() => {
+            const backdropA = document.getElementById(
+                'waiting-container-backdrop'
+            );
+            const backdropB = document.getElementById('waiting-backdrop-alt');
+
+            return {
+                activeA:
+                    backdropA?.classList.contains('backdropActive') ?? false,
+                activeB:
+                    backdropB?.classList.contains('backdropActive') ?? false,
+                bgA: backdropA?.style.backgroundImage ?? '',
+                bgB: backdropB?.style.backgroundImage ?? ''
+            };
+        });
+
+        expect(crossfadeLayers.activeA).toBe(false);
+        expect(crossfadeLayers.activeB).toBe(true);
+        expect(crossfadeLayers.bgA).toContain('resume-movie');
+        expect(crossfadeLayers.bgB).toContain('ambient-2');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.setHoldPlaying(true);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 80_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-stage4',
+                            Name: 'Interstellar',
+                            Type: 'Movie'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() =>
+            document.body.classList.contains('loading')
+        );
+
+        const resolvingStage = await page.evaluate(() => ({
+            bodyHasLoading: document.body.classList.contains('loading'),
+            hasPosterCard:
+                document.getElementById('loading-poster-card') !== null,
+            statusLabel:
+                document
+                    .getElementById('loading-status-label')
+                    ?.textContent.trim() ?? ''
+        }));
+
+        expect(resolvingStage.bodyHasLoading).toBe(true);
+        expect(resolvingStage.hasPosterCard).toBe(true);
+        expect(resolvingStage.statusLabel).toBe('Loading movie…');
+
+        await page.waitForFunction(() => {
+            const posterImg = document.getElementById('loading-poster-img');
+            const loadingOverlay = document.getElementById('loading-overlay');
+
+            return (
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                window.__testCast?.getPlayerState() === 'BUFFERING' &&
+                posterImg instanceof HTMLImageElement &&
+                posterImg.classList.contains('is-loaded') &&
+                posterImg.complete &&
+                posterImg.naturalWidth > 0 &&
+                loadingOverlay !== null &&
+                getComputedStyle(loadingOverlay).opacity === '1'
+            );
+        });
+
+        const bufferingStage4 = await page.evaluate(() => ({
+            backdropBg:
+                document.getElementById('loading-backdrop')?.style
+                    .backgroundImage ?? '',
+            badges: Array.from(
+                document.querySelectorAll('#loading-badges .loadingBadgePill')
+            ).map((el) => el.textContent.trim()),
+            bodyHasLoading: document.body.classList.contains('loading'),
+            statusLabel:
+                document
+                    .getElementById('loading-status-label')
+                    ?.textContent.trim() ?? '',
+            title:
+                document.getElementById('loading-title')?.textContent.trim() ??
+                ''
+        }));
+
+        expect(bufferingStage4.bodyHasLoading).toBe(true);
+        expect(bufferingStage4.backdropBg).toContain('movie-stage4');
+        expect(bufferingStage4.statusLabel).toBe('Loading movie…');
+        expect(bufferingStage4.title).toBe('Interstellar');
+        expect(bufferingStage4.badges).toContain('4K');
+        expect(bufferingStage4.badges).toContain('HDR10');
+        await expectComputedVisible(page, '#corner-anchor');
+        await expectComputedVisible(page, '#corner-lockup');
+
+        await maybeCaptureShot(page, '04-stage4-loading-movie');
+
+        await page.evaluate(() => {
+            window.__testCast?.emitPlaying();
+        });
+
+        const hardDrop = await page.evaluate(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+            const cornerLockup = document.getElementById('corner-lockup');
+            const loadingStyle = loadingOverlay
+                ? getComputedStyle(loadingOverlay)
+                : null;
+
+            return {
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                cornerDisplay: cornerLockup
+                    ? getComputedStyle(cornerLockup).display
+                    : '',
+                loadingOpacity: loadingStyle?.opacity ?? '',
+                loadingTransitionDuration:
+                    loadingStyle?.transitionDuration ?? ''
+            };
+        });
+
+        expect(hardDrop.bodyHasPlayback).toBe(true);
+        expect(hardDrop.loadingTransitionDuration).toBe('0s');
+        expect(hardDrop.loadingOpacity).toBe('0');
+        expect(hardDrop.cornerDisplay).toBe('none');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.setHoldPlaying(false);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'Stop',
+                options: {},
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'DisplayContent',
+                options: { ItemId: 'details-movie' },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => {
+            const detailContent = document.querySelector('.detailContent');
+            const activeBackdrop = document.querySelector(
+                '.detailsBackdrop.backdropActive'
+            );
+
+            return (
+                document.body.classList.contains('details') &&
+                detailContent !== null &&
+                getComputedStyle(detailContent).opacity === '1' &&
+                activeBackdrop !== null &&
+                Number(getComputedStyle(activeBackdrop).opacity) > 0.98
+            );
+        });
+
+        const detailsView = await page.evaluate(() => ({
+            criticRating:
+                document
+                    .getElementById('critic-rating-value')
+                    ?.textContent.trim() ?? '',
+            starRating:
+                document
+                    .getElementById('star-rating-value')
+                    ?.textContent.trim() ?? '',
+            tagline:
+                document.getElementById('detail-tagline')?.textContent.trim() ??
+                '',
+            title:
+                document.querySelector('.displayName')?.textContent.trim() ?? ''
+        }));
+
+        expect(detailsView.title).toBe('Interstellar');
+        expect(detailsView.starRating).toBe('8.7');
+        expect(detailsView.criticRating).toBe('94');
+        expect(detailsView.tagline).toContain('Mankind was born on Earth');
+        await expectComputedVisible(page, '#corner-anchor');
+        await expectComputedVisible(page, '#corner-lockup');
+
+        await maybeCaptureShot(page, '05-details-movie');
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('branded pause HUD, subtitle lift, mid-playback rebuffer, recovery capsule, OSD toasts, Live TV EPG, and Cinema Intros', async ({
+    page
+}) => {
+    const server = await startTestServer({
+        customPrefs: {
+            autoSkipIntro: 'true',
+            enableCinemaIntros: 'true',
+            showCodecBadges: 'true',
+            showOsdToasts: 'true',
+            showUpNext: 'true'
+        }
+    });
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'ep-1',
+                            IndexNumber: 1,
+                            MediaType: 'Video',
+                            Name: 'Pilot Episode',
+                            ParentIndexNumber: 1,
+                            SeriesName: 'Cosmic Frontier',
+                            Type: 'Episode'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 1
+        );
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.emitTimeUpdate(125);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'SetSubtitleStreamIndex',
+                options: { index: 3 },
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await expect
+            .poll(async () =>
+                page.evaluate(() => {
+                    window.__testCast?.emitTimeUpdate(125);
+
+                    const canvas = document.getElementById('subtitle-canvas');
+
+                    if (!(canvas instanceof HTMLCanvasElement)) {
+                        return false;
+                    }
+
+                    const ctx = canvas.getContext('2d');
+
+                    if (!ctx) {
+                        return false;
+                    }
+
+                    const { data } = ctx.getImageData(
+                        0,
+                        0,
+                        canvas.width,
+                        canvas.height
+                    );
+
+                    for (let i = 3; i < data.length; i += 4) {
+                        if ((data[i] ?? 0) > 0) {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                })
+            )
+            .toBe(true);
+
+        await page.evaluate(() => {
+            window.__testCast?.emitPause();
+        });
+
+        await page.waitForFunction(
+            () =>
+                document.body.classList.contains('is-paused') &&
+                document.body.classList.contains('hud-bottom-active')
+        );
+        await page.waitForTimeout(280);
+
+        const pausedState = await page.evaluate(() => {
+            const pauseHud = document.getElementById('pause-hud');
+            const subCanvas = document.getElementById('subtitle-canvas');
+            const cornerLockup = document.getElementById('corner-lockup');
+
+            return {
+                bodyHudBottomActive:
+                    document.body.classList.contains('hud-bottom-active'),
+                bodyIsPaused: document.body.classList.contains('is-paused'),
+                chapter:
+                    document
+                        .getElementById('pause-chapter')
+                        ?.textContent.trim() ?? '',
+                cornerDisplay: cornerLockup
+                    ? getComputedStyle(cornerLockup).display
+                    : '',
+                pauseVisible:
+                    pauseHud !== null && !pauseHud.classList.contains('d-none'),
+                subtitleTransform: subCanvas
+                    ? getComputedStyle(subCanvas).transform
+                    : '',
+                title:
+                    document
+                        .getElementById('pause-title')
+                        ?.textContent.trim() ?? ''
+            };
+        });
+
+        expect(pausedState.bodyIsPaused).toBe(true);
+        expect(pausedState.bodyHudBottomActive).toBe(true);
+        expect(pausedState.pauseVisible).toBe(true);
+        expect(pausedState.title).toContain('Pilot Episode');
+        expect(pausedState.chapter).toBe('Act One');
+        expect(pausedState.subtitleTransform).not.toBe('none');
+        expect(pausedState.cornerDisplay).not.toBe('none');
+        await expectComputedVisible(page, '#pause-hud');
+        await expectComputedVisible(page, '#corner-anchor');
+        await expectComputedVisible(page, '#corner-lockup');
+        await expectComputedVisible(page, '#top-left-stack');
+        await expectComputedVisible(page, '#status-chip');
+
+        await maybeCaptureShot(page, '06-pause-hud');
+
+        await page.evaluate(() => {
+            window.__testCast?.emitPlaying();
+        });
+
+        const resumedState = await page.evaluate(() => {
+            const pauseHud = document.getElementById('pause-hud');
+            const cornerLockup = document.getElementById('corner-lockup');
+
+            return {
+                bodyHudBottomActive:
+                    document.body.classList.contains('hud-bottom-active'),
+                bodyIsPaused: document.body.classList.contains('is-paused'),
+                cornerDisplay: cornerLockup
+                    ? getComputedStyle(cornerLockup).display
+                    : '',
+                pauseHidden: pauseHud?.classList.contains('d-none') ?? false
+            };
+        });
+
+        expect(resumedState.bodyIsPaused).toBe(false);
+        expect(resumedState.bodyHudBottomActive).toBe(false);
+        expect(resumedState.pauseHidden).toBe(true);
+        expect(resumedState.cornerDisplay).toBe('none');
+
+        await page.evaluate(() => {
+            window.__testCast?.emitBuffering();
+        });
+        await page.waitForTimeout(380);
+
+        const rebufferState = await page.evaluate(() => {
+            const scrim = document.getElementById('rebuffer-scrim');
+            const shimmer = document.querySelector(
+                '#rebuffer-loader .tn-loader-shimmer'
+            );
+
+            return {
+                capsuleClass:
+                    document.getElementById('rebuffer-capsule')?.className ??
+                    '',
+                label:
+                    document
+                        .getElementById('rebuffer-label')
+                        ?.textContent.trim() ?? '',
+                scrimVisible:
+                    scrim !== null && !scrim.classList.contains('d-none'),
+                shimmerDisplay: shimmer ? getComputedStyle(shimmer).display : ''
+            };
+        });
+
+        expect(rebufferState.scrimVisible).toBe(true);
+        expect(rebufferState.capsuleClass).toContain('capsule-frost');
+        expect(rebufferState.label).toBe('Buffering…');
+        expect(rebufferState.shimmerDisplay).toBe('block');
+        await expectComputedVisible(page, '#rebuffer-scrim');
+
+        await maybeCaptureShot(page, '07-rebuffer-capsule');
+
+        await page.evaluate(() => {
+            window.__testCast?.emitPlaying();
+        });
+        await expect(page.locator('#rebuffer-scrim')).toHaveClass(/d-none/);
+
+        await page.evaluate(() => {
+            window.__testCast?.setHoldPlaying(true);
+            window.__testCast?.emitError('MEDIA_ERR_DECODE');
+        });
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 2 &&
+                document.body.classList.contains('playback')
+        );
+
+        const recoveryCapsule = await page.evaluate(() => {
+            const scrim = document.getElementById('rebuffer-scrim');
+
+            return {
+                capsuleClass:
+                    document.getElementById('rebuffer-capsule')?.className ??
+                    '',
+                label:
+                    document
+                        .getElementById('rebuffer-label')
+                        ?.textContent.trim() ?? '',
+                scrimVisible:
+                    scrim !== null && !scrim.classList.contains('d-none'),
+                sublabel:
+                    document
+                        .getElementById('rebuffer-sublabel')
+                        ?.textContent.trim() ?? ''
+            };
+        });
+
+        expect(recoveryCapsule.scrimVisible).toBe(true);
+        expect(recoveryCapsule.capsuleClass).toContain('capsule-amber');
+        expect(recoveryCapsule.label).toBe('Optimizing stream for this TV…');
+        expect(recoveryCapsule.sublabel).toBe('Falling back to SDR video');
+        await expectComputedVisible(page, '#rebuffer-scrim');
+
+        await page.evaluate(() => {
+            window.__testCast?.setHoldPlaying(false);
+            window.__testCast?.emitPlaying();
+        });
+
+        await expect(page.locator('#osd-toast')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#osd-toast-label')).toHaveText(
+            'Playback optimized for this TV'
+        );
+        await expectComputedVisible(page, '#top-center-stack');
+        await expectComputedVisible(page, '#osd-toast');
+
+        await page.evaluate(() => {
+            window.__testCast?.sendTinkerNorth({
+                command: 'SetPlaybackRate',
+                rate: 1.5
+            });
+        });
+
+        await expect(page.locator('#osd-toast')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#osd-toast-label')).toHaveText(
+            'Playback Speed · 1.5x'
+        );
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'SetSubtitleStreamIndex',
+                options: { index: -1 },
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await expect(page.locator('#osd-toast')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#osd-toast-label')).toHaveText(
+            'Subtitles Off'
+        );
+        await expect(page.locator('#osd-toast')).toHaveClass(/d-none/, {
+            timeout: 4_500
+        });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'live-tv-epg',
+                            MediaType: 'Video',
+                            Name: 'Nordic News HD',
+                            Type: 'TvChannel'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 3
+        );
+        await expect(page.locator('#livetv-bar')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#livetv-channel-number')).toHaveText('4.1');
+        await expect(page.locator('#livetv-channel-name')).toHaveText(
+            'Nordic News HD'
+        );
+        await expect(page.locator('#livetv-program-title')).toHaveText(
+            'Evening World Report'
+        );
+        await expect(page.locator('#livetv-live-pill')).toContainText('LIVE');
+        await expectComputedVisible(page, '#livetv-bar');
+        await expectComputedVisible(page, '#top-left-stack');
+        await expectComputedVisible(page, '#status-chip');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-cinema',
+                            Name: 'Dune: Part Two',
+                            Type: 'Movie'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 4
+        );
+        await expect(page.locator('#status-chip')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#status-chip-text')).toHaveText(
+            'Cinema Intro · Up next: Dune: Part Two'
+        );
+        await expectComputedVisible(page, '#top-left-stack');
+        await expectComputedVisible(page, '#status-chip');
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('music queue preview without lyrics, audiobook mode, photo slideshow without video loadMedia, and SyncPlay lobby/resync', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Album: 'Polar Drift',
+                            AlbumId: 'album-polar',
+                            AlbumPrimaryImageTag: 'album-polar-tag',
+                            Artists: ['Fjord Collective'],
+                            Id: 'track-nolyrics-1',
+                            MediaType: 'Audio',
+                            Name: 'Aurora Nocturne',
+                            RunTimeTicks: 2_650_000_000,
+                            Type: 'Audio'
+                        },
+                        {
+                            Album: 'Polar Drift',
+                            AlbumId: 'album-polar',
+                            AlbumPrimaryImageTag: 'album-polar-tag',
+                            Artists: ['Fjord Collective'],
+                            Id: 'track-nolyrics-2',
+                            MediaType: 'Audio',
+                            Name: 'Glacier Echo',
+                            RunTimeTicks: 2_180_000_000,
+                            Type: 'Audio'
+                        },
+                        {
+                            Album: 'Polar Drift',
+                            AlbumId: 'album-polar',
+                            AlbumPrimaryImageTag: 'album-polar-tag',
+                            Artists: ['Nordic Horizon'],
+                            Id: 'track-nolyrics-3',
+                            MediaType: 'Audio',
+                            Name: 'Midnight Solstice',
+                            RunTimeTicks: 2_940_000_000,
+                            Type: 'Audio'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => {
+            const overlay = document.getElementById('music-overlay');
+            const queuePanel = document.getElementById('music-queue-panel');
+
+            return (
+                document.body.classList.contains('music') &&
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                overlay !== null &&
+                getComputedStyle(overlay).opacity === '1' &&
+                queuePanel !== null &&
+                !queuePanel.classList.contains('d-none')
+            );
+        });
+
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(54);
+        });
+
+        const musicQueueState = await page.evaluate(() => {
+            const lyrics = document.querySelector('.musicLyrics');
+            const queueTitles = Array.from(
+                document.querySelectorAll('#music-queue-list .musicQueueTitle')
+            ).map((el) => el.textContent.trim());
+
+            return {
+                lyricsDisplay: lyrics ? getComputedStyle(lyrics).display : '',
+                lyricsHidden: lyrics?.classList.contains('d-none') ?? false,
+                queueTitles
+            };
+        });
+
+        expect(musicQueueState.lyricsHidden).toBe(true);
+        expect(musicQueueState.lyricsDisplay).toBe('none');
+        expect(musicQueueState.queueTitles).toStrictEqual([
+            'Glacier Echo',
+            'Midnight Solstice'
+        ]);
+        await expectComputedVisible(page, '#corner-anchor');
+        await expectComputedVisible(page, '#corner-lockup');
+
+        await maybeCaptureShot(page, '08-music-queue');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'audiobook-1',
+                            MediaType: 'Audio',
+                            Name: 'Project Hail Mary',
+                            Type: 'AudioBook'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => {
+            const overlay = document.getElementById('audiobook-overlay');
+
+            return (
+                document.body.classList.contains('audiobook') &&
+                (window.__testCast?.getLoadCalls().length ?? 0) === 2 &&
+                overlay !== null &&
+                getComputedStyle(overlay).opacity === '1'
+            );
+        });
+
+        await page.evaluate(() => {
+            window.__testCast?.sendTinkerNorth({
+                command: 'SetPlaybackRate',
+                rate: 1.25
+            });
+            window.__testCast?.emitTimeUpdate(4_500);
+        });
+
+        const audiobookState = await page.evaluate(() => ({
+            author:
+                document
+                    .getElementById('audiobook-author')
+                    ?.textContent.trim() ?? '',
+            chapterName:
+                document
+                    .getElementById('audiobook-chapter-name')
+                    ?.textContent.trim() ?? '',
+            remaining:
+                document
+                    .getElementById('audiobook-remaining')
+                    ?.textContent.trim() ?? '',
+            speedPill:
+                document
+                    .getElementById('audiobook-speed-pill')
+                    ?.textContent.trim() ?? '',
+            title:
+                document
+                    .getElementById('audiobook-title')
+                    ?.textContent.trim() ?? ''
+        }));
+
+        expect(audiobookState.title).toBe('Project Hail Mary');
+        expect(audiobookState.author).toBe('Andy Weir');
+        expect(audiobookState.chapterName).toBe('Chapter 2: The Lab');
+        expect(audiobookState.speedPill).toBe('1.25x');
+        expect(audiobookState.remaining).toContain('remaining');
+        await expectComputedVisible(page, '#corner-anchor');
+        await expectComputedVisible(page, '#corner-lockup');
+        await expectComputedVisible(page, '#top-center-stack');
+        await expectComputedVisible(page, '#osd-toast');
+
+        await maybeCaptureShot(page, '09-audiobook');
+
+        const loadCountBeforePhoto = await page.evaluate(
+            () => window.__testCast?.getLoadCalls().length ?? 0
+        );
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'photo-1',
+                            MediaType: 'Photo',
+                            Name: 'Northern Lights over Tromsø',
+                            Type: 'Photo'
+                        },
+                        {
+                            Id: 'photo-2',
+                            MediaType: 'Photo',
+                            Name: 'Fjord Sunrise',
+                            Type: 'Photo'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => {
+            const stage = document.getElementById('photo-stage');
+            const fgA = document.getElementById('photo-fg-a');
+            const fgB = document.getElementById('photo-fg-b');
+            const activeFg =
+                fgA instanceof HTMLImageElement &&
+                fgA.classList.contains('photoActive')
+                    ? fgA
+                    : fgB instanceof HTMLImageElement &&
+                        fgB.classList.contains('photoActive')
+                      ? fgB
+                      : null;
+
+            return (
+                document.body.classList.contains('photo') &&
+                stage !== null &&
+                getComputedStyle(stage).opacity === '1' &&
+                activeFg !== null &&
+                activeFg.complete &&
+                activeFg.naturalWidth > 0 &&
+                Number(getComputedStyle(activeFg).opacity) > 0.98
+            );
+        });
+
+        const photoState = await page.evaluate(() => ({
+            captionVisible: !(
+                document
+                    .getElementById('photo-caption-bar')
+                    ?.classList.contains('d-none') ?? true
+            ),
+            indexLabel:
+                document.getElementById('photo-index')?.textContent.trim() ??
+                '',
+            loadCountAfterPhoto: window.__testCast?.getLoadCalls().length ?? 0,
+            title:
+                document.getElementById('photo-title')?.textContent.trim() ?? ''
+        }));
+
+        expect(photoState.loadCountAfterPhoto).toBe(loadCountBeforePhoto);
+        expect(photoState.captionVisible).toBe(true);
+        expect(photoState.title).toBe('Northern Lights over Tromsø');
+        expect(photoState.indexLabel).toBe('1 / 2');
+        await expectComputedVisible(page, '#corner-anchor');
+        await expectComputedVisible(page, '#corner-lockup');
+
+        await maybeCaptureShot(page, '10-photo-viewer');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'Stop',
+                options: {},
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() =>
+            document.body.classList.contains('waiting')
+        );
+        await expect.poll(() => server.wsConnections.length).toBeGreaterThan(0);
+
+        server.sendWsJson({
+            Data: {
+                Data: {
+                    GroupName: 'Friday Sci-Fi Night',
+                    Participants: ['Alice', 'Bob', 'Living Room TV'],
+                    State: 'Waiting'
+                },
+                GroupId: 'sp-group-1',
+                Type: 'GroupJoined'
+            },
+            MessageType: 'SyncPlayGroupUpdate'
+        });
+
+        await page.waitForFunction(() => {
+            const lobby = document.getElementById('syncplay-lobby');
+
+            return (
+                document.body.classList.contains('syncplay_lobby') &&
+                lobby !== null &&
+                getComputedStyle(lobby).opacity === '1'
+            );
+        });
+
+        const syncPlayLobby = await page.evaluate(() => {
+            const shimmer = document.querySelector(
+                '#syncplay-loader .tn-loader-shimmer'
+            );
+
+            return {
+                groupName:
+                    document
+                        .getElementById('syncplay-group-name')
+                        ?.textContent.trim() ?? '',
+                participants: Array.from(
+                    document.querySelectorAll(
+                        '#syncplay-participants .syncPlayParticipant'
+                    )
+                ).map((el) => el.textContent.trim()),
+                shimmerDisplay: shimmer
+                    ? getComputedStyle(shimmer).display
+                    : '',
+                status:
+                    document
+                        .getElementById('syncplay-status')
+                        ?.textContent.trim() ?? ''
+            };
+        });
+
+        expect(syncPlayLobby.groupName).toBe('Friday Sci-Fi Night');
+        expect(syncPlayLobby.participants).toStrictEqual([
+            'Alice',
+            'Bob',
+            'Living Room TV'
+        ]);
+        expect(syncPlayLobby.status).toBe('Waiting for watch party…');
+        expect(syncPlayLobby.shimmerDisplay).toBe('block');
+        await expectComputedVisible(page, '#corner-anchor');
+        await expectComputedVisible(page, '#corner-lockup');
+
+        await maybeCaptureShot(page, '11-syncplay-lobby');
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: { items: [{ Id: 'movie-b', Type: 'Movie' }] },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            (expectedLoadCount: number) =>
+                document.body.classList.contains('playback') &&
+                (window.__testCast?.getLoadCalls().length ?? 0) ===
+                    expectedLoadCount,
+            loadCountBeforePhoto + 1
+        );
+
+        server.sendWsJson({
+            Data: {
+                Command: 'Unpause',
+                PositionTicks: 600_000_000,
+                When: new Date(Date.now() + 1_200).toISOString()
+            },
+            MessageType: 'SyncPlayCommand'
+        });
+
+        await expect(page.locator('#rebuffer-scrim')).not.toHaveClass(/d-none/);
+        await expect(page.locator('#rebuffer-capsule')).toHaveClass(
+            /capsule-violet/
+        );
+        await expect(page.locator('#rebuffer-badge')).toHaveText('SYNCPLAY');
+        await expect(page.locator('#rebuffer-label')).toHaveText(
+            'Syncing with watch party…'
+        );
+        await expectComputedVisible(page, '#rebuffer-scrim');
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('Nord companion settings: theme toggle, live 6-loader picker, preference persistence, and receiver loader propagation', async ({
+    page
+}) => {
+    const server = await startTestServer({ customPrefs: {} });
+    const diagnostics = await attachBrowserDiagnostics(page);
+    const externalRequests: string[] = [];
+
+    page.on('request', (req) => {
+        if (!req.url().startsWith('http://127.0.0.1:')) {
+            externalRequests.push(req.url());
+        }
+    });
+
+    try {
+        await page.goto(server.settingsUrl, { waitUntil: 'networkidle' });
+
+        expect(externalRequests).toStrictEqual([]);
+
+        const securityMeta = await readDocumentSecurityMeta(page);
+
+        expect(securityMeta.csp).toContain("style-src 'self'");
+
+        const headerState = await page.evaluate(() => ({
+            bodyText: document.body.textContent,
+            lockupText:
+                document.querySelector('.brandLockup')?.textContent ?? ''
+        }));
+
+        expect(headerState.lockupText).toContain('Jellyfin');
+        expect(headerState.lockupText).toContain('TinkerNorth');
+        expect(headerState.bodyText).not.toContain('\u00d7');
+
+        await page.click('#theme-mode-dark');
+
+        const darkTheme = await page.evaluate(() => ({
+            bgTop: getComputedStyle(document.documentElement)
+                .getPropertyValue('--bg-top')
+                .trim(),
+            color: getComputedStyle(document.body).color,
+            dataTheme: document.documentElement.dataset['theme'] ?? null
+        }));
+
+        expect(darkTheme.dataTheme).toBe('dark');
+        expect(darkTheme.bgTop).toBe('#151a24');
+
+        await page.click('#theme-mode-light');
+
+        const lightTheme = await page.evaluate(() => ({
+            bgTop: getComputedStyle(document.documentElement)
+                .getPropertyValue('--bg-top')
+                .trim(),
+            color: getComputedStyle(document.body).color,
+            dataTheme: document.documentElement.dataset['theme'] ?? null
+        }));
+
+        expect(lightTheme.dataTheme).toBe('light');
+        expect(lightTheme.bgTop).toBe('#eceff4');
+        expect(lightTheme.color).not.toBe(darkTheme.color);
+
+        await page.click('#theme-mode-system');
+
+        const systemThemeAttr = await page.evaluate(() =>
+            document.documentElement.getAttribute('data-theme')
+        );
+
+        expect(systemThemeAttr).toBeNull();
+
+        await page.click('#theme-mode-dark');
+        await page.fill('#server-url', server.apiBaseUrl);
+        await page.fill('#username', 'alice');
+        await page.fill('#password', 's3cr3t');
+        await page.click('#connect-button');
+
+        await expect(page.locator('#preferences-section')).toBeVisible();
+        await expect(page.locator('#pref-loader-shimmer-nord')).toBeChecked();
+        await expect(page.locator('.loaderCard')).toHaveCount(6);
+
+        await maybeCaptureShot(page, '13-settings-dark', true);
+
+        await page.click('#theme-mode-light');
+        await expect(page.locator('html')).toHaveAttribute(
+            'data-theme',
+            'light'
+        );
+        await page.waitForTimeout(250);
+        await maybeCaptureShot(page, '14-settings-light', true);
+
+        await page.click('#theme-mode-dark');
+        await page.click('label[for="pref-loader-pulse-tn"]');
+        await expect(page.locator('#pref-loader-pulse-tn')).toBeChecked();
+        await page.check('#pref-enable-cinema-intros');
+        await page.uncheck('#pref-show-ambient-fanart');
+        await page.uncheck('#pref-show-osd-toasts');
+        await page.selectOption('#pref-pause-dim-delay', '300');
+        await page.selectOption('#pref-photo-slideshow-sec', '12');
+        await page.uncheck('#pref-photo-ken-burns');
+        await page.click('#save-button');
+
+        await expect(page.locator('#status-banner')).toContainText(
+            'Preferences saved to Jellyfin and temporary session signed out.'
+        );
+
+        const saveReq = server.requests.find(
+            (r) =>
+                r.method === 'POST' &&
+                r.url.startsWith(
+                    '/api/DisplayPreferences/usersettings?client=tinkernorth-cast'
+                )
+        );
+        const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
+        const savedCustomPrefs =
+            saveBody && isRecord(saveBody['CustomPrefs'])
+                ? saveBody['CustomPrefs']
+                : null;
+
+        expect(savedCustomPrefs?.['loaderStyle']).toBe('pulse-tn');
+        expect(savedCustomPrefs?.['enableCinemaIntros']).toBe('true');
+        expect(savedCustomPrefs?.['showAmbientFanart']).toBe('false');
+        expect(savedCustomPrefs?.['showOsdToasts']).toBe('false');
+        expect(savedCustomPrefs?.['pauseDimDelaySec']).toBe('300');
+        expect(savedCustomPrefs?.['photoSlideshowSec']).toBe('12');
+        expect(savedCustomPrefs?.['photoKenBurns']).toBe('false');
+
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'Identify',
+                options: {},
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => document.body.dataset['loader'] === 'pulse-tn'
+        );
+
+        const appliedLoader = await page.evaluate(() => {
+            const pulse = document.querySelector(
+                '#boot-loader .tn-loader-pulse'
+            );
+            const shimmer = document.querySelector(
+                '#boot-loader .tn-loader-shimmer'
+            );
+
+            return {
+                loader: document.body.dataset['loader'] ?? '',
+                pulseDisplay: pulse ? getComputedStyle(pulse).display : '',
+                shimmerDisplay: shimmer ? getComputedStyle(shimmer).display : ''
+            };
+        });
+
+        expect(appliedLoader.loader).toBe('pulse-tn');
+        expect(appliedLoader.pulseDisplay).toBe('flex');
+        expect(appliedLoader.shimmerDisplay).toBe('none');
 
         await expectZeroBrowserErrors(diagnostics);
     } finally {

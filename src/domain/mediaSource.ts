@@ -305,6 +305,45 @@ export function buildExternalSubtitleTracks(
 }
 
 /**
+ * Determine whether a Jellyfin item represents a static photo.
+ * @param item - Candidate Jellyfin item.
+ * @returns True when Type is 'Photo' or MediaType is 'photo'.
+ */
+export function isPhotoItem(item: JellyfinItem | null | undefined): boolean {
+    return item?.Type === 'Photo' || item?.MediaType?.toLowerCase() === 'photo';
+}
+
+/**
+ * Determine whether a Jellyfin item represents an audiobook.
+ * @param item - Candidate Jellyfin item.
+ * @returns True when Type is 'AudioBook' or MediaType is 'book'.
+ */
+export function isAudiobookItem(
+    item: JellyfinItem | null | undefined
+): boolean {
+    return (
+        item?.Type === 'AudioBook' || item?.MediaType?.toLowerCase() === 'book'
+    );
+}
+
+/**
+ * Determine whether a Jellyfin item or media source represents a Live TV channel or stream.
+ * @param item - Candidate Jellyfin item.
+ * @param mediaSource - Optional MediaSourceInfo to check IsInfiniteStream.
+ * @returns True when infinite stream or Live TV channel type.
+ */
+export function isLiveTvItem(
+    item: JellyfinItem | null | undefined,
+    mediaSource?: MediaSourceInfo | null
+): boolean {
+    return (
+        Boolean(mediaSource?.IsInfiniteStream) ||
+        item?.Type === 'TvChannel' ||
+        item?.Type === 'LiveTvChannel'
+    );
+}
+
+/**
  * Resolve the MIME content type for a Jellyfin item and container.
  * @param item - Jellyfin item.
  * @param container - File/stream container extension.
@@ -355,10 +394,7 @@ export function buildStreamInfo(
     serverAddress: string,
     accessToken: string
 ): StreamInfo {
-    const isPhoto =
-        item.Type === 'Photo' || item.MediaType?.toLowerCase() === 'photo';
-
-    if (isPhoto) {
+    if (isPhotoItem(item)) {
         const itemId = item.Id ?? '';
         const primaryTag = item.ImageTags?.['Primary'];
         let photoUrl = '';
@@ -450,12 +486,12 @@ export function buildStreamInfo(
     return Object.freeze({
         audioStreamIndex,
         audioTracks,
-        canClientSeek: hls,
+        canClientSeek: hls && !isLive,
         contentType: resolveContentType(item, container, hls),
         hlsSegmentFormat: resolveHlsSegmentFormat(mediaSource),
         isLive,
         mediaSource,
-        playerStartPositionTicks: hls ? requestedStart : 0,
+        playerStartPositionTicks: hls && !isLive ? requestedStart : 0,
         playMethod: 'Transcode',
         startPositionTicks: requestedStart,
         subtitleStreamIndex,
