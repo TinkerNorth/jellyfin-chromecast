@@ -63,7 +63,6 @@ import {
     transition,
     TRICKPLAY_VISIBLE_DURATION_MS
 } from './helpers';
-import { isSessionClientSubtitleActive } from './playerEvents';
 
 const PREVIOUS_CHAPTER_RESTART_THRESHOLD_TICKS = secondsToTicks(3);
 
@@ -458,6 +457,7 @@ export function handleStopRequested(
     }
 
     const nextSession = patchPlaybackSession(state.session, {
+        hasActiveClientSubtitle: false,
         isChangingStream: false,
         mediaSource: null,
         ...(closeLive ? { liveStreamId: null } : {})
@@ -1204,7 +1204,7 @@ export function handleSetSubtitleOffsetRequested(
         isPhotoItem(item) ||
         isAudiobookItem(item) ||
         item?.MediaType?.toLowerCase() === 'audio' ||
-        !isSessionClientSubtitleActive(state)
+        !state.session.hasActiveClientSubtitle
     ) {
         return transition(state);
     }
@@ -1322,6 +1322,7 @@ export function handleSetSubtitleStreamIndexRequested(
                     ...state,
                     osdToast: osd.toast,
                     session: patchPlaybackSession(state.session, {
+                        hasActiveClientSubtitle: false,
                         subtitleStreamIndex: -1
                     })
                 },
@@ -1355,6 +1356,7 @@ export function handleSetSubtitleStreamIndexRequested(
                     ...state,
                     osdToast: osd.toast,
                     session: patchPlaybackSession(state.session, {
+                        hasActiveClientSubtitle: false,
                         subtitleStreamIndex: action.trackIndex
                     })
                 },
@@ -1388,6 +1390,7 @@ export function handleSetSubtitleStreamIndexRequested(
                     ...state,
                     osdToast: osd.toast,
                     session: patchPlaybackSession(state.session, {
+                        hasActiveClientSubtitle: true,
                         subtitleStreamIndex: action.trackIndex
                     })
                 },
@@ -1435,7 +1438,10 @@ export function handleSetSubtitleStreamIndexRequested(
             const reload = beginStreamReload(
                 {
                     ...state,
-                    osdToast: osd.toast
+                    osdToast: osd.toast,
+                    session: patchPlaybackSession(state.session, {
+                        hasActiveClientSubtitle: false
+                    })
                 },
                 buildReloadOptions(state.session, {
                     startPositionTicks: positionTicks,

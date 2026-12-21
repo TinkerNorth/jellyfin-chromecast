@@ -790,6 +790,7 @@ export interface ReceiverViewModel {
     readonly detailsLoading: boolean;
     readonly errorBanner: string | null;
     readonly errorCountdownSec: number | null;
+    readonly hasClientSubtitle: boolean;
     readonly isMuted: boolean;
     readonly isShuttingDown: boolean;
     readonly liveTv: LiveTvViewModel | null;

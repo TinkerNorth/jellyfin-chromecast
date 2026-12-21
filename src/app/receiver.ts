@@ -49,7 +49,6 @@ import {
     type SyncPlayGroupStatus
 } from '../domain/state';
 import {
-    resolveClientSubtitleSpec,
     resolveEffectiveSubtitleAppearance,
     resolveTextTrackStyle,
     resolveVttRenderStyle,
@@ -2060,26 +2059,19 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             subtitleRenderer.setVttStyle?.(nextVttStyle);
 
             const activeSubIdx = nextState.session.subtitleStreamIndex;
-            const serverAddress = nextState.auth?.serverAddress ?? '';
 
-            if (activeSubIdx !== null && activeSubIdx >= 0) {
+            if (
+                activeSubIdx !== null &&
+                activeSubIdx >= 0 &&
+                !nextState.session.hasActiveClientSubtitle
+            ) {
                 const activeSubStream = getStreamByIndex(
                     getSessionMediaStreams(),
                     'Subtitle',
                     activeSubIdx
                 );
-                const effectiveOverrides = getEffectiveCapabilityOverrides();
-                const isClientRendered =
-                    resolveClientSubtitleSpec(activeSubStream, serverAddress, {
-                        allowAss: !effectiveOverrides.disableAssSubtitles,
-                        allowPgs: !effectiveOverrides.disablePgsSubtitles,
-                        allowVtt: !effectiveOverrides.disableClientSubtitles
-                    }) !== null;
 
-                if (
-                    !isClientRendered &&
-                    activeSubStream?.DeliveryMethod !== 'Encode'
-                ) {
+                if (activeSubStream?.DeliveryMethod !== 'Encode') {
                     const effectiveAppearance =
                         resolveEffectiveSubtitleAppearance(
                             nextState.subtitleAppearance,

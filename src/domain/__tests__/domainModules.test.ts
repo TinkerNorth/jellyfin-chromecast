@@ -4527,6 +4527,22 @@ describe('reporting, formatting, and viewModel modules', () => {
                     DisplayTitle: 'English (Burn)',
                     Index: 4,
                     Type: 'Subtitle'
+                },
+                {
+                    Codec: 'ass',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.ass',
+                    DisplayTitle: 'English (ASS)',
+                    Index: 5,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.sup',
+                    DisplayTitle: 'English (PGS)',
+                    Index: 6,
+                    Type: 'Subtitle'
                 }
             ],
             SupportsDirectPlay: false,
@@ -4540,6 +4556,7 @@ describe('reporting, formatting, and viewModel modules', () => {
         const transcodeSession = patchPlaybackSession(createEmptySession(), {
             audioStreamIndex: 1,
             canClientSeek: true,
+            hasActiveClientSubtitle: true,
             item: MOVIE,
             itemId: 'm-1',
             mediaSource: transcodeSource,
@@ -4639,6 +4656,7 @@ describe('reporting, formatting, and viewModel modules', () => {
         );
 
         expect(loadingTranscodeVm.mode).toBe('loading');
+        expect(loadingTranscodeVm.hasClientSubtitle).toBe(false);
         expect(loadingTranscodeVm.loading?.transcodeReasonLabel).toBe(
             'Tone-mapping HDR → SDR · Converting TrueHD → AAC'
         );
@@ -4718,8 +4736,44 @@ describe('reporting, formatting, and viewModel modules', () => {
         );
         expect(pausedTranscodeVm.stats?.subtitleSync).toBe('+0.75s');
         expect(pausedTranscodeVm.subtitleOffsetMs).toBe(750);
+        expect(pausedTranscodeVm.hasClientSubtitle).toBe(true);
 
-        // Effective subtitleOffsetMs resets to 0 in Pause HUD, Stats, and ViewModel whenever no client-rendered subtitle is active
+        // ASS and PGS client-rendered subtitles also enable hasClientSubtitle during active playback
+        for (const clientIdx of [2, 5, 6]) {
+            const activeClientSubVm = deriveViewModel(
+                {
+                    ...initial,
+                    auth: vmAuth,
+                    hasRenderedFirstFrame: true,
+                    locale: 'en',
+                    phase: 'playing',
+                    session: patchPlaybackSession(transcodeSession, {
+                        subtitleStreamIndex: clientIdx
+                    })
+                },
+                1_000
+            );
+
+            expect(activeClientSubVm.mode).toBe('playback');
+            expect(activeClientSubVm.hasClientSubtitle).toBe(true);
+        }
+
+        // Outside playback mode (e.g. loading with auth), hasClientSubtitle stays false so #subtitle-canvas stays unmounted
+        expect(
+            deriveViewModel(
+                {
+                    ...initial,
+                    auth: vmAuth,
+                    hasRenderedFirstFrame: false,
+                    pendingItem: MOVIE,
+                    phase: 'loading',
+                    session: transcodeSession
+                },
+                1_000
+            ).hasClientSubtitle
+        ).toBe(false);
+
+        // Effective subtitleOffsetMs resets to 0 and hasClientSubtitle is false whenever no client-rendered subtitle is active on the session
         for (const nonClientIdx of [-1, 3, 4]) {
             const suppressedVm = deriveViewModel(
                 {
@@ -4729,6 +4783,7 @@ describe('reporting, formatting, and viewModel modules', () => {
                     locale: 'en',
                     phase: 'paused',
                     session: patchPlaybackSession(transcodeSession, {
+                        hasActiveClientSubtitle: false,
                         subtitleStreamIndex: nonClientIdx
                     }),
                     statsVisible: true,
@@ -4740,9 +4795,11 @@ describe('reporting, formatting, and viewModel modules', () => {
             expect(suppressedVm.pauseHud?.subtitleOffsetLabel).toBeNull();
             expect(suppressedVm.stats?.subtitleSync).toBeUndefined();
             expect(suppressedVm.subtitleOffsetMs).toBe(0);
+            expect(suppressedVm.hasClientSubtitle).toBe(false);
         }
 
-        const disabledClientSubsVm = deriveViewModel(
+        // Toggling client subtitle preferences off mid-playback MUST NOT strip hasClientSubtitle or subtitleOffsetMs while the session's CanvasSubtitleRenderer is still active
+        const livePrefToggledOffVm = deriveViewModel(
             {
                 ...initial,
                 auth: vmAuth,
@@ -4751,7 +4808,9 @@ describe('reporting, formatting, and viewModel modules', () => {
                 phase: 'paused',
                 preferences: {
                     ...initial.preferences,
-                    enableClientSubtitles: false
+                    enableAssSubtitles: false,
+                    enableClientSubtitles: false,
+                    enablePgsSubtitles: false
                 },
                 session: transcodeSession,
                 statsVisible: true,
@@ -4760,9 +4819,12 @@ describe('reporting, formatting, and viewModel modules', () => {
             1_000
         );
 
-        expect(disabledClientSubsVm.pauseHud?.subtitleOffsetLabel).toBeNull();
-        expect(disabledClientSubsVm.stats?.subtitleSync).toBeUndefined();
-        expect(disabledClientSubsVm.subtitleOffsetMs).toBe(0);
+        expect(livePrefToggledOffVm.pauseHud?.subtitleOffsetLabel).toBe(
+            'Subtitle sync: +0.75s'
+        );
+        expect(livePrefToggledOffVm.stats?.subtitleSync).toBe('+0.75s');
+        expect(livePrefToggledOffVm.subtitleOffsetMs).toBe(750);
+        expect(livePrefToggledOffVm.hasClientSubtitle).toBe(true);
 
         const sampleDateMs = Date.UTC(2026, 11, 20, 19, 30, 0);
 

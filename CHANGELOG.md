@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.4] - 2026-12-20
+
+### Changed
+
+- **Pre-Composited 150 ms Stage 4 Dissolve & Lighter Chrome 90 CastOS Paint (`src/css/receiver.css`, `src/index.html`, `src/ui/renderer.ts`)**: Promoted `#loading-overlay` onto its own compositor layer while `body.loading` is active (`transform: translateZ(0)`) instead of allocating a fresh `will-change: opacity` layer at the moment 4K HEVC playback begins, tightened `stage4-dissolve-out` to `150ms` (`170ms` unmount/texture cleanup), removed `stage-fade-in` from `body.loading > #loading-overlay`, removed `box-shadow` from the continuously-animated `.tn-loader-shimmer-bar`, and lightened Stage 4 poster/clearlogo shadows—eliminating the 1.3–3.3 s GPU compositor freeze measured on Chromecast Ultra during playback reveal.
+- **On-Demand `#subtitle-canvas` Mounting (`src/domain/reporting.ts`, `src/domain/state.ts`, `src/domain/viewModel.ts`, `src/domain/reducer/`, `src/ui/renderer.ts`, `src/css/receiver.css`)**: Tracked `hasActiveClientSubtitle` in lockstep with `LoadClientSubtitle` / `ClearClientSubtitle` on `PlaybackSession` and projected `body.has-client-subtitle` so the `1920×1080` `#subtitle-canvas` stays `display: none` (zero 8.3 MB GPU surface allocation) whenever no client-rendered subtitle track (VTT/ASS/PGS) is active, while staying resilient to mid-playback preference toggles.
+
+### Fixed
+
+- **Chromecast Ultra Premature `BUFFERING(false)`, Dead `requestVideoFrameCallback`, and Shaka `playbackRate === 0` Guards (`src/cast/cafRuntime.ts`)**: Replaced Chrome 90 CastOS's non-firing `requestVideoFrameCallback` + 80 ms fallback with immediate native `loadeddata`/`canplay`/`ratechange`/`timeupdate`/`playing` promotion gated on `readyState >= 2`, `!paused && !ended`, and `playbackRate > 0`; blocked premature CAF/Shaka `BUFFERING(false)` and `TIME_UPDATE` events during initial seeks (`readyState < 2`), pre-first-frame paused states, and Shaka `playbackRate === 0` buffering holds while preserving 0 ms native pause-to-resume acceleration.
+- **CAF `InsertQueueItems` `INVALID_PARAMS` Console Error (`src/cast/cafRuntime.ts`)**: Omitted numeric `itemId` when constructing `cast.framework.messages.QueueItem` instances for `queueManager.insertItems()`, matching CAF v3's server-assigned ID contract.
+- **Redundant Immediate `ReportProgress` After `ReportStart` (`src/domain/reducer/playerEvents.ts`)**: Seeded `progressThrottle` (`lastSenderReportMs` and `lastServerReportMs`) when emitting `ReportStart` so a `timeupdate` 50 ms later does not fire a duplicate `POST /Sessions/Playing/Progress`.
+
 ## [4.5.3] - 2026-12-20
 
 ### Changed

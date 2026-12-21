@@ -78,6 +78,17 @@ interface E2eQueueItem {
     };
 }
 
+interface E2eInsertedQueueItem {
+    readonly contentId?: string;
+    readonly hasOwnItemId: boolean;
+    readonly itemId?: number;
+}
+
+interface E2eInsertedQueueBatch {
+    readonly insertBefore?: number;
+    readonly items: readonly E2eInsertedQueueItem[];
+}
+
 interface E2eLoadCall {
     readonly activeTrackIds?: number[];
     readonly currentTime?: number;
@@ -145,6 +156,7 @@ interface ParsedStatsCard {
 
 interface E2eBridge {
     readonly emitBuffering: () => void;
+    readonly emitBufferingEnded: () => void;
     readonly emitBufferingWhilePaused: () => void;
     readonly emitError: (detailedErrorCode: string) => void;
     readonly emitMediaFinished: (endedReason: string) => void;
@@ -154,6 +166,7 @@ interface E2eBridge {
     readonly emitTimeUpdate: (sec: number) => void;
     readonly getActiveTrackIds: () => number[];
     readonly getApplicationStates: () => string[];
+    readonly getInsertedQueueBatches: () => E2eInsertedQueueBatch[];
     readonly getLastResolvedShakaStreaming: () => E2eShakaStreamingConfig | null;
     readonly getLoadCalls: () => E2eLoadCall[];
     readonly getPlaybackRate: () => number;
@@ -249,7 +262,9 @@ const CAF_BROWSER_STUB = `
     const sentMessages = [];
     const loadCalls = [];
     const seekCalls = [];
+    const insertedQueueBatches = [];
     let queueItems = [];
+    let nextQueueItemId = 1;
     let currentPlaybackRate = 1;
     let currentTimeSec = 0;
     let lastResolvedPlaybackConfig = null;
@@ -341,21 +356,63 @@ const CAF_BROWSER_STUB = `
             if (!Array.isArray(items) || items.length === 0) {
                 return;
             }
+            const incomingSnapshot = items.map((entry) => ({
+                contentId: entry?.media?.contentId,
+                hasOwnItemId: entry ? entry.itemId !== undefined : false,
+                itemId: entry?.itemId
+            }));
+            insertedQueueBatches.push({
+                insertBefore,
+                items: incomingSnapshot
+            });
+            const invalidIdx = items.findIndex(
+                (entry) => entry && entry.itemId !== undefined
+            );
+            if (invalidIdx >= 0) {
+                console.error(
+                    'INVALID_PARAMS: Item contains an itemId at index: ' +
+                        invalidIdx
+                );
+                return;
+            }
+            const assigned = items.map((entry) => {
+                const assignedId = nextQueueItemId;
+                nextQueueItemId += 1;
+                return {
+                    itemId: assignedId,
+                    media: entry.media ?? null
+                };
+            });
             if (typeof insertBefore === 'number') {
                 const idx = queueItems.findIndex(
                     (entry) => entry.itemId === insertBefore
                 );
                 if (idx >= 0) {
-                    queueItems.splice(idx, 0, ...items);
+                    queueItems.splice(idx, 0, ...assigned);
                     return;
                 }
             }
-            queueItems.push(...items);
+            queueItems.push(...assigned);
         },
         removeItems: (itemIds) => {
             const toRemove = new Set(itemIds ?? []);
             queueItems = queueItems.filter((item) => !toRemove.has(item.itemId));
         }
+    };
+
+    const syncMockVideoState = (readyState, paused) => {
+        const el = startOptions?.mediaElement;
+        if (!el) return;
+        Object.defineProperty(el, 'readyState', {
+            configurable: true,
+            value: readyState,
+            writable: true
+        });
+        Object.defineProperty(el, 'paused', {
+            configurable: true,
+            value: paused,
+            writable: true
+        });
     };
 
     const playerManager = {
@@ -415,11 +472,13 @@ const CAF_BROWSER_STUB = `
                 playerState = 'IDLE';
                 return;
             }
+            syncMockVideoState(0, true);
             playerState = 'BUFFERING';
             emitPlayer('PLAYER_LOADING', { media: mediaInfo });
             emitPlayer('BUFFERING', { isBuffering: true });
             emitPlayer('PLAYER_LOAD_COMPLETE', { media: mediaInfo });
             if (req.autoplay !== false && !holdPlaying) {
+                syncMockVideoState(4, false);
                 playerState = 'PLAYING';
                 emitPlayer('PLAYING', { currentMediaTime: currentTimeSec });
             }
@@ -429,6 +488,10 @@ const CAF_BROWSER_STUB = `
             emitPlayer('PAUSE', { currentMediaTime: currentTimeSec });
         },
         play: () => {
+            const el = startOptions?.mediaElement;
+            if (el && el.readyState < 2) {
+                syncMockVideoState(4, false);
+            }
             playerState = 'PLAYING';
             emitPlayer('PLAYING', { currentMediaTime: currentTimeSec });
         },
@@ -465,6 +528,7 @@ const CAF_BROWSER_STUB = `
         },
         stop: () => {
             const t = currentTimeSec;
+            syncMockVideoState(0, true);
             playerState = 'IDLE';
             emitPlayer('MEDIA_FINISHED', {
                 currentMediaTime: t,
@@ -653,6 +717,9 @@ const CAF_BROWSER_STUB = `
             playerState = 'BUFFERING';
             emitPlayer('BUFFERING', { isBuffering: true });
         },
+        emitBufferingEnded: () => {
+            emitPlayer('BUFFERING', { isBuffering: false });
+        },
         emitBufferingWhilePaused: () => {
             emitPlayer('BUFFERING', { isBuffering: true });
         },
@@ -664,6 +731,7 @@ const CAF_BROWSER_STUB = `
             });
         },
         emitMediaFinished: (endedReason) => {
+            syncMockVideoState(0, true);
             playerState = 'IDLE';
             emitPlayer('MEDIA_FINISHED', {
                 currentMediaTime: currentTimeSec,
@@ -675,6 +743,10 @@ const CAF_BROWSER_STUB = `
             emitPlayer('PAUSE', { currentMediaTime: currentTimeSec });
         },
         emitPlaying: () => {
+            const el = startOptions?.mediaElement;
+            if (el && el.readyState < 2) {
+                syncMockVideoState(4, false);
+            }
             playerState = 'PLAYING';
             emitPlayer('PLAYING', { currentMediaTime: currentTimeSec });
         },
@@ -689,6 +761,7 @@ const CAF_BROWSER_STUB = `
         },
         getActiveTrackIds: () => [...activeTrackIds],
         getApplicationStates: () => [...applicationStates],
+        getInsertedQueueBatches: () => [...insertedQueueBatches],
         getLastResolvedShakaStreaming: () => {
             const streaming =
                 lastResolvedPlaybackConfig?.shakaConfig?.streaming;
@@ -1108,7 +1181,10 @@ async function expectSteadyStatePlaybackGpuAudit(page: Page): Promise<void> {
             '#touch-controls',
             '#livetv-bar',
             '#rebuffer-scrim',
-            '#waiting-date'
+            '#waiting-date',
+            ...(document.body.classList.contains('has-client-subtitle')
+                ? []
+                : ['#subtitle-canvas'])
         ];
         const nonHiddenInactive: Record<string, string> = {};
 
@@ -4840,6 +4916,19 @@ test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, play
 
         expect(queueOrder).toStrictEqual(['ep-1', 'movie-a', 'ep-2']);
 
+        const insertedBatches = await page.evaluate(
+            () => window.__testCast?.getInsertedQueueBatches() ?? []
+        );
+
+        expect(insertedBatches.length).toBeGreaterThanOrEqual(3);
+
+        for (const batch of insertedBatches) {
+            for (const item of batch.items) {
+                expect(item.hasOwnItemId).toBe(false);
+                expect(item.itemId).toBeUndefined();
+            }
+        }
+
         const transferSnapshot = await page.evaluate(() => {
             window.__testCast?.emitTimeUpdate(180);
 
@@ -5011,7 +5100,7 @@ test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, play
     }
 });
 
-test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer ambient crossfade, Stage 4 frame-synced 200 ms dissolve + unmount, and Nord details', async ({
+test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer ambient crossfade, Stage 4 frame-synced 150 ms dissolve + unmount, and Nord details', async ({
     page
 }) => {
     const indexHtml = readFileSync(join(DIST_DIR, 'index.html'), 'utf8');
@@ -5411,25 +5500,41 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
             );
         });
 
-        const bufferingStage4 = await page.evaluate(() => ({
-            backdropBg:
-                document.getElementById('loading-backdrop')?.style
-                    .backgroundImage ?? '',
-            badges: Array.from(
-                document.querySelectorAll('#loading-badges .loadingBadgePill')
-            ).map((el) => el.textContent.trim()),
-            bodyHasLoading: document.body.classList.contains('loading'),
-            statusLabel:
-                document
-                    .getElementById('loading-status-label')
-                    ?.textContent.trim() ?? '',
-            title:
-                document.getElementById('loading-title')?.textContent.trim() ??
-                ''
-        }));
+        const bufferingStage4 = await page.evaluate(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+            const loadingStyle = loadingOverlay
+                ? getComputedStyle(loadingOverlay)
+                : null;
+
+            return {
+                backdropBg:
+                    document.getElementById('loading-backdrop')?.style
+                        .backgroundImage ?? '',
+                badges: Array.from(
+                    document.querySelectorAll(
+                        '#loading-badges .loadingBadgePill'
+                    )
+                ).map((el) => el.textContent.trim()),
+                bodyHasLoading: document.body.classList.contains('loading'),
+                loadingAnimationName: loadingStyle?.animationName ?? '',
+                loadingTransform: loadingStyle?.transform ?? '',
+                loadingWillChange: loadingStyle?.willChange ?? '',
+                statusLabel:
+                    document
+                        .getElementById('loading-status-label')
+                        ?.textContent.trim() ?? '',
+                title:
+                    document
+                        .getElementById('loading-title')
+                        ?.textContent.trim() ?? ''
+            };
+        });
 
         expect(bufferingStage4.bodyHasLoading).toBe(true);
         expect(bufferingStage4.backdropBg).toContain('movie-stage4');
+        expect(bufferingStage4.loadingAnimationName).toBe('none');
+        expect(bufferingStage4.loadingTransform).not.toBe('none');
+        expect(bufferingStage4.loadingWillChange).toBe('auto');
         expect(bufferingStage4.statusLabel).toBe('Loading movie…');
         expect(bufferingStage4.title).toBe('Interstellar');
         expect(bufferingStage4.badges).toContain('4K');
@@ -5458,8 +5563,11 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                 isDissolving:
                     loadingOverlay?.classList.contains('is-dissolving') ??
                     false,
+                loadingAnimationDuration: loadingStyle?.animationDuration ?? '',
                 loadingAnimationName: loadingStyle?.animationName ?? '',
-                loadingDisplay: loadingStyle?.display ?? ''
+                loadingDisplay: loadingStyle?.display ?? '',
+                loadingTransform: loadingStyle?.transform ?? '',
+                loadingWillChange: loadingStyle?.willChange ?? ''
             };
         });
 
@@ -5467,6 +5575,9 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
         expect(dissolveStart.isDissolving).toBe(true);
         expect(dissolveStart.loadingDisplay).toBe('block');
         expect(dissolveStart.loadingAnimationName).toBe('stage4-dissolve-out');
+        expect(dissolveStart.loadingAnimationDuration).toBe('0.15s');
+        expect(dissolveStart.loadingTransform).not.toBe('none');
+        expect(dissolveStart.loadingWillChange).toBe('auto');
         expect(dissolveStart.backdropStillPresent).toBe(true);
 
         await page.waitForFunction(() => {
@@ -6724,6 +6835,20 @@ test('v4.4.0 lazy external WebVTT rendering on #subtitle-canvas, zero eager fetc
         expect(trackAudit.sideloadedTrackCount).toBe(0);
         expect(trackAudit.activeTrackIds).toStrictEqual([]);
 
+        const activeCanvasGate = await page.evaluate(() => {
+            const canvas = document.getElementById('subtitle-canvas');
+
+            return {
+                canvasDisplay: canvas ? getComputedStyle(canvas).display : '',
+                hasClientSubtitle: document.body.classList.contains(
+                    'has-client-subtitle'
+                )
+            };
+        });
+
+        expect(activeCanvasGate.hasClientSubtitle).toBe(true);
+        expect(activeCanvasGate.canvasDisplay).toBe('block');
+
         await expect
             .poll(async () => {
                 await page.evaluate(() => {
@@ -6827,6 +6952,27 @@ test('v4.4.0 lazy external WebVTT rendering on #subtitle-canvas, zero eager fetc
                 '/api/subs/vtt-multi-5.vtt',
                 '/api/subs/vtt-multi-9.vtt'
             ]);
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'SetSubtitleStreamIndex',
+                options: { index: -1 },
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => !document.body.classList.contains('has-client-subtitle')
+        );
+
+        const disabledCanvasDisplay = await page.evaluate(() => {
+            const canvas = document.getElementById('subtitle-canvas');
+
+            return canvas ? getComputedStyle(canvas).display : '';
+        });
+
+        expect(disabledCanvasDisplay).toBe('none');
 
         await expectZeroBrowserErrors(diagnostics);
     } finally {
@@ -9354,7 +9500,7 @@ test('v4.5.1 companion /settings.html read-only Chromecast session fallback unde
     }
 });
 
-test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage 4 while CAF stays IDLE, clears after 200 ms, and deduplicates delayed CAF PLAYING', async ({
+test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage 4 while CAF stays IDLE, clears after 170 ms, and deduplicates delayed CAF PLAYING', async ({
     page
 }) => {
     const server = await startTestServer();
@@ -9396,6 +9542,21 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
             );
         });
 
+        const preRevealLoading = await page.evaluate(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+            const cs = loadingOverlay ? getComputedStyle(loadingOverlay) : null;
+
+            return {
+                animationName: cs?.animationName ?? '',
+                transform: cs?.transform ?? '',
+                willChange: cs?.willChange ?? ''
+            };
+        });
+
+        expect(preRevealLoading.animationName).toBe('none');
+        expect(preRevealLoading.transform).not.toBe('none');
+        expect(preRevealLoading.willChange).toBe('auto');
+
         expect(
             server.requests.filter(
                 (r) => r.method === 'POST' && r.url === '/api/Sessions/Playing'
@@ -9429,6 +9590,8 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
                         readonly display: string;
                         readonly elapsedMs: number;
                         readonly isDissolving: boolean;
+                        readonly rvfcCalls: number;
+                        readonly transform: string;
                         readonly willChange: string;
                     };
                 }>((resolve, reject) => {
@@ -9448,6 +9611,16 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
                         return;
                     }
 
+                    let rvfcCalls = 0;
+
+                    Object.defineProperty(video, 'requestVideoFrameCallback', {
+                        configurable: true,
+                        value: (): number => {
+                            rvfcCalls += 1;
+
+                            return rvfcCalls;
+                        }
+                    });
                     Object.defineProperty(video, 'readyState', {
                         configurable: true,
                         value: 3
@@ -9482,6 +9655,8 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
                         readonly display: string;
                         readonly elapsedMs: number;
                         readonly isDissolving: boolean;
+                        readonly rvfcCalls: number;
+                        readonly transform: string;
                         readonly willChange: string;
                     } | null = null;
 
@@ -9509,6 +9684,8 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
                                 display: cs.display,
                                 elapsedMs: revealedAt - dispatchedAt,
                                 isDissolving: true,
+                                rvfcCalls,
+                                transform: cs.transform,
                                 willChange: cs.willChange
                             };
 
@@ -9561,8 +9738,10 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
         expect(lifecycle.reveal.cafPlayerState).toBe('IDLE');
         expect(lifecycle.reveal.display).toBe('block');
         expect(lifecycle.reveal.animationName).toBe('stage4-dissolve-out');
-        expect(lifecycle.reveal.animationDuration).toBe('0.18s');
-        expect(lifecycle.reveal.willChange).toBe('opacity');
+        expect(lifecycle.reveal.animationDuration).toBe('0.15s');
+        expect(lifecycle.reveal.willChange).toBe('auto');
+        expect(lifecycle.reveal.transform).not.toBe('none');
+        expect(lifecycle.reveal.rvfcCalls).toBe(0);
         expect(lifecycle.reveal.contain).toBe('content');
         expect(lifecycle.reveal.elapsedMs).toBeLessThan(400);
 
@@ -9571,8 +9750,9 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
         expect(lifecycle.cleared.willChange).toBe('auto');
         expect(lifecycle.cleared.backdropBg).toBe('');
         expect(lifecycle.cleared.dissolveDurationMs).toBeGreaterThanOrEqual(
-            180
+            150
         );
+        expect(lifecycle.cleared.dissolveDurationMs).toBeLessThan(600);
 
         await expect
             .poll(
@@ -9611,6 +9791,7 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
 
         await page.evaluate(() => {
             window.__testCast?.emitPlaying();
+            window.__testCast?.emitTimeUpdate(0.5);
         });
         await page.waitForTimeout(100);
 
@@ -10034,6 +10215,714 @@ test('v4.5.3 hot-switch teardown barrier suppresses outgoing native video events
                     .getElementById('pause-hud')
                     ?.classList.contains('d-none') === true
         );
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING(false), promotes via native timeupdate/canplay without requestVideoFrameCallback, gates #subtitle-canvas display, omits QueueItem.itemId, and suppresses immediate post-start Progress spam', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.setHoldPlaying(true);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-stage4',
+                            Name: 'Interstellar',
+                            Type: 'Movie'
+                        },
+                        {
+                            Id: 'ep-1',
+                            Name: 'Pilot Episode',
+                            Type: 'Episode'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+
+            return (
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                window.__testCast?.getPlayerState() === 'BUFFERING' &&
+                document.body.classList.contains('loading') &&
+                loadingOverlay !== null &&
+                !loadingOverlay.classList.contains('is-dissolving') &&
+                getComputedStyle(loadingOverlay).opacity === '1'
+            );
+        });
+
+        // Simulate Chrome 90 CastOS (<video> without requestVideoFrameCallback) stalled at readyState=1, paused=true
+        await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'requestVideoFrameCallback', {
+                configurable: true,
+                value: undefined
+            });
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 1,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: true,
+                writable: true
+            });
+            Object.defineProperty(video, 'ended', {
+                configurable: true,
+                value: false,
+                writable: true
+            });
+            Object.defineProperty(video, 'currentTime', {
+                configurable: true,
+                value: 0,
+                writable: true
+            });
+
+            // Premature CAF BUFFERING(false) while readyState=1 and paused=true MUST be ignored
+            window.__testCast?.emitBufferingEnded();
+        });
+
+        await page.waitForTimeout(100);
+
+        const afterPrematureBuffering = await page.evaluate(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+            const cs = loadingOverlay ? getComputedStyle(loadingOverlay) : null;
+
+            return {
+                animationName: cs?.animationName ?? '',
+                bodyHasLoading: document.body.classList.contains('loading'),
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                isDissolving:
+                    loadingOverlay?.classList.contains('is-dissolving') ??
+                    false,
+                opacity: cs?.opacity ?? '',
+                transform: cs?.transform ?? '',
+                willChange: cs?.willChange ?? ''
+            };
+        });
+
+        expect(afterPrematureBuffering.bodyHasLoading).toBe(true);
+        expect(afterPrematureBuffering.bodyHasPlayback).toBe(false);
+        expect(afterPrematureBuffering.isDissolving).toBe(false);
+        expect(afterPrematureBuffering.opacity).toBe('1');
+        expect(afterPrematureBuffering.animationName).toBe('none');
+        expect(afterPrematureBuffering.transform).not.toBe('none');
+        expect(afterPrematureBuffering.willChange).toBe('auto');
+        expect(
+            server.requests.filter(
+                (r) => r.method === 'POST' && r.url === '/api/Sessions/Playing'
+            )
+        ).toHaveLength(0);
+
+        // Guard boundary checks: readyState=1 + paused=false AND readyState=4 + paused=true must also stay blocked
+        await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 1,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: false,
+                writable: true
+            });
+            window.__testCast?.emitBufferingEnded();
+            video.dispatchEvent(new Event('timeupdate'));
+
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 4,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: true,
+                writable: true
+            });
+            window.__testCast?.emitBufferingEnded();
+            video.dispatchEvent(new Event('canplay'));
+        });
+
+        await page.waitForTimeout(80);
+
+        expect(
+            await page.evaluate(() => ({
+                bodyHasLoading: document.body.classList.contains('loading'),
+                bodyHasPlayback: document.body.classList.contains('playback')
+            }))
+        ).toStrictEqual({
+            bodyHasLoading: true,
+            bodyHasPlayback: false
+        });
+        expect(
+            server.requests.filter(
+                (r) => r.method === 'POST' && r.url === '/api/Sessions/Playing'
+            )
+        ).toHaveLength(0);
+
+        // Native timeupdate once readyState >= 2 and paused === false immediately reveals and dissolves in 150 ms / unmounts in ~170 ms
+        const timeupdateLifecycle = await page.evaluate(
+            () =>
+                new Promise<{
+                    readonly cleared: {
+                        readonly backdropBg: string;
+                        readonly dissolveDurationMs: number;
+                        readonly display: string;
+                        readonly isDissolving: boolean;
+                        readonly willChange: string;
+                    };
+                    readonly reveal: {
+                        readonly animationDuration: string;
+                        readonly animationName: string;
+                        readonly bodyHasLoading: boolean;
+                        readonly bodyHasPlayback: boolean;
+                        readonly display: string;
+                        readonly elapsedMs: number;
+                        readonly hasRvfc: boolean;
+                        readonly isDissolving: boolean;
+                        readonly transform: string;
+                        readonly willChange: string;
+                    };
+                }>((resolve, reject) => {
+                    const video = document.getElementById('video-player');
+                    const loadingOverlay =
+                        document.getElementById('loading-overlay');
+                    const loadingBackdrop =
+                        document.getElementById('loading-backdrop');
+
+                    if (
+                        !(video instanceof HTMLVideoElement) ||
+                        !loadingOverlay ||
+                        !loadingBackdrop
+                    ) {
+                        reject(new Error('Missing video or loading overlay'));
+
+                        return;
+                    }
+
+                    Object.defineProperty(video, 'readyState', {
+                        configurable: true,
+                        value: 2,
+                        writable: true
+                    });
+                    Object.defineProperty(video, 'paused', {
+                        configurable: true,
+                        value: false,
+                        writable: true
+                    });
+                    video.currentTime = 0.08;
+
+                    const dispatchedAt = performance.now();
+                    let revealedAt = 0;
+                    let revealSnapshot: {
+                        readonly animationDuration: string;
+                        readonly animationName: string;
+                        readonly bodyHasLoading: boolean;
+                        readonly bodyHasPlayback: boolean;
+                        readonly display: string;
+                        readonly elapsedMs: number;
+                        readonly hasRvfc: boolean;
+                        readonly isDissolving: boolean;
+                        readonly transform: string;
+                        readonly willChange: string;
+                    } | null = null;
+
+                    const observer = new MutationObserver(() => {
+                        if (
+                            !revealSnapshot &&
+                            loadingOverlay.classList.contains('is-dissolving')
+                        ) {
+                            revealedAt = performance.now();
+
+                            const cs = getComputedStyle(loadingOverlay);
+
+                            revealSnapshot = {
+                                animationDuration: cs.animationDuration,
+                                animationName: cs.animationName,
+                                bodyHasLoading:
+                                    document.body.classList.contains('loading'),
+                                bodyHasPlayback:
+                                    document.body.classList.contains(
+                                        'playback'
+                                    ),
+                                display: cs.display,
+                                elapsedMs: revealedAt - dispatchedAt,
+                                hasRvfc:
+                                    typeof Reflect.get(
+                                        video,
+                                        'requestVideoFrameCallback'
+                                    ) === 'function',
+                                isDissolving: true,
+                                transform: cs.transform,
+                                willChange: cs.willChange
+                            };
+
+                            return;
+                        }
+
+                        if (
+                            revealSnapshot &&
+                            !loadingOverlay.classList.contains('is-dissolving')
+                        ) {
+                            const clearedAt = performance.now();
+                            const cs = getComputedStyle(loadingOverlay);
+
+                            clearTimeout(safetyTimer);
+                            observer.disconnect();
+                            resolve({
+                                cleared: {
+                                    backdropBg:
+                                        loadingBackdrop.style.backgroundImage,
+                                    display: cs.display,
+                                    dissolveDurationMs: clearedAt - revealedAt,
+                                    isDissolving: false,
+                                    willChange: cs.willChange
+                                },
+                                reveal: revealSnapshot
+                            });
+                        }
+                    });
+
+                    const safetyTimer = setTimeout(() => {
+                        observer.disconnect();
+                        reject(
+                            new Error(
+                                'Timed out waiting for native timeupdate Stage 4 dissolve'
+                            )
+                        );
+                    }, 4_000);
+
+                    observer.observe(loadingOverlay, {
+                        attributeFilter: ['class'],
+                        attributes: true
+                    });
+                    video.dispatchEvent(new Event('timeupdate'));
+                })
+        );
+
+        expect(timeupdateLifecycle.reveal.hasRvfc).toBe(false);
+        expect(timeupdateLifecycle.reveal.bodyHasLoading).toBe(false);
+        expect(timeupdateLifecycle.reveal.bodyHasPlayback).toBe(true);
+        expect(timeupdateLifecycle.reveal.isDissolving).toBe(true);
+        expect(timeupdateLifecycle.reveal.display).toBe('block');
+        expect(timeupdateLifecycle.reveal.animationName).toBe(
+            'stage4-dissolve-out'
+        );
+        expect(timeupdateLifecycle.reveal.animationDuration).toBe('0.15s');
+        expect(timeupdateLifecycle.reveal.willChange).toBe('auto');
+        expect(timeupdateLifecycle.reveal.transform).not.toBe('none');
+        expect(timeupdateLifecycle.reveal.elapsedMs).toBeLessThan(250);
+
+        expect(timeupdateLifecycle.cleared.isDissolving).toBe(false);
+        expect(timeupdateLifecycle.cleared.display).toBe('none');
+        expect(timeupdateLifecycle.cleared.willChange).toBe('auto');
+        expect(timeupdateLifecycle.cleared.backdropBg).toBe('');
+        expect(
+            timeupdateLifecycle.cleared.dissolveDurationMs
+        ).toBeGreaterThanOrEqual(150);
+        expect(timeupdateLifecycle.cleared.dissolveDurationMs).toBeLessThan(
+            600
+        );
+
+        await expect
+            .poll(
+                () =>
+                    server.requests.filter(
+                        (r) =>
+                            r.method === 'POST' &&
+                            r.url === '/api/Sessions/Playing'
+                    ).length
+            )
+            .toBe(1);
+
+        const movieStartReq = server.requests.find(
+            (r) => r.method === 'POST' && r.url === '/api/Sessions/Playing'
+        );
+        const movieStartBody = isRecord(movieStartReq?.body)
+            ? movieStartReq.body
+            : null;
+
+        expect(movieStartBody?.['ItemId']).toBe('movie-stage4');
+        expect(movieStartBody?.['PositionTicks']).toBe(800_000);
+
+        // Immediate post-start TIME_UPDATE ticks (< 5 s after ReportStart) must NOT spam POST /Sessions/Playing/Progress
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(0.5);
+        });
+        await page.waitForTimeout(80);
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(1.25);
+        });
+        await page.waitForTimeout(80);
+        await page.evaluate(() => {
+            window.__testCast?.emitTimeUpdate(2.0);
+        });
+        await page.waitForTimeout(100);
+
+        expect(
+            server.requests.filter(
+                (r) => r.method === 'POST' && r.url === '/api/Sessions/Playing'
+            )
+        ).toHaveLength(1);
+        expect(
+            server.requests.filter(
+                (r) =>
+                    r.method === 'POST' &&
+                    r.url === '/api/Sessions/Playing/Progress'
+            )
+        ).toHaveLength(0);
+
+        // During normal video playback without client subtitles, #subtitle-canvas MUST be display: none
+        const noSubCanvasState = await page.evaluate(() => {
+            const canvas = document.getElementById('subtitle-canvas');
+
+            return {
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                canvasDisplay: canvas ? getComputedStyle(canvas).display : '',
+                hasClientSubtitle: document.body.classList.contains(
+                    'has-client-subtitle'
+                )
+            };
+        });
+
+        expect(noSubCanvasState).toStrictEqual({
+            bodyHasPlayback: true,
+            canvasDisplay: 'none',
+            hasClientSubtitle: false
+        });
+        await expectSteadyStatePlaybackGpuAudit(page);
+
+        // Mid-playback rebuffer: BUFFERING(false) resumes immediately when readyState=4 and paused=false
+        await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 4,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: false,
+                writable: true
+            });
+            window.__testCast?.emitBuffering();
+        });
+
+        await page.waitForFunction(
+            () =>
+                document
+                    .getElementById('rebuffer-scrim')
+                    ?.classList.contains('d-none') === false
+        );
+
+        await page.evaluate(() => {
+            window.__testCast?.emitBufferingEnded();
+        });
+
+        await page.waitForFunction(() => {
+            const scrim = document.getElementById('rebuffer-scrim');
+
+            return (
+                scrim !== null &&
+                scrim.classList.contains('d-none') &&
+                getComputedStyle(scrim).display === 'none'
+            );
+        });
+
+        // Switch to external WebVTT item (movie-vtt-hdr) and promote via native canplay without requestVideoFrameCallback
+        await page.evaluate((apiBaseUrl: string) => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 0,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: true,
+                writable: true
+            });
+            video.currentTime = 0;
+            window.__testCast?.setHoldPlaying(true);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-vtt-hdr',
+                            Name: 'HDR Multi-Sub Feature',
+                            Type: 'Movie'
+                        },
+                        {
+                            Id: 'movie-b',
+                            Name: 'Movie B',
+                            Type: 'Movie'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 2 &&
+                document.body.classList.contains('loading')
+        );
+
+        await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 3,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: false,
+                writable: true
+            });
+            video.currentTime = 0.06;
+            video.dispatchEvent(new Event('canplay'));
+        });
+
+        await page.waitForFunction(() => {
+            const loadingOverlay = document.getElementById('loading-overlay');
+
+            return (
+                document.body.classList.contains('playback') &&
+                loadingOverlay !== null &&
+                !loadingOverlay.classList.contains('is-dissolving') &&
+                getComputedStyle(loadingOverlay).display === 'none'
+            );
+        });
+
+        // External WebVTT client subtitle activates body.has-client-subtitle and display: block on #subtitle-canvas
+        const vttCanvasState = await page.evaluate(() => {
+            const canvas = document.getElementById('subtitle-canvas');
+
+            return {
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                canvasDisplay: canvas ? getComputedStyle(canvas).display : '',
+                hasClientSubtitle: document.body.classList.contains(
+                    'has-client-subtitle'
+                )
+            };
+        });
+
+        expect(vttCanvasState).toStrictEqual({
+            bodyHasPlayback: true,
+            canvasDisplay: 'block',
+            hasClientSubtitle: true
+        });
+
+        // Disabling client subtitle unmounts #subtitle-canvas back to display: none
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'SetSubtitleStreamIndex',
+                options: { index: -1 },
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => !document.body.classList.contains('has-client-subtitle')
+        );
+
+        expect(
+            await page.evaluate(() => {
+                const canvas = document.getElementById('subtitle-canvas');
+
+                return canvas ? getComputedStyle(canvas).display : '';
+            })
+        ).toBe('none');
+
+        // Switch to external ASS item (ep-1), promote via native loadeddata, and toggle ASS canvas visibility
+        await page.evaluate((apiBaseUrl: string) => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 0,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: true,
+                writable: true
+            });
+            video.currentTime = 0;
+            window.__testCast?.setHoldPlaying(true);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'ep-1',
+                            Name: 'Pilot Episode',
+                            Type: 'Episode'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 3 &&
+                document.body.classList.contains('loading')
+        );
+
+        await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+
+            if (!(video instanceof HTMLVideoElement)) {
+                throw new Error('Missing #video-player');
+            }
+
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 2,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: false,
+                writable: true
+            });
+            video.currentTime = 0.05;
+            video.dispatchEvent(new Event('loadeddata'));
+        });
+
+        await page.waitForFunction(() =>
+            document.body.classList.contains('playback')
+        );
+
+        expect(
+            await page.evaluate(() => {
+                const canvas = document.getElementById('subtitle-canvas');
+
+                return {
+                    canvasDisplay: canvas
+                        ? getComputedStyle(canvas).display
+                        : '',
+                    hasClientSubtitle: document.body.classList.contains(
+                        'has-client-subtitle'
+                    )
+                };
+            })
+        ).toStrictEqual({
+            canvasDisplay: 'none',
+            hasClientSubtitle: false
+        });
+
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'SetSubtitleStreamIndex',
+                options: { index: 3 },
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(() =>
+            document.body.classList.contains('has-client-subtitle')
+        );
+
+        expect(
+            await page.evaluate(() => {
+                const canvas = document.getElementById('subtitle-canvas');
+
+                return canvas ? getComputedStyle(canvas).display : '';
+            })
+        ).toBe('block');
+
+        // Queue sync mutation with active currentItemId + earlier initial syncs must NEVER pass QueueItem.itemId
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayLast',
+                options: { items: [{ Id: 'ep-2', Type: 'Episode' }] },
+                receiverName: 'Living Room TV',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getQueueItems().length ?? 0) === 2
+        );
+
+        const queueInsertAudit = await page.evaluate(
+            () => window.__testCast?.getInsertedQueueBatches() ?? []
+        );
+
+        expect(queueInsertAudit.length).toBeGreaterThanOrEqual(4);
+
+        for (const batch of queueInsertAudit) {
+            expect(batch.items.length).toBeGreaterThan(0);
+
+            for (const item of batch.items) {
+                expect(item.hasOwnItemId).toBe(false);
+                expect(item.itemId).toBeUndefined();
+            }
+        }
 
         await expectZeroBrowserErrors(diagnostics);
     } finally {

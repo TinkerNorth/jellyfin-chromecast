@@ -35,7 +35,6 @@ import {
     secondsToTicks
 } from './mediaSource';
 import { getNextQueueItem } from './queue';
-import { isSessionClientSubtitleActive } from './reducer/playerEvents';
 import type {
     BootStage,
     BootViewModel,
@@ -535,7 +534,9 @@ export function deriveViewModel(
         nowMs > 0
             ? formatAmbientDate(nowMs, state.locale) || null
             : null;
-    const effectiveSubtitleOffsetMs = isSessionClientSubtitleActive(state)
+    const clientSubtitleActive = state.session.hasActiveClientSubtitle;
+    const hasClientSubtitle = mode === 'playback' && clientSubtitleActive;
+    const effectiveSubtitleOffsetMs = clientSubtitleActive
         ? state.subtitleOffsetMs
         : 0;
     const pauseHud =
@@ -617,6 +618,7 @@ export function deriveViewModel(
             state.detailsLoadingItemId !== null && state.details === null,
         errorBanner: state.errorBanner,
         errorCountdownSec: resolveErrorCountdownSec(state.recoveryError, nowMs),
+        hasClientSubtitle,
         isMuted: state.volume.muted,
         isShuttingDown: state.isShuttingDown,
         liveTv,

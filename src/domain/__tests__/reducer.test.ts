@@ -2360,14 +2360,22 @@ describe('reduceReceiver FSM', () => {
 
         expect(unauthenticatedSubSwitch.state.phase).toBe('resolving');
 
-        const unauthenticatedLoadComplete = reduceReceiver(
-            { ...readyPgs.state, auth: null },
+        // Once loaded as a client-rendered subtitle, PlayerLoadComplete keeps trackIndex: null even if auth/preferences change before PLAYER_LOAD_COMPLETE
+        const loadCompleteStillClient = reduceReceiver(
+            {
+                ...readyPgs.state,
+                preferences: {
+                    ...readyPgs.state.preferences,
+                    enableClientSubtitles: false,
+                    enablePgsSubtitles: false
+                }
+            },
             { type: 'PlayerLoadComplete' },
             1_660
         );
 
-        expect(unauthenticatedLoadComplete.effects).toStrictEqual([
-            { appearance: null, trackIndex: 5, type: 'ApplyTextTrack' }
+        expect(loadCompleteStillClient.effects).toStrictEqual([
+            { appearance: null, trackIndex: null, type: 'ApplyTextTrack' }
         ]);
 
         const noStreamsSubSource: MediaSourceInfo = {
@@ -4884,6 +4892,7 @@ describe('reduceReceiver FSM', () => {
                 auth: null,
                 session: {
                     ...switchBackToAss.state.session,
+                    hasActiveClientSubtitle: false,
                     mediaSource: null,
                     subtitleStreamIndex: 6
                 }
@@ -4907,6 +4916,7 @@ describe('reduceReceiver FSM', () => {
                 auth: null,
                 session: {
                     ...switchBackToAss.state.session,
+                    hasActiveClientSubtitle: false,
                     mediaSource: null,
                     subtitleStreamIndex: 6
                 }
@@ -9901,12 +9911,13 @@ describe('reduceReceiver FSM', () => {
         expect(noopAudio.state).toBe(audioState);
         expect(noopAudio.effects).toStrictEqual([]);
 
-        // Video session with subtitles off, burned-in (Encode), HLS in-band, or disabled client subtitles cleanly no-ops
+        // Video session with subtitles off, burned-in (Encode), HLS in-band, or loaded without client subtitles cleanly no-ops
         for (const nonClientSubIdx of [-1, null, 3, 6]) {
             const subState: ReceiverState = {
                 ...active,
                 session: {
                     ...active.session,
+                    hasActiveClientSubtitle: false,
                     subtitleStreamIndex: nonClientSubIdx
                 }
             };
@@ -9920,20 +9931,57 @@ describe('reduceReceiver FSM', () => {
             expect(noopSub.effects).toStrictEqual([]);
         }
 
-        const disabledClientSubsState: ReceiverState = {
-            ...active,
-            preferences: {
-                ...active.preferences,
-                enableClientSubtitles: false
-            }
-        };
+        // Session initially loaded with enableClientSubtitles: false has hasActiveClientSubtitle === false and cleanly no-ops
+        const prefDisabledAuth = reduceReceiver(
+            reduceReceiver(
+                createInitialState(),
+                { auth: AUTH, type: 'Authenticate' },
+                800
+            ).state,
+            {
+                patch: { enableClientSubtitles: false },
+                type: 'UpdatePreferencesRequested'
+            },
+            810
+        ).state;
+        const prefDisabledReady = reduceReceiver(
+            { ...prefDisabledAuth, loadGeneration: 1 },
+            {
+                currentMediaTimeSec: 0,
+                generation: 1,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-sync-disabled',
+                    MOVIE_A,
+                    buildStreamInfo(
+                        MOVIE_A,
+                        clientSubSource,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: clientSubSource,
+                type: 'PlaybackReady'
+            },
+            820
+        ).state;
+        const prefDisabledPlaying = reduceReceiver(
+            prefDisabledReady,
+            { currentMediaTimeSec: 1, type: 'PlayerPlaying' },
+            830
+        ).state;
+
+        expect(prefDisabledPlaying.session.hasActiveClientSubtitle).toBe(false);
+
         const noopDisabledClientSubs = reduceReceiver(
-            disabledClientSubsState,
+            prefDisabledPlaying,
             { deltaMs: 500, type: 'SetSubtitleOffsetRequested' },
             945
         );
 
-        expect(noopDisabledClientSubs.state).toBe(disabledClientSubsState);
+        expect(noopDisabledClientSubs.state).toBe(prefDisabledPlaying);
         expect(noopDisabledClientSubs.effects).toStrictEqual([]);
 
         // Also supports client-rendered ASS and PGS tracks (and video items missing MediaType / item metadata)
@@ -10318,5 +10366,457 @@ describe('reduceReceiver FSM', () => {
         expect(
             photoNext.effects.some((e) => e.type === 'FetchTrickplayTile')
         ).toBe(false);
+    });
+
+    test('seeds progressThrottle on ReportStart to avoid redundant immediate Progress POST after startup', () => {
+        let state = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            8_000
+        ).state;
+
+        state = reduceReceiver(
+            state,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            9_000
+        ).state;
+        state = reduceReceiver(
+            state,
+            {
+                generation: state.loadGeneration,
+                items: [MOVIE_A],
+                options: { items: [MOVIE_A] },
+                type: 'PlayItemsResolved'
+            },
+            9_100
+        ).state;
+
+        const streamInfo = buildStreamInfo(
+            MOVIE_A,
+            DIRECT_SOURCE,
+            0,
+            AUTH.serverAddress,
+            AUTH.accessToken
+        );
+        const loadSpec = buildMediaLoadSpec(
+            'ps-throttle-start',
+            MOVIE_A,
+            streamInfo,
+            AUTH.serverAddress
+        );
+
+        state = reduceReceiver(
+            state,
+            {
+                currentMediaTimeSec: 0,
+                generation: state.loadGeneration,
+                item: MOVIE_A,
+                loadSpec,
+                mediaSource: DIRECT_SOURCE,
+                type: 'PlaybackReady'
+            },
+            9_500
+        ).state;
+
+        const started = reduceReceiver(
+            state,
+            { currentMediaTimeSec: 0.05, type: 'PlayerPlaying' },
+            10_000
+        );
+
+        expect(started.effects).toContainEqual(
+            expect.objectContaining({ type: 'ReportStart' })
+        );
+        expect(started.state.progressThrottle).toStrictEqual({
+            lastSenderReportMs: 10_000,
+            lastServerReportMs: 10_000
+        });
+
+        // 100 ms after ReportStart: neither sender nor server ReportProgress should fire
+        const tick100ms = reduceReceiver(
+            started.state,
+            { currentMediaTimeSec: 0.15, type: 'PlayerTimeUpdate' },
+            10_100
+        );
+
+        expect(tick100ms.effects).toStrictEqual([]);
+
+        // +1_000 ms after ReportStart: sender-only progress updates resume without hitting server
+        const tick1s = reduceReceiver(
+            tick100ms.state,
+            { currentMediaTimeSec: 1.05, type: 'PlayerTimeUpdate' },
+            11_000
+        );
+
+        expect(tick1s.effects).toStrictEqual([
+            expect.objectContaining({
+                broadcastType: 'playbackprogress',
+                reportToServer: false,
+                type: 'ReportProgress'
+            })
+        ]);
+
+        // +5_000 ms after ReportStart: server progress reporting resumes normally
+        const tick5s = reduceReceiver(
+            tick1s.state,
+            { currentMediaTimeSec: 5.05, type: 'PlayerTimeUpdate' },
+            15_000
+        );
+
+        expect(tick5s.effects).toStrictEqual([
+            expect.objectContaining({
+                broadcastType: 'playbackprogress',
+                reportToServer: true,
+                type: 'ReportProgress'
+            })
+        ]);
+    });
+
+    test('tracks session-scoped hasActiveClientSubtitle across VTT/ASS/PGS loads, mid-playback preference changes, track switches, failures, stop, and MediaFinished', () => {
+        const multiSubSource: MediaSourceInfo = {
+            Container: 'mkv',
+            DefaultSubtitleStreamIndex: 2,
+            Id: 'src-session-sub',
+            MediaStreams: [
+                {
+                    Codec: 'h264',
+                    Height: 1080,
+                    Index: 0,
+                    Type: 'Video',
+                    Width: 1920
+                },
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.vtt',
+                    DisplayTitle: 'English VTT',
+                    Index: 2,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'ass',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/jp.ass',
+                    DisplayTitle: 'Japanese ASS',
+                    Index: 3,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'External',
+                    DeliveryUrl: '/subs/en.sup',
+                    DisplayTitle: 'English PGS',
+                    Index: 4,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'vtt',
+                    DeliveryMethod: 'Hls',
+                    DisplayTitle: 'HLS VTT',
+                    Index: 5,
+                    Type: 'Subtitle'
+                },
+                {
+                    Codec: 'pgssub',
+                    DeliveryMethod: 'Encode',
+                    DisplayTitle: 'Burned PGS',
+                    Index: 6,
+                    Type: 'Subtitle'
+                }
+            ],
+            Protocol: 'Http',
+            RunTimeTicks: 36_000_000_000,
+            SupportsDirectPlay: true
+        };
+
+        // 1. Loading VTT, ASS, and PGS each set session.hasActiveClientSubtitle=true -> false in loading, true in playback
+        for (const subIdx of [2, 3, 4]) {
+            const source: MediaSourceInfo = {
+                ...multiSubSource,
+                DefaultSubtitleStreamIndex: subIdx
+            };
+            let state = reduceReceiver(
+                createInitialState(),
+                { auth: AUTH, type: 'Authenticate' },
+                1_000
+            ).state;
+
+            state = reduceReceiver(
+                state,
+                {
+                    mode: 'PlayNow',
+                    options: { items: [MOVIE_A] },
+                    type: 'PlayRequested'
+                },
+                1_100
+            ).state;
+            state = reduceReceiver(
+                state,
+                {
+                    generation: state.loadGeneration,
+                    items: [MOVIE_A],
+                    options: { items: [MOVIE_A] },
+                    type: 'PlayItemsResolved'
+                },
+                1_200
+            ).state;
+
+            const ready = reduceReceiver(
+                state,
+                {
+                    currentMediaTimeSec: 0,
+                    generation: state.loadGeneration,
+                    item: MOVIE_A,
+                    loadSpec: buildMediaLoadSpec(
+                        `ps-sub-${subIdx}`,
+                        MOVIE_A,
+                        buildStreamInfo(
+                            MOVIE_A,
+                            source,
+                            0,
+                            AUTH.serverAddress,
+                            AUTH.accessToken
+                        ),
+                        AUTH.serverAddress
+                    ),
+                    mediaSource: source,
+                    type: 'PlaybackReady'
+                },
+                1_300
+            );
+
+            expect(ready.state.session.hasActiveClientSubtitle).toBe(true);
+            expect(deriveViewModel(ready.state, 1_300).mode).toBe('loading');
+            expect(deriveViewModel(ready.state, 1_300).hasClientSubtitle).toBe(
+                false
+            );
+
+            const playing = reduceReceiver(
+                ready.state,
+                { currentMediaTimeSec: 0.1, type: 'PlayerPlaying' },
+                1_400
+            ).state;
+
+            expect(playing.session.hasActiveClientSubtitle).toBe(true);
+            expect(deriveViewModel(playing, 1_400).mode).toBe('playback');
+            expect(deriveViewModel(playing, 1_400).hasClientSubtitle).toBe(
+                true
+            );
+        }
+
+        // 2. Mid-playback preference toggles via UpdatePreferencesRequested, PreviewPreferencesRequested, and late PreferencesLoaded
+        // MUST keep session.hasActiveClientSubtitle===true and viewModel.hasClientSubtitle===true until track switch / stop / failure / next load
+        const vttPlaying = playingState(MOVIE_A, multiSubSource, 'ps-pref-vtt');
+
+        expect(vttPlaying.session.hasActiveClientSubtitle).toBe(true);
+
+        const afterUpdatePrefs = reduceReceiver(
+            vttPlaying,
+            {
+                patch: {
+                    enableAssSubtitles: false,
+                    enableClientSubtitles: false,
+                    enablePgsSubtitles: false
+                },
+                type: 'UpdatePreferencesRequested'
+            },
+            2_000
+        ).state;
+
+        expect(afterUpdatePrefs.session.hasActiveClientSubtitle).toBe(true);
+        expect(deriveViewModel(afterUpdatePrefs, 2_000).hasClientSubtitle).toBe(
+            true
+        );
+
+        const afterPreviewPrefs = reduceReceiver(
+            vttPlaying,
+            {
+                patch: {
+                    enableAssSubtitles: false,
+                    enableClientSubtitles: false,
+                    enablePgsSubtitles: false
+                },
+                type: 'PreviewPreferencesRequested'
+            },
+            2_100
+        ).state;
+
+        expect(afterPreviewPrefs.session.hasActiveClientSubtitle).toBe(true);
+        expect(
+            deriveViewModel(afterPreviewPrefs, 2_100).hasClientSubtitle
+        ).toBe(true);
+
+        const afterLatePrefsLoaded = reduceReceiver(
+            vttPlaying,
+            {
+                preferences: {
+                    ...vttPlaying.preferences,
+                    enableAssSubtitles: false,
+                    enableClientSubtitles: false,
+                    enablePgsSubtitles: false
+                },
+                type: 'PreferencesLoaded'
+            },
+            4_500
+        ).state;
+
+        expect(afterLatePrefsLoaded.session.hasActiveClientSubtitle).toBe(true);
+        expect(
+            deriveViewModel(afterLatePrefsLoaded, 4_500).hasClientSubtitle
+        ).toBe(true);
+
+        // Next item load AFTER enableClientSubtitles: false commits hasActiveClientSubtitle: false
+        const nextLoadReady = reduceReceiver(
+            {
+                ...afterLatePrefsLoaded,
+                loadGeneration: afterLatePrefsLoaded.loadGeneration + 1
+            },
+            {
+                currentMediaTimeSec: 5,
+                generation: afterLatePrefsLoaded.loadGeneration + 1,
+                item: MOVIE_B,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-next-no-client-sub',
+                    MOVIE_B,
+                    buildStreamInfo(
+                        MOVIE_B,
+                        multiSubSource,
+                        0,
+                        AUTH.serverAddress,
+                        AUTH.accessToken
+                    ),
+                    AUTH.serverAddress
+                ),
+                mediaSource: multiSubSource,
+                type: 'PlaybackReady'
+            },
+            5_000
+        ).state;
+
+        expect(nextLoadReady.session.hasActiveClientSubtitle).toBe(false);
+
+        // 3. Track switch off (-1), switch to HLS VTT (apply-vtt), switch to burned-in (reload-stream),
+        // ClientSubtitleLoadFailed (reload & null-item), StopRequested, and non-END_OF_STREAM MediaFinished all flip hasActiveClientSubtitle to false
+        const disabledSub = reduceReceiver(
+            vttPlaying,
+            {
+                currentMediaTimeSec: 10,
+                index: -1,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            2_200
+        ).state;
+
+        expect(disabledSub.session.hasActiveClientSubtitle).toBe(false);
+        expect(deriveViewModel(disabledSub, 2_200).hasClientSubtitle).toBe(
+            false
+        );
+
+        const switchedBackToAss = reduceReceiver(
+            disabledSub,
+            {
+                currentMediaTimeSec: 12,
+                index: 3,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            2_300
+        ).state;
+
+        expect(switchedBackToAss.session.hasActiveClientSubtitle).toBe(true);
+        expect(
+            deriveViewModel(switchedBackToAss, 2_300).hasClientSubtitle
+        ).toBe(true);
+
+        const switchedToHlsVtt = reduceReceiver(
+            switchedBackToAss,
+            {
+                currentMediaTimeSec: 14,
+                index: 5,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            2_400
+        ).state;
+
+        expect(switchedToHlsVtt.session.hasActiveClientSubtitle).toBe(false);
+        expect(deriveViewModel(switchedToHlsVtt, 2_400).hasClientSubtitle).toBe(
+            false
+        );
+
+        const switchedToBurnedIn = reduceReceiver(
+            vttPlaying,
+            {
+                currentMediaTimeSec: 16,
+                index: 6,
+                type: 'SetSubtitleStreamIndexRequested'
+            },
+            2_500
+        ).state;
+
+        expect(switchedToBurnedIn.session.hasActiveClientSubtitle).toBe(false);
+
+        const failedSubReload = reduceReceiver(
+            vttPlaying,
+            { currentMediaTimeSec: 18, type: 'ClientSubtitleLoadFailed' },
+            2_600
+        ).state;
+
+        expect(failedSubReload.session.hasActiveClientSubtitle).toBe(false);
+
+        const failedSubNullItem = reduceReceiver(
+            {
+                ...vttPlaying,
+                session: { ...vttPlaying.session, item: null }
+            },
+            { currentMediaTimeSec: 18, type: 'ClientSubtitleLoadFailed' },
+            2_650
+        ).state;
+
+        expect(failedSubNullItem.session.hasActiveClientSubtitle).toBe(false);
+        expect(
+            deriveViewModel(failedSubNullItem, 2_650).hasClientSubtitle
+        ).toBe(false);
+
+        const stopped = reduceReceiver(
+            vttPlaying,
+            { fromNativeCaf: false, type: 'StopRequested' },
+            2_700
+        ).state;
+
+        expect(stopped.session.hasActiveClientSubtitle).toBe(false);
+
+        const finishedStopped = reduceReceiver(
+            vttPlaying,
+            {
+                currentMediaTimeSec: 20,
+                endedReason: 'STOPPED',
+                playSessionId: vttPlaying.session.playSessionId,
+                type: 'MediaFinished'
+            },
+            2_800
+        ).state;
+
+        expect(finishedStopped.session.hasActiveClientSubtitle).toBe(false);
+
+        const finishedStoppedWithNext = reduceReceiver(
+            playingState(MOVIE_A, multiSubSource, 'ps-pref-vtt-q', [
+                MOVIE_A,
+                MOVIE_B
+            ]),
+            {
+                currentMediaTimeSec: 20,
+                endedReason: 'STOPPED',
+                playSessionId: 'ps-pref-vtt-q',
+                type: 'MediaFinished'
+            },
+            2_850
+        ).state;
+
+        expect(finishedStoppedWithNext.session.hasActiveClientSubtitle).toBe(
+            false
+        );
     });
 });

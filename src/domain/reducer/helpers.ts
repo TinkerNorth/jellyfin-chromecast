@@ -692,6 +692,9 @@ export function commitPlaybackLoad(
         state.auth?.serverAddress ?? '',
         getClientSubtitleOptions(state.preferences, nextRecovery.overrides)
     );
+    const committedSession = patchPlaybackSession(nextSession, {
+        hasActiveClientSubtitle: clientSub !== null
+    });
 
     effects.push(
         {
@@ -778,7 +781,7 @@ export function commitPlaybackLoad(
             recoveryReason: isSameItem ? state.recoveryReason : null,
             segments: isSameItem ? state.segments : Object.freeze([]),
             segmentToast: isSameItem ? state.segmentToast : null,
-            session: nextSession,
+            session: committedSession,
             skippedSegmentIds: isSameItem
                 ? state.skippedSegmentIds
                 : Object.freeze([]),

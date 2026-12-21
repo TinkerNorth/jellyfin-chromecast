@@ -16,6 +16,7 @@ export interface SystemVolumeState {
 export interface PlaybackSession {
     readonly audioStreamIndex: number | null;
     readonly canClientSeek: boolean;
+    readonly hasActiveClientSubtitle: boolean;
     readonly hasFallenBackToTranscode: boolean;
     readonly hasReportedStart: boolean;
     readonly isChangingStream: boolean;
@@ -75,6 +76,7 @@ const SERVER_PROGRESS_INTERVAL_MS = 5_000;
 const EMPTY_SESSION: PlaybackSession = Object.freeze({
     audioStreamIndex: null,
     canClientSeek: false,
+    hasActiveClientSubtitle: false,
     hasFallenBackToTranscode: false,
     hasReportedStart: false,
     isChangingStream: false,
@@ -126,6 +128,7 @@ export function createPlaybackSession(
     return Object.freeze({
         audioStreamIndex: customData.audioStreamIndex,
         canClientSeek: customData.canClientSeek,
+        hasActiveClientSubtitle: false,
         hasFallenBackToTranscode,
         hasReportedStart: false,
         isChangingStream,
