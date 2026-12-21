@@ -52,7 +52,7 @@ step "Python helper script lint and typecheck"
 if command -v ruff >/dev/null 2>&1 && command -v mypy >/dev/null 2>&1; then
   ruff check scripts/check_no_suppressions.py scripts/check_no_suppressions_test.py scripts/check_version_consistency.py scripts/check_version_consistency_test.py
   ruff format --check scripts/check_no_suppressions.py scripts/check_no_suppressions_test.py scripts/check_version_consistency.py scripts/check_version_consistency_test.py
-  mypy --strict --explicit-package-bases scripts/check_no_suppressions.py scripts/check_no_suppressions_test.py scripts/check_version_consistency.py scripts/check_version_consistency_test.py
+  MYPYPATH=scripts mypy --strict --explicit-package-bases scripts/check_no_suppressions.py scripts/check_no_suppressions_test.py scripts/check_version_consistency.py scripts/check_version_consistency_test.py
 elif [ "$allow_missing" -eq 1 ]; then
   echo "WARNING: ruff or mypy is not installed; skipping Python lint/typecheck (--allow-missing)."
 else

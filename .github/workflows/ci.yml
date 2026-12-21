@@ -49,7 +49,7 @@ jobs:
           python3 -m pip install --quiet ruff==0.17.8 mypy==2.5.0
           ruff check scripts/check_no_suppressions.py scripts/check_no_suppressions_test.py scripts/check_version_consistency.py scripts/check_version_consistency_test.py
           ruff format --check scripts/check_no_suppressions.py scripts/check_no_suppressions_test.py scripts/check_version_consistency.py scripts/check_version_consistency_test.py
-          mypy --strict --explicit-package-bases scripts/check_no_suppressions.py scripts/check_no_suppressions_test.py scripts/check_version_consistency.py scripts/check_version_consistency_test.py
+          MYPYPATH=scripts mypy --strict --explicit-package-bases scripts/check_no_suppressions.py scripts/check_no_suppressions_test.py scripts/check_version_consistency.py scripts/check_version_consistency_test.py
 
       - name: Run helper script tests
         run: python3 -m unittest discover -s scripts -p '*_test.py' -v

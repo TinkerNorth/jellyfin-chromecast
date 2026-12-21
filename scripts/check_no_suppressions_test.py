@@ -69,10 +69,7 @@ class CheckNoSuppressionsTest(unittest.TestCase):
             encoding="utf-8",
         )
         (tmp / "workflow.yml").write_text(
-            "steps:\n"
-            "  - run: |\n"
-            "      # shellcheck disable=SC2034\n"
-            "      unused=1\n",
+            "steps:\n  - run: |\n      # shellcheck disable=SC2034\n      unused=1\n",
             encoding="utf-8",
         )
         violations = checker.scan_files((tmp,))
