@@ -1451,7 +1451,7 @@ export function handleClientSubtitleLoadFailed(
 }
 
 /**
- * Recover from playback stalls by first nudging the playhead by +0.1s on client-seekable streams, then running multi-step recovery.
+ * Recover from playback stalls: steady-state mid-playback stalls (after hasRenderedFirstFrame and not changing streams) first nudge the playhead by +0.1s on client-seekable streams, while cold-start or stream-reload stalls proceed directly to surgical multi-step recovery.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlaybackStalled event.
  * @param nowMs - Current timestamp in milliseconds.
@@ -1466,7 +1466,12 @@ export function handlePlaybackStalled(
         return transition(state);
     }
 
-    if (state.session.canClientSeek && !state.recovery.stallNudgeUsed) {
+    if (
+        state.hasRenderedFirstFrame &&
+        !state.session.isChangingStream &&
+        state.session.canClientSeek &&
+        !state.recovery.stallNudgeUsed
+    ) {
         return transition(
             {
                 ...state,

@@ -154,6 +154,31 @@ const H264_DOVI_TIERS: readonly (readonly [number, string])[] = [
     [60, '12']
 ];
 
+const H264_MAX_LUMA_SAMPLES_TIERS: readonly (readonly [number, number])[] = [
+    [10, 25_344],
+    [20, 101_376],
+    [21, 202_752],
+    [30, 414_720],
+    [31, 921_600],
+    [32, 1_310_720],
+    [41, 2_097_152],
+    [42, 2_228_224],
+    [50, 5_652_480],
+    [52, 9_437_184]
+];
+
+const HEVC_MAX_LUMA_SAMPLES_TIERS: readonly (readonly [number, number])[] = [
+    [30, 36_864],
+    [60, 122_880],
+    [63, 245_760],
+    [90, 552_960],
+    [93, 983_040],
+    [123, 2_228_224],
+    [156, 8_912_896]
+];
+
+const MAX_LUMA_SAMPLES_8K = 35_651_584;
+
 const H264_PROFILE_FLAGS: Readonly<Record<string, string>> = {
     baseline: '4200',
     'constrained baseline': '4240',
@@ -196,6 +221,80 @@ function lookupDoviLevel(
     }
 
     return '13';
+}
+
+/**
+ * Resolve the maximum luma samples ceiling from an ascending [maxLevel, maxSamples] table.
+ * @param level - Codec level value.
+ * @param tiers - Ascending [maxLevel, maxLumaSamples] thresholds.
+ * @returns Maximum luma samples for the level.
+ */
+function lookupMaxLumaSamples(
+    level: number,
+    tiers: readonly (readonly [number, number])[]
+): number {
+    for (const [ceiling, maxSamples] of tiers) {
+        if (level <= ceiling) {
+            return maxSamples;
+        }
+    }
+
+    return MAX_LUMA_SAMPLES_8K;
+}
+
+/**
+ * Return the ITU-T Table A-1 / A.1 maximum luma samples (MaxFS * 256 / MaxLumaPs) for a codec level.
+ * @param codec - Video codec identifier.
+ * @param level - Probed codec level (H.264 level * 10, HEVC general_level_idc = level * 3).
+ * @returns Maximum legal luma sample count, or null when no level cap applies.
+ */
+export function getMaxLumaSamplesForCodecLevel(
+    codec: VideoCodec,
+    level: number
+): number | null {
+    if (!Number.isFinite(level) || level <= 0) {
+        return null;
+    }
+
+    switch (codec) {
+        case 'h264':
+            return lookupMaxLumaSamples(level, H264_MAX_LUMA_SAMPLES_TIERS);
+        case 'hevc':
+            return lookupMaxLumaSamples(level, HEVC_MAX_LUMA_SAMPLES_TIERS);
+        case 'av1':
+        case 'vp8':
+        case 'vp9':
+            return null;
+    }
+}
+
+/**
+ * Check whether a candidate resolution fits within an optional luma-sample cap.
+ * Uses macroblock-aligned frame size (16x16 MBs) for H.264 per ITU-T Table A-1 MaxFS.
+ * @param resolution - Candidate video resolution.
+ * @param codec - Target video codec.
+ * @param maxLumaSamples - Maximum permitted luma samples, or null when uncapped.
+ * @returns True when uncapped or within the luma-sample ceiling.
+ */
+function fitsLumaSampleCap(
+    resolution: Resolution,
+    codec: VideoCodec,
+    maxLumaSamples: number | null
+): boolean {
+    if (maxLumaSamples === null) {
+        return true;
+    }
+
+    if (codec === 'h264') {
+        return (
+            Math.ceil(resolution.width / 16) *
+                Math.ceil(resolution.height / 16) *
+                256 <=
+            maxLumaSamples
+        );
+    }
+
+    return resolution.width * resolution.height <= maxLumaSamples;
 }
 
 /**
@@ -372,6 +471,7 @@ function probeMaxResolution(
 ): Resolution {
     const mimeType = CODEC_MIME_TYPE[codec];
     const codecString = formatCodecString(codec, profile, level, bitDepth);
+    const maxLumaSamples = getMaxLumaSamplesForCodecLevel(codec, level);
     let maxRes: Resolution = { height: 0, width: 0 };
     let candidate: Resolution = { height: 0, width: 0 };
 
@@ -395,17 +495,18 @@ function probeMaxResolution(
         };
 
         if (
-            canDisplayType(
+            !fitsLumaSampleCap(candidate, codec, maxLumaSamples) ||
+            !canDisplayType(
                 mimeType,
                 codecString,
                 candidate.width,
                 candidate.height
             )
         ) {
-            maxRes = candidate;
-        } else {
             break;
         }
+
+        maxRes = candidate;
     }
 
     if (maxRes.width === 0) {
@@ -427,6 +528,7 @@ function probeMaxResolution(
 
     for (const aspect of aspectCandidates) {
         if (
+            fitsLumaSampleCap(aspect, codec, maxLumaSamples) &&
             canDisplayType(mimeType, codecString, aspect.width, aspect.height)
         ) {
             return Object.freeze(aspect);

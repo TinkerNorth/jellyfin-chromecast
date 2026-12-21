@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.6] - 2026-12-20
+
+### Added
+
+- **Initial Cast System Volume Sync on CAF `READY` (`src/cast/cafRuntime.ts`)**: Reads `CastReceiverContext.getSystemVolume()` on startup so Jellyfin and Cast senders receive the true receiver volume level and mute state immediately instead of hardcoded `100%` before the first `SYSTEM_VOLUME_CHANGED` event.
+
+### Fixed
+
+- **ITU H.264 / HEVC Level-to-Resolution Hardware Cap (`src/cast/capabilityProbe.ts`)**: Enforced spec-exact ITU-T H.264 Table A-1 (macroblock-aligned 16×16 `MaxFS` from Level 1.0 through 6.2) and H.265 Table A.1 (`MaxLumaPs` from Level 1.0 through 6.2) ceilings in `probeMaxResolution()`, preventing Chrome 90 CastOS's false-positive `canDisplayType('video/mp4', 'avc1.64002a', 3840, 2160)` from advertising 4K or >8,704-MB H.264 on Level 4.2 Chromecast Ultra hardware so H.264 fallbacks cleanly scale to 1080p instead of 38+ Mbps 4K H.264.
+- **CAF `QueueManager` Raw-UUID Auto-Advance Error Avalanche & Load-Race Queue Sync (`src/cast/cafRuntime.ts`)**: Tagged synced metadata-only CAF `QueueItem` placeholders (`jellyfinQueuePlaceholder: true`, `autoplay: false`), intercepted `MessageType.LOAD` to cancel blind CAF placeholder loads cleanly, guarded `syncQueue()` / `loadMedia()` with `loadInFlight` and monotonic `activeLoadId` sequencing plus defensive `QueueManager` error/non-array guards so in-flight loads never mutate outgoing CAF queues or clobber superseding loads, and cleared queue placeholders on `stop()`, failed loads, and non-recoverable errors.
+- **Cold-Start & Stream-Reload Transcode Buffering Watchdog & Pre-Ready Nudge Guard (`src/app/receiver.ts`, `src/domain/reducer/playerEvents.ts`)**: Extended the `Transcode` stall watchdog to `30 s` (`INITIAL_TRANSCODE_STALL_WATCHDOG_MS`) whenever playback has not rendered its first frame or is reloading a stream (`!state.hasRenderedFirstFrame || state.session.isChangingStream`) while keeping `15 s` (`STALL_WATCHDOG_MS`) for DirectPlay and steady-state mid-playback rebuffer stalls, and restricted the `+0.1 s` `PlayerSeek` stall nudge strictly to steady-state post-first-frame stalls (`state.hasRenderedFirstFrame && !state.session.isChangingStream`).
+
 ## [4.5.5] - 2026-12-20
 
 ### Changed
