@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.5] - 2026-12-20
+
+### Changed
+
+- **Instant Zero-Raster Stage 4 Unmount (`src/ui/renderer.ts`, `src/css/receiver.css`, `src/ui/__tests__/renderer.test.ts`)**: Removed the `.is-dissolving` / `stage4-dissolve-out` exit animation, dissolve cleanup timer, `#loading-overlay` CSS opacity/visibility transitions, and `transform: translateZ(0)` compositor hint after 29,384-event Chrome Tracing on physical Chromecast Ultra (`Chrome 90` CastOS) proved that software CPU tile rasterization (`OneCopyRasterBuffer::Playback` on a single ARM `CompositorTileWorker1` thread across 40 tiles at 1920×1080) invalidated `#loading-overlay` at `loading → playback`, triggering a 404 ms CPU JPEG re-decode and 2,004 ms 40-tile re-raster (2,414 ms total). Unmounting `#loading-overlay` immediately via `display: none` and clearing Stage 4 backdrop, poster, ClearLogo, and transcode-reason textures synchronously drops `Commit → ActivateLayerTree` from ~2.4 s to ~52 ms (0 tiles of `#loading-overlay`, 0 JPEG decodes).
+- **CastOS Software-Raster-Friendly Gradients, Zero Stage 4 Layer Thrash & Tighter Overlay Shadows (`src/css/receiver.css`)**:
+    - Replaced full-screen elliptical `radial-gradient()` layers on `.loadingCanvasBg` (770–950 ms CPU across 40 tiles vs ~60 ms for multi-stop linear washes), `.cornerLockup`, `.musicVignette`, and `.syncPlayScrim` with fast layered `linear-gradient()` equivalents while keeping the boot/idle `.tn-lockup-centered::before` Merged Dual-Brand Aura untouched.
+    - Removed `transition: opacity` from `.loadingBackdrop`, `.loadingPosterSkeleton`, and `.loadingPosterImg` to eliminate 6 temporary compositor layer promotions (1,284 ms) and their subsequent collapse re-raster (1,563–2,935 ms) across fast `video:play` handoffs.
+    - Tightened `box-shadow` blur radii on `.cornerLockup` (`0 3px 10px`), `.mediaBadge` (`0 2px 6px`), and `.rebufferCapsule` (`0 10px 24px`) to eliminate the remaining reveal-frame shadow repaint cost.
+- **Documentation Sync (`README.md`, `docs/ARCHITECTURE.md`)**: Updated Stage 4 reveal, native `<video>` readiness promotion, and CastOS fast-raster gradient descriptions to reflect `v4.5.5`.
+
 ## [4.5.4] - 2026-12-20
 
 ### Changed

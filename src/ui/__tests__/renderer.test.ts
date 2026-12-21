@@ -1008,73 +1008,104 @@ describe('createDomRenderer', () => {
         expect(clearLogo.classList.contains('d-none')).toBe(true);
         expect(title.classList.contains('d-none')).toBe(false);
 
+        const loadingOverlay = getElement('#loading-overlay');
+        const transcodeReason = getElement('#loading-transcode-reason');
+
         renderer.render({
             ...BASE_VM,
             loading: {
                 ...BASE_LOADING,
                 aspect: 'wide',
                 logoUrl: 'https://jf.local/show-logo.png',
-                title: ''
+                title: '',
+                transcodeReasonLabel: 'Tone-mapping HDR → SDR'
             },
             mode: 'loading'
         });
+        posterImg.dispatchEvent(new Event('load'));
         expect(title.classList.contains('d-none')).toBe(true);
-
-        vi.useFakeTimers();
-
-        const loadingOverlay = getElement('#loading-overlay');
-
-        renderer.render({
-            ...BASE_VM,
-            loading: null,
-            mode: 'playback'
-        });
-        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
         expect(backdrop.style.backgroundImage).toContain('load-bd.jpg');
+        expect(backdrop.classList.contains('is-pending')).toBe(false);
         expect(posterImg.getAttribute('src')).toBe(
             'https://jf.local/load-poster.jpg'
         );
+        expect(posterImg.classList.contains('is-loaded')).toBe(true);
+        expect(clearLogo.getAttribute('src')).toBe(
+            'https://jf.local/show-logo.png'
+        );
+        expect(clearLogo.classList.contains('d-none')).toBe(false);
+        expect(transcodeReason.textContent).toBe('Tone-mapping HDR → SDR');
+        expect(transcodeReason.classList.contains('d-none')).toBe(false);
 
-        // Subsequent playback renders during the 150ms dissolve preserve textures until unmount
+        // Instant zero-raster unmount on loading -> playback (no dissolve class, no timers)
         renderer.render({
             ...BASE_VM,
             loading: null,
             mode: 'playback'
         });
-        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
-        expect(backdrop.style.backgroundImage).toContain('load-bd.jpg');
-
-        vi.advanceTimersByTime(169);
-        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
-
-        vi.advanceTimersByTime(1);
+        expect(document.body.classList.contains('playback')).toBe(true);
+        expect(document.body.classList.contains('loading')).toBe(false);
         expect(loadingOverlay.classList.contains('is-dissolving')).toBe(false);
         expect(backdrop.style.backgroundImage).toBe('');
         expect(backdrop.classList.contains('is-pending')).toBe(true);
         expect(posterImg.getAttribute('src')).toBeNull();
         expect(posterImg.classList.contains('is-loaded')).toBe(false);
+        expect(posterCard.classList.contains('has-poster')).toBe(false);
+        expect(clearLogo.getAttribute('src')).toBeNull();
+        expect(clearLogo.classList.contains('d-none')).toBe(true);
+        expect(transcodeReason.textContent).toBe('');
+        expect(transcodeReason.classList.contains('d-none')).toBe(true);
 
-        // Leaving playback before dissolve completes cancels the timer and clears immediately
-        renderer.render({
-            ...BASE_VM,
-            loading: BASE_LOADING,
-            mode: 'loading'
-        });
+        // Subsequent playback renders remain clean and idempotent
         renderer.render({
             ...BASE_VM,
             loading: null,
             mode: 'playback'
         });
-        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
+        expect(loadingOverlay.classList.contains('is-dissolving')).toBe(false);
+        expect(backdrop.style.backgroundImage).toBe('');
+        expect(backdrop.classList.contains('is-pending')).toBe(true);
+        expect(posterImg.getAttribute('src')).toBeNull();
+        expect(posterImg.classList.contains('is-loaded')).toBe(false);
+        expect(clearLogo.getAttribute('src')).toBeNull();
+        expect(clearLogo.classList.contains('d-none')).toBe(true);
+        expect(transcodeReason.textContent).toBe('');
+        expect(transcodeReason.classList.contains('d-none')).toBe(true);
+
+        // Instant unmount and texture cleanup on loading -> waiting as well
+        renderer.render({
+            ...BASE_VM,
+            loading: {
+                ...BASE_LOADING,
+                transcodeReasonLabel: 'Converting TrueHD → AAC'
+            },
+            mode: 'loading'
+        });
+        expect(backdrop.style.backgroundImage).toContain('load-bd.jpg');
+        expect(backdrop.classList.contains('is-pending')).toBe(false);
+        expect(posterImg.getAttribute('src')).toBe(
+            'https://jf.local/load-poster.jpg'
+        );
+        expect(clearLogo.getAttribute('src')).toBe(
+            'https://jf.local/load-logo.png'
+        );
+        expect(transcodeReason.textContent).toBe('Converting TrueHD → AAC');
+
         renderer.render({
             ...BASE_VM,
             loading: null,
             mode: 'waiting'
         });
+        expect(document.body.classList.contains('waiting')).toBe(true);
         expect(loadingOverlay.classList.contains('is-dissolving')).toBe(false);
         expect(backdrop.style.backgroundImage).toBe('');
-
-        vi.useRealTimers();
+        expect(backdrop.classList.contains('is-pending')).toBe(true);
+        expect(posterImg.getAttribute('src')).toBeNull();
+        expect(posterImg.classList.contains('is-loaded')).toBe(false);
+        expect(clearLogo.getAttribute('src')).toBeNull();
+        expect(clearLogo.classList.contains('d-none')).toBe(true);
+        expect(transcodeReason.textContent).toBe('');
+        expect(transcodeReason.classList.contains('d-none')).toBe(true);
     });
 
     test('renders Details screen skeleton, refreshing state, dual-layer backdrops (550ms), aspects, ratings, and indicators', () => {
