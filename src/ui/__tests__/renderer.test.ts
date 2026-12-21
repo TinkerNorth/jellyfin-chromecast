@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolve as resolvePath } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type {
     AudiobookViewModel,
@@ -21,6 +21,7 @@ import type {
     DetailsViewModel,
     LoadingViewModel,
     MusicViewModel,
+    OsdToastAccent,
     OsdToastState,
     RebufferCapsuleViewModel,
     ReceiverViewModel,
@@ -35,27 +36,26 @@ import {
 } from '../renderer';
 
 const INDEX_HTML = readFileSync(
-    resolve(import.meta.dirname, '../../index.html'),
+    resolvePath(import.meta.dirname, '../../index.html'),
     'utf8'
 );
 
 /**
- * Mount the production src/index.html body markup into Happy DOM.
+ * Mount the production src/index.html body markup into Happy DOM safely without innerHTML.
  * @param doc - Target Document.
  */
 function mountIndexDom(doc: Document): void {
-    const match = /<body[^>]*>([\s\S]*)<\/body>/i.exec(INDEX_HTML);
-
-    if (!match?.[1]) {
-        throw new Error('Failed to extract <body> from src/index.html');
-    }
+    const parsed = new DOMParser().parseFromString(INDEX_HTML, 'text/html');
+    const nodes = Array.from(parsed.body.childNodes, (node) =>
+        doc.importNode(node, true)
+    );
 
     doc.body.className = 'boot';
     doc.body.dataset['loader'] = 'shimmer-nord';
     doc.body.dataset['theme'] = 'nord';
     doc.body.dataset['scale'] = 'standard';
     doc.body.removeAttribute('style');
-    doc.body.innerHTML = match[1];
+    doc.body.replaceChildren(...nodes);
 }
 
 const BASE_DETAILS: DetailsViewModel = {
@@ -313,7 +313,6 @@ const BASE_VM: ReceiverViewModel = {
     osdToast: null,
     pauseHud: null,
     photo: null,
-    playerBackdropUrl: null,
     rebufferCapsule: null,
     recoveryError: null,
     segmentToast: null,
@@ -345,11 +344,37 @@ const BASE_VM: ReceiverViewModel = {
 function getElement(selector: string): HTMLElement {
     const element = document.querySelector<HTMLElement>(selector);
 
-    if (!element) {
+    if (element === null) {
         throw new Error(`Expected element matching ${selector}`);
     }
 
     return element;
+}
+
+/**
+ * Narrow an optional Element to HTMLElement or throw.
+ * @param node - Candidate Element or undefined.
+ * @returns Narrowed HTMLElement.
+ */
+function requireHtmlElement(node: Element | undefined): HTMLElement {
+    if (!(node instanceof HTMLElement)) {
+        throw new Error('Expected HTMLElement node');
+    }
+
+    return node;
+}
+
+/**
+ * Narrow an optional Element to HTMLButtonElement or throw.
+ * @param node - Candidate Element or undefined.
+ * @returns Narrowed HTMLButtonElement.
+ */
+function requireButtonElement(node: Element | undefined): HTMLButtonElement {
+    if (!(node instanceof HTMLButtonElement)) {
+        throw new Error('Expected HTMLButtonElement node');
+    }
+
+    return node;
 }
 
 /**
@@ -392,81 +417,90 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
         ambientClock: vm.ambientClock,
         ambientDate: vm.ambientDate,
         ambientMinimalMode: vm.ambientMinimalMode,
-        audiobook: vm.audiobook ? { ...vm.audiobook } : null,
-        boot: vm.boot ? { ...vm.boot } : null,
+        audiobook: vm.audiobook !== null ? { ...vm.audiobook } : null,
+        boot: vm.boot !== null ? { ...vm.boot } : null,
         breadcrumbs: [...vm.breadcrumbs],
         browseShelf: vm.browseShelf.map((entry) => ({ ...entry })),
         castAppStatusText: vm.castAppStatusText,
         cinemaIntroBanner: vm.cinemaIntroBanner,
         connectedSenderCount: vm.connectedSenderCount,
         customAccentHex: vm.customAccentHex,
-        details: vm.details
-            ? {
-                  ...vm.details,
-                  playedIndicator: { ...vm.details.playedIndicator },
-                  progressBar: { ...vm.details.progressBar }
-              }
-            : null,
+        details:
+            vm.details !== null
+                ? {
+                      ...vm.details,
+                      playedIndicator: { ...vm.details.playedIndicator },
+                      progressBar: { ...vm.details.progressBar }
+                  }
+                : null,
         detailsLoading: vm.detailsLoading,
         errorBanner: vm.errorBanner,
         errorCountdownSec: vm.errorCountdownSec,
         hasClientSubtitle: vm.hasClientSubtitle,
         isMuted: vm.isMuted,
         isShuttingDown: vm.isShuttingDown,
-        liveTv: vm.liveTv ? { ...vm.liveTv } : null,
+        liveTv: vm.liveTv !== null ? { ...vm.liveTv } : null,
         loaderStyle: vm.loaderStyle,
-        loading: vm.loading
-            ? { ...vm.loading, badges: [...vm.loading.badges] }
-            : null,
+        loading:
+            vm.loading !== null
+                ? { ...vm.loading, badges: [...vm.loading.badges] }
+                : null,
         locale: vm.locale,
         lyricsFontSize: vm.lyricsFontSize,
         mediaBadges: [...vm.mediaBadges],
         mode: vm.mode,
-        music: vm.music
-            ? {
-                  ...vm.music,
-                  lyrics: vm.music.lyrics ? { ...vm.music.lyrics } : null,
-                  upcomingTracks: vm.music.upcomingTracks.map((track) => ({
-                      ...track
-                  }))
-              }
-            : null,
-        osdToast: vm.osdToast ? { ...vm.osdToast } : null,
-        pauseHud: vm.pauseHud
-            ? {
-                  ...vm.pauseHud,
-                  chapters: vm.pauseHud.chapters.map((ch) => ({ ...ch }))
-              }
-            : null,
-        photo: vm.photo ? { ...vm.photo } : null,
-        playerBackdropUrl: vm.playerBackdropUrl,
-        rebufferCapsule: vm.rebufferCapsule ? { ...vm.rebufferCapsule } : null,
-        recoveryError: vm.recoveryError
-            ? {
-                  ...vm.recoveryError,
-                  ...(vm.recoveryError.steps
-                      ? { steps: [...vm.recoveryError.steps] }
-                      : {})
-              }
-            : null,
+        music:
+            vm.music !== null
+                ? {
+                      ...vm.music,
+                      lyrics:
+                          vm.music.lyrics !== null
+                              ? { ...vm.music.lyrics }
+                              : null,
+                      upcomingTracks: vm.music.upcomingTracks.map((track) => ({
+                          ...track
+                      }))
+                  }
+                : null,
+        osdToast: vm.osdToast !== null ? { ...vm.osdToast } : null,
+        pauseHud:
+            vm.pauseHud !== null
+                ? {
+                      ...vm.pauseHud,
+                      chapters: vm.pauseHud.chapters.map((ch) => ({ ...ch }))
+                  }
+                : null,
+        photo: vm.photo !== null ? { ...vm.photo } : null,
+        rebufferCapsule:
+            vm.rebufferCapsule !== null ? { ...vm.rebufferCapsule } : null,
+        recoveryError:
+            vm.recoveryError !== null
+                ? {
+                      ...vm.recoveryError,
+                      ...(vm.recoveryError.steps !== undefined
+                          ? { steps: [...vm.recoveryError.steps] }
+                          : {})
+                  }
+                : null,
         segmentToast: vm.segmentToast,
         showAmbientFanart: vm.showAmbientFanart,
         showMusicVisualizer: vm.showMusicVisualizer,
         sleepTimerLabel: vm.sleepTimerLabel,
-        stats: vm.stats ? { ...vm.stats } : null,
+        stats: vm.stats !== null ? { ...vm.stats } : null,
         subtitleOffsetMs: vm.subtitleOffsetMs,
-        syncPlayLobby: vm.syncPlayLobby
-            ? {
-                  ...vm.syncPlayLobby,
-                  participants: [...vm.syncPlayLobby.participants]
-              }
-            : null,
-        trickplay: vm.trickplay ? { ...vm.trickplay } : null,
+        syncPlayLobby:
+            vm.syncPlayLobby !== null
+                ? {
+                      ...vm.syncPlayLobby,
+                      participants: [...vm.syncPlayLobby.participants]
+                  }
+                : null,
+        trickplay: vm.trickplay !== null ? { ...vm.trickplay } : null,
         trickplayChapterName: vm.trickplayChapterName,
         trickplayTimeLabel: vm.trickplayTimeLabel,
         tvTheme: vm.tvTheme,
         uiScale: vm.uiScale,
-        upNext: vm.upNext ? { ...vm.upNext } : null,
+        upNext: vm.upNext !== null ? { ...vm.upNext } : null,
         waiting: { ...vm.waiting },
         wsReconnecting: vm.wsReconnecting
     };
@@ -1278,7 +1312,6 @@ describe('createDomRenderer', () => {
             liveTv: BASE_LIVE_TV,
             mode: 'playback',
             pauseHud: BASE_PAUSE_HUD,
-            playerBackdropUrl: 'https://jf.local/player-bd.jpg',
             rebufferCapsule: BASE_REBUFFER
         });
 
@@ -1562,6 +1595,7 @@ describe('createDomRenderer', () => {
         expect(activeLyric.classList.contains('lyric-enter')).toBe(true);
         expect(queuePanel.classList.contains('d-none')).toBe(true);
 
+        const offsetWidthSpy = vi.spyOn(activeLyric, 'offsetWidth', 'get');
         const removeSpy = vi.spyOn(activeLyric.classList, 'remove');
 
         renderer.render({
@@ -1582,8 +1616,32 @@ describe('createDomRenderer', () => {
                 repeatMode: 'RepeatAll'
             }
         });
+        expect(offsetWidthSpy).not.toHaveBeenCalled();
         expect(removeSpy).toHaveBeenCalledWith('lyric-enter');
+        expect(activeLyric.classList.contains('lyric-enter')).toBe(false);
+        expect(activeLyric.classList.contains('lyric-enter-alt')).toBe(true);
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'music',
+            music: {
+                ...BASE_MUSIC,
+                artworkUrl: 'https://jf.local/album-next.jpg',
+                isBuffering: true,
+                isDimmed: true,
+                isPaused: true,
+                lyrics: {
+                    active: 'Turn on the radio',
+                    next: '',
+                    previous: 'Let the music in tonight',
+                    synced: true
+                },
+                repeatMode: 'RepeatAll'
+            }
+        });
+        expect(offsetWidthSpy).not.toHaveBeenCalled();
         expect(activeLyric.classList.contains('lyric-enter')).toBe(true);
+        expect(activeLyric.classList.contains('lyric-enter-alt')).toBe(false);
         expect(musicContent.classList.contains('is-paused')).toBe(true);
         expect(musicContent.classList.contains('is-dimmed')).toBe(true);
         expect(
@@ -1648,6 +1706,7 @@ describe('createDomRenderer', () => {
         expect(progress.value).toBe(0);
         expect(musicLyrics.classList.contains('d-none')).toBe(true);
         expect(activeLyric.classList.contains('lyric-enter')).toBe(false);
+        expect(activeLyric.classList.contains('lyric-enter-alt')).toBe(false);
         expect(queuePanel.classList.contains('d-none')).toBe(false);
         expect(queueList.children).toHaveLength(2);
         expect(queueList.querySelectorAll('script')).toHaveLength(0);
@@ -2112,16 +2171,31 @@ describe('createDomRenderer', () => {
         const trickplayChapter = getElement('#trickplay-chapter');
         const statsOverlay = getElement('#stats-overlay');
 
-        const accents = ['frost', 'amber', 'green', 'violet', 'red'] as const;
+        const accents: readonly OsdToastAccent[] = [
+            'frost',
+            'amber',
+            'green',
+            'violet',
+            'red'
+        ];
 
         for (const accent of accents) {
+            const osdToast: OsdToastState =
+                accent === 'red'
+                    ? {
+                          accent,
+                          expiresAtMs: BASE_OSD.expiresAtMs,
+                          kind: BASE_OSD.kind,
+                          label: BASE_OSD.label
+                      }
+                    : {
+                          ...BASE_OSD,
+                          accent
+                      };
+
             renderer.render({
                 ...BASE_VM,
-                osdToast: {
-                    ...BASE_OSD,
-                    accent,
-                    ...(accent === 'red' ? { detail: undefined } : {})
-                }
+                osdToast
             });
             expect(osd.classList.contains('d-none')).toBe(false);
             expect(osd.classList.contains(`osd-${accent}`)).toBe(true);
@@ -2787,16 +2861,16 @@ describe('createDomRenderer', () => {
         expect(pauseChapters.classList.contains('d-none')).toBe(false);
         expect(pauseChapters.children).toHaveLength(3);
         expect(pauseChapters.children[0]?.className).toBe('pauseChapterTick');
-        expect((pauseChapters.children[0] as HTMLElement).style.left).toBe(
+        expect(requireHtmlElement(pauseChapters.children[0]).style.left).toBe(
             '10%'
         );
-        expect((pauseChapters.children[0] as HTMLElement).title).toBe(
+        expect(requireHtmlElement(pauseChapters.children[0]).title).toBe(
             'Prologue'
         );
         expect(pauseChapters.children[1]?.className).toBe(
             'pauseChapterTick is-active'
         );
-        expect((pauseChapters.children[2] as HTMLElement).title).toBe('');
+        expect(requireHtmlElement(pauseChapters.children[2]).title).toBe('');
         expect(pauseEndsAt.classList.contains('d-none')).toBe(false);
         expect(pauseEndsAt.textContent).toBe('Ends at 11:42 PM');
         expect(pauseRemaining.classList.contains('d-none')).toBe(false);
@@ -2933,8 +3007,8 @@ describe('createDomRenderer', () => {
         expect(itemsEl.children).toHaveLength(2);
         expect(itemsEl.querySelectorAll('script')).toHaveLength(0);
 
-        const firstCard = itemsEl.children[0] as HTMLButtonElement;
-        const secondCard = itemsEl.children[1] as HTMLButtonElement;
+        const firstCard = requireButtonElement(itemsEl.children[0]);
+        const secondCard = requireButtonElement(itemsEl.children[1]);
 
         expect(firstCard.tagName).toBe('BUTTON');
         expect(firstCard.type).toBe('button');
@@ -3099,7 +3173,6 @@ describe('createDomRenderer', () => {
                 transcodeReasonLabel: 'Transcoding audio: DTS → AAC'
             },
             photo: BASE_PHOTO,
-            playerBackdropUrl: 'https://jf.local/player-bd.jpg',
             rebufferCapsule: BASE_REBUFFER,
             segmentToast: 'Skipped Intro',
             sleepTimerLabel: 'Sleep in 15m',
@@ -3274,7 +3347,6 @@ describe('createDomRenderer', () => {
             osdToast: BASE_OSD,
             pauseHud: BASE_PAUSE_HUD,
             photo: BASE_PHOTO,
-            playerBackdropUrl: 'https://jf.local/p.jpg',
             rebufferCapsule: BASE_REBUFFER,
             segmentToast: 'Skipped Intro',
             stats: BASE_STATS,
@@ -3492,7 +3564,7 @@ describe('createDomRenderer', () => {
         const loadedImg = createdImages[createdImages.length - 1];
         const decodeSpy = vi.fn(() => Promise.resolve());
 
-        if (!loadedImg) {
+        if (loadedImg === undefined) {
             throw new Error('Expected created image');
         }
 
@@ -3514,7 +3586,7 @@ describe('createDomRenderer', () => {
         );
         const rejectImg = createdImages[createdImages.length - 1];
 
-        if (!rejectImg) {
+        if (rejectImg === undefined) {
             throw new Error('Expected created image');
         }
 
@@ -3532,7 +3604,7 @@ describe('createDomRenderer', () => {
         );
         const noDecodeImg = createdImages[createdImages.length - 1];
 
-        if (!noDecodeImg) {
+        if (noDecodeImg === undefined) {
             throw new Error('Expected created image');
         }
 
@@ -3572,7 +3644,7 @@ describe('createDomRenderer', () => {
         );
         const midDecodeImg = createdImages[createdImages.length - 1];
 
-        if (!midDecodeImg) {
+        if (midDecodeImg === undefined) {
             throw new Error('Expected created image');
         }
 
@@ -3588,5 +3660,153 @@ describe('createDomRenderer', () => {
         expect(await midDecodePromise).toBeNull();
         deferred.resolve?.();
         await Promise.resolve();
+    });
+
+    test('stops hidden OLED orbit animations, hides inactive boot/waiting containers, preserves capability classes on dispose, and maintains pause slider ARIA', () => {
+        const renderer = createDomRenderer(document, true);
+        const bootStage = getElement('#boot-stage');
+        const waitingContainer = getElement('#waiting-container');
+        const waitingMeta = getElement('#waiting-meta');
+        const pauseDimmerInner = getElement('.pauseDimmerInner');
+        const pauseTrack = getElement('#pause-progress-track');
+
+        expect(pauseTrack.getAttribute('role')).toBe('slider');
+        expect(pauseTrack.getAttribute('aria-valuemin')).toBe('0');
+        expect(pauseTrack.getAttribute('aria-valuemax')).toBe('100');
+        expect(pauseTrack.getAttribute('aria-valuenow')).toBe('0');
+
+        // Boot mode: #boot-stage visible, #waiting-container hidden, hidden OLED orbits off
+        renderer.render({
+            ...BASE_VM,
+            boot: { stage: 'starting', statusLabel: 'Starting up…' },
+            mode: 'boot'
+        });
+        expect(bootStage.classList.contains('d-none')).toBe(false);
+        expect(waitingContainer.classList.contains('d-none')).toBe(true);
+        expect(waitingMeta.classList.contains('oled-orbit')).toBe(false);
+        expect(pauseDimmerInner.classList.contains('oled-orbit')).toBe(false);
+
+        // Branded idle waiting: #boot-stage visible, #waiting-container hidden, waitingMeta orbit off
+        renderer.render({
+            ...BASE_VM,
+            mode: 'waiting',
+            showAmbientFanart: false
+        });
+        expect(bootStage.classList.contains('d-none')).toBe(false);
+        expect(waitingContainer.classList.contains('d-none')).toBe(true);
+        expect(waitingMeta.classList.contains('oled-orbit')).toBe(false);
+
+        // Ambient fanart waiting: #boot-stage hidden, #waiting-container visible, waitingMeta orbit active
+        renderer.render({
+            ...BASE_VM,
+            ambientMinimalMode: false,
+            mode: 'waiting',
+            showAmbientFanart: true
+        });
+        expect(bootStage.classList.contains('d-none')).toBe(true);
+        expect(waitingContainer.classList.contains('d-none')).toBe(false);
+        expect(waitingMeta.classList.contains('oled-orbit')).toBe(true);
+
+        // Ambient minimal mode stops #waiting-meta oled-orbit while keeping container visible
+        renderer.render({
+            ...BASE_VM,
+            ambientMinimalMode: true,
+            mode: 'waiting',
+            showAmbientFanart: true
+        });
+        expect(bootStage.classList.contains('d-none')).toBe(true);
+        expect(waitingContainer.classList.contains('d-none')).toBe(false);
+        expect(waitingMeta.classList.contains('oled-orbit')).toBe(false);
+
+        // Playback paused (not dimmed): both boot/waiting hidden, dimmer orbit off, slider aria-valuenow synced
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                isDimmed: false,
+                progressPercent: 42.4
+            }
+        });
+        expect(bootStage.classList.contains('d-none')).toBe(true);
+        expect(waitingContainer.classList.contains('d-none')).toBe(true);
+        expect(waitingMeta.classList.contains('oled-orbit')).toBe(false);
+        expect(pauseDimmerInner.classList.contains('oled-orbit')).toBe(false);
+        expect(pauseTrack.getAttribute('aria-valuenow')).toBe('42');
+
+        const ariaSpy = vi.spyOn(pauseTrack, 'setAttribute');
+
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                isDimmed: false,
+                progressPercent: 42.4
+            }
+        });
+        expect(ariaSpy).not.toHaveBeenCalled();
+
+        // Pause dimmer engaged: .pauseDimmerInner activates oled-orbit
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                isDimmed: true,
+                progressPercent: 42.4
+            }
+        });
+        expect(pauseDimmerInner.classList.contains('oled-orbit')).toBe(true);
+
+        // Live TV pause resets slider aria-valuenow to 0
+        renderer.render({
+            ...BASE_VM,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                isDimmed: false,
+                isLive: true,
+                progressPercent: 75
+            }
+        });
+        expect(pauseDimmerInner.classList.contains('oled-orbit')).toBe(false);
+        expect(pauseTrack.getAttribute('aria-valuenow')).toBe('0');
+
+        // Capability classes survive dispose(false) while playback/mode classes are cleared
+        renderer.setDeviceUiCapabilities?.({
+            castLiteOnly: true,
+            dpadInputSupported: true,
+            touchInputSupported: true
+        });
+        renderer.render({
+            ...BASE_VM,
+            hasClientSubtitle: true,
+            mode: 'playback',
+            pauseHud: {
+                ...BASE_PAUSE_HUD,
+                isDimmed: true,
+                progressPercent: 60
+            }
+        });
+        expect(pauseTrack.getAttribute('aria-valuenow')).toBe('60');
+        expect(pauseDimmerInner.classList.contains('oled-orbit')).toBe(true);
+
+        renderer.dispose(false);
+        expect(document.body.classList.contains('waiting')).toBe(true);
+        expect(document.body.classList.contains('playback')).toBe(false);
+        expect(document.body.classList.contains('is-paused')).toBe(false);
+        expect(document.body.classList.contains('is-dimmed')).toBe(false);
+        expect(document.body.classList.contains('has-client-subtitle')).toBe(
+            false
+        );
+        expect(document.body.classList.contains('is-lite')).toBe(true);
+        expect(document.body.classList.contains('is-touch')).toBe(true);
+        expect(document.body.classList.contains('is-dpad')).toBe(true);
+        expect(bootStage.classList.contains('d-none')).toBe(true);
+        expect(waitingContainer.classList.contains('d-none')).toBe(true);
+        expect(waitingMeta.classList.contains('oled-orbit')).toBe(false);
+        expect(pauseDimmerInner.classList.contains('oled-orbit')).toBe(false);
+        expect(pauseTrack.getAttribute('aria-valuenow')).toBe('0');
     });
 });

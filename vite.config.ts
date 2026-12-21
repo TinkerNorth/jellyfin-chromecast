@@ -41,7 +41,9 @@ export default defineConfig({
     base: './',
     build: {
         assetsInlineLimit: 1024,
+        cssTarget: 'chrome90',
         emptyOutDir: true,
+        modulePreload: { polyfill: false },
         outDir: '../dist',
         rolldownOptions: {
             input: {
@@ -49,7 +51,7 @@ export default defineConfig({
                 settings: resolve(import.meta.dirname, 'src/settings.html')
             }
         },
-        target: 'chrome88'
+        target: 'chrome90'
     },
     cacheDir: '../node_modules/.vite',
     plugins: [minifyBuiltHtml()],

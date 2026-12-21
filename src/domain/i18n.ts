@@ -1,3 +1,5 @@
+import { readOwnProperty } from './guards';
+
 export type SupportedLocale = 'de' | 'en' | 'es' | 'fr';
 
 export type MessageKey =
@@ -9,7 +11,6 @@ export type MessageKey =
     | 'breadcrumbsTitle'
     | 'bufferingAudio'
     | 'bufferingVideo'
-    | 'captionsLabel'
     | 'chapterNext'
     | 'chapterPrevious'
     | 'cinemaIntroUpNext'
@@ -40,12 +41,9 @@ export type MessageKey =
     | 'loadingPhoto'
     | 'loadingVideo'
     | 'mutedBadge'
-    | 'noControllerConnected'
     | 'optimizingStream'
     | 'pausedBadge'
-    | 'pauseLabel'
     | 'playbackRecovered'
-    | 'playLabel'
     | 'readyToCast'
     | 'reconnectingJellyfin'
     | 'remainingTime'
@@ -55,10 +53,8 @@ export type MessageKey =
     | 'retryingIn'
     | 'returningToAmbient'
     | 'shuffleOn'
-    | 'shuttingDown'
     | 'skipOutro'
     | 'skippedCommercial'
-    | 'skippedCredits'
     | 'skippedIntro'
     | 'skippedPreview'
     | 'skippedRecap'
@@ -111,7 +107,6 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             breadcrumbsTitle: 'Letzte Ereignisse',
             bufferingAudio: 'Audio wird gepuffert…',
             bufferingVideo: 'Wird gepuffert…',
-            captionsLabel: 'Untertitel',
             chapterNext: 'Nächstes Kapitel',
             chapterPrevious: 'Vorheriges Kapitel',
             cinemaIntroUpNext: 'Kino-Intro · Als Nächstes: {title}',
@@ -151,13 +146,9 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             loadingPhoto: 'Foto wird geladen…',
             loadingVideo: 'Video wird geladen…',
             mutedBadge: 'Stumm',
-            noControllerConnected:
-                'Keine Steuerung verbunden · Bereit zum Verbinden',
             optimizingStream: 'Stream wird für diesen TV optimiert…',
             pausedBadge: 'Pausiert',
-            pauseLabel: 'Pausiert',
             playbackRecovered: 'Wiedergabe für diesen TV optimiert',
-            playLabel: 'Wiedergabe',
             readyToCast: 'Bereit zum Streamen',
             reconnectingJellyfin:
                 'Verbindung zu Jellyfin wird wiederhergestellt…',
@@ -169,10 +160,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
                 'Automatischer Neuversuch in {seconds}s… (Versuch {attempt} von {max})',
             returningToAmbient: 'Zurück zum Ruhebildschirm in {seconds}s',
             shuffleOn: 'Wiedergabeliste gemischt',
-            shuttingDown: 'Jellyfin wird beendet…',
             skipOutro: 'Abspann wird übersprungen',
             skippedCommercial: 'Werbung übersprungen',
-            skippedCredits: 'Abspann übersprungen',
             skippedIntro: 'Intro übersprungen',
             skippedPreview: 'Vorschau übersprungen',
             skippedRecap: 'Rückblick übersprungen',
@@ -221,7 +210,6 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             breadcrumbsTitle: 'Recent events',
             bufferingAudio: 'Buffering audio…',
             bufferingVideo: 'Buffering…',
-            captionsLabel: 'Subtitles',
             chapterNext: 'Next chapter',
             chapterPrevious: 'Previous chapter',
             cinemaIntroUpNext: 'Cinema Intro · Up next: {title}',
@@ -257,13 +245,9 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             loadingPhoto: 'Loading photo…',
             loadingVideo: 'Loading video…',
             mutedBadge: 'Muted',
-            noControllerConnected:
-                'No controller connected · Ready to reconnect',
             optimizingStream: 'Optimizing stream for this TV…',
             pausedBadge: 'Paused',
-            pauseLabel: 'Paused',
             playbackRecovered: 'Playback optimized for this TV',
-            playLabel: 'Playing',
             readyToCast: 'Ready to cast',
             reconnectingJellyfin: 'Reconnecting to Jellyfin…',
             remainingTime: '{time} remaining',
@@ -274,10 +258,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
                 'Retrying automatically in {seconds}s… (Attempt {attempt} of {max})',
             returningToAmbient: 'Returning to ambient screen in {seconds}s',
             shuffleOn: 'Queue Shuffled',
-            shuttingDown: 'Closing Jellyfin…',
             skipOutro: 'Skipping credits',
             skippedCommercial: 'Skipped Ad',
-            skippedCredits: 'Skipped Credits',
             skippedIntro: 'Skipped Intro',
             skippedPreview: 'Skipped Preview',
             skippedRecap: 'Skipped Recap',
@@ -326,7 +308,6 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             breadcrumbsTitle: 'Eventos recientes',
             bufferingAudio: 'Cargando audio…',
             bufferingVideo: 'Cargando…',
-            captionsLabel: 'Subtítulos',
             chapterNext: 'Siguiente capítulo',
             chapterPrevious: 'Capítulo anterior',
             cinemaIntroUpNext: 'Intro de cine · A continuación: {title}',
@@ -365,13 +346,9 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             loadingPhoto: 'Cargando foto…',
             loadingVideo: 'Cargando video…',
             mutedBadge: 'Silenciado',
-            noControllerConnected:
-                'Sin control conectado · Listo para reconectar',
             optimizingStream: 'Optimizando transmisión para este TV…',
             pausedBadge: 'En pausa',
-            pauseLabel: 'En pausa',
             playbackRecovered: 'Reproducción optimizada para este TV',
-            playLabel: 'Reproduciendo',
             readyToCast: 'Listo para transmitir',
             reconnectingJellyfin: 'Reconectando con Jellyfin…',
             remainingTime: '{time} restantes',
@@ -383,10 +360,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             returningToAmbient:
                 'Volviendo a la pantalla ambiente en {seconds}s',
             shuffleOn: 'Cola mezclada',
-            shuttingDown: 'Cerrando Jellyfin…',
             skipOutro: 'Saltando créditos',
             skippedCommercial: 'Anuncio omitido',
-            skippedCredits: 'Créditos omitidos',
             skippedIntro: 'Intro omitida',
             skippedPreview: 'Avance omitido',
             skippedRecap: 'Resumen omitido',
@@ -435,7 +410,6 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             breadcrumbsTitle: 'Événements récents',
             bufferingAudio: 'Mise en mémoire tampon audio…',
             bufferingVideo: 'Mise en mémoire tampon…',
-            captionsLabel: 'Sous-titres',
             chapterNext: 'Chapitre suivant',
             chapterPrevious: 'Chapitre précédent',
             cinemaIntroUpNext: 'Intro cinéma · À suivre : {title}',
@@ -472,12 +446,9 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
             loadingPhoto: 'Chargement de la photo…',
             loadingVideo: 'Chargement de la vidéo…',
             mutedBadge: 'Muet',
-            noControllerConnected: 'Aucune télécommande · Prêt à reconnecter',
             optimizingStream: 'Optimisation du flux pour ce TV…',
             pausedBadge: 'En pause',
-            pauseLabel: 'En pause',
             playbackRecovered: 'Lecture optimisée pour ce TV',
-            playLabel: 'En lecture',
             readyToCast: 'Prêt à diffuser',
             reconnectingJellyfin: 'Reconnexion à Jellyfin…',
             remainingTime: '{time} restantes',
@@ -488,10 +459,8 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
                 'Nouvelle tentative dans {seconds}s… (Essai {attempt} sur {max})',
             returningToAmbient: 'Retour à l’écran ambiant dans {seconds}s',
             shuffleOn: 'File mélangée',
-            shuttingDown: 'Fermeture de Jellyfin…',
             skipOutro: 'Générique de fin ignoré',
             skippedCommercial: 'Publicité ignorée',
-            skippedCredits: 'Générique ignoré',
             skippedIntro: 'Intro ignorée',
             skippedPreview: 'Aperçu ignoré',
             skippedRecap: 'Résumé ignoré',
@@ -533,6 +502,75 @@ const MESSAGES: Readonly<Record<SupportedLocale, MessageCatalog>> =
         })
     });
 
+const MAX_DATE_FORMATTER_CACHE_SIZE = 32;
+const CLOCK_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>();
+const AMBIENT_DATE_FORMATTER_CACHE = new Map<
+    SupportedLocale,
+    Intl.DateTimeFormat
+>();
+
+/**
+ * Retrieve or construct a cached clock Intl.DateTimeFormat for a locale and 12h/24h mode.
+ * @param localeKey - Validated BCP-47 locale tag.
+ * @param use24h - True for 24-hour (h23) formatting, false for 12-hour (h12).
+ * @returns Memoized Intl.DateTimeFormat instance.
+ */
+function getClockFormatter(
+    localeKey: string,
+    use24h: boolean
+): Intl.DateTimeFormat {
+    const cacheKey = `${localeKey}|${use24h ? '24' : '12'}`;
+    const cached = CLOCK_FORMATTER_CACHE.get(cacheKey);
+
+    if (cached !== undefined) {
+        return cached;
+    }
+
+    const options: Intl.DateTimeFormatOptions = {
+        hour: use24h ? '2-digit' : 'numeric',
+        hourCycle: use24h ? 'h23' : 'h12',
+        minute: '2-digit'
+    };
+    let formatter: Intl.DateTimeFormat;
+
+    try {
+        formatter = new Intl.DateTimeFormat(localeKey, options);
+    } catch {
+        formatter = new Intl.DateTimeFormat(resolveLocale(localeKey), options);
+    }
+
+    if (CLOCK_FORMATTER_CACHE.size >= MAX_DATE_FORMATTER_CACHE_SIZE) {
+        CLOCK_FORMATTER_CACHE.clear();
+    }
+
+    CLOCK_FORMATTER_CACHE.set(cacheKey, formatter);
+
+    return formatter;
+}
+
+/**
+ * Retrieve or construct a cached ambient short-date Intl.DateTimeFormat for a supported locale.
+ * @param locale - Supported locale code.
+ * @returns Memoized Intl.DateTimeFormat instance.
+ */
+function getAmbientDateFormatter(locale: SupportedLocale): Intl.DateTimeFormat {
+    const cached = AMBIENT_DATE_FORMATTER_CACHE.get(locale);
+
+    if (cached !== undefined) {
+        return cached;
+    }
+
+    const formatter = new Intl.DateTimeFormat(locale, {
+        day: 'numeric',
+        month: 'short',
+        weekday: 'short'
+    });
+
+    AMBIENT_DATE_FORMATTER_CACHE.set(locale, formatter);
+
+    return formatter;
+}
+
 /**
  * Normalize an arbitrary BCP-47 or underscore locale identifier into a supported locale.
  * @param preferredLocale - Optional locale tag such as 'fr-CA', 'es-MX', or 'de-AT'.
@@ -565,21 +603,19 @@ export function t(
 ): string {
     const template = MESSAGES[locale][key];
 
-    if (!params) {
+    if (params === undefined) {
         return template;
     }
 
     return template.replace(/\{(\w+)\}/g, (match, name: string) => {
-        const value = Object.prototype.hasOwnProperty.call(params, name)
-            ? params[name]
-            : undefined;
+        const value = readOwnProperty(params, name);
 
         return value !== undefined ? String(value) : match;
     });
 }
 
 /**
- * Format an epoch millisecond timestamp as a locale-aware clock label using Intl.DateTimeFormat.
+ * Format an epoch millisecond timestamp as a locale-aware clock label using memoized Intl.DateTimeFormat instances.
  * @param dateMs - Epoch timestamp in milliseconds.
  * @param use24h - True for 24-hour (h23) formatting, false for 12-hour (h12) formatting.
  * @param locale - Optional BCP-47 locale tag (defaults to 'en' when blank or invalid).
@@ -596,27 +632,10 @@ export function formatLocaleClock(
         return '';
     }
 
-    const options: Intl.DateTimeFormatOptions = {
-        hour: use24h ? '2-digit' : 'numeric',
-        hourCycle: use24h ? 'h23' : 'h12',
-        minute: '2-digit'
-    };
-    const requestedLocale = locale?.trim().replace(/_/g, '-');
+    const requestedLocale = locale?.trim().replace(/_/g, '-') ?? '';
+    const localeKey = requestedLocale.length > 0 ? requestedLocale : 'en';
 
-    if (requestedLocale) {
-        try {
-            return new Intl.DateTimeFormat(requestedLocale, options).format(
-                date
-            );
-        } catch {
-            return new Intl.DateTimeFormat(
-                resolveLocale(requestedLocale),
-                options
-            ).format(date);
-        }
-    }
-
-    return new Intl.DateTimeFormat('en', options).format(date);
+    return getClockFormatter(localeKey, use24h).format(date);
 }
 
 /**
@@ -635,9 +654,5 @@ export function formatAmbientDate(
         return '';
     }
 
-    return new Intl.DateTimeFormat(locale, {
-        day: 'numeric',
-        month: 'short',
-        weekday: 'short'
-    }).format(date);
+    return getAmbientDateFormatter(locale).format(date);
 }

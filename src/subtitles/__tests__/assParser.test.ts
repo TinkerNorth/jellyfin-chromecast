@@ -83,7 +83,7 @@ describe('parseAssSubtitles', () => {
         expect(doc.scaledBorderAndShadow).toBe(false);
         expect(doc.hasAnimatedCues).toBe(false);
 
-        const defaultStyle = doc.styles['Default'];
+        const defaultStyle = doc.styles.get('Default');
 
         expect(defaultStyle).toBeDefined();
         expect(Object.isFrozen(defaultStyle)).toBe(true);
@@ -112,7 +112,7 @@ describe('parseAssSubtitles', () => {
             underline: true
         });
 
-        const boxedStyle = doc.styles['Boxed'];
+        const boxedStyle = doc.styles.get('Boxed');
 
         expect(boxedStyle?.borderStyle).toBe(3);
         expect(boxedStyle?.alignment).toBe(2);
@@ -127,6 +127,44 @@ describe('parseAssSubtitles', () => {
         expect(doc.cues[1]?.marginL).toBe(100);
         expect(doc.cues[2]?.styleName).toBe('Default');
         expect(doc.cues[2]?.startSec).toBeCloseTo(62.125, 5);
+    });
+
+    test('prevents prototype-chain lookups and pollution for untrusted style, alignment, and wrapStyle names', () => {
+        const script = [
+            '[Script Info]',
+            'WrapStyle: constructor',
+            'WrapStyle: toString',
+            '[V4+ Styles]',
+            'Format: Name, Fontname, Fontsize, Alignment',
+            'Style: Default, Arial, 24, valueOf',
+            'Style: __proto__, Courier, 32, toString',
+            '[Events]',
+            'Format: Start, End, Style, Text',
+            'Dialogue: 0:00:01.00,0:00:03.00,toString,{\\rconstructor\\anvalueOf}SafeProtoFallback',
+            'Dialogue: 0:00:04.00,0:00:06.00,__proto__,ExplicitProtoStyle'
+        ].join('\n');
+
+        const doc = parseAssSubtitles(script);
+
+        expect(doc.wrapStyle).toBe(0);
+        expect(doc.styles.get('toString')).toBeUndefined();
+        expect(doc.styles.get('constructor')).toBeUndefined();
+        expect(doc.styles.get('__proto__')?.fontName).toBe('Courier');
+        expect(doc.styles.get('Default')?.alignment).toBe(2);
+        expect(Object.prototype).not.toHaveProperty('fontName');
+
+        const fallbackCue = requireDefined(doc.cues[0]);
+
+        expect(fallbackCue.styleName).toBe('Default');
+        expect(fallbackCue.alignment).toBe(2);
+        expect(fallbackCue.spans[0]?.fontName).toBe('Arial');
+        expect(fallbackCue.spans[0]?.fontSize).toBe(24);
+
+        const protoStyleCue = requireDefined(doc.cues[1]);
+
+        expect(protoStyleCue.styleName).toBe('__proto__');
+        expect(protoStyleCue.alignment).toBe(2);
+        expect(protoStyleCue.spans[0]?.fontName).toBe('Courier');
     });
 
     test('parses ScaledBorderAndShadow yes/1/0, legacy [V4 Styles] alignment conversion, and decimal colors', () => {
@@ -159,20 +197,24 @@ describe('parseAssSubtitles', () => {
         expect(doc.playResY).toBe(288);
         expect(doc.scaledBorderAndShadow).toBe(true);
         expect(doc.wrapStyle).toBe(0);
-        expect(doc.styles['BotL']?.primaryColor).toBe('rgba(255, 255, 255, 1)');
-        expect(doc.styles['BotL']?.alignment).toBe(1);
-        expect(doc.styles['BotC']?.primaryColor).toBe('rgba(255, 0, 0, 1)');
-        expect(doc.styles['BotR']?.primaryColor).toBe('rgba(0, 255, 0, 1)');
-        expect(doc.styles['TopL']?.primaryColor).toBe('rgba(0, 0, 255, 1)');
-        expect(doc.styles['TopL']?.alignment).toBe(7);
-        expect(doc.styles['TopC']?.primaryColor).toBe('rgba(255, 255, 255, 0)');
-        expect(doc.styles['TopC']?.alignment).toBe(8);
-        expect(doc.styles['TopR']?.alignment).toBe(9);
-        expect(doc.styles['MidL']?.alignment).toBe(4);
-        expect(doc.styles['MidC']?.alignment).toBe(5);
-        expect(doc.styles['MidR']?.alignment).toBe(6);
-        expect(doc.styles['BadAlign']?.alignment).toBe(2);
-        expect(doc.styles['MissingAlign']?.alignment).toBe(2);
+        expect(doc.styles.get('BotL')?.primaryColor).toBe(
+            'rgba(255, 255, 255, 1)'
+        );
+        expect(doc.styles.get('BotL')?.alignment).toBe(1);
+        expect(doc.styles.get('BotC')?.primaryColor).toBe('rgba(255, 0, 0, 1)');
+        expect(doc.styles.get('BotR')?.primaryColor).toBe('rgba(0, 255, 0, 1)');
+        expect(doc.styles.get('TopL')?.primaryColor).toBe('rgba(0, 0, 255, 1)');
+        expect(doc.styles.get('TopL')?.alignment).toBe(7);
+        expect(doc.styles.get('TopC')?.primaryColor).toBe(
+            'rgba(255, 255, 255, 0)'
+        );
+        expect(doc.styles.get('TopC')?.alignment).toBe(8);
+        expect(doc.styles.get('TopR')?.alignment).toBe(9);
+        expect(doc.styles.get('MidL')?.alignment).toBe(4);
+        expect(doc.styles.get('MidC')?.alignment).toBe(5);
+        expect(doc.styles.get('MidR')?.alignment).toBe(6);
+        expect(doc.styles.get('BadAlign')?.alignment).toBe(2);
+        expect(doc.styles.get('MissingAlign')?.alignment).toBe(2);
     });
 
     test('fixes \\t(...) nested-tag corruption, preserves alpha on 6-hex \\c, handles unclosed braces, and supports all ASS/SSA tags', () => {
@@ -185,7 +227,7 @@ describe('parseAssSubtitles', () => {
             'Format: Layer, Start, End, Style, Text',
             'Dialogue: 0,0:00:01.00,0:00:06.00,Default,{\\t(0,500,\\alpha&HFF&)\\c&H0000FF&\\2c&HFF0000&\\3c&H00FF00&\\4c&H80112233&\\1a&H40&\\2a&H80&\\3a&HC0&\\4a&HFF&\\fnCourier New\\fs40\\fscx125\\fscy75\\fsp3.5\\frz30\\bord5\\shad4\\b1\\i1\\u1\\s1\\clip(100,200,50,100)}First{\\c\\1c&H00FF00&\\2c\\3c\\4c\\1a\\2a\\3a\\4a\\alpha\\fn\\fs\\fscx\\fscy\\fsp\\frz\\fr\\bord\\shad\\b\\i\\u\\s}Reset{\\r*Alt}AltSpan{\\r}BackToBase{\\rMissing}FallbackBase',
             'Dialogue: 0,0:00:02.00,0:00:05.00,Default,{\\a6\\iclip(10,20,30,40)\\fr-15\\pos(100,200)\\move(10,20,110,220,500,1500)\\fad(200,300)\\fade(255,0,128,0,500,2000,2500)}Literal {unclosed brace survives\\NLine\\nTwo\\hNBSP',
-            'Dialogue: 0,0:00:03.00,0:00:04.00,Default,{\\blur3\\pos(100)\\pos(10,)\\pos(a,b)\\move(1,2,3)\\fad(-10,50)\\fad(bad)\\fade(1,2,3)\\clip(m 0 0 l 5 5)\\an0\\a99\\alphaZZ\\1aZZ\\1cZZ\\2cZZ\\3cZZ\\4cZZ\\fs0\\t(noSlash)\\t(a,\\fs30)\\t(1,2,3,4,\\fs30)\\t(0,\\fs30)\\t(\\blur2\\fs0\\alphaZZ\\1aZZ\\cZZ\\3cZZ)}Safe{\\p1}m 0 0 l 50 50{unclosed inside drawing',
+            'Dialogue: 0,0:00:03.00,0:00:04.00,Default,{\\blur3\\org(10,20)\\pos(100)\\pos(10,)\\pos(a,b)\\move(1,2,3)\\fad(-10,50)\\fad(bad)\\fade(1,2,3)\\clip(m 0 0 l 5 5)\\an0\\a99\\alphaZZ\\1aZZ\\1cZZ\\2cZZ\\3cZZ\\4cZZ\\fs0\\i0\\u0\\s0\\t(noSlash)\\t(a,\\fs30)\\t(1,2,3,4,\\fs30)\\t(0,\\fs30)\\t(\\blur2\\fs0\\alphaZZ\\1aZZ\\cZZ\\3cZZ)}Safe{\\p1}m 0 0 l 50 50{unclosed inside drawing',
             'Dialogue: 0,0:00:04.00,0:00:05.00,Default,{\\k50}Hel{\\K40}lo {\\kf30}Wo{\\ko20}rld',
             'Dialogue: 0,0:00:05.00,0:00:06.00,Default,{\\t(0,500\\fs42)}NoCommaTransform'
         ].join('\r');
@@ -313,16 +355,20 @@ describe('parseAssSubtitles', () => {
         ]);
     });
 
-    test('skips malformed lines, directives before Format headers, invalid timestamps, and drawing-only lines', () => {
+    test('skips malformed lines, directives before Format headers, out-of-range timestamps, and drawing-only lines', () => {
         const script = [
             '[V4+ Styles]',
             'Style: IgnoredBeforeFormat, Arial, 20',
+            'Format: Fontname, Fontsize',
+            'Style: MissingNameColumn, 20',
             'UnknownDirective: value',
             '[Events]',
             'Dialogue: 0,0:00:01.00,0:00:02.00,Default,Ignored before Format',
             'Format: Layer, Start, End, Text',
             'Comment: 0,0:00:01.00,0:00:02.00,Comment line skipped',
             'Dialogue: 0,badtime,0:00:02.00,Bad start',
+            'Dialogue: 0,0:60:00.00,0:61:00.00,Invalid minutes >= 60',
+            'Dialogue: 0,0:00:60.00,0:01:05.00,Invalid seconds >= 60',
             'Dialogue: 0,0:00:02.00,0:00:01.00,End before start',
             'Dialogue: 0,0:00:02.00,0:00:02.00,Zero duration',
             'Dialogue: 0,0:00:01.00',
@@ -333,7 +379,7 @@ describe('parseAssSubtitles', () => {
 
         const doc = parseAssSubtitles(script);
 
-        expect(Object.keys(doc.styles)).toEqual([]);
+        expect(doc.styles.size).toBe(0);
         expect(doc.cues).toHaveLength(1);
         expect(doc.cues[0]?.text).toBe('Valid line');
     });

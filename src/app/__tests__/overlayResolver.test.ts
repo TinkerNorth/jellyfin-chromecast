@@ -645,7 +645,7 @@ describe('overlayResolver', () => {
 
         use24h = true;
         resolver.refreshClock();
-        expect(events.at(-1)).toStrictEqual({
+        expect(events[events.length - 1]).toStrictEqual({
             formattedTime: formatClockTime(now, true),
             type: 'ClockTick'
         });
@@ -660,7 +660,7 @@ describe('overlayResolver', () => {
         now += 15_000;
         await vi.advanceTimersByTimeAsync(1);
         expect(events).toHaveLength(4);
-        expect(events.at(-1)).toStrictEqual({
+        expect(events[events.length - 1]).toStrictEqual({
             formattedTime: formatClockTime(now, true),
             type: 'ClockTick'
         });
@@ -673,7 +673,7 @@ describe('overlayResolver', () => {
         idle = true;
         resolver.refreshClock();
         expect(events).toHaveLength(5);
-        expect(events.at(-1)).toStrictEqual({
+        expect(events[events.length - 1]).toStrictEqual({
             formattedTime: formatClockTime(now, true),
             type: 'ClockTick'
         });
@@ -1293,5 +1293,86 @@ describe('overlayResolver', () => {
         resolveSlow?.([movieWithPoster]);
         await disposedBrowse;
         expect(events).toHaveLength(3);
+    });
+
+    test('chains setTimeout after fetchWaitingBackdrop settles so slow networks never starve or cancel in-flight fetches', async () => {
+        vi.useFakeTimers();
+
+        const events: ReceiverEvent[] = [];
+        let now = Date.UTC(2026, 0, 1, 15, 0);
+        let fetchSignal: AbortSignal | undefined;
+        let resolveSlowPreload: ((url: string | null) => void) | undefined;
+        let preloadCalls = 0;
+
+        const client = createMockClient({
+            getAmbientItems: vi.fn(
+                (
+                    _source: unknown,
+                    _userId: string | null,
+                    signal?: AbortSignal
+                ) => {
+                    fetchSignal = signal;
+
+                    return Promise.resolve([RESUME_EPISODE, RESUME_MOVIE]);
+                }
+            )
+        });
+        const preloadImage = vi.fn((url: string | null) => {
+            preloadCalls += 1;
+
+            if (preloadCalls === 1) {
+                return new Promise<string | null>((resolve) => {
+                    resolveSlowPreload = resolve;
+                });
+            }
+
+            return Promise.resolve(url);
+        });
+
+        const resolver = createOverlayResolver({
+            dispatch: (event) => {
+                events.push(event);
+            },
+            getClient: () => client,
+            getClock24h: () => false,
+            getDisplaySupported: () => true,
+            isDisposed: () => false,
+            isIdle: () => true,
+            nowMs: () => now,
+            preloadImage
+        });
+
+        resolver.startWaitingBackdropRotation();
+        await flushMicrotasks();
+        expect(preloadCalls).toBe(1);
+
+        // Advance well past BACKDROP_ROTATION_MS (45s > 30s): in-flight fetch must NOT be cancelled or overlapped
+        now += 45_000;
+        await vi.advanceTimersByTimeAsync(45_000);
+        expect(fetchSignal?.aborted).toBe(false);
+        expect(preloadCalls).toBe(1);
+        expect(events).toHaveLength(0);
+
+        // Slow preload finally completes -> dispatches backdrop and ONLY NOW arms the next 30s timeout
+        resolveSlowPreload?.('https://jf.example/slow-1.jpg');
+        await flushMicrotasks();
+        expect(events).toHaveLength(1);
+        expect(events[0]).toMatchObject({
+            backdrop: { imageUrl: 'https://jf.example/slow-1.jpg' },
+            type: 'WaitingBackdropLoaded'
+        });
+
+        // 29.999s after settlement: second rotation has NOT fired yet
+        now += BACKDROP_ROTATION_MS - 1;
+        await vi.advanceTimersByTimeAsync(BACKDROP_ROTATION_MS - 1);
+        expect(preloadCalls).toBe(1);
+
+        // At 30.000s after settlement: second rotation fires cleanly
+        now += 1;
+        await vi.advanceTimersByTimeAsync(1);
+        expect(preloadCalls).toBe(2);
+        expect(events).toHaveLength(2);
+
+        resolver.stopAll();
     });
 });

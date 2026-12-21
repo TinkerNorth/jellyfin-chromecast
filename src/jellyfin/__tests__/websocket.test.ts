@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import type { JellyfinAuthContext } from '../client';
+import type { JellyfinAuthContext } from '../../domain/serverUrl';
+import { FakeWebSocket } from '../../test/fakeWebSocket';
 import type {
     GeneralCommandData,
     PlayRequestData,
@@ -10,11 +11,9 @@ import type {
 import {
     buildWebSocketUrl,
     createJellyfinWebSocket,
-    type WebSocketConnectionStatus,
-    type WebSocketEventListener,
-    type WebSocketEventType,
-    type WebSocketLike
+    type WebSocketConnectionStatus
 } from '../websocket';
+import { parseGeneralCommandData } from '../wsParsers';
 
 const AUTH_A: JellyfinAuthContext = Object.freeze({
     accessToken: 'token-1',
@@ -32,156 +31,24 @@ const AUTH_B: JellyfinAuthContext = Object.freeze({
     serverAddress: 'http://192.168.1.50:8096/jellyfin'
 });
 
+let capturedGlobalSockets: FakeWebSocket[] = [];
+
 /**
- * Deterministic in-memory WebSocketLike fake for lifecycle, timer, and listener leak tests.
+ * Global WebSocket test double capturing constructed instances at module top-level.
  */
-class FakeWebSocket implements WebSocketLike {
-    public closeCalls = 0;
-    public readyState = 0;
-    public readonly sent: string[] = [];
-    public throwOnClose = false;
-    public throwOnSend = false;
-    public readonly url: string;
-    private readonly listeners = new Map<
-        WebSocketEventType,
-        Set<WebSocketEventListener>
-    >();
-
+class StubGlobalWebSocket extends FakeWebSocket {
     /**
-     * Construct a FakeWebSocket capturing the requested connection URL.
-     * @param url - WebSocket URL passed to the factory.
+     * Register each created socket in the module capture array.
+     * @param url - WebSocket connection URL.
      */
-    constructor(url: string) {
-        this.url = url;
-    }
-
-    /**
-     * Register an event listener for the given WebSocket event type.
-     * @param type - Event type.
-     * @param listener - Callback to register.
-     */
-    public addEventListener(
-        type: WebSocketEventType,
-        listener: WebSocketEventListener
-    ): void {
-        let set = this.listeners.get(type);
-
-        if (!set) {
-            set = new Set();
-            this.listeners.set(type, set);
-        }
-
-        set.add(listener);
-    }
-
-    /**
-     * Unregister an event listener for the given WebSocket event type.
-     * @param type - Event type.
-     * @param listener - Callback to remove.
-     */
-    public removeEventListener(
-        type: WebSocketEventType,
-        listener: WebSocketEventListener
-    ): void {
-        this.listeners.get(type)?.delete(listener);
-    }
-
-    /**
-     * Record a sent frame or throw when configured to simulate send failure.
-     * @param data - Outgoing WebSocket text frame.
-     */
-    public send(data: string): void {
-        if (this.throwOnSend) {
-            throw new Error('Socket send failed');
-        }
-
-        this.sent.push(data);
-    }
-
-    /**
-     * Transition to CLOSED state or throw when configured to simulate close failure.
-     */
-    public close(): void {
-        this.closeCalls += 1;
-        this.readyState = 3;
-
-        if (this.throwOnClose) {
-            throw new Error('Socket close failed');
-        }
-    }
-
-    /**
-     * Transition to OPEN and dispatch the open event.
-     */
-    public emitOpen(): void {
-        this.readyState = 1;
-        this.dispatch('open', {});
-    }
-
-    /**
-     * Dispatch a message event carrying the provided payload string.
-     * @param data - Raw message string.
-     */
-    public emitMessage(data: string): void {
-        this.dispatch('message', { data });
-    }
-
-    /**
-     * Dispatch an arbitrary raw event payload to message listeners.
-     * @param event - Arbitrary event value.
-     */
-    public emitRawMessage(event: unknown): void {
-        this.dispatch('message', event);
-    }
-
-    /**
-     * Dispatch an error event.
-     */
-    public emitError(): void {
-        this.dispatch('error', {});
-    }
-
-    /**
-     * Transition to CLOSED and dispatch a close event.
-     */
-    public emitClose(): void {
-        this.readyState = 3;
-        this.dispatch('close', {});
-    }
-
-    /**
-     * Count all currently attached event listeners across every event type.
-     * @returns Total attached listener count.
-     */
-    public totalListeners(): number {
-        let count = 0;
-
-        for (const set of this.listeners.values()) {
-            count += set.size;
-        }
-
-        return count;
-    }
-
-    /**
-     * Invoke registered listeners for an event type.
-     * @param type - Event type to dispatch.
-     * @param event - Event payload.
-     */
-    private dispatch(type: WebSocketEventType, event: unknown): void {
-        const set = this.listeners.get(type);
-
-        if (!set) {
-            return;
-        }
-
-        for (const listener of [...set]) {
-            listener(event);
-        }
+    public constructor(url: string) {
+        super(url);
+        capturedGlobalSockets.push(this);
     }
 }
 
 afterEach(() => {
+    capturedGlobalSockets = [];
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -279,7 +146,6 @@ describe('buildWebSocketUrl', () => {
             'wss://jellyfin.example/socket?ApiKey=tok&deviceId=dev-1&client=Chromecast&device=Sal%C3%B3n%20TV%20%2F%204K%2B&version=4.5.1-beta'
         );
 
-        // Partial identity & blank fields omitted cleanly
         expect(
             buildWebSocketUrl('https://jellyfin.example', 'tok', 'dev-1', {
                 client: '   ',
@@ -323,22 +189,7 @@ describe('buildWebSocketUrl', () => {
 
 describe('createJellyfinWebSocket', () => {
     test('uses default global WebSocket constructor when createWebSocket is omitted', () => {
-        const created: FakeWebSocket[] = [];
-
-        /**
-         * Global WebSocket test double capturing constructed instances.
-         */
-        class StubGlobalWebSocket extends FakeWebSocket {
-            /**
-             * Register each created socket in the test capture array.
-             * @param url - WebSocket connection URL.
-             */
-            constructor(url: string) {
-                super(url);
-                created.push(this);
-            }
-        }
-
+        capturedGlobalSockets = [];
         vi.stubGlobal('WebSocket', StubGlobalWebSocket);
 
         const client = createJellyfinWebSocket({ handlers: {} });
@@ -347,18 +198,18 @@ describe('createJellyfinWebSocket', () => {
         expect(client.isConnected()).toBe(false);
 
         client.connect(AUTH_A);
-        expect(created).toHaveLength(1);
-        expect(created[0]?.url).toBe(
+        expect(capturedGlobalSockets).toHaveLength(1);
+        expect(capturedGlobalSockets[0]?.url).toBe(
             'wss://jellyfin.example/socket?ApiKey=token-1&deviceId=device-1&client=Chromecast&device=Living%20Room&version=4.2.0'
         );
         expect(client.isConnected()).toBe(false);
 
-        created[0]?.emitOpen();
+        capturedGlobalSockets[0]?.emitOpen();
         expect(client.isConnected()).toBe(true);
 
         client.dispose();
         expect(client.isConnected()).toBe(false);
-        expect(created[0]?.totalListeners()).toBe(0);
+        expect(capturedGlobalSockets[0]?.totalListeners()).toBe(0);
     });
 
     test('deduplicates connect calls for identical credentials while connecting or open, and reconnects when credentials change or after disconnect', () => {
@@ -391,7 +242,6 @@ describe('createJellyfinWebSocket', () => {
             'ws://192.168.1.50:8096/jellyfin/socket?ApiKey=token-2&deviceId=device-2&client=Chromecast&device=Bedroom&version=4.2.0'
         );
 
-        // Updating deviceName or clientVersion triggers a clean reconnect with updated identity params
         sockets[1]?.emitOpen();
         client.connect({ ...AUTH_B, deviceName: 'Master Bedroom' });
         expect(sockets).toHaveLength(3);
@@ -507,14 +357,14 @@ describe('createJellyfinWebSocket', () => {
         await vi.advanceTimersByTimeAsync(30_000);
         expect(first?.sent).toHaveLength(10);
 
-        if (first) {
+        if (first !== undefined) {
             first.throwOnSend = true;
         }
 
         await vi.advanceTimersByTimeAsync(30_000);
         expect(first?.sent).toHaveLength(10);
 
-        if (first) {
+        if (first !== undefined) {
             first.throwOnSend = false;
             first.readyState = 2;
         }
@@ -526,7 +376,7 @@ describe('createJellyfinWebSocket', () => {
         expect(vi.getTimerCount()).toBe(0);
     });
 
-    test('dispatches Playstate, Play, GeneralCommand, SyncPlayCommand, and SyncPlayGroupUpdate while ignoring malformed or unknown frames', () => {
+    test('validates and dispatches Playstate, Play, GeneralCommand, SyncPlayCommand, and SyncPlayGroupUpdate while stripping invalid fields', () => {
         const playstateEvents: PlaystateRequestData[] = [];
         const playEvents: PlayRequestData[] = [];
         const generalEvents: GeneralCommandData[] = [];
@@ -589,13 +439,77 @@ describe('createJellyfinWebSocket', () => {
         );
         ws?.emitMessage(
             JSON.stringify({
+                Data: {
+                    Command: 'InvalidCommand',
+                    ControllingUserId: null,
+                    SeekPositionTicks: null
+                },
+                MessageType: 'Playstate'
+            })
+        );
+        ws?.emitMessage(
+            JSON.stringify({
+                Data: {
+                    Command: 42,
+                    ControllingUserId: 'user-1',
+                    SeekPositionTicks: 'bad'
+                },
+                MessageType: 'Playstate'
+            })
+        );
+
+        ws?.emitMessage(
+            JSON.stringify({
                 Data: { ItemIds: ['item-1'], PlayCommand: 'PlayNow' },
                 MessageType: 'Play'
             })
         );
         ws?.emitMessage(
             JSON.stringify({
-                Data: { Arguments: { Volume: '50' }, Name: 'SetVolume' },
+                Data: {
+                    AudioStreamIndex: 1,
+                    ItemIds: ['item-1', 99, null],
+                    MediaSourceId: 'ms-1',
+                    PlayCommand: 'PlayLast',
+                    StartIndex: 0,
+                    StartPositionTicks: 500,
+                    SubtitleStreamIndex: null
+                },
+                MessageType: 'Play'
+            })
+        );
+        ws?.emitMessage(
+            JSON.stringify({
+                Data: {
+                    AudioStreamIndex: 'bad',
+                    ItemIds: null,
+                    MediaSourceId: 123,
+                    PlayCommand: 'InvalidPlay'
+                },
+                MessageType: 'Play'
+            })
+        );
+        ws?.emitMessage(
+            JSON.stringify({
+                Data: {
+                    ItemIds: 'not-an-array'
+                },
+                MessageType: 'Play'
+            })
+        );
+
+        ws?.emitMessage(
+            JSON.stringify({
+                Data: {
+                    Arguments: {
+                        Bad: null,
+                        Index: 1,
+                        NonFinite: Number.NaN,
+                        Volume: '50'
+                    },
+                    ControllingUserId: 'u-1',
+                    Name: 'SetVolume'
+                },
                 MessageType: 'GeneralCommand'
             })
         );
@@ -628,14 +542,35 @@ describe('createJellyfinWebSocket', () => {
         );
         ws?.emitMessage(
             JSON.stringify({
+                Data: { Arguments: 'not-object', Name: 123 },
+                MessageType: 'GeneralCommand'
+            })
+        );
+
+        ws?.emitMessage(
+            JSON.stringify({
                 Data: {
                     Command: 'Unpause',
+                    EmittedAt: '2026-01-01T00:00:00Z',
                     GroupId: 'grp-1',
-                    PositionTicks: 50_000_000
+                    PlaylistItemId: 'pl-1',
+                    PositionTicks: 50_000_000,
+                    When: '2026-01-01T00:00:01Z'
                 },
                 MessageType: 'SyncPlayCommand'
             })
         );
+        ws?.emitMessage(
+            JSON.stringify({
+                Data: {
+                    Command: 'Bogus',
+                    GroupId: 99,
+                    PositionTicks: 'bad'
+                },
+                MessageType: 'SyncPlayCommand'
+            })
+        );
+
         ws?.emitMessage(
             JSON.stringify({
                 Data: {
@@ -646,36 +581,65 @@ describe('createJellyfinWebSocket', () => {
                 MessageType: 'SyncPlayGroupUpdate'
             })
         );
+        ws?.emitMessage(
+            JSON.stringify({
+                Data: { GroupId: 99, Type: false },
+                MessageType: 'SyncPlayGroupUpdate'
+            })
+        );
 
         expect(playstateEvents).toStrictEqual([
-            { Command: 'Seek', SeekPositionTicks: 120_000_000 }
+            { Command: 'Seek', SeekPositionTicks: 120_000_000 },
+            { ControllingUserId: null, SeekPositionTicks: null },
+            { ControllingUserId: 'user-1' }
         ]);
         expect(playEvents).toStrictEqual([
-            { ItemIds: ['item-1'], PlayCommand: 'PlayNow' }
+            { ItemIds: ['item-1'], PlayCommand: 'PlayNow' },
+            {
+                AudioStreamIndex: 1,
+                ItemIds: ['item-1'],
+                MediaSourceId: 'ms-1',
+                PlayCommand: 'PlayLast',
+                StartIndex: 0,
+                StartPositionTicks: 500,
+                SubtitleStreamIndex: null
+            },
+            { ItemIds: null },
+            {}
         ]);
         expect(generalEvents).toStrictEqual([
-            { Arguments: { Volume: '50' }, Name: 'SetVolume' },
+            {
+                Arguments: { Index: '1', Volume: '50' },
+                ControllingUserId: 'u-1',
+                Name: 'SetVolume'
+            },
             { Arguments: {}, Name: 'ReloadPreferences' },
             { Name: 'ToggleStats' },
             { Arguments: { Minutes: '30' }, Name: 'SetSleepTimer' },
             {
                 Arguments: { loaderStyle: 'ring-nord' },
                 Name: 'PreviewPreferences'
-            }
+            },
+            {}
         ]);
         expect(syncPlayCommands).toStrictEqual([
             {
                 Command: 'Unpause',
+                EmittedAt: '2026-01-01T00:00:00Z',
                 GroupId: 'grp-1',
-                PositionTicks: 50_000_000
-            }
+                PlaylistItemId: 'pl-1',
+                PositionTicks: 50_000_000,
+                When: '2026-01-01T00:00:01Z'
+            },
+            {}
         ]);
         expect(syncPlayUpdates).toStrictEqual([
             {
                 Data: { State: 'Playing' },
                 GroupId: 'grp-1',
                 Type: 'StateUpdate'
-            }
+            },
+            {}
         ]);
 
         const noopSockets: FakeWebSocket[] = [];
@@ -722,11 +686,21 @@ describe('createJellyfinWebSocket', () => {
             })
         );
 
+        expect(
+            parseGeneralCommandData({
+                Arguments: {
+                    Bad: Number.NaN,
+                    Good: 2,
+                    NegInf: Number.NEGATIVE_INFINITY
+                }
+            })
+        ).toStrictEqual({ Arguments: { Good: '2' } });
+
         client.dispose();
         noopClient.dispose();
     });
 
-    test('reconnects with capped exponential backoff, resets attempts on open, handles constructor/close errors, and leaks zero timers or listeners', async () => {
+    test('reconnects with jittered capped exponential backoff, resets attempts on open, handles constructor/close errors, and stops cleanly at maxReconnectAttempts', async () => {
         vi.useFakeTimers();
 
         const sockets: FakeWebSocket[] = [];
@@ -745,7 +719,8 @@ describe('createJellyfinWebSocket', () => {
                 return ws;
             },
             handlers: {},
-            maxReconnectMs: 30_000
+            maxReconnectMs: 30_000,
+            random: () => 1
         });
 
         client.connect(AUTH_A);
@@ -797,13 +772,92 @@ describe('createJellyfinWebSocket', () => {
 
         const throwingCloseSocket = sockets[sockets.length - 1];
 
-        if (throwingCloseSocket) {
+        if (throwingCloseSocket !== undefined) {
             throwingCloseSocket.throwOnClose = true;
         }
 
         client.dispose();
         expect(vi.getTimerCount()).toBe(0);
         expect(sockets.every((ws) => ws.totalListeners() === 0)).toBe(true);
+
+        // Verify jitter applies [0.75 * cap, cap] and NaN random safely falls back to 1.0
+        const jitterSockets: FakeWebSocket[] = [];
+        let randomValue = 0;
+        const jitterClient = createJellyfinWebSocket({
+            baseReconnectMs: 2_000,
+            createWebSocket: (url) => {
+                const ws = new FakeWebSocket(url);
+
+                jitterSockets.push(ws);
+
+                return ws;
+            },
+            handlers: {},
+            maxReconnectMs: 30_000,
+            random: () => randomValue
+        });
+
+        jitterClient.connect(AUTH_A);
+        jitterSockets[0]?.emitClose();
+        await vi.advanceTimersByTimeAsync(1_499);
+        expect(jitterSockets).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(jitterSockets).toHaveLength(2);
+
+        randomValue = Number.NaN;
+        jitterSockets[1]?.emitClose();
+        await vi.advanceTimersByTimeAsync(3_999);
+        expect(jitterSockets).toHaveLength(2);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(jitterSockets).toHaveLength(3);
+        jitterClient.dispose();
+
+        // Verify default Math.random jitter path + bounded maxReconnectAttempts cap
+        const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+        const cappedSockets: FakeWebSocket[] = [];
+        const cappedStatuses: {
+            readonly attempt: number;
+            readonly status: WebSocketConnectionStatus;
+        }[] = [];
+        const cappedClient = createJellyfinWebSocket({
+            baseReconnectMs: 1_000,
+            createWebSocket: (url) => {
+                const ws = new FakeWebSocket(url);
+
+                cappedSockets.push(ws);
+
+                return ws;
+            },
+            handlers: {
+                onStatusChange: (status, attempt) => {
+                    cappedStatuses.push({ attempt, status });
+                }
+            },
+            maxReconnectAttempts: 2,
+            maxReconnectMs: 8_000
+        });
+
+        cappedClient.connect(AUTH_A);
+        // Attempt 1 scheduled (delay = 1000 * 0.875 = 875ms)
+        cappedSockets[0]?.emitClose();
+        await vi.advanceTimersByTimeAsync(875);
+        expect(cappedSockets).toHaveLength(2);
+
+        // Attempt 2 scheduled (delay = 2000 * 0.875 = 1750ms)
+        cappedSockets[1]?.emitClose();
+        await vi.advanceTimersByTimeAsync(1_750);
+        expect(cappedSockets).toHaveLength(3);
+
+        // 3rd consecutive close without open hits maxReconnectAttempts=2 -> disconnects with zero pending timers
+        cappedSockets[2]?.emitClose();
+        expect(vi.getTimerCount()).toBe(0);
+        expect(cappedStatuses).toStrictEqual([
+            { attempt: 1, status: 'reconnecting' },
+            { attempt: 2, status: 'reconnecting' },
+            { attempt: 0, status: 'disconnected' }
+        ]);
+        expect(randomSpy).toHaveBeenCalledTimes(2);
+        cappedClient.dispose();
     });
 
     test('emits onStatusChange transitions across open, reconnect backoff, active/reconnecting disconnect, and dispose', async () => {
@@ -838,10 +892,10 @@ describe('createJellyfinWebSocket', () => {
                     });
                 }
             },
-            maxReconnectMs: 8_000
+            maxReconnectMs: 8_000,
+            random: () => 1
         });
 
-        // Disconnecting before any connect attempt should not emit disconnected
         client.disconnect();
         expect(events).toStrictEqual([]);
 
@@ -851,7 +905,6 @@ describe('createJellyfinWebSocket', () => {
             { attempt: 0, connectedAtEmit: true, status: 'connected' }
         ]);
 
-        // Socket closes -> reconnecting attempt 1
         sockets[0]?.emitClose();
         expect(events[1]).toStrictEqual({
             attempt: 1,
@@ -859,7 +912,6 @@ describe('createJellyfinWebSocket', () => {
             status: 'reconnecting'
         });
 
-        // First retry creates socket 1 which fails -> reconnecting attempt 2
         await vi.advanceTimersByTimeAsync(1_000);
         sockets[1]?.emitClose();
         expect(events[2]).toStrictEqual({
@@ -868,7 +920,6 @@ describe('createJellyfinWebSocket', () => {
             status: 'reconnecting'
         });
 
-        // Second retry throws in constructor -> reconnecting attempt 3
         shouldThrowOnCreate = true;
         await vi.advanceTimersByTimeAsync(2_000);
         expect(events[3]).toStrictEqual({
@@ -877,7 +928,6 @@ describe('createJellyfinWebSocket', () => {
             status: 'reconnecting'
         });
 
-        // Third retry succeeds and opens -> resets attempt and emits connected
         shouldThrowOnCreate = false;
         await vi.advanceTimersByTimeAsync(4_000);
         sockets[2]?.emitOpen();
@@ -887,7 +937,6 @@ describe('createJellyfinWebSocket', () => {
             status: 'connected'
         });
 
-        // Explicit disconnect while open emits disconnected once with isConnected() === false
         client.disconnect();
         client.disconnect();
         expect(events[5]).toStrictEqual({
@@ -897,7 +946,6 @@ describe('createJellyfinWebSocket', () => {
         });
         expect(events).toHaveLength(6);
 
-        // Disconnect while waiting on a reconnect timer (active === null, activeAuthKey !== null)
         client.connect(AUTH_A);
         sockets[3]?.emitClose();
         expect(events[6]).toStrictEqual({
@@ -915,7 +963,6 @@ describe('createJellyfinWebSocket', () => {
             status: 'disconnected'
         });
 
-        // Re-entrant disconnect inside onStatusChange('reconnecting') cancels scheduled timer cleanly
         const reentrantSockets: FakeWebSocket[] = [];
         const reentrantStatuses: WebSocketConnectionStatus[] = [];
         const reentrantClient = createJellyfinWebSocket({
@@ -946,7 +993,6 @@ describe('createJellyfinWebSocket', () => {
         ]);
         expect(vi.getTimerCount()).toBe(0);
 
-        // dispose() emits disconnected once when connected
         client.connect(AUTH_B);
         sockets[4]?.emitOpen();
         client.dispose();

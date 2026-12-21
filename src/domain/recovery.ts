@@ -1,4 +1,4 @@
-import type { MaxResolutionCap } from './preferences';
+import type { MaxResolutionCap } from './capabilities';
 
 export interface CapabilityOverrides {
     readonly disableAssSubtitles?: boolean;
@@ -45,6 +45,8 @@ export const EMPTY_CAPABILITY_OVERRIDES: CapabilityOverrides = Object.freeze({
     maxResolutionCap: 'auto'
 });
 
+const SUBTITLE_CODEC_ERROR_RE = /\b(?:pgs|ass|ssa)\b/;
+
 /**
  * Create a clean initial RecoveryState for a brand-new playback item.
  * @returns Frozen RecoveryState.
@@ -80,34 +82,79 @@ export function mergeCapabilityOverrides(
 ): CapabilityOverrides {
     const baseCap = recoveryOverrides.maxResolutionCap ?? 'auto';
     const maxResolutionCap =
-        prefs.maxResolutionCap && prefs.maxResolutionCap !== 'auto'
+        prefs.maxResolutionCap !== undefined &&
+        prefs.maxResolutionCap !== 'auto'
             ? prefs.maxResolutionCap
             : baseCap;
 
     return Object.freeze({
         disableAssSubtitles:
-            Boolean(recoveryOverrides.disableAssSubtitles) ||
+            recoveryOverrides.disableAssSubtitles === true ||
             prefs.enableAssSubtitles === false,
         disableAv1: recoveryOverrides.disableAv1,
         disableClientSubtitles:
             recoveryOverrides.disableClientSubtitles ||
             !prefs.enableClientSubtitles,
         disableDolbyVision:
-            Boolean(recoveryOverrides.disableDolbyVision) ||
-            Boolean(prefs.disableDolbyVision),
+            recoveryOverrides.disableDolbyVision === true ||
+            prefs.disableDolbyVision === true,
         disableHdr: recoveryOverrides.disableHdr || !prefs.enableHdr,
         disableHevc:
-            recoveryOverrides.disableHevc || Boolean(prefs.disableHevc),
+            recoveryOverrides.disableHevc || prefs.disableHevc === true,
         disablePgsSubtitles:
-            Boolean(recoveryOverrides.disablePgsSubtitles) ||
+            recoveryOverrides.disablePgsSubtitles === true ||
             prefs.enablePgsSubtitles === false,
         disableSurround:
             recoveryOverrides.disableSurround || !prefs.enableSurroundSound,
         forceStereoDownmix:
-            Boolean(recoveryOverrides.forceStereoDownmix) ||
-            Boolean(prefs.forceStereoDownmix),
+            recoveryOverrides.forceStereoDownmix === true ||
+            prefs.forceStereoDownmix === true,
         maxResolutionCap
     });
+}
+
+/**
+ * Check whether a normalized CAF error code indicates a transient network or manifest error.
+ * @param normalized - Lowercased error code string.
+ * @returns True for network-related error codes.
+ */
+function isNetworkErrorCode(normalized: string): boolean {
+    return (
+        normalized === '102' ||
+        normalized === '104' ||
+        normalized.includes('network') ||
+        normalized.includes('http') ||
+        normalized.includes('timeout') ||
+        normalized.includes('manifest')
+    );
+}
+
+/**
+ * Check whether a normalized CAF error code indicates a subtitle rendering or parsing error.
+ * Uses word boundaries (treating underscores as token separators) so words like `passthrough` or `assertion` never collide with `ass`.
+ * @param normalized - Lowercased error code string.
+ * @returns True for subtitle-related error codes.
+ */
+function isSubtitleErrorCode(normalized: string): boolean {
+    return (
+        normalized.includes('subtitle') ||
+        normalized.includes('caption') ||
+        normalized.includes('text_track') ||
+        SUBTITLE_CODEC_ERROR_RE.test(normalized.replace(/_/g, ' '))
+    );
+}
+
+/**
+ * Check whether a normalized CAF error code indicates an audio decoding error.
+ * @param normalized - Lowercased error code string.
+ * @returns True for audio-related error codes.
+ */
+function isAudioErrorCode(normalized: string): boolean {
+    return (
+        normalized === '301' ||
+        normalized === '302' ||
+        normalized.includes('audio')
+    );
 }
 
 /**
@@ -120,33 +167,15 @@ export function classifyPlaybackError(
 ): 'audio' | 'network' | 'subtitle' | 'video' {
     const normalized = (code ?? '').toLowerCase();
 
-    if (
-        normalized === '102' ||
-        normalized === '104' ||
-        normalized.includes('network') ||
-        normalized.includes('http') ||
-        normalized.includes('timeout') ||
-        normalized.includes('manifest')
-    ) {
+    if (isNetworkErrorCode(normalized)) {
         return 'network';
     }
 
-    if (
-        normalized.includes('subtitle') ||
-        normalized.includes('caption') ||
-        normalized.includes('text_track') ||
-        normalized.includes('pgs') ||
-        normalized.includes('ass') ||
-        normalized.includes('ssa')
-    ) {
+    if (isSubtitleErrorCode(normalized)) {
         return 'subtitle';
     }
 
-    if (
-        normalized === '301' ||
-        normalized === '302' ||
-        normalized.includes('audio')
-    ) {
+    if (isAudioErrorCode(normalized)) {
         return 'audio';
     }
 
@@ -154,11 +183,17 @@ export function classifyPlaybackError(
 }
 
 /**
- * Create a recovery step disabling client-rendered subtitles in favor of server-rendered subtitles.
+ * Create a non-transcoding retry RecoveryStep applying a partial override downgrade.
  * @param recovery - Current RecoveryState.
+ * @param patch - Override fields to disable for the retry.
+ * @param reason - User-facing recovery reason label.
  * @returns Frozen retry RecoveryStep.
  */
-function createSubtitleFallbackStep(recovery: RecoveryState): RecoveryStep {
+function createOverrideRetryStep(
+    recovery: RecoveryState,
+    patch: Partial<CapabilityOverrides>,
+    reason: string
+): RecoveryStep {
     return Object.freeze({
         forceTranscode: false,
         kind: 'retry',
@@ -166,130 +201,73 @@ function createSubtitleFallbackStep(recovery: RecoveryState): RecoveryStep {
             ...recovery,
             overrides: Object.freeze({
                 ...recovery.overrides,
-                disableClientSubtitles: true
+                ...patch
             })
         }),
-        reason: 'Falling back to server-rendered subtitles'
+        reason
     });
 }
 
+interface RecoveryContext {
+    readonly detailedErrorCode?: string;
+    readonly isClientSubtitleActive?: boolean;
+    readonly isDolbyVisionActive?: boolean;
+    readonly isHdrActive: boolean;
+    readonly isHevcOrAv1Active: boolean;
+    readonly isSurroundActive: boolean;
+    readonly isTranscoding: boolean;
+}
+
 /**
- * Advance surgical multi-step error recovery before resorting to full transcode or failing.
+ * Evaluate video, subtitle-secondary, and forced-transcode fallback steps after category-specific checks.
  * @param recovery - Current RecoveryState for the active item.
  * @param context - Active stream traits and detailed CAF error code.
- * @returns Next RecoveryStep (surgical retry or exhausted).
+ * @returns Next RecoveryStep or exhausted.
  */
-export function computeNextRecoveryStep(
+function computeGeneralFallbackStep(
     recovery: RecoveryState,
-    context: Readonly<{
-        detailedErrorCode?: string;
-        isClientSubtitleActive?: boolean;
-        isDolbyVisionActive?: boolean;
-        isHdrActive: boolean;
-        isHevcOrAv1Active: boolean;
-        isSurroundActive: boolean;
-        isTranscoding: boolean;
-    }>
+    context: RecoveryContext
 ): RecoveryStep {
-    const category = classifyPlaybackError(context.detailedErrorCode);
-
-    if (category === 'network' && recovery.networkRetryCount < 1) {
-        return Object.freeze({
-            forceTranscode: false,
-            kind: 'retry',
-            nextRecovery: Object.freeze({
-                ...recovery,
-                networkRetryCount: recovery.networkRetryCount + 1
-            }),
-            reason: 'Retrying after transient network error'
-        });
-    }
-
     if (
-        category === 'subtitle' &&
-        context.isClientSubtitleActive &&
-        !recovery.overrides.disableClientSubtitles
-    ) {
-        return createSubtitleFallbackStep(recovery);
-    }
-
-    if (
-        category === 'audio' &&
-        context.isSurroundActive &&
-        !recovery.overrides.disableSurround
-    ) {
-        return Object.freeze({
-            forceTranscode: false,
-            kind: 'retry',
-            nextRecovery: Object.freeze({
-                ...recovery,
-                overrides: Object.freeze({
-                    ...recovery.overrides,
-                    disableSurround: true
-                })
-            }),
-            reason: 'Falling back to stereo audio'
-        });
-    }
-
-    if (
-        context.isDolbyVisionActive &&
-        !recovery.overrides.disableDolbyVision &&
+        context.isDolbyVisionActive === true &&
+        recovery.overrides.disableDolbyVision !== true &&
         !recovery.overrides.disableHdr
     ) {
-        return Object.freeze({
-            forceTranscode: false,
-            kind: 'retry',
-            nextRecovery: Object.freeze({
-                ...recovery,
-                overrides: Object.freeze({
-                    ...recovery.overrides,
-                    disableDolbyVision: true
-                })
-            }),
-            reason: 'Falling back from Dolby Vision to HDR10'
-        });
+        return createOverrideRetryStep(
+            recovery,
+            { disableDolbyVision: true },
+            'Falling back from Dolby Vision to HDR10'
+        );
     }
 
     if (context.isHdrActive && !recovery.overrides.disableHdr) {
-        return Object.freeze({
-            forceTranscode: false,
-            kind: 'retry',
-            nextRecovery: Object.freeze({
-                ...recovery,
-                overrides: Object.freeze({
-                    ...recovery.overrides,
-                    disableHdr: true
-                })
-            }),
-            reason: 'Falling back to SDR video'
-        });
+        return createOverrideRetryStep(
+            recovery,
+            { disableHdr: true },
+            'Falling back to SDR video'
+        );
     }
 
     if (
         context.isHevcOrAv1Active &&
         (!recovery.overrides.disableHevc || !recovery.overrides.disableAv1)
     ) {
-        return Object.freeze({
-            forceTranscode: false,
-            kind: 'retry',
-            nextRecovery: Object.freeze({
-                ...recovery,
-                overrides: Object.freeze({
-                    ...recovery.overrides,
-                    disableAv1: true,
-                    disableHevc: true
-                })
-            }),
-            reason: 'Falling back to H.264 video'
-        });
+        return createOverrideRetryStep(
+            recovery,
+            { disableAv1: true, disableHevc: true },
+            'Falling back to H.264 video'
+        );
     }
 
     if (
-        context.isClientSubtitleActive &&
+        context.isClientSubtitleActive === true &&
         !recovery.overrides.disableClientSubtitles
     ) {
-        return createSubtitleFallbackStep(recovery);
+        return createOverrideRetryStep(
+            recovery,
+            { disableClientSubtitles: true },
+            'Falling back to server-rendered subtitles'
+        );
     }
 
     if (!context.isTranscoding && !recovery.usedForceTranscode) {
@@ -308,4 +286,55 @@ export function computeNextRecoveryStep(
         kind: 'exhausted',
         message: `Playback failed (${context.detailedErrorCode ?? 'MediaError'})`
     });
+}
+
+/**
+ * Advance surgical multi-step error recovery before resorting to full transcode or failing.
+ * @param recovery - Current RecoveryState for the active item.
+ * @param context - Active stream traits and detailed CAF error code.
+ * @returns Next RecoveryStep (surgical retry or exhausted).
+ */
+export function computeNextRecoveryStep(
+    recovery: RecoveryState,
+    context: RecoveryContext
+): RecoveryStep {
+    const category = classifyPlaybackError(context.detailedErrorCode);
+
+    if (category === 'network' && recovery.networkRetryCount < 1) {
+        return Object.freeze({
+            forceTranscode: false,
+            kind: 'retry',
+            nextRecovery: Object.freeze({
+                ...recovery,
+                networkRetryCount: recovery.networkRetryCount + 1
+            }),
+            reason: 'Retrying after transient network error'
+        });
+    }
+
+    if (
+        category === 'subtitle' &&
+        context.isClientSubtitleActive === true &&
+        !recovery.overrides.disableClientSubtitles
+    ) {
+        return createOverrideRetryStep(
+            recovery,
+            { disableClientSubtitles: true },
+            'Falling back to server-rendered subtitles'
+        );
+    }
+
+    if (
+        category === 'audio' &&
+        context.isSurroundActive &&
+        !recovery.overrides.disableSurround
+    ) {
+        return createOverrideRetryStep(
+            recovery,
+            { disableSurround: true },
+            'Falling back to stereo audio'
+        );
+    }
+
+    return computeGeneralFallbackStep(recovery, context);
 }

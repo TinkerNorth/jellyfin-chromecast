@@ -1,16 +1,22 @@
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+    cacheDir: '../node_modules/.vite',
     root: 'src',
     test: {
         coverage: {
             exclude: [
                 '**/__tests__/**',
                 'cast/types.ts',
+                'domain/capabilities.ts',
+                'domain/jellyfinTypes.ts',
+                'domain/stateTypes.ts',
                 'jellyfin/types.ts',
                 'main.ts',
                 'settings.ts',
-                'test/**'
+                'test/**',
+                'ui/renderer/types.ts',
+                'ui/settings/types.ts'
             ],
             include: ['**/*.ts'],
             provider: 'v8',

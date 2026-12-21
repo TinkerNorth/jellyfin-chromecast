@@ -118,7 +118,7 @@ describe('settingsI18n module', () => {
         expect(normalizeSettingsLocalePreference(42)).toBe('auto');
     });
 
-    test('resolves explicit preferences and auto browser locale fallback via navigator.language', () => {
+    test('resolves explicit preferences, locale strings, and locale arrays without reading navigator globals', () => {
         expect(resolveSettingsLocale('de', 'fr-CA')).toBe('de');
         expect(resolveSettingsLocale('en', 'es-MX')).toBe('en');
         expect(resolveSettingsLocale('es', 'de-DE')).toBe('es');
@@ -129,15 +129,22 @@ describe('settingsI18n module', () => {
         expect(resolveSettingsLocale('auto', 'fr_CA')).toBe('fr');
         expect(resolveSettingsLocale('auto', 'ja-JP')).toBe('en');
         expect(resolveSettingsLocale('auto', null)).toBe('en');
+        expect(resolveSettingsLocale('auto', ['ja-JP', 'de-AT'])).toBe('de');
+        expect(resolveSettingsLocale('auto', ['ja-JP', 'en-GB', 'de-AT'])).toBe(
+            'en'
+        );
+        expect(resolveSettingsLocale('auto', ['ja-JP', 'zh-CN'])).toBe('en');
+        expect(resolveSettingsLocale('auto', [])).toBe('en');
 
+        expect(resolveSettingsLocale(['ja-JP', 'fr-CA'])).toBe('fr');
+        expect(resolveSettingsLocale('es-MX')).toBe('es');
+        expect(resolveSettingsLocale(null)).toBe('en');
+        expect(resolveSettingsLocale()).toBe('en');
+
+        // Pure domain invariant: never consults global navigator.language
         vi.stubGlobal('navigator', { language: 'fr-FR' });
-        expect(resolveSettingsLocale('auto')).toBe('fr');
-
-        vi.stubGlobal('navigator', { language: 'de-CH' });
-        expect(resolveSettingsLocale('auto')).toBe('de');
-
-        vi.stubGlobal('navigator', undefined);
         expect(resolveSettingsLocale('auto')).toBe('en');
+        expect(resolveSettingsLocale()).toBe('en');
     });
 
     test('returns non-empty translations for every key across all locales and interpolates parameters safely', () => {

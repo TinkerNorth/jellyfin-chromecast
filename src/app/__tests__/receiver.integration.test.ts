@@ -7,128 +7,356 @@ import {
 } from '../../cast/connectSdkAdapter';
 import { BREADCRUMBS_STORAGE_KEY } from '../../domain/breadcrumbs';
 import { formatClockTime } from '../../domain/formatting';
+import {
+    isRecord,
+    readBoolean,
+    readFiniteNumber,
+    readNonEmptyString,
+    readOwnProperty
+} from '../../domain/guards';
 import { reduceReceiver } from '../../domain/reducer';
-import type {
-    ClientCapabilitiesPayload,
-    JellyfinItem,
-    PlaybackInfoRequest,
-    PlaybackInfoResponse
-} from '../../jellyfin/types';
-import type {
-    WebSocketEventListener,
-    WebSocketEventType,
-    WebSocketLike
-} from '../../jellyfin/websocket';
+import type { ReceiverEffect } from '../../domain/state';
+import type { JellyfinItem, PlaybackInfoResponse } from '../../jellyfin/types';
+import type { WebSocketLike } from '../../jellyfin/websocket';
 import { FakeCastRuntime, mountReceiverDom } from '../../test/fakeCastRuntime';
+import { FakeWebSocket } from '../../test/fakeWebSocket';
 import { createDomRenderer } from '../../ui/renderer';
+import { formatLoadMediaErrorCode } from '../effectExecutor';
 import {
     createReceiver,
     INITIAL_TRANSCODE_STALL_WATCHDOG_MS,
     STALL_WATCHDOG_MS,
     type ReceiverController
 } from '../receiver';
+import { ReceiverTimerManager } from '../receiverTimers';
+
+interface CapturedCodecCondition {
+    readonly Property?: string;
+    readonly Value?: string;
+}
+
+interface CapturedCodecProfile {
+    readonly Codec?: string;
+    readonly Conditions?: readonly CapturedCodecCondition[];
+    readonly Type?: string;
+}
+
+interface CapturedDirectPlayProfile {
+    readonly AudioCodec?: string;
+    readonly Container?: string;
+    readonly Type?: string;
+    readonly VideoCodec?: string;
+}
+
+interface CapturedSubtitleProfile {
+    readonly Format?: string;
+    readonly Method?: string;
+}
+
+interface CapturedTranscodingProfile {
+    readonly AudioCodec?: string;
+    readonly Container?: string;
+    readonly Protocol?: string;
+    readonly Type?: string;
+    readonly VideoCodec?: string;
+}
+
+interface CapturedDeviceProfile {
+    readonly CodecProfiles: readonly CapturedCodecProfile[];
+    readonly DirectPlayProfiles: readonly CapturedDirectPlayProfile[];
+    readonly MaxStreamingBitrate?: number;
+    readonly SubtitleProfiles: readonly CapturedSubtitleProfile[];
+    readonly TranscodingProfiles: readonly CapturedTranscodingProfile[];
+}
+
+interface CapturedPlaybackInfoRequest {
+    readonly AudioStreamIndex?: number;
+    readonly DeviceProfile?: CapturedDeviceProfile;
+    readonly EnableDirectPlay?: boolean;
+    readonly EnableDirectStream?: boolean;
+    readonly LiveStreamId?: string;
+    readonly MaxStreamingBitrate?: number;
+    readonly MediaSourceId?: string;
+    readonly StartTimeTicks?: number;
+    readonly SubtitleStreamIndex?: number;
+}
+
+interface CapturedCapabilitiesPayload {
+    readonly DeviceProfile?: CapturedDeviceProfile;
+    readonly PlayableMediaTypes?: readonly string[];
+    readonly SupportedCommands?: readonly string[];
+}
 
 /**
- * In-memory WebSocketLike test double capturing connections and simulating server frames.
+ * Return the final item of a readonly array safely under ES2021 target.
+ * @param items - Input array.
+ * @returns Last item or undefined when empty.
  */
-class FakeWebSocket implements WebSocketLike {
-    public closed = false;
-    public readyState = 1;
-    public readonly sent: string[] = [];
-    public readonly url: string;
-    private readonly listeners = new Map<
-        WebSocketEventType,
-        Set<WebSocketEventListener>
-    >();
+function lastItem<T>(items: readonly T[]): T | undefined {
+    return items[items.length - 1];
+}
 
-    /**
-     * Construct a FakeWebSocket bound to a Jellyfin WebSocket URL.
-     * @param url - Resolved WebSocket endpoint URL.
-     */
-    constructor(url: string) {
-        this.url = url;
+/**
+ * Copy string header entries from a RequestInit headers object without type assertions.
+ * @param init - Optional fetch RequestInit.
+ * @returns Plain header map.
+ */
+function readRequestHeaders(init?: RequestInit): Record<string, string> {
+    const out: Record<string, string> = {};
+
+    if (!isRecord(init?.headers)) {
+        return out;
     }
 
-    /**
-     * Register a socket event listener.
-     * @param type - Socket event name.
-     * @param listener - Callback handler.
-     */
-    public addEventListener(
-        type: WebSocketEventType,
-        listener: WebSocketEventListener
-    ): void {
-        let bucket = this.listeners.get(type);
-
-        if (!bucket) {
-            bucket = new Set();
-            this.listeners.set(type, bucket);
-        }
-
-        bucket.add(listener);
-    }
-
-    /**
-     * Mark the fake socket closed.
-     */
-    public close(): void {
-        this.closed = true;
-        this.readyState = 3;
-    }
-
-    /**
-     * Emit a WebSocket close event to registered close listeners.
-     */
-    public emitClose(): void {
-        this.readyState = 3;
-
-        for (const listener of [...(this.listeners.get('close') ?? [])]) {
-            listener({});
+    for (const [key, value] of Object.entries(init.headers)) {
+        if (typeof value === 'string') {
+            out[key] = value;
         }
     }
 
-    /**
-     * Emit a WebSocket open event to registered open listeners.
-     */
-    public emitOpen(): void {
-        this.readyState = 1;
+    return out;
+}
 
-        for (const listener of [...(this.listeners.get('open') ?? [])]) {
-            listener({});
+/**
+ * Parse a JSON RequestInit body into a plain string-keyed record without type assertions.
+ * @param body - RequestInit body value.
+ * @returns Plain record decoded from JSON, or empty record when absent.
+ */
+function parseJsonRecord(
+    body: BodyInit | null | undefined
+): Record<string, unknown> {
+    const raw = typeof body === 'string' ? body : '{}';
+    const parsed: unknown = JSON.parse(raw);
+
+    if (!isRecord(parsed)) {
+        return {};
+    }
+
+    const out: Record<string, unknown> = {};
+
+    for (const [key, value] of Object.entries(parsed)) {
+        out[key] = value;
+    }
+
+    return out;
+}
+
+/**
+ * Extract an array of string items from an unknown JSON property.
+ * @param value - Unknown candidate array.
+ * @returns Array of string entries, or undefined when not an array.
+ */
+function parseStringList(value: unknown): readonly string[] | undefined {
+    if (!Array.isArray(value)) {
+        return undefined;
+    }
+
+    return value.filter((entry): entry is string => typeof entry === 'string');
+}
+
+/**
+ * Decode an untrusted DeviceProfile JSON node into a typed test snapshot without type assertions.
+ * @param value - Unknown candidate DeviceProfile object.
+ * @returns CapturedDeviceProfile or undefined when missing.
+ */
+function parseCapturedDeviceProfile(
+    value: unknown
+): CapturedDeviceProfile | undefined {
+    if (!isRecord(value)) {
+        return undefined;
+    }
+
+    const rawCodecs = Array.isArray(value['CodecProfiles'])
+        ? value['CodecProfiles']
+        : [];
+    const codecProfiles: CapturedCodecProfile[] = [];
+
+    for (const entry of rawCodecs) {
+        if (!isRecord(entry)) {
+            continue;
         }
-    }
 
-    /**
-     * Emit a serialized JSON message event to registered message listeners.
-     * @param payload - Serializable Jellyfin WebSocket frame.
-     */
-    public emitMessage(payload: unknown): void {
-        const event = { data: JSON.stringify(payload) };
+        const rawConditions = Array.isArray(entry['Conditions'])
+            ? entry['Conditions']
+            : [];
+        const conditions: CapturedCodecCondition[] = [];
 
-        for (const listener of [...(this.listeners.get('message') ?? [])]) {
-            listener(event);
+        for (const cond of rawConditions) {
+            if (!isRecord(cond)) {
+                continue;
+            }
+
+            const prop = readNonEmptyString(cond['Property']);
+            const val = readNonEmptyString(cond['Value']);
+
+            conditions.push({
+                ...(prop !== undefined ? { Property: prop } : {}),
+                ...(val !== undefined ? { Value: val } : {})
+            });
         }
+
+        const codec = readNonEmptyString(entry['Codec']);
+        const type = readNonEmptyString(entry['Type']);
+
+        codecProfiles.push({
+            ...(codec !== undefined ? { Codec: codec } : {}),
+            Conditions: conditions,
+            ...(type !== undefined ? { Type: type } : {})
+        });
     }
 
-    /**
-     * Unregister a socket event listener.
-     * @param type - Socket event name.
-     * @param listener - Callback handler to remove.
-     */
-    public removeEventListener(
-        type: WebSocketEventType,
-        listener: WebSocketEventListener
-    ): void {
-        this.listeners.get(type)?.delete(listener);
+    const rawDirect = Array.isArray(value['DirectPlayProfiles'])
+        ? value['DirectPlayProfiles']
+        : [];
+    const directPlayProfiles: CapturedDirectPlayProfile[] = [];
+
+    for (const entry of rawDirect) {
+        if (!isRecord(entry)) {
+            continue;
+        }
+
+        const audioCodec = readNonEmptyString(entry['AudioCodec']);
+        const container = readNonEmptyString(entry['Container']);
+        const type = readNonEmptyString(entry['Type']);
+        const videoCodec = readNonEmptyString(entry['VideoCodec']);
+
+        directPlayProfiles.push({
+            ...(audioCodec !== undefined ? { AudioCodec: audioCodec } : {}),
+            ...(container !== undefined ? { Container: container } : {}),
+            ...(type !== undefined ? { Type: type } : {}),
+            ...(videoCodec !== undefined ? { VideoCodec: videoCodec } : {})
+        });
     }
 
-    /**
-     * Record an outgoing frame sent over the socket.
-     * @param data - Serialized payload.
-     */
-    public send(data: string): void {
-        this.sent.push(data);
+    const rawSubs = Array.isArray(value['SubtitleProfiles'])
+        ? value['SubtitleProfiles']
+        : [];
+    const subtitleProfiles: CapturedSubtitleProfile[] = [];
+
+    for (const entry of rawSubs) {
+        if (!isRecord(entry)) {
+            continue;
+        }
+
+        const format = readNonEmptyString(entry['Format']);
+        const method = readNonEmptyString(entry['Method']);
+
+        subtitleProfiles.push({
+            ...(format !== undefined ? { Format: format } : {}),
+            ...(method !== undefined ? { Method: method } : {})
+        });
     }
+
+    const rawTrans = Array.isArray(value['TranscodingProfiles'])
+        ? value['TranscodingProfiles']
+        : [];
+    const transcodingProfiles: CapturedTranscodingProfile[] = [];
+
+    for (const entry of rawTrans) {
+        if (!isRecord(entry)) {
+            continue;
+        }
+
+        const audioCodec = readNonEmptyString(entry['AudioCodec']);
+        const container = readNonEmptyString(entry['Container']);
+        const protocol = readNonEmptyString(entry['Protocol']);
+        const type = readNonEmptyString(entry['Type']);
+        const videoCodec = readNonEmptyString(entry['VideoCodec']);
+
+        transcodingProfiles.push({
+            ...(audioCodec !== undefined ? { AudioCodec: audioCodec } : {}),
+            ...(container !== undefined ? { Container: container } : {}),
+            ...(protocol !== undefined ? { Protocol: protocol } : {}),
+            ...(type !== undefined ? { Type: type } : {}),
+            ...(videoCodec !== undefined ? { VideoCodec: videoCodec } : {})
+        });
+    }
+
+    const maxStreamingBitrate = readFiniteNumber(value['MaxStreamingBitrate']);
+
+    return {
+        CodecProfiles: codecProfiles,
+        DirectPlayProfiles: directPlayProfiles,
+        ...(maxStreamingBitrate !== undefined
+            ? { MaxStreamingBitrate: maxStreamingBitrate }
+            : {}),
+        SubtitleProfiles: subtitleProfiles,
+        TranscodingProfiles: transcodingProfiles
+    };
+}
+
+/**
+ * Decode a captured PlaybackInfo POST body without type assertions.
+ * @param body - RequestInit body.
+ * @returns CapturedPlaybackInfoRequest snapshot.
+ */
+function parseCapturedPlaybackInfoRequest(
+    body: BodyInit | null | undefined
+): CapturedPlaybackInfoRequest {
+    const raw = parseJsonRecord(body);
+    const audioStreamIndex = readFiniteNumber(raw['AudioStreamIndex']);
+    const deviceProfile = parseCapturedDeviceProfile(raw['DeviceProfile']);
+    const enableDirectPlay = readBoolean(raw['EnableDirectPlay']);
+    const enableDirectStream = readBoolean(raw['EnableDirectStream']);
+    const liveStreamId = readNonEmptyString(raw['LiveStreamId']);
+    const maxStreamingBitrate = readFiniteNumber(raw['MaxStreamingBitrate']);
+    const mediaSourceId = readNonEmptyString(raw['MediaSourceId']);
+    const startTimeTicks = readFiniteNumber(raw['StartTimeTicks']);
+    const subtitleStreamIndex = readFiniteNumber(raw['SubtitleStreamIndex']);
+
+    return {
+        ...(audioStreamIndex !== undefined
+            ? { AudioStreamIndex: audioStreamIndex }
+            : {}),
+        ...(deviceProfile !== undefined
+            ? { DeviceProfile: deviceProfile }
+            : {}),
+        ...(enableDirectPlay !== undefined
+            ? { EnableDirectPlay: enableDirectPlay }
+            : {}),
+        ...(enableDirectStream !== undefined
+            ? { EnableDirectStream: enableDirectStream }
+            : {}),
+        ...(liveStreamId !== undefined ? { LiveStreamId: liveStreamId } : {}),
+        ...(maxStreamingBitrate !== undefined
+            ? { MaxStreamingBitrate: maxStreamingBitrate }
+            : {}),
+        ...(mediaSourceId !== undefined
+            ? { MediaSourceId: mediaSourceId }
+            : {}),
+        ...(startTimeTicks !== undefined
+            ? { StartTimeTicks: startTimeTicks }
+            : {}),
+        ...(subtitleStreamIndex !== undefined
+            ? { SubtitleStreamIndex: subtitleStreamIndex }
+            : {})
+    };
+}
+
+/**
+ * Decode a captured Sessions/Capabilities/Full POST body without type assertions.
+ * @param body - RequestInit body.
+ * @returns CapturedCapabilitiesPayload snapshot.
+ */
+function parseCapturedCapabilitiesPayload(
+    body: BodyInit | null | undefined
+): CapturedCapabilitiesPayload {
+    const raw = parseJsonRecord(body);
+    const deviceProfile = parseCapturedDeviceProfile(raw['DeviceProfile']);
+    const playableMediaTypes = parseStringList(raw['PlayableMediaTypes']);
+    const supportedCommands = parseStringList(raw['SupportedCommands']);
+
+    return {
+        ...(deviceProfile !== undefined
+            ? { DeviceProfile: deviceProfile }
+            : {}),
+        ...(playableMediaTypes !== undefined
+            ? { PlayableMediaTypes: playableMediaTypes }
+            : {}),
+        ...(supportedCommands !== undefined
+            ? { SupportedCommands: supportedCommands }
+            : {})
+    };
 }
 
 const MOVIE_A: JellyfinItem = {
@@ -177,9 +405,9 @@ describe('createReceiver end-to-end integration', () => {
     let receiver: ReceiverController;
     let recordedCalls: {
         readonly headers: Record<string, string>;
-        readonly keepalive?: boolean;
+        readonly keepalive?: boolean | undefined;
         readonly method: string;
-        readonly signal?: AbortSignal | null;
+        readonly signal?: AbortSignal | null | undefined;
         readonly url: string;
     }[];
     let now: number;
@@ -188,6 +416,7 @@ describe('createReceiver end-to-end integration', () => {
     const createWebSocket = (url: string): WebSocketLike => {
         const socket = new FakeWebSocket(url);
 
+        socket.readyState = 1;
         sockets.push(socket);
 
         return socket;
@@ -257,7 +486,7 @@ describe('createReceiver end-to-end integration', () => {
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             recordedCalls.push({
-                headers: (init?.headers ?? {}) as Record<string, string>,
+                headers: readRequestHeaders(init),
                 keepalive: init?.keepalive,
                 method: init?.method ?? 'GET',
                 signal: init?.signal,
@@ -338,7 +567,7 @@ describe('createReceiver end-to-end integration', () => {
             options: { index: 2 },
             serverAddress: 'https://jellyfin.example'
         });
-        expect(runtime.appliedTextTracks.at(-1)?.trackIndex).toBe(2);
+        expect(lastItem(runtime.appliedTextTracks)?.trackIndex).toBe(2);
 
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
             accessToken: 'tok-1',
@@ -802,7 +1031,7 @@ describe('createReceiver end-to-end integration', () => {
             runtime.sentMessages.some(
                 (m) =>
                     m.message.type === 'playbackerror' &&
-                    m.message.message === 'LOAD_FAILED'
+                    m.message.message === 'LOAD_FAILED: CAF load rejected'
             )
         ).toBe(true);
 
@@ -870,7 +1099,7 @@ describe('createReceiver end-to-end integration', () => {
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             recordedCalls.push({
-                headers: (init?.headers ?? {}) as Record<string, string>,
+                headers: readRequestHeaders(init),
                 keepalive: init?.keepalive,
                 method: init?.method ?? 'GET',
                 signal: init?.signal,
@@ -992,7 +1221,7 @@ describe('createReceiver end-to-end integration', () => {
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             recordedCalls.push({
-                headers: (init?.headers ?? {}) as Record<string, string>,
+                headers: readRequestHeaders(init),
                 keepalive: init?.keepalive,
                 method: init?.method ?? 'GET',
                 signal: init?.signal,
@@ -1157,7 +1386,7 @@ describe('createReceiver end-to-end integration', () => {
             options: {},
             serverAddress: 'https://jellyfin.example'
         });
-        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+        expect(lastItem(runtime.sentMessages)?.message).toStrictEqual({
             message: 'Unsupported command: UnknownCommand',
             type: 'error'
         });
@@ -1408,7 +1637,7 @@ describe('createReceiver end-to-end integration', () => {
     test('throttles server progress POSTs while still broadcasting sender playbackprogress on rapid TIME_UPDATE ticks', async () => {
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             recordedCalls.push({
-                headers: (init?.headers ?? {}) as Record<string, string>,
+                headers: readRequestHeaders(init),
                 keepalive: init?.keepalive,
                 method: init?.method ?? 'GET',
                 signal: init?.signal,
@@ -1502,11 +1731,7 @@ describe('createReceiver end-to-end integration', () => {
             }
 
             if (url.includes('/PlaybackInfo')) {
-                const rawBody =
-                    typeof init?.body === 'string' ? init.body : '{}';
-                const parsed = JSON.parse(rawBody) as {
-                    MaxStreamingBitrate?: number;
-                };
+                const parsed = parseCapturedPlaybackInfoRequest(init?.body);
 
                 if (parsed.MaxStreamingBitrate !== undefined) {
                     recordedBitrates.push(parsed.MaxStreamingBitrate);
@@ -1574,7 +1799,7 @@ describe('createReceiver end-to-end integration', () => {
     test('loads DisplayPreferences, shows Continue Watching backdrop and ambient clock, and applies live TinkerNorth preference updates', async () => {
         now = new Date(2026, 5, 10, 15, 45).getTime();
 
-        const recordedPlaybackReqs: PlaybackInfoRequest[] = [];
+        const recordedPlaybackReqs: CapturedPlaybackInfoRequest[] = [];
         const resumeItem: JellyfinItem = {
             BackdropImageTags: ['bd-res'],
             Id: 'res-1',
@@ -1606,9 +1831,7 @@ describe('createReceiver end-to-end integration', () => {
 
             if (url.includes('/PlaybackInfo')) {
                 recordedPlaybackReqs.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as PlaybackInfoRequest
+                    parseCapturedPlaybackInfoRequest(init?.body)
                 );
 
                 return Promise.resolve(
@@ -1691,7 +1914,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(document.getElementById('waiting-clock')?.textContent).toBe(
             formatClockTime(now, false)
         );
-        expect(runtime.sentMessages.at(-1)).toMatchObject({
+        expect(lastItem(runtime.sentMessages)).toMatchObject({
             message: {
                 preferences: {
                     ambientClock24h: false,
@@ -1723,7 +1946,7 @@ describe('createReceiver end-to-end integration', () => {
 
         expect(recordedPlaybackReqs[0]?.MaxStreamingBitrate).toBe(10_000_000);
         expect(
-            recordedPlaybackReqs[0]?.DeviceProfile.SubtitleProfiles.map(
+            recordedPlaybackReqs[0]?.DeviceProfile?.SubtitleProfiles.map(
                 (s) => s.Format
             )
         ).toStrictEqual(['vtt']);
@@ -1841,7 +2064,7 @@ describe('createReceiver end-to-end integration', () => {
 
         // Enter Intro -> automatic skip + segment toast
         runtime.emitTimeUpdate(15);
-        expect(runtime.seekCalls.at(-1)).toBe(40);
+        expect(lastItem(runtime.seekCalls)).toBe(40);
         expect(document.getElementById('segment-toast')?.textContent).toBe(
             'Skipped Intro'
         );
@@ -1856,7 +2079,7 @@ describe('createReceiver end-to-end integration', () => {
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'SkipSegment'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(70);
+        expect(lastItem(runtime.seekCalls)).toBe(70);
         expect(document.getElementById('segment-toast')?.textContent).toBe(
             'Skipped Recap'
         );
@@ -2083,7 +2306,7 @@ describe('createReceiver end-to-end integration', () => {
         await flushAsync();
 
         expect(subtitleRenderer.setPgsTrack).toHaveBeenCalledTimes(1);
-        expect(runtime.appliedTextTracks.at(-1)?.trackIndex).toBeNull();
+        expect(lastItem(runtime.appliedTextTracks)?.trackIndex).toBeNull();
 
         runtime.emitTimeUpdate(12);
         expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(12);
@@ -2110,7 +2333,7 @@ describe('createReceiver end-to-end integration', () => {
     test('executes surgical multi-step error recovery before showing fatal error banner, and handles stall watchdog nudge + escalation', async () => {
         vi.useFakeTimers();
 
-        const playbackRequests: PlaybackInfoRequest[] = [];
+        const playbackRequests: CapturedPlaybackInfoRequest[] = [];
         let forceTranscodeResponse = false;
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
@@ -2119,9 +2342,7 @@ describe('createReceiver end-to-end integration', () => {
             }
 
             if (url.includes('/PlaybackInfo')) {
-                const req = JSON.parse(
-                    typeof init?.body === 'string' ? init.body : '{}'
-                ) as PlaybackInfoRequest;
+                const req = parseCapturedPlaybackInfoRequest(init?.body);
 
                 playbackRequests.push(req);
                 forceTranscodeResponse = req.EnableDirectPlay === false;
@@ -2402,25 +2623,7 @@ describe('createReceiver end-to-end integration', () => {
         };
 
         let resolvePrefs: ((response: Response) => void) | undefined;
-        const playbackRequests: {
-            readonly DeviceProfile?: {
-                readonly CodecProfiles?: readonly {
-                    readonly Codec?: string;
-                    readonly Conditions?: readonly {
-                        readonly Property?: string;
-                        readonly Value?: string;
-                    }[];
-                    readonly Type?: string;
-                }[];
-                readonly TranscodingProfiles?: readonly {
-                    readonly AudioCodec?: string;
-                    readonly Container?: string;
-                    readonly Protocol?: string;
-                    readonly Type?: string;
-                }[];
-            };
-            readonly MaxStreamingBitrate?: number;
-        }[] = [];
+        const playbackRequests: CapturedPlaybackInfoRequest[] = [];
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.includes('/DisplayPreferences/')) {
@@ -2439,9 +2642,7 @@ describe('createReceiver end-to-end integration', () => {
 
             if (url.includes('/PlaybackInfo')) {
                 playbackRequests.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as (typeof playbackRequests)[number]
+                    parseCapturedPlaybackInfoRequest(init?.body)
                 );
 
                 return Promise.resolve(
@@ -2530,7 +2731,10 @@ describe('createReceiver end-to-end integration', () => {
 
         // Aborting first PlayNow with Stop while preferences are still in flight never calls PlaybackInfo
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
-            command: 'Stop'
+            accessToken: 'tok-cap-2',
+            command: 'Stop',
+            options: {},
+            serverAddress: 'https://jellyfin-b.example'
         });
         await flushAsync();
         expect(playbackRequests).toHaveLength(0);
@@ -2559,7 +2763,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(playbackRequests).toHaveLength(1);
         expect(firstRequest?.MaxStreamingBitrate).toBe(15_000_000);
 
-        const hlsFmp4 = firstRequest?.DeviceProfile?.TranscodingProfiles?.find(
+        const hlsFmp4 = firstRequest?.DeviceProfile?.TranscodingProfiles.find(
             (p) =>
                 p.Type === 'Video' &&
                 p.Protocol === 'hls' &&
@@ -2568,15 +2772,15 @@ describe('createReceiver end-to-end integration', () => {
 
         expect(hlsFmp4?.AudioCodec).toBe('eac3,ac3,aac');
 
-        const hevcHdr = firstRequest?.DeviceProfile?.CodecProfiles?.some(
+        const hevcHdr = firstRequest?.DeviceProfile?.CodecProfiles.some(
             (cp) =>
                 cp.Type === 'Video' &&
                 cp.Codec === 'hevc' &&
                 cp.Conditions?.some(
                     (c) =>
                         c.Property === 'VideoRangeType' &&
-                        c.Value?.includes('HDR10')
-                )
+                        c.Value?.includes('HDR10') === true
+                ) === true
         );
 
         expect(hevcHdr).toBe(true);
@@ -2726,7 +2930,7 @@ describe('createReceiver end-to-end integration', () => {
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             recordedCalls.push({
-                headers: (init?.headers ?? {}) as Record<string, string>,
+                headers: readRequestHeaders(init),
                 keepalive: init?.keepalive,
                 method: init?.method ?? 'GET',
                 signal: init?.signal,
@@ -2894,7 +3098,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(document.getElementById('error-guidance')?.textContent).toBe(
             "Chromecast can't reach localhost. Connect using your server's LAN IP or domain."
         );
-        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+        expect(lastItem(runtime.sentMessages)?.message).toStrictEqual({
             message:
                 'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.',
             type: 'connectionerror'
@@ -2916,7 +3120,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(document.getElementById('error-headline')?.textContent).toBe(
             'Your Jellyfin sign-in expired'
         );
-        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+        expect(lastItem(runtime.sentMessages)?.message).toStrictEqual({
             message: 'ConnectionFailed',
             type: 'playbackerror'
         });
@@ -2936,7 +3140,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(document.getElementById('error-guidance')?.textContent).toBe(
             'Secure connection failed. Check that your server uses a publicly trusted HTTPS certificate.'
         );
-        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+        expect(lastItem(runtime.sentMessages)?.message).toStrictEqual({
             message:
                 'HTTPS connection to Jellyfin failed. Verify a publicly trusted certificate (not self-signed) and CORS.',
             type: 'connectionerror'
@@ -2957,7 +3161,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(document.getElementById('error-headline')?.textContent).toBe(
             'Your Jellyfin server ran into an error'
         );
-        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+        expect(lastItem(runtime.sentMessages)?.message).toStrictEqual({
             message: 'InstantMixFailed',
             type: 'playbackerror'
         });
@@ -3299,7 +3503,7 @@ describe('createReceiver end-to-end integration', () => {
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             recordedCalls.push({
-                headers: (init?.headers ?? {}) as Record<string, string>,
+                headers: readRequestHeaders(init),
                 keepalive: init?.keepalive,
                 method: init?.method ?? 'GET',
                 signal: init?.signal,
@@ -3485,7 +3689,7 @@ describe('createReceiver end-to-end integration', () => {
                 ?.classList.contains('d-none')
         ).toBe(true);
         expect(receiver.getState().errorBanner).toBe(
-            'Playback failed (LOAD_FAILED)'
+            'Playback failed (LOAD_FAILED: CAF load rejected)'
         );
         expect(document.body.classList.contains('error')).toBe(true);
         expect(
@@ -3508,14 +3712,12 @@ describe('createReceiver end-to-end integration', () => {
             RunTimeTicks: 30_000_000_000,
             Type: 'Movie'
         };
-        const capabilitiesBodies: ClientCapabilitiesPayload[] = [];
+        const capabilitiesBodies: CapturedCapabilitiesPayload[] = [];
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.includes('/Sessions/Capabilities/Full')) {
                 capabilitiesBodies.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as ClientCapabilitiesPayload
+                    parseCapturedCapabilitiesPayload(init?.body)
                 );
 
                 return Promise.resolve(jsonOk({}));
@@ -3645,7 +3847,7 @@ describe('createReceiver end-to-end integration', () => {
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             recordedCalls.push({
-                headers: (init?.headers ?? {}) as Record<string, string>,
+                headers: readRequestHeaders(init),
                 keepalive: init?.keepalive,
                 method: init?.method ?? 'GET',
                 signal: init?.signal,
@@ -3741,7 +3943,7 @@ describe('createReceiver end-to-end integration', () => {
         };
 
         const closedLiveStreams = (): readonly {
-            readonly keepalive?: boolean;
+            readonly keepalive?: boolean | undefined;
             readonly url: string;
         }[] =>
             recordedCalls.filter(
@@ -3797,7 +3999,7 @@ describe('createReceiver end-to-end integration', () => {
     });
 
     test('transfers full Cast session state via STREAM_TRANSFER and resumes seamlessly on a fresh receiver', async () => {
-        const recordedPlaybackReqs: PlaybackInfoRequest[] = [];
+        const recordedPlaybackReqs: CapturedPlaybackInfoRequest[] = [];
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.endsWith('/Items/movie-a')) {
                 return Promise.resolve(jsonOk(MOVIE_A));
@@ -3809,9 +4011,7 @@ describe('createReceiver end-to-end integration', () => {
 
             if (url.includes('/PlaybackInfo')) {
                 recordedPlaybackReqs.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as PlaybackInfoRequest
+                    parseCapturedPlaybackInfoRequest(init?.body)
                 );
 
                 const isB = url.includes('/Items/movie-b/');
@@ -3900,9 +4100,9 @@ describe('createReceiver end-to-end integration', () => {
         });
 
         receiver2.start();
-        expect(transfer ? runtime2.invokeResumeSession(transfer) : false).toBe(
-            true
-        );
+        expect(
+            transfer !== null ? runtime2.invokeResumeSession(transfer) : false
+        ).toBe(true);
         await flushAsync();
 
         expect(receiver2.getState().auth?.accessToken).toBe('token-transfer-1');
@@ -3910,7 +4110,9 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver2.getState().repeatMode).toBe('RepeatAll');
         expect(receiver2.getState().playbackRate).toBe(1.5);
         expect(receiver2.getState().preferences.autoSkipRecap).toBe(true);
-        expect(recordedPlaybackReqs.at(-1)?.StartTimeTicks).toBe(450_000_000);
+        expect(lastItem(recordedPlaybackReqs)?.StartTimeTicks).toBe(
+            450_000_000
+        );
         expect(runtime2.loadSpecs[0]?.customData.itemId).toBe('movie-b');
         expect(runtime2.loadSpecs[0]?.playbackRate).toBe(1.5);
         expect(runtime2.playbackRate).toBe(1.5);
@@ -3923,11 +4125,7 @@ describe('createReceiver end-to-end integration', () => {
         const progressBodies: Record<string, unknown>[] = [];
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.includes('/Sessions/Playing/Progress')) {
-                progressBodies.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as Record<string, unknown>
-                );
+                progressBodies.push(parseJsonRecord(init?.body));
             }
 
             if (url.endsWith('/Items/movie-a')) {
@@ -3983,8 +4181,8 @@ describe('createReceiver end-to-end integration', () => {
         });
         await flushAsync();
 
-        expect(runtime.appliedTextTracks.at(-1)?.trackIndex).toBe(2);
-        expect(runtime.appliedTextTracks.at(-1)?.language).toBe('eng');
+        expect(lastItem(runtime.appliedTextTracks)?.trackIndex).toBe(2);
+        expect(lastItem(runtime.appliedTextTracks)?.language).toBe('eng');
 
         expect(runtime.invokeSetPlaybackRate(1.5)).toBe(false);
         expect(runtime.playbackRateCalls).toStrictEqual([]);
@@ -4005,8 +4203,10 @@ describe('createReceiver end-to-end integration', () => {
 
         runtime.emitRateChange(1.75, 20);
         expect(receiver.getState().playbackRate).toBe(1.75);
-        expect(progressBodies.at(-1)?.['PlaybackRate']).toBe(1.75);
-        expect(runtime.sentMessages.at(-1)?.message).toMatchObject({
+        expect(
+            readOwnProperty(lastItem(progressBodies) ?? {}, 'PlaybackRate')
+        ).toBe(1.75);
+        expect(lastItem(runtime.sentMessages)?.message).toMatchObject({
             data: {
                 PlayState: {
                     PlaybackRate: 1.75
@@ -4017,7 +4217,7 @@ describe('createReceiver end-to-end integration', () => {
     });
 
     test('switches multi-audio DirectStream tracks in-place without reload, reloads for Transcode or unavailable tracks, and supports EDIT_AUDIO_TRACKS by language', async () => {
-        const playbackReqs: PlaybackInfoRequest[] = [];
+        const playbackReqs: CapturedPlaybackInfoRequest[] = [];
         let forceTranscode = false;
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.endsWith('/Items/movie-a')) {
@@ -4025,11 +4225,7 @@ describe('createReceiver end-to-end integration', () => {
             }
 
             if (url.includes('/Items/movie-a/PlaybackInfo')) {
-                playbackReqs.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as PlaybackInfoRequest
-                );
+                playbackReqs.push(parseCapturedPlaybackInfoRequest(init?.body));
 
                 return Promise.resolve(
                     jsonOk({
@@ -4109,7 +4305,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         await flushAsync();
 
-        expect(runtime.appliedAudioTracks.at(-1)).toStrictEqual({
+        expect(lastItem(runtime.appliedAudioTracks)).toStrictEqual({
             language: 'jpn',
             trackId: 102
         });
@@ -4155,11 +4351,11 @@ describe('createReceiver end-to-end integration', () => {
             appliedCountBeforeTranscodeSwitch
         );
         expect(playbackReqs).toHaveLength(reqCountBeforeTranscodeSwitch + 1);
-        expect(playbackReqs.at(-1)?.AudioStreamIndex).toBe(2);
+        expect(lastItem(playbackReqs)?.AudioStreamIndex).toBe(2);
 
         const ws = sockets[0];
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { Index: 1 }, Name: 'SetAudioStreamIndex' },
             MessageType: 'GeneralCommand'
         });
@@ -4168,7 +4364,7 @@ describe('createReceiver end-to-end integration', () => {
             appliedCountBeforeTranscodeSwitch
         );
         expect(playbackReqs).toHaveLength(reqCountBeforeTranscodeSwitch + 2);
-        expect(playbackReqs.at(-1)?.AudioStreamIndex).toBe(1);
+        expect(lastItem(playbackReqs)?.AudioStreamIndex).toBe(1);
     });
 
     test('triggers Trickplay preview and chapter label on native CAF seek', async () => {
@@ -4284,7 +4480,7 @@ describe('createReceiver end-to-end integration', () => {
             RunTimeTicks: 600_000_000,
             Type: 'Audio'
         };
-        const playbackReqs: PlaybackInfoRequest[] = [];
+        const playbackReqs: CapturedPlaybackInfoRequest[] = [];
         let forceHttpNonSeekable = false;
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
@@ -4316,9 +4512,7 @@ describe('createReceiver end-to-end integration', () => {
             }
 
             if (url.includes('/PlaybackInfo')) {
-                const req = JSON.parse(
-                    typeof init?.body === 'string' ? init.body : '{}'
-                ) as PlaybackInfoRequest;
+                const req = parseCapturedPlaybackInfoRequest(init?.body);
 
                 playbackReqs.push(req);
 
@@ -4409,25 +4603,25 @@ describe('createReceiver end-to-end integration', () => {
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'NextChapter'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(60);
+        expect(lastItem(runtime.seekCalls)).toBe(60);
 
         runtime.currentTimeSec = 70;
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'PreviousChapter'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(60);
+        expect(lastItem(runtime.seekCalls)).toBe(60);
 
         runtime.currentTimeSec = 61;
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'PreviousChapter'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(0);
+        expect(lastItem(runtime.seekCalls)).toBe(0);
 
         runtime.currentTimeSec = 105;
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'SkipSegment'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(119.5);
+        expect(lastItem(runtime.seekCalls)).toBe(119.5);
 
         runtime.currentTimeSec = 42;
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
@@ -4435,7 +4629,7 @@ describe('createReceiver end-to-end integration', () => {
             mediaSourceId: 'src-1080p'
         });
         await flushAsync();
-        expect(playbackReqs.at(-1)?.MediaSourceId).toBe('src-1080p');
+        expect(lastItem(playbackReqs)?.MediaSourceId).toBe('src-1080p');
         expect(receiver.getState().session.mediaSourceId).toBe('src-1080p');
 
         forceHttpNonSeekable = true;
@@ -4478,7 +4672,9 @@ describe('createReceiver end-to-end integration', () => {
         runtime.emitMediaFinished('END_OF_STREAM', 60, 'ps-s1');
         await flushAsync();
         expect(playbackReqs.length).toBe(reqsBeforePrefetch + 1);
-        expect(runtime.loadSpecs.at(-1)?.customData.itemId).toBe('song-gap-2');
+        expect(lastItem(runtime.loadSpecs)?.customData.itemId).toBe(
+            'song-gap-2'
+        );
     });
 
     test('handles Jellyfin WebSocket remote Playstate, Play, GeneralCommand, SyncPlayGroupUpdate, and scheduled SyncPlayCommand', async () => {
@@ -4491,7 +4687,7 @@ describe('createReceiver end-to-end integration', () => {
             RunTimeTicks: 30_000_000_000,
             Type: 'Movie'
         };
-        const playbackReqs: PlaybackInfoRequest[] = [];
+        const playbackReqs: CapturedPlaybackInfoRequest[] = [];
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.endsWith('/Items/movie-a')) {
                 return Promise.resolve(jsonOk(MOVIE_A));
@@ -4525,11 +4721,7 @@ describe('createReceiver end-to-end integration', () => {
             }
 
             if (url.includes('/PlaybackInfo')) {
-                playbackReqs.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as PlaybackInfoRequest
-                );
+                playbackReqs.push(parseCapturedPlaybackInfoRequest(init?.body));
 
                 return Promise.resolve(
                     jsonOk({
@@ -4601,44 +4793,44 @@ describe('createReceiver end-to-end integration', () => {
 
         expect(ws).toBeDefined();
 
-        ws?.emitMessage({ Data: {}, MessageType: 'Play' });
-        ws?.emitMessage({ Data: { ItemIds: [] }, MessageType: 'Play' });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({ Data: {}, MessageType: 'Play' });
+        ws?.emitJsonMessage({ Data: { ItemIds: [] }, MessageType: 'Play' });
+        ws?.emitJsonMessage({
             Data: { ItemIds: 'not-array', PlayCommand: 'PlayNow' },
             MessageType: 'Play'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { ItemIds: [123, '', '   '], PlayCommand: 'PlayNow' },
             MessageType: 'Play'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: 'not-an-object',
                 Name: 'SetAudioStreamIndex'
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: ['not-a-record'], Name: 'SetRepeatMode' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { Index: null }, Name: 'SetAudioStreamIndex' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { Index: 1.5 }, Name: 'SetAudioStreamIndex' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { Index: '1' }, Name: 'SetAudioStreamIndex' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { ItemIds: ['movie-a'], PlayCommand: 'Unknown' },
             MessageType: 'Play'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Command: 'Seek',
                 PositionTicks: 'not-a-number',
@@ -4646,17 +4838,17 @@ describe('createReceiver end-to-end integration', () => {
             },
             MessageType: 'SyncPlayCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { GroupId: 999, Type: 'GroupJoined' },
             MessageType: 'SyncPlayGroupUpdate'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { GroupId: '', Type: 'GroupJoined' },
             MessageType: 'SyncPlayGroupUpdate'
         });
         expect(receiver.getState().syncPlayGroupId).toBeNull();
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 AudioStreamIndex: 1,
                 ItemIds: ['movie-a', 'movie-b'],
@@ -4672,11 +4864,11 @@ describe('createReceiver end-to-end integration', () => {
         await vi.advanceTimersByTimeAsync(0);
 
         expect(receiver.getState().phase).toBe('playing');
-        expect(playbackReqs.at(-1)?.AudioStreamIndex).toBe(1);
-        expect(playbackReqs.at(-1)?.SubtitleStreamIndex).toBe(4);
-        expect(playbackReqs.at(-1)?.StartTimeTicks).toBe(100_000_000);
+        expect(lastItem(playbackReqs)?.AudioStreamIndex).toBe(1);
+        expect(lastItem(playbackReqs)?.SubtitleStreamIndex).toBe(4);
+        expect(lastItem(playbackReqs)?.StartTimeTicks).toBe(100_000_000);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { ItemIds: ['movie-c'], PlayCommand: 'PlayNext' },
             MessageType: 'Play'
         });
@@ -4687,54 +4879,54 @@ describe('createReceiver end-to-end integration', () => {
             'movie-b'
         ]);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { ItemIds: ['movie-a'], PlayCommand: 'PlayLast' },
             MessageType: 'Play'
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(receiver.getState().queue.items).toHaveLength(4);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Pause' },
             MessageType: 'Playstate'
         });
         expect(runtime.pauseCalls).toHaveLength(1);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'PlayPause' },
             MessageType: 'Playstate'
         });
         expect(runtime.playCalls).toHaveLength(1);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Unpause' },
             MessageType: 'Playstate'
         });
         expect(runtime.playCalls).toHaveLength(2);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Seek', SeekPositionTicks: null },
             MessageType: 'Playstate'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Seek', SeekPositionTicks: 500_000_000 },
             MessageType: 'Playstate'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(50);
+        expect(lastItem(runtime.seekCalls)).toBe(50);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Rewind' },
             MessageType: 'Playstate'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(20);
+        expect(lastItem(runtime.seekCalls)).toBe(20);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'FastForward' },
             MessageType: 'Playstate'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(50);
+        expect(lastItem(runtime.seekCalls)).toBe(50);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'NextTrack' },
             MessageType: 'Playstate'
         });
@@ -4742,7 +4934,7 @@ describe('createReceiver end-to-end integration', () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(receiver.getState().queue.currentIndex).toBe(1);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'PreviousTrack' },
             MessageType: 'Playstate'
         });
@@ -4750,7 +4942,7 @@ describe('createReceiver end-to-end integration', () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(receiver.getState().queue.currentIndex).toBe(0);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'UnknownPlaystate' },
             MessageType: 'Playstate'
         });
@@ -4759,48 +4951,48 @@ describe('createReceiver end-to-end integration', () => {
             { language: 'eng', trackId: 101 },
             { language: 'jpn', trackId: 102 }
         ]);
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { Index: '' }, Name: 'SetAudioStreamIndex' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { Index: 'abc' }, Name: 'SetAudioStreamIndex' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { Index: '2' }, Name: 'SetAudioStreamIndex' },
             MessageType: 'GeneralCommand'
         });
         expect(runtime.activeAudioTrackId).toBe(102);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { Index: 1 }, Name: 'SetAudioStreamIndex' },
             MessageType: 'GeneralCommand'
         });
         expect(runtime.activeAudioTrackId).toBe(101);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { Index: '3' }, Name: 'SetAudioStreamIndex' },
             MessageType: 'GeneralCommand'
         });
         await vi.advanceTimersByTimeAsync(0);
         await vi.advanceTimersByTimeAsync(0);
-        expect(playbackReqs.at(-1)?.AudioStreamIndex).toBe(3);
+        expect(lastItem(playbackReqs)?.AudioStreamIndex).toBe(3);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: {}, Name: 'SetSubtitleStreamIndex' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { Index: '4' },
                 Name: 'SetSubtitleStreamIndex'
             },
             MessageType: 'GeneralCommand'
         });
-        expect(runtime.appliedTextTracks.at(-1)?.trackIndex).toBe(4);
+        expect(lastItem(runtime.appliedTextTracks)?.trackIndex).toBe(4);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { RepeatMode: 'RepeatAll' },
                 Name: 'SetRepeatMode'
@@ -4809,7 +5001,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().repeatMode).toBe('RepeatAll');
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { RepeatMode: 'RepeatOne' },
                 Name: 'SetRepeatMode'
@@ -4818,7 +5010,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().repeatMode).toBe('RepeatOne');
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { RepeatMode: 'Other' },
                 Name: 'SetRepeatMode'
@@ -4827,79 +5019,79 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().repeatMode).toBe('RepeatNone');
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Name: 'SetShuffleQueue' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Name: 'UnknownGeneral' },
             MessageType: 'GeneralCommand'
         });
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { GroupId: 'group-42', Type: 'GroupJoined' },
             MessageType: 'SyncPlayGroupUpdate'
         });
         expect(receiver.getState().syncPlayGroupId).toBe('group-42');
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Type: 'GroupLeft' },
             MessageType: 'SyncPlayGroupUpdate'
         });
         expect(receiver.getState().syncPlayGroupId).toBeNull();
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { GroupId: 'group-99', Type: 'GroupJoined' },
             MessageType: 'SyncPlayGroupUpdate'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Type: 'NotInGroup' },
             MessageType: 'SyncPlayGroupUpdate'
         });
         expect(receiver.getState().syncPlayGroupId).toBeNull();
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Type: 'OtherUpdate' },
             MessageType: 'SyncPlayGroupUpdate'
         });
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Pause' },
             MessageType: 'SyncPlayCommand'
         });
         expect(runtime.pauseCalls).toHaveLength(2);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Unpause', PositionTicks: 600_000_000 },
             MessageType: 'SyncPlayCommand'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(60);
+        expect(lastItem(runtime.seekCalls)).toBe(60);
         expect(runtime.playCalls).toHaveLength(3);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Unpause' },
             MessageType: 'SyncPlayCommand'
         });
         expect(runtime.playCalls).toHaveLength(4);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Seek', PositionTicks: 750_000_000 },
             MessageType: 'SyncPlayCommand'
         });
-        expect(runtime.seekCalls.at(-1)).toBe(75);
+        expect(lastItem(runtime.seekCalls)).toBe(75);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Seek', PositionTicks: null },
             MessageType: 'SyncPlayCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'UnknownSyncPlay' },
             MessageType: 'SyncPlayCommand'
         });
 
         const futureIso = new Date(now + 2_000).toISOString();
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Pause', When: futureIso },
             MessageType: 'SyncPlayCommand'
         });
@@ -4907,7 +5099,7 @@ describe('createReceiver end-to-end integration', () => {
 
         const farFutureIso = new Date(now + 30_000).toISOString();
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Pause', When: farFutureIso },
             MessageType: 'SyncPlayCommand'
         });
@@ -4916,14 +5108,14 @@ describe('createReceiver end-to-end integration', () => {
         await vi.advanceTimersByTimeAsync(1);
         expect(runtime.pauseCalls).toHaveLength(3);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Command: 'Pause',
                 When: new Date(now + 5_000).toISOString()
             },
             MessageType: 'SyncPlayCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Stop' },
             MessageType: 'Playstate'
         });
@@ -4931,7 +5123,7 @@ describe('createReceiver end-to-end integration', () => {
         await vi.advanceTimersByTimeAsync(5_000);
         expect(runtime.pauseCalls).toHaveLength(3);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { ItemIds: ['movie-a'], PlayCommand: 'PlayShuffle' },
             MessageType: 'Play'
         });
@@ -4939,7 +5131,7 @@ describe('createReceiver end-to-end integration', () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(receiver.getState().phase).toBe('playing');
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { ItemIds: ['song-mix'], PlayCommand: 'PlayInstantMix' },
             MessageType: 'Play'
         });
@@ -4947,7 +5139,7 @@ describe('createReceiver end-to-end integration', () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(receiver.getState().phase).toBe('playing');
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Command: 'Stop' },
             MessageType: 'SyncPlayCommand'
         });
@@ -4997,7 +5189,7 @@ describe('createReceiver end-to-end integration', () => {
         ].join('\n');
 
         let scenario: 'assFonts' | 'dvRecovery' | 'pgsFail' = 'assFonts';
-        const playbackReqs: PlaybackInfoRequest[] = [];
+        const playbackReqs: CapturedPlaybackInfoRequest[] = [];
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.endsWith('/Items/movie-a')) {
@@ -5021,9 +5213,7 @@ describe('createReceiver end-to-end integration', () => {
             }
 
             if (url.includes('/PlaybackInfo')) {
-                const req = JSON.parse(
-                    typeof init?.body === 'string' ? init.body : '{}'
-                ) as PlaybackInfoRequest;
+                const req = parseCapturedPlaybackInfoRequest(init?.body);
 
                 playbackReqs.push(req);
 
@@ -5065,10 +5255,11 @@ describe('createReceiver end-to-end integration', () => {
                 }
 
                 if (scenario === 'pgsFail') {
-                    const clientSubsDisabled =
-                        !req.DeviceProfile.SubtitleProfiles.some(
+                    const clientSubsDisabled = !(
+                        req.DeviceProfile?.SubtitleProfiles.some(
                             (p) => p.Format === 'pgssub'
-                        );
+                        ) ?? false
+                    );
 
                     return Promise.resolve(
                         jsonOk({
@@ -5142,22 +5333,28 @@ describe('createReceiver end-to-end integration', () => {
             return Promise.resolve(jsonOk({}));
         });
 
-        const canvas = document.getElementById(
-            'subtitle-canvas'
-        ) as HTMLCanvasElement;
+        const canvas = document.getElementById('subtitle-canvas');
+
+        if (!(canvas instanceof HTMLCanvasElement)) {
+            throw new Error('Expected subtitle canvas element');
+        }
+
         const fillTextSpy = vi.fn();
 
-        vi.spyOn(canvas, 'getContext').mockReturnValue({
-            clearRect: vi.fn(),
-            fillText: fillTextSpy,
-            measureText: vi.fn(() => ({ width: 50 })),
-            restore: vi.fn(),
-            rotate: vi.fn(),
-            save: vi.fn(),
-            scale: vi.fn(),
-            strokeText: vi.fn(),
-            translate: vi.fn()
-        } as unknown as CanvasRenderingContext2D);
+        Object.defineProperty(canvas, 'getContext', {
+            configurable: true,
+            value: () => ({
+                clearRect: vi.fn(),
+                fillText: fillTextSpy,
+                measureText: vi.fn(() => ({ width: 50 })),
+                restore: vi.fn(),
+                rotate: vi.fn(),
+                save: vi.fn(),
+                scale: vi.fn(),
+                strokeText: vi.fn(),
+                translate: vi.fn()
+            })
+        });
 
         runtime.rawCaps = {
             ...runtime.rawCaps,
@@ -5166,7 +5363,8 @@ describe('createReceiver end-to-end integration', () => {
         };
         runtime.canDisplayType = (mimeType: string, codecs?: string): boolean =>
             mimeType === 'video/mp4' &&
-            (!codecs ||
+            (codecs === undefined ||
+                codecs.length === 0 ||
                 codecs.startsWith('avc1') ||
                 codecs.startsWith('hev1') ||
                 codecs.startsWith('dvhe.08'));
@@ -5249,7 +5447,9 @@ describe('createReceiver end-to-end integration', () => {
         ).toBe(true);
         expect(playbackReqs).toHaveLength(2);
         expect(
-            playbackReqs[1]?.DeviceProfile.SubtitleProfiles.map((p) => p.Format)
+            playbackReqs[1]?.DeviceProfile?.SubtitleProfiles.map(
+                (p) => p.Format
+            )
         ).toStrictEqual(['vtt']);
 
         scenario = 'dvRecovery';
@@ -5608,7 +5808,7 @@ describe('createReceiver end-to-end integration', () => {
             RunTimeTicks: 300_000_000,
             Type: 'Trailer'
         };
-        const playbackReqs: PlaybackInfoRequest[] = [];
+        const playbackReqs: CapturedPlaybackInfoRequest[] = [];
         let loadAttempts = 0;
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
@@ -5629,9 +5829,7 @@ describe('createReceiver end-to-end integration', () => {
             }
 
             if (url.includes('/PlaybackInfo')) {
-                const body = JSON.parse(
-                    typeof init?.body === 'string' ? init.body : '{}'
-                ) as PlaybackInfoRequest;
+                const body = parseCapturedPlaybackInfoRequest(init?.body);
 
                 playbackReqs.push(body);
 
@@ -5677,7 +5875,10 @@ describe('createReceiver end-to-end integration', () => {
                 return Promise.reject(new Error('CAF refused DirectPlay load'));
             }
 
-            if (spec.customData.itemId === 'movie-b' && !rejectStaleLoad) {
+            if (
+                spec.customData.itemId === 'movie-b' &&
+                rejectStaleLoad === undefined
+            ) {
                 return new Promise<void>((_resolve, reject) => {
                     rejectStaleLoad = reject;
                 });
@@ -5833,7 +6034,7 @@ describe('createReceiver end-to-end integration', () => {
                 preloadImage: (url, signal) => {
                     lastPreloadSignal = signal;
 
-                    if (url) {
+                    if (url !== null && url.length > 0) {
                         preloadedUrls.push(url);
                     }
 
@@ -6163,13 +6364,13 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().wsReconnectAttempt).toBe(0);
 
         // Rich SyncPlayGroupUpdate parsing (GroupJoined + StateUpdate across all states + no-group guard)
-        activeWs?.emitMessage({
+        activeWs?.emitJsonMessage({
             Data: { Data: { State: 'Playing' }, Type: 'StateUpdate' },
             MessageType: 'SyncPlayGroupUpdate'
         });
         expect(receiver.getState().syncPlayGroupId).toBeNull();
 
-        activeWs?.emitMessage({
+        activeWs?.emitJsonMessage({
             Data: {
                 Data: {
                     GroupName: 'Friday Watch Party',
@@ -6194,7 +6395,7 @@ describe('createReceiver end-to-end integration', () => {
             ['Playing', 'playing'],
             ['UnknownState', 'playing']
         ] as const) {
-            activeWs?.emitMessage({
+            activeWs?.emitJsonMessage({
                 Data: {
                     Data: { State: serverState },
                     Type: 'StateUpdate'
@@ -6204,7 +6405,7 @@ describe('createReceiver end-to-end integration', () => {
             expect(receiver.getState().syncPlay.groupState).toBe(expected);
         }
 
-        activeWs?.emitMessage({
+        activeWs?.emitJsonMessage({
             Data: {
                 Data: { Participants: 'not-an-array', State: 'Waiting' },
                 GroupId: 'grp-rich-1',
@@ -6215,7 +6416,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().syncPlay.groupState).toBe('waiting');
 
         // SyncPlayCommandPending thresholds: <=250ms skips pending, >250ms dispatches for Pause/Seek/Unpause and skips Stop
-        activeWs?.emitMessage({
+        activeWs?.emitJsonMessage({
             Data: {
                 Command: 'Pause',
                 When: new Date(now + 200).toISOString()
@@ -6224,7 +6425,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().syncPlay.pendingSyncUntilMs).toBeNull();
 
-        activeWs?.emitMessage({
+        activeWs?.emitJsonMessage({
             Data: {
                 Command: 'Seek',
                 PositionTicks: 300_000_000,
@@ -6236,7 +6437,7 @@ describe('createReceiver end-to-end integration', () => {
             now + 1_000
         );
 
-        activeWs?.emitMessage({
+        activeWs?.emitJsonMessage({
             Data: {
                 Command: 'Unpause',
                 When: new Date(now + 1_200).toISOString()
@@ -6247,7 +6448,7 @@ describe('createReceiver end-to-end integration', () => {
             now + 1_200
         );
 
-        activeWs?.emitMessage({
+        activeWs?.emitJsonMessage({
             Data: {
                 Command: 'Stop',
                 When: new Date(now + 1_500).toISOString()
@@ -6505,12 +6706,7 @@ describe('createReceiver end-to-end integration', () => {
             }
 
             if (url.includes('/Sessions/Playing/Progress')) {
-                const rawBody =
-                    typeof init?.body === 'string' ? init.body : '{}';
-
-                progressBodies.push(
-                    JSON.parse(rawBody) as Record<string, unknown>
-                );
+                progressBodies.push(parseJsonRecord(init?.body));
 
                 return Promise.resolve(new Response(null, { status: 204 }));
             }
@@ -6598,7 +6794,7 @@ describe('createReceiver end-to-end integration', () => {
             setPgsTrack: vi.fn(),
             setVttStyle: vi.fn()
         };
-        const capabilityPosts: ClientCapabilitiesPayload[] = [];
+        const capabilityPosts: CapturedCapabilitiesPayload[] = [];
         const sampleVtt =
             'WEBVTT\n\n00:00:01.000 --> 00:00:10.000\nHDR dimmed caption';
 
@@ -6611,9 +6807,7 @@ describe('createReceiver end-to-end integration', () => {
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.includes('/Sessions/Capabilities/Full')) {
                 capabilityPosts.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as ClientCapabilitiesPayload
+                    parseCapturedCapabilitiesPayload(init?.body)
                 );
 
                 return Promise.resolve(jsonOk({}));
@@ -6728,7 +6922,7 @@ describe('createReceiver end-to-end integration', () => {
             })
         );
 
-        const latestProfile = capabilityPosts.at(-1)?.DeviceProfile;
+        const latestProfile = lastItem(capabilityPosts)?.DeviceProfile;
         const subtitleFormats =
             latestProfile?.SubtitleProfiles.map((p) => p.Format) ?? [];
 
@@ -6948,7 +7142,7 @@ describe('createReceiver end-to-end integration', () => {
         );
 
         // ReloadPreferences triggers fresh DisplayPreferences fetch
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: {}, Name: 'ReloadPreferences' },
             MessageType: 'GeneralCommand'
         });
@@ -6957,14 +7151,14 @@ describe('createReceiver end-to-end integration', () => {
 
         // ToggleStats toggles stats overlay
         expect(receiver.getState().statsVisible).toBe(false);
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: {}, Name: 'ToggleStats' },
             MessageType: 'GeneralCommand'
         });
         expect(receiver.getState().statsVisible).toBe(true);
 
         // SetSleepTimer handles valid and invalid modes over WebSocket
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { minutes: '20', mode: 'minutes' },
                 Name: 'SetSleepTimer'
@@ -6973,7 +7167,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().sleepTimer?.totalMinutes).toBe(20);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { mode: 'end_of_item' },
                 Name: 'SetSleepTimer'
@@ -6982,7 +7176,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().sleepTimer?.mode).toBe('end_of_item');
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { mode: 'off' },
                 Name: 'SetSleepTimer'
@@ -6991,7 +7185,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().sleepTimer).toBeNull();
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { mode: 'invalid' },
                 Name: 'SetSleepTimer'
@@ -7001,7 +7195,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().sleepTimer).toBeNull();
 
         // PreviewPreferences parses valid JSON patches, updates ambient feed/rotation live, and ignores invalid patches
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     patch: JSON.stringify({
@@ -7026,28 +7220,28 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().browseItems[0]?.id).toBe('latest-1');
 
         // Empty/unknown keys, non-object JSON, malformed JSON, and non-string patch are handled safely
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { patch: JSON.stringify({ unknownKey: true }) },
                 Name: 'PreviewPreferences'
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { patch: '[1,2,3]' },
                 Name: 'PreviewPreferences'
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { patch: '{not-valid-json' },
                 Name: 'PreviewPreferences'
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { patch: 123 },
                 Name: 'PreviewPreferences'
@@ -7078,16 +7272,14 @@ describe('createReceiver end-to-end integration', () => {
             ])
         );
 
-        const capabilitiesBodies: { SupportedCommands?: string[] }[] = [];
+        const capabilitiesBodies: CapturedCapabilitiesPayload[] = [];
         let prefsFetchCount = 0;
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.includes('/Sessions/Capabilities/Full')) {
                 if (typeof init?.body === 'string') {
                     capabilitiesBodies.push(
-                        JSON.parse(init.body) as {
-                            SupportedCommands?: string[];
-                        }
+                        parseCapturedCapabilitiesPayload(init.body)
                     );
                 }
 
@@ -7114,11 +7306,8 @@ describe('createReceiver end-to-end integration', () => {
             if (url.includes('/PlaybackInfo')) {
                 const requestedSubIndex =
                     typeof init?.body === 'string'
-                        ? (
-                              JSON.parse(init.body) as {
-                                  SubtitleStreamIndex?: number;
-                              }
-                          ).SubtitleStreamIndex
+                        ? parseCapturedPlaybackInfoRequest(init.body)
+                              .SubtitleStreamIndex
                         : undefined;
 
                 return Promise.resolve(
@@ -7254,7 +7443,7 @@ describe('createReceiver end-to-end integration', () => {
         // SendString: ReloadPreferences triggers DisplayPreferences refresh
         const prefsBeforeReload = prefsFetchCount;
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7271,7 +7460,7 @@ describe('createReceiver end-to-end integration', () => {
         // SendString: PreviewPreferences with plain object patch updates preferences AND live CAF HLS text track style
         const appliedCountBeforePreview = runtime.appliedTextTracks.length;
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7303,7 +7492,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(lastApplied?.style.foregroundColor).toBe('#FFEEAAFF');
 
         // SendString: PreviewPreferences with JSON-string patch also works
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7325,7 +7514,7 @@ describe('createReceiver end-to-end integration', () => {
         ).toBe(1.4);
 
         // SendString: SetSleepTimer supports numeric minutes, string minutes, end_of_item, and off
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7340,7 +7529,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().sleepTimer?.totalMinutes).toBe(25);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7355,7 +7544,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().sleepTimer?.totalMinutes).toBe(15);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7369,7 +7558,7 @@ describe('createReceiver end-to-end integration', () => {
         });
         expect(receiver.getState().sleepTimer?.mode).toBe('end_of_item');
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7386,47 +7575,47 @@ describe('createReceiver end-to-end integration', () => {
         // SendString safety: non-string, empty, oversized, plain text, array, non-TinkerNorth JSON, non-string tinkernorth, unknown command are cleanly ignored
         const prefsBeforeInvalid = prefsFetchCount;
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: {}, Name: 'SendString' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { String: '' }, Name: 'SendString' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { String: 'x'.repeat(32_769) },
                 Name: 'SendString'
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { String: 'plain user chat text' },
                 Name: 'SendString'
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: { String: '[1,2,3]' }, Name: 'SendString' },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { String: JSON.stringify({ foo: 'bar' }) },
                 Name: 'SendString'
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { String: JSON.stringify({ tinkernorth: 123 }) },
                 Name: 'SendString'
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({ tinkernorth: 'UnknownCommand' })
@@ -7435,7 +7624,7 @@ describe('createReceiver end-to-end integration', () => {
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { patch: 'x'.repeat(32_769) },
                 Name: 'PreviewPreferences'
@@ -7661,7 +7850,7 @@ describe('createReceiver end-to-end integration', () => {
 
         // Direct GeneralCommand SetSubtitleOffset with numeric offsetMs & deltaMs and numeric strings
         runtime.emitTimeUpdate(3);
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { offsetMs: -15_000 },
                 Name: 'SetSubtitleOffset'
@@ -7673,7 +7862,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(0);
         expect(capturedTimeProvider?.()).toBe(0);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { deltaMs: '500' },
                 Name: 'SetSubtitleOffset'
@@ -7683,7 +7872,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().subtitleOffsetMs).toBe(-4_500);
 
         // Invalid / empty direct SetSubtitleOffset arguments are cleanly ignored
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     deltaMs: Number.POSITIVE_INFINITY,
@@ -7693,14 +7882,14 @@ describe('createReceiver end-to-end integration', () => {
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: { deltaMs: '   ', offsetMs: 'bad' },
                 Name: 'SetSubtitleOffset'
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: { Arguments: {}, Name: 'SetSubtitleOffset' },
             MessageType: 'GeneralCommand'
         });
@@ -7708,7 +7897,7 @@ describe('createReceiver end-to-end integration', () => {
 
         // SendString tunneled SetSubtitleOffset supports deltaMs, offsetMs (number & numeric string), and ignores invalid payloads
         runtime.emitTimeUpdate(12);
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7723,7 +7912,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().subtitleOffsetMs).toBe(0);
         expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(12);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7738,7 +7927,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().subtitleOffsetMs).toBe(750);
         expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(12.75);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7753,7 +7942,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().subtitleOffsetMs).toBe(2_000);
         expect(subtitleRenderer.renderAtTime).toHaveBeenLastCalledWith(14);
 
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: JSON.stringify({
@@ -7766,7 +7955,7 @@ describe('createReceiver end-to-end integration', () => {
             },
             MessageType: 'GeneralCommand'
         });
-        ws?.emitMessage({
+        ws?.emitJsonMessage({
             Data: {
                 Arguments: {
                     String: '{"deltaMs":1e309,"offsetMs":-1e309,"tinkernorth":"SetSubtitleOffset"}'
@@ -7787,7 +7976,7 @@ describe('createReceiver end-to-end integration', () => {
         );
         expect(storedBeforeCrash).not.toContain(MOVIE_A.Name ?? 'Movie A');
 
-        // Turning subtitles off makes SetSubtitleOffset a clean no-op
+        // Turning subtitles off resets subtitleOffsetMs to 0 and makes SetSubtitleOffset a clean no-op
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
             accessToken: 'tok-sync',
             command: 'SetSubtitleStreamIndex',
@@ -7795,11 +7984,12 @@ describe('createReceiver end-to-end integration', () => {
             serverAddress: 'https://jellyfin.example'
         });
         expect(receiver.getState().session.subtitleStreamIndex).toBe(-1);
+        expect(receiver.getState().subtitleOffsetMs).toBe(0);
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'SetSubtitleOffset',
             deltaMs: 500
         });
-        expect(receiver.getState().subtitleOffsetMs).toBe(2_000);
+        expect(receiver.getState().subtitleOffsetMs).toBe(0);
 
         receiver.dispose();
         sessionStorage.clear();
@@ -7926,7 +8116,7 @@ describe('createReceiver end-to-end integration', () => {
 
         let resolvePrefs: ((response: Response) => void) | undefined;
         const requestedUrls: string[] = [];
-        const playbackRequests: PlaybackInfoRequest[] = [];
+        const playbackRequests: CapturedPlaybackInfoRequest[] = [];
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             requestedUrls.push(url);
@@ -7947,9 +8137,7 @@ describe('createReceiver end-to-end integration', () => {
 
             if (url.includes('/PlaybackInfo')) {
                 playbackRequests.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as PlaybackInfoRequest
+                    parseCapturedPlaybackInfoRequest(init?.body)
                 );
 
                 return Promise.resolve(
@@ -8014,7 +8202,7 @@ describe('createReceiver end-to-end integration', () => {
         expect(playbackRequests).toHaveLength(1);
         expect(playbackRequests[0]?.MaxStreamingBitrate).toBe(12_000_000);
         expect(
-            playbackRequests[0]?.DeviceProfile.CodecProfiles.some(
+            playbackRequests[0]?.DeviceProfile?.CodecProfiles.some(
                 (cp) => cp.Type === 'Video' && cp.Codec === 'hevc'
             )
         ).toBe(false);
@@ -8025,7 +8213,7 @@ describe('createReceiver end-to-end integration', () => {
         let resolvePrefs: ((response: Response) => void) | undefined;
         let resolveBitrateTest: ((response: Response) => void) | undefined;
         let bitrateTestCalls = 0;
-        const playbackRequests: PlaybackInfoRequest[] = [];
+        const playbackRequests: CapturedPlaybackInfoRequest[] = [];
 
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.includes('/DisplayPreferences/')) {
@@ -8056,9 +8244,7 @@ describe('createReceiver end-to-end integration', () => {
 
             if (url.includes('/PlaybackInfo')) {
                 playbackRequests.push(
-                    JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as PlaybackInfoRequest
+                    parseCapturedPlaybackInfoRequest(init?.body)
                 );
 
                 return Promise.resolve(
@@ -8150,16 +8336,14 @@ describe('createReceiver end-to-end integration', () => {
         vi.useFakeTimers();
         runtime.autoEmitOnLoad = false;
 
-        const playbackRequests: PlaybackInfoRequest[] = [];
+        const playbackRequests: CapturedPlaybackInfoRequest[] = [];
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.endsWith('/Items/movie-a')) {
                 return Promise.resolve(jsonOk(MOVIE_A));
             }
 
             if (url.includes('/PlaybackInfo')) {
-                const req = JSON.parse(
-                    typeof init?.body === 'string' ? init.body : '{}'
-                ) as PlaybackInfoRequest;
+                const req = parseCapturedPlaybackInfoRequest(init?.body);
 
                 playbackRequests.push(req);
 
@@ -8255,7 +8439,7 @@ describe('createReceiver end-to-end integration', () => {
         runtime.autoEmitOnLoad = false;
 
         let mode: 'direct' | 'transcode' = 'direct';
-        const playbackRequests: PlaybackInfoRequest[] = [];
+        const playbackRequests: CapturedPlaybackInfoRequest[] = [];
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.endsWith('/Items/movie-a')) {
                 return Promise.resolve(jsonOk(MOVIE_A));
@@ -8266,9 +8450,7 @@ describe('createReceiver end-to-end integration', () => {
             }
 
             if (url.includes('/PlaybackInfo')) {
-                const req = JSON.parse(
-                    typeof init?.body === 'string' ? init.body : '{}'
-                ) as PlaybackInfoRequest;
+                const req = parseCapturedPlaybackInfoRequest(init?.body);
 
                 playbackRequests.push(req);
 
@@ -8413,16 +8595,14 @@ describe('createReceiver end-to-end integration', () => {
         vi.useFakeTimers();
         runtime.autoEmitOnLoad = false;
 
-        const playbackRequests: PlaybackInfoRequest[] = [];
+        const playbackRequests: CapturedPlaybackInfoRequest[] = [];
         const fetchFn = vi.fn((url: string, init?: RequestInit) => {
             if (url.endsWith('/Items/movie-a')) {
                 return Promise.resolve(jsonOk(MOVIE_A));
             }
 
             if (url.includes('/PlaybackInfo')) {
-                const req = JSON.parse(
-                    typeof init?.body === 'string' ? init.body : '{}'
-                ) as PlaybackInfoRequest;
+                const req = parseCapturedPlaybackInfoRequest(init?.body);
 
                 playbackRequests.push(req);
 
@@ -8541,5 +8721,538 @@ describe('createReceiver end-to-end integration', () => {
         expect(receiver.getState().recovery.stallNudgeUsed).toBe(false);
         expect(receiver.getState().recovery.overrides.disableHdr).toBe(true);
         expect(playbackRequests).toHaveLength(3);
+    });
+
+    test('P0 #1: drains synchronous re-entrant dispatches strictly in FIFO order after active effects finish and clears queue on mid-dispatch disposal', () => {
+        const trace: string[] = [];
+        const fetchFn = vi.fn(() => Promise.resolve(jsonOk({})));
+
+        vi.spyOn(runtime, 'setApplicationState').mockImplementation(
+            (statusText) => {
+                trace.push(`appState:${statusText}`);
+            }
+        );
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '5.0.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            reduce: (currentState, event, timestampMs) => {
+                trace.push(`reduce:${event.type}`);
+
+                const base = reduceReceiver(currentState, event, timestampMs);
+
+                if (event.type === 'Authenticate') {
+                    const extraEffect: ReceiverEffect = Object.freeze({
+                        statusText: 'AfterReportEffect',
+                        type: 'SetApplicationState'
+                    });
+
+                    return Object.freeze({
+                        effects: Object.freeze([...base.effects, extraEffect]),
+                        state: base.state
+                    });
+                }
+
+                return base;
+            },
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        trace.length = 0;
+        receiver.dispatch({
+            auth: {
+                accessToken: 'tok-fifo',
+                clientVersion: '5.0.0',
+                deviceId: 'dev-fifo',
+                deviceName: 'Living Room',
+                serverAddress: 'https://jellyfin.example'
+            },
+            type: 'Authenticate'
+        });
+
+        // ReportCapabilities synchronously calls dispatch(BootStageChanged), which MUST be queued
+        // until AFTER SetApplicationState('AfterReportEffect') runs in the outer Authenticate pass.
+        const appStateIdx = trace.indexOf('appState:AfterReportEffect');
+        const bootStageIdx = trace.indexOf('reduce:BootStageChanged');
+
+        expect(appStateIdx).toBeGreaterThan(-1);
+        expect(bootStageIdx).toBeGreaterThan(appStateIdx);
+
+        // Branded-mode StartBackdropRotation synchronously enqueues WaitingBackdropLoaded in FIFO order
+        trace.length = 0;
+        receiver.dispatch({
+            patch: { ambientFeedSource: 'branded' },
+            type: 'UpdatePreferencesRequested'
+        });
+        expect(trace).toContain('reduce:UpdatePreferencesRequested');
+        expect(trace).toContain('reduce:WaitingBackdropLoaded');
+        expect(trace.indexOf('reduce:WaitingBackdropLoaded')).toBeGreaterThan(
+            trace.indexOf('reduce:UpdatePreferencesRequested')
+        );
+
+        // Mid-dispatch disposal (simulated via ShutdownRequested triggering side-effect disposal) stops draining remaining queued events
+        let secondReceiver: ReceiverController | null = null;
+        const disposedTrace: string[] = [];
+
+        secondReceiver = createReceiver({
+            castRuntime: new FakeCastRuntime(),
+            clientVersion: '5.0.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            reduce: (currentState, event, timestampMs) => {
+                disposedTrace.push(event.type);
+
+                if (event.type === 'ToggleStatsRequested') {
+                    secondReceiver?.dispatch({ type: 'NextTrackRequested' });
+                    secondReceiver?.dispose();
+                }
+
+                return reduceReceiver(currentState, event, timestampMs);
+            },
+            renderer: createDomRenderer(document, true)
+        });
+        secondReceiver.dispatch({ type: 'ToggleStatsRequested' });
+        expect(disposedTrace).toStrictEqual(['ToggleStatsRequested']);
+    });
+
+    test('P0 #2: preserves JellyfinClient, auth provider, and 5-minute backdrop pool across structurally identical Authenticate payloads while rebuilding on credential changes', async () => {
+        vi.useFakeTimers();
+
+        let resumeFetchCount = 0;
+        const fetchFn = vi.fn((url: string) => {
+            if (url.includes('/UserItems/Resume')) {
+                resumeFetchCount += 1;
+
+                return Promise.resolve(
+                    jsonOk({
+                        Items: [
+                            {
+                                BackdropImageTags: ['bd-a'],
+                                Id: 'resume-a',
+                                Name: 'Resume A',
+                                Type: 'Movie'
+                            },
+                            {
+                                BackdropImageTags: ['bd-b'],
+                                Id: 'resume-b',
+                                Name: 'Resume B',
+                                Type: 'Movie'
+                            }
+                        ]
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+        const setAuthSpy = vi.spyOn(runtime, 'setAuthHeaderProvider');
+        const baseRenderer = createDomRenderer(document, true);
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '5.0.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: {
+                ...baseRenderer,
+                preloadImage: (url) => Promise.resolve(url)
+            }
+        });
+        receiver.start();
+
+        // First Authenticate establishes JellyfinClient + auth header provider + waiting backdrop pool
+        receiver.dispatch({
+            auth: Object.freeze({
+                accessToken: 'tok-same',
+                clientVersion: '5.0.0',
+                deviceId: 'dev-same',
+                deviceName: 'Cast TV',
+                serverAddress: 'https://jellyfin.example'
+            }),
+            type: 'Authenticate'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(setAuthSpy).toHaveBeenCalledTimes(1);
+
+        const resumeFetchesAfterFirstAuth = resumeFetchCount;
+
+        expect(resumeFetchesAfterFirstAuth).toBeGreaterThan(0);
+
+        // Second Authenticate with a fresh object having identical field values must NOT rebuild JellyfinClient or bust backdrop pool
+        receiver.dispatch({
+            auth: Object.freeze({
+                accessToken: 'tok-same',
+                clientVersion: '5.0.0',
+                deviceId: 'dev-same',
+                deviceName: 'Cast TV',
+                serverAddress: 'https://jellyfin.example'
+            }),
+            type: 'Authenticate'
+        });
+        now += 30_000;
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(setAuthSpy).toHaveBeenCalledTimes(1);
+        expect(resumeFetchCount).toBe(resumeFetchesAfterFirstAuth);
+
+        // Changing accessToken rebuilds JellyfinClient and updates the Cast auth header provider
+        receiver.dispatch({
+            auth: Object.freeze({
+                accessToken: 'tok-rotated',
+                clientVersion: '5.0.0',
+                deviceId: 'dev-same',
+                deviceName: 'Cast TV',
+                serverAddress: 'https://jellyfin.example'
+            }),
+            type: 'Authenticate'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(setAuthSpy).toHaveBeenCalledTimes(2);
+        expect(
+            runtime
+                .getAuthHeaderProvider()
+                ?.getAuthorizationHeader('https://jellyfin.example/Items')
+        ).toContain('Token="tok-rotated"');
+    });
+
+    test('P0 #3: aborts and generation-fences PlayNext/PlayLast queue item resolutions and superseded ReportCapabilities requests', async () => {
+        const playlistSignals: (AbortSignal | null | undefined)[] = [];
+        const resolvePlaylists: ((res: Response) => void)[] = [];
+        const capabilitiesSignals: (AbortSignal | null | undefined)[] = [];
+        const resolveCapabilities: ((res: Response) => void)[] = [];
+
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.includes('/Playback/BitrateTest')) {
+                return Promise.resolve(new Response(new Uint8Array(100_000)));
+            }
+
+            if (url.includes('/Sessions/Capabilities/Full')) {
+                capabilitiesSignals.push(init?.signal);
+
+                return new Promise<Response>((resolve) => {
+                    resolveCapabilities.push(resolve);
+                });
+            }
+
+            if (url.includes('ParentId=pl-')) {
+                playlistSignals.push(init?.signal);
+
+                return new Promise<Response>((resolve) => {
+                    resolvePlaylists.push(resolve);
+                });
+            }
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mp4',
+                                Id: 'src-fence',
+                                Protocol: 'Http',
+                                SupportsDirectPlay: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-fence'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        runtime.autoEmitOnLoad = true;
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '5.0.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        // 1. Superseded Authenticate aborts prior ReportCapabilities without prematurely marking bootStage ready
+        receiver.dispatch({
+            auth: {
+                accessToken: 'tok-cap-1',
+                clientVersion: '5.0.0',
+                deviceId: 'dev-1',
+                deviceName: 'Cast',
+                serverAddress: 'https://jellyfin-a.example'
+            },
+            type: 'Authenticate'
+        });
+        await flushAsync();
+        expect(capabilitiesSignals).toHaveLength(1);
+        expect(capabilitiesSignals[0]?.aborted).toBe(false);
+        expect(receiver.getState().bootStage).toBe('contacting_jellyfin');
+
+        receiver.dispatch({
+            auth: {
+                accessToken: 'tok-cap-2',
+                clientVersion: '5.0.0',
+                deviceId: 'dev-1',
+                deviceName: 'Cast',
+                serverAddress: 'https://jellyfin-b.example'
+            },
+            type: 'Authenticate'
+        });
+        await flushAsync();
+        expect(capabilitiesSignals[0]?.aborted).toBe(true);
+        expect(capabilitiesSignals).toHaveLength(2);
+
+        // Resolving stale first capability post must NOT flip bootStage to ready
+        resolveCapabilities[0]?.(jsonOk({}));
+        await flushAsync();
+        expect(receiver.getState().bootStage).toBe('contacting_jellyfin');
+
+        // Resolving current second capability post transitions bootStage to ready
+        resolveCapabilities[1]?.(jsonOk({}));
+        await flushAsync();
+        expect(receiver.getState().bootStage).toBe('ready');
+
+        // 2. Start playing Movie A, then queue a Playlist via PlayNext and hit Stop -> aborts PlayNext & rejects stale items
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-2',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        await flushAsync();
+        expect(receiver.getState().phase).toBe('playing');
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-2',
+            command: 'PlayNext',
+            options: { items: [{ Id: 'pl-stop', Type: 'Playlist' }] },
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        await flushAsync();
+        expect(playlistSignals).toHaveLength(1);
+        expect(playlistSignals[0]?.aborted).toBe(false);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-2',
+            command: 'Stop',
+            options: {},
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        expect(playlistSignals[0]?.aborted).toBe(true);
+        resolvePlaylists[0]?.(jsonOk({ Items: [MOVIE_B] }));
+        await flushAsync();
+        expect(receiver.getState().queue.items).toHaveLength(0);
+
+        // 3. PlayLast while playing Movie A is fenced out when a new PlayNow(Movie B) advances loadGeneration
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-2',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        await flushAsync();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-2',
+            command: 'PlayLast',
+            options: { items: [{ Id: 'pl-gen', Type: 'Playlist' }] },
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        await flushAsync();
+        expect(playlistSignals).toHaveLength(2);
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-2',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_B] },
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        await flushAsync();
+
+        // Stale PlayLast resolves after PlayNow(B) changed loadGeneration -> must be ignored
+        resolvePlaylists[1]?.(
+            jsonOk({ Items: [{ Id: 'stale-item', Type: 'Movie' }] })
+        );
+        await flushAsync();
+        expect(receiver.getState().queue.items.map((i) => i.Id)).toStrictEqual([
+            'movie-b'
+        ]);
+
+        // 4. PlayNow deferred playlist resolving after Stop/abort is ignored cleanly
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-2',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [{ Id: 'pl-playnow-abort', Type: 'Playlist' }] },
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        await flushAsync();
+        expect(playlistSignals).toHaveLength(3);
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-2',
+            command: 'Stop',
+            options: {},
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        expect(playlistSignals[2]?.aborted).toBe(true);
+        resolvePlaylists[2]?.(jsonOk({ Items: [MOVIE_A] }));
+        await flushAsync();
+        expect(receiver.getState().phase).toBe('idle');
+
+        // 5. PlayLast in-flight during dispose() is aborted cleanly
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-cap-2',
+            command: 'PlayLast',
+            options: { items: [{ Id: 'pl-dispose', Type: 'Playlist' }] },
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        await flushAsync();
+        expect(playlistSignals).toHaveLength(4);
+        expect(playlistSignals[3]?.aborted).toBe(false);
+
+        receiver.dispose();
+        expect(playlistSignals[3]?.aborted).toBe(true);
+    });
+
+    test('P1 #6 & P1 #7: preserves real LoadMediaOnPlayer diagnostics and supports injected breadcrumbStorage overrides', async () => {
+        const customNameErr = new Error('   ');
+
+        customNameErr.name = 'MediaLoadError';
+        expect(formatLoadMediaErrorCode(new Error('Shaka error 3016'))).toBe(
+            'LOAD_FAILED: Shaka error 3016'
+        );
+        expect(formatLoadMediaErrorCode(customNameErr)).toBe(
+            'LOAD_FAILED: MediaLoadError'
+        );
+        expect(formatLoadMediaErrorCode(new Error('   '))).toBe('LOAD_FAILED');
+        expect(formatLoadMediaErrorCode('  CODEC_UNSUPPORTED \n ')).toBe(
+            'LOAD_FAILED: CODEC_UNSUPPORTED'
+        );
+        expect(formatLoadMediaErrorCode('   ')).toBe('LOAD_FAILED');
+        expect(formatLoadMediaErrorCode({ detailedErrorCode: 905 })).toBe(
+            'LOAD_FAILED: 905'
+        );
+        expect(formatLoadMediaErrorCode({ code: 'LOAD_CANCELLED' })).toBe(
+            'LOAD_FAILED: LOAD_CANCELLED'
+        );
+        expect(formatLoadMediaErrorCode({ reason: 'NETWORK_LOST' })).toBe(
+            'LOAD_FAILED: NETWORK_LOST'
+        );
+        expect(formatLoadMediaErrorCode({ message: 'bad manifest' })).toBe(
+            'LOAD_FAILED: bad manifest'
+        );
+        expect(formatLoadMediaErrorCode({ message: '   ' })).toBe(
+            'LOAD_FAILED'
+        );
+        expect(formatLoadMediaErrorCode({})).toBe('LOAD_FAILED');
+        expect(formatLoadMediaErrorCode(null)).toBe('LOAD_FAILED');
+
+        // Edge-case guards: malformed WebSocket frames (missing Name/Command, fractional integer arg) and unauthenticated paused heartbeat
+        const ws = lastItem(sockets);
+
+        // Ensure a receiver with WebSocket is active to test wsCommandRouter guards
+        const stored = new Map<string, string>([
+            [
+                BREADCRUMBS_STORAGE_KEY,
+                JSON.stringify([
+                    { detail: 'injected', kind: 'boot', timestampMs: 2_000 }
+                ])
+            ]
+        ]);
+        const customPrimary = {
+            getItem: (key: string): string | null => stored.get(key) ?? null,
+            setItem: (key: string, value: string): void => {
+                stored.set(key, value);
+            }
+        };
+
+        localStorage.clear();
+        sessionStorage.clear();
+
+        receiver = createReceiver({
+            breadcrumbStorage: customPrimary,
+            castRuntime: runtime,
+            clientVersion: '5.0.0',
+            createWebSocket,
+            fallbackBreadcrumbStorage: null,
+            fetchFn: vi.fn(() => Promise.resolve(jsonOk({}))),
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        expect(receiver.getState().breadcrumbs).toStrictEqual([
+            { detail: 'injected', kind: 'boot', timestampMs: 2_000 }
+        ]);
+        receiver.dispatch({
+            attempt: 1,
+            status: 'reconnecting',
+            type: 'WebSocketStatusChanged'
+        });
+        expect(stored.get(BREADCRUMBS_STORAGE_KEY)).toContain('"kind":"ws"');
+        expect(localStorage.getItem(BREADCRUMBS_STORAGE_KEY)).toBeNull();
+
+        receiver.dispatch({
+            auth: {
+                accessToken: 'tok-ws-edge',
+                clientVersion: '5.0.0',
+                deviceId: 'dev-ws-edge',
+                deviceName: 'Cast',
+                serverAddress: 'https://jellyfin.example'
+            },
+            type: 'Authenticate'
+        });
+
+        const activeWs = lastItem(sockets);
+
+        expect(activeWs).not.toBe(ws);
+        activeWs?.emitJsonMessage({ Data: {}, MessageType: 'GeneralCommand' });
+        activeWs?.emitJsonMessage({
+            Data: {
+                Arguments: {
+                    String: JSON.stringify({
+                        minutes: 12.5,
+                        mode: 'minutes',
+                        tinkernorth: 'SetSleepTimer'
+                    })
+                },
+                Name: 'SendString'
+            },
+            MessageType: 'GeneralCommand'
+        });
+        activeWs?.emitJsonMessage({
+            Data: { When: new Date(now + 1_000).toISOString() },
+            MessageType: 'SyncPlayCommand'
+        });
+
+        vi.useFakeTimers();
+
+        const timerManager = new ReceiverTimerManager({
+            dispatch: vi.fn(),
+            getClient: (): null => null,
+            getCurrentTimeSec: (): number => 0,
+            getState: (): ReturnType<ReceiverController['getState']> =>
+                receiver.getState(),
+            nowMs: (): number => now,
+            renderCurrent: vi.fn()
+        });
+
+        timerManager.startPausedProgressTimer();
+        await vi.advanceTimersByTimeAsync(60_000);
+        timerManager.dispose();
     });
 });

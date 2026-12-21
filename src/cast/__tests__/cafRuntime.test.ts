@@ -10,6 +10,7 @@ import type {
     SubtitleEdgeType,
     TextTrackStyleSpec
 } from '../../domain/subtitles';
+import { installCafInterceptors } from '../cafInterceptors';
 import { createCafRuntime } from '../cafRuntime';
 import type {
     CastCustomMessageEvent,
@@ -43,6 +44,13 @@ interface MockTrackEntry {
 }
 
 /**
+ * Stub HTMLMediaElement base class for instanceof checks in Node.
+ */
+class FakeHtmlMediaElement {
+    public readonly paused = false;
+}
+
+/**
  * In-memory stand-in for cast.framework.messages.Image.
  */
 class MockImage {
@@ -52,7 +60,7 @@ class MockImage {
      * Construct a MockImage.
      * @param url - Image URL.
      */
-    constructor(url: string) {
+    public constructor(url: string) {
         this.url = url;
     }
 }
@@ -157,7 +165,7 @@ class MockTrack implements MockTrackEntry {
      * @param trackId - Numeric track identifier.
      * @param type - TrackType value.
      */
-    constructor(trackId: number, type: string) {
+    public constructor(trackId: number, type: string) {
         this.trackId = trackId;
         this.type = type;
     }
@@ -216,7 +224,7 @@ class MockQueueItem {
      * Construct a MockQueueItem.
      * @param args - Constructor arguments passed by the caller.
      */
-    constructor(...args: unknown[]) {
+    public constructor(...args: unknown[]) {
         this.receivedArgs = args;
 
         if (typeof args[0] === 'number') {
@@ -451,7 +459,7 @@ function installMockCaf(): MockCafHarness {
     ): void {
         let bucket = registry.get(key);
 
-        if (!bucket) {
+        if (bucket === undefined) {
             bucket = new Set();
             registry.set(key, bucket);
         }
@@ -493,7 +501,7 @@ function installMockCaf(): MockCafHarness {
     const textTracksManager = {
         getTracks: (): readonly MockTrackEntry[] => [...tracks],
         setActiveByIds: (ids: number[] | null): void => {
-            activeTrackCalls.push(ids ? [...ids] : null);
+            activeTrackCalls.push(ids !== null ? [...ids] : null);
         },
         setTextTrackStyle: (style: MockTextTrackStyle): void => {
             appliedStyles.push(style);
@@ -504,7 +512,9 @@ function installMockCaf(): MockCafHarness {
         getCurrentItem: (): { readonly itemId?: number } | null =>
             currentQueueItem,
         getItems: (): unknown =>
-            queueItemsProvider ? queueItemsProvider() : [...existingQueueItems],
+            queueItemsProvider !== null
+                ? queueItemsProvider()
+                : [...existingQueueItems],
         insertItems: (items: MockQueueItem[], insertBefore?: number): void => {
             insertedQueueBatches.push({
                 ...(insertBefore !== undefined ? { insertBefore } : {}),
@@ -526,7 +536,7 @@ function installMockCaf(): MockCafHarness {
             addListener(playerListeners, type, listener);
         },
         getAudioTracksManager: (): typeof audioTracksManager => {
-            if (audioManagerError) {
+            if (audioManagerError !== null) {
                 throw audioManagerError;
             }
 
@@ -538,7 +548,7 @@ function installMockCaf(): MockCafHarness {
         getPlaybackRate: (): number => playbackRateValue,
         getPlayerState: (): string => playerStateValue,
         getQueueManager: (): typeof queueManager | null => {
-            if (queueManagerError) {
+            if (queueManagerError !== null) {
                 throw queueManagerError;
             }
 
@@ -546,7 +556,7 @@ function installMockCaf(): MockCafHarness {
         },
         getStats: (): unknown => statsProvider(),
         getTextTracksManager: (): typeof textTracksManager => {
-            if (textManagerError) {
+            if (textManagerError !== null) {
                 throw textManagerError;
             }
 
@@ -609,7 +619,7 @@ function installMockCaf(): MockCafHarness {
             Readonly<Record<string, boolean>> | null | undefined => deviceCaps,
         getPlayerManager: (): typeof playerManager => playerManager,
         getSenders: (): unknown =>
-            sendersProvider ? sendersProvider() : senders,
+            sendersProvider !== null ? sendersProvider() : senders,
         removeCustomMessageListener: (
             namespace: string,
             listener: MockListener
@@ -1003,7 +1013,7 @@ function installMockNativeVideo(
         addEventListener: (type: string, listener: () => void): void => {
             let bucket = listeners.get(type);
 
-            if (!bucket) {
+            if (bucket === undefined) {
                 bucket = new Set();
                 listeners.set(type, bucket);
             }
@@ -1163,13 +1173,6 @@ describe('createCafRuntime', () => {
     test('attaches pure <video id="video-player"> via options.mediaElement and falls back to <cast-media-player>', () => {
         const env = installMockCaf();
         const runtime = createCafRuntime();
-
-        /**
-         * Stub HTMLMediaElement base class for instanceof checks in Node.
-         */
-        class FakeHtmlMediaElement {
-            public readonly paused = false;
-        }
 
         vi.stubGlobal('HTMLMediaElement', FakeHtmlMediaElement);
 
@@ -1878,7 +1881,7 @@ describe('createCafRuntime', () => {
         const runtime = createCafRuntime();
 
         env.setTracks([
-            { language: undefined, trackId: 2, type: 'TEXT' },
+            { trackId: 2, type: 'TEXT' },
             { language: 'fr-CA', trackId: 5, type: 'TEXT' },
             { isInband: true, language: 'en-US', trackId: 101, type: 'TEXT' },
             { language: 'en', trackId: 102, type: 'TEXT' },
@@ -1906,13 +1909,19 @@ describe('createCafRuntime', () => {
         expect(env.getAppliedStyles()).toHaveLength(0);
 
         runtime.applyTextTrack(4, createStyleSpec('OUTLINE'), 'en');
-        expect(env.getActiveTrackCalls().at(-1)).toStrictEqual([101]);
+        expect(
+            env.getActiveTrackCalls()[env.getActiveTrackCalls().length - 1]
+        ).toStrictEqual([101]);
 
         runtime.applyTextTrack(4, createStyleSpec('OUTLINE'), 'pt_BR');
-        expect(env.getActiveTrackCalls().at(-1)).toStrictEqual([103]);
+        expect(
+            env.getActiveTrackCalls()[env.getActiveTrackCalls().length - 1]
+        ).toStrictEqual([103]);
 
         runtime.applyTextTrack(4, createStyleSpec('OUTLINE'), 'fr');
-        expect(env.getActiveTrackCalls().at(-1)).toStrictEqual([5]);
+        expect(
+            env.getActiveTrackCalls()[env.getActiveTrackCalls().length - 1]
+        ).toStrictEqual([5]);
 
         const edgeTypes: readonly SubtitleEdgeType[] = [
             'DEPRESSED',
@@ -1968,7 +1977,7 @@ describe('createCafRuntime', () => {
             { language: 'en-US', trackId: 10, type: 'AUDIO' },
             { language: 'en-GB', trackId: 11, type: 'AUDIO' },
             { language: 'fr', trackId: 12, type: 'AUDIO' },
-            { language: undefined, trackId: 13, type: 'AUDIO' }
+            { trackId: 13, type: 'AUDIO' }
         ]);
 
         expect(runtime.findInPlaceAudioTrackId(10, 'en')).toBe(10);
@@ -4003,7 +4012,7 @@ describe('createCafRuntime', () => {
         env.setCurrentQueueItem({ itemId: 500 });
         env.setExistingQueueItems([
             { itemId: 11 },
-            { itemId: undefined },
+            {},
             { itemId: 500 },
             { itemId: 12 }
         ]);
@@ -4247,8 +4256,9 @@ describe('createCafRuntime', () => {
         env.setExistingQueueItems([{ itemId: 1 }]);
         runtime.syncQueue(matchingCurrentIdItems, 1);
 
-        const prevBatch = env.getInsertedQueueBatches().at(-2);
-        const nextBatch = env.getInsertedQueueBatches().at(-1);
+        const batches = env.getInsertedQueueBatches();
+        const prevBatch = batches[batches.length - 2];
+        const nextBatch = batches[batches.length - 1];
 
         expect(prevBatch?.insertBefore).toBe(1);
         expect(prevBatch?.items).toHaveLength(1);
@@ -4599,7 +4609,10 @@ describe('createCafRuntime', () => {
             { itemId: 600 }
         ]);
         runtime.syncQueue(queueA, 0);
-        expect(env.getRemovedQueueIdBatches().at(-1)).toStrictEqual([599]);
+
+        const removedBatches = env.getRemovedQueueIdBatches();
+
+        expect(removedBatches[removedBatches.length - 1]).toStrictEqual([599]);
         env.setQueueItemsProvider(null);
 
         env.setQueueManagerError(new Error('QueueManager crashed'));
@@ -4642,5 +4655,190 @@ describe('createCafRuntime', () => {
 
         env.setQueueManagerError(null);
         unsubscribe();
+    });
+
+    test('binds native <video> listeners lazily on start, loadMedia, and PLAYER_LOADING, rebinds on element replacement, and cleans up on unsubscribe', async () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+        const onBuffering = vi.fn();
+        const onPlaying = vi.fn();
+
+        const createTrackedVideo = (): {
+            readonly dispatch: (type: string) => void;
+            readonly element: {
+                readonly addEventListener: (
+                    type: string,
+                    listener: () => void
+                ) => void;
+                currentTime: number;
+                ended: boolean;
+                paused: boolean;
+                playbackRate: number;
+                readyState: number;
+                readonly removeEventListener: (
+                    type: string,
+                    listener: () => void
+                ) => void;
+                readonly tagName: string;
+            };
+            readonly listenerCount: () => number;
+        } => {
+            const listeners = new Map<string, Set<() => void>>();
+
+            return {
+                dispatch: (type: string): void => {
+                    for (const fn of [...(listeners.get(type) ?? [])]) {
+                        fn();
+                    }
+                },
+                element: {
+                    addEventListener: (
+                        type: string,
+                        listener: () => void
+                    ): void => {
+                        let bucket = listeners.get(type);
+
+                        if (bucket === undefined) {
+                            bucket = new Set();
+                            listeners.set(type, bucket);
+                        }
+
+                        bucket.add(listener);
+                    },
+                    currentTime: 0,
+                    ended: false,
+                    paused: false,
+                    playbackRate: 1,
+                    readyState: 4,
+                    removeEventListener: (
+                        type: string,
+                        listener: () => void
+                    ): void => {
+                        listeners.get(type)?.delete(listener);
+                    },
+                    tagName: 'VIDEO'
+                },
+                listenerCount: (): number => {
+                    let total = 0;
+
+                    for (const bucket of listeners.values()) {
+                        total += bucket.size;
+                    }
+
+                    return total;
+                }
+            };
+        };
+
+        let activeMediaElement: unknown = null;
+
+        vi.stubGlobal('document', {
+            getElementById: (): unknown => null,
+            querySelector: (selector: string): unknown =>
+                selector === 'cast-media-player'
+                    ? { getMediaElement: (): unknown => activeMediaElement }
+                    : null
+        });
+
+        // Subscribe BEFORE context.start() while <cast-media-player> has no <video> yet
+        const unsubscribe = runtime.subscribePlayerEvents({
+            onBuffering,
+            onError: vi.fn(),
+            onLoadComplete: vi.fn(),
+            onMediaFinished: vi.fn(),
+            onPaused: vi.fn(),
+            onPlaying,
+            onTimeUpdate: vi.fn()
+        });
+
+        // <cast-media-player> attaches videoA lazily right before start()
+        const videoA = createTrackedVideo();
+
+        activeMediaElement = videoA.element;
+        runtime.start();
+        expect(videoA.listenerCount()).toBe(7);
+
+        videoA.element.currentTime = 2.5;
+        videoA.dispatch('canplay');
+        expect(onPlaying).toHaveBeenCalledTimes(1);
+        expect(onPlaying).toHaveBeenLastCalledWith(2.5);
+
+        // Replace videoA with videoB lazily before loadMedia() -> detaches videoA, binds videoB
+        const videoB = createTrackedVideo();
+
+        videoB.element.readyState = 4;
+        videoB.element.currentTime = 5;
+        activeMediaElement = videoB.element;
+        await runtime.loadMedia(createLoadSpec());
+
+        expect(videoA.listenerCount()).toBe(0);
+        expect(videoB.listenerCount()).toBe(7);
+
+        // Fire native reset + playing on videoB to prove live promotion after lazy rebind
+        videoB.dispatch('emptied');
+        videoB.dispatch('playing');
+        expect(onPlaying).toHaveBeenCalledTimes(2);
+        expect(onPlaying).toHaveBeenLastCalledWith(5);
+
+        // Replace videoB with videoC lazily before PLAYER_LOADING -> rebinds on PLAYER_LOADING too
+        const videoC = createTrackedVideo();
+
+        activeMediaElement = videoC.element;
+        env.dispatchPlayerEvent('PLAYER_LOADING');
+
+        expect(videoB.listenerCount()).toBe(0);
+        expect(videoC.listenerCount()).toBe(7);
+        expect(onBuffering).toHaveBeenCalledTimes(1);
+
+        // Replacing with a non-EventTarget stub detaches videoC cleanly without throwing
+        activeMediaElement = { tagName: 'VIDEO' };
+        env.dispatchPlayerEvent('PLAYER_LOADING');
+        expect(videoC.listenerCount()).toBe(0);
+
+        // Rebind to videoC, then unsubscribe -> all 7 listeners removed and start() does not rebind
+        activeMediaElement = videoC.element;
+        runtime.start();
+        expect(videoC.listenerCount()).toBe(7);
+
+        unsubscribe();
+        expect(videoC.listenerCount()).toBe(0);
+
+        runtime.start();
+        expect(videoC.listenerCount()).toBe(0);
+    });
+
+    test('guards getPrimarySenderId against CAF errors or malformed sender lists and guards installCafInterceptors on invalid hosts', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+
+        env.setSendersProvider(() => {
+            throw new Error('CAF senders unavailable');
+        });
+        expect(runtime.getPrimarySenderId()).toBeNull();
+
+        env.setSendersProvider(() => 'not-an-array');
+        expect(runtime.getPrimarySenderId()).toBeNull();
+
+        env.setSendersProvider(() => [{ id: 123 }]);
+        expect(runtime.getPrimarySenderId()).toBeNull();
+
+        const noopCleanup = installCafInterceptors(
+            {
+                clearQueuePlaceholders: vi.fn(),
+                isHandlingLocalRateRequest: () => false,
+                playerManager: {},
+                readNormalizedPlaybackRate: () => 1
+            },
+            {
+                onEditTracksInfo: () => false,
+                onQueueJump: () => false,
+                onSeek: () => false,
+                onStop: vi.fn()
+            }
+        );
+
+        expect(() => {
+            noopCleanup();
+        }).not.toThrow();
     });
 });

@@ -12,6 +12,15 @@ import {
 import { FakeCastRuntime } from '../../test/fakeCastRuntime';
 import { bindCastRuntime } from '../castBindings';
 
+/**
+ * Return the last element of a readonly array safely under ES2021 target.
+ * @param items - Input array.
+ * @returns Last item or undefined when empty.
+ */
+function lastItem<T>(items: readonly T[]): T | undefined {
+    return items[items.length - 1];
+}
+
 describe('bindCastRuntime', () => {
     test('wires system, player, interceptor, and ConnectSDK events and cleans up idempotently', () => {
         const runtime = new FakeCastRuntime();
@@ -125,7 +134,7 @@ describe('bindCastRuntime', () => {
             }
         };
         expect(runtime.triggerSeekInterceptor(40)).toBe(false);
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             positionSec: 40,
             type: 'NativeSeekPerformed'
         });
@@ -220,14 +229,14 @@ describe('bindCastRuntime', () => {
         };
 
         expect(runtime.triggerSeekInterceptor(40)).toBe(true);
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 22,
             positionTicks: 400_000_000,
             type: 'SeekRequested'
         });
 
         expect(runtime.triggerEditTracksInterceptor([])).toBe(true);
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 22,
             index: -1,
             type: 'SetSubtitleStreamIndexRequested'
@@ -241,13 +250,13 @@ describe('bindCastRuntime', () => {
             }
         };
         expect(runtime.triggerEditTracksInterceptor([10, 2])).toBe(true);
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 22,
             index: 2,
             type: 'SetSubtitleStreamIndexRequested'
         });
         expect(runtime.triggerEditTracksInterceptor([10, 6])).toBe(false);
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 22,
             index: 6,
             type: 'SetSubtitleStreamIndexRequested'
@@ -255,14 +264,14 @@ describe('bindCastRuntime', () => {
         expect(runtime.triggerEditTracksInterceptor([3])).toBe(true);
         expect(runtime.triggerEditTracksInterceptor([4])).toBe(true);
         expect(runtime.triggerEditTracksInterceptor([5])).toBe(true);
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 22,
             index: 5,
             type: 'SetSubtitleStreamIndexRequested'
         });
 
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, '{bad-json');
-        expect(runtime.sentMessages.at(-1)?.message).toStrictEqual({
+        expect(lastItem(runtime.sentMessages)?.message).toStrictEqual({
             message: 'Invalid JSON message payload from sender',
             type: 'error'
         });
@@ -270,7 +279,7 @@ describe('bindCastRuntime', () => {
         runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
             command: 'PlayNow'
         });
-        expect(runtime.sentMessages.at(-1)?.message.type).toBe('error');
+        expect(lastItem(runtime.sentMessages)?.message.type).toBe('error');
 
         runtime.primarySenderId = null;
         runtime.receiveCustomMessage(
@@ -283,17 +292,17 @@ describe('bindCastRuntime', () => {
             },
             'sender-from-event'
         );
-        expect(events.at(-2)).toMatchObject({
+        expect(events[events.length - 2]).toMatchObject({
             auth: { deviceId: 'sender-from-event' },
             type: 'Authenticate'
         });
-        expect(events.at(-1)).toStrictEqual({ type: 'PauseRequested' });
+        expect(lastItem(events)).toStrictEqual({ type: 'PauseRequested' });
 
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'UpdatePreferences',
             preferences: { ambientClock24h: true, autoSkipIntro: false }
         });
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             patch: { ambientClock24h: true, autoSkipIntro: false },
             type: 'UpdatePreferencesRequested'
         });
@@ -301,7 +310,7 @@ describe('bindCastRuntime', () => {
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'SkipSegment'
         });
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 22,
             type: 'SkipActiveSegmentRequested'
         });
@@ -309,10 +318,12 @@ describe('bindCastRuntime', () => {
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'ToggleStats'
         });
-        expect(events.at(-1)).toStrictEqual({ type: 'ToggleStatsRequested' });
+        expect(lastItem(events)).toStrictEqual({
+            type: 'ToggleStatsRequested'
+        });
 
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, '{bad-json');
-        expect(runtime.sentMessages.at(-1)).toStrictEqual({
+        expect(lastItem(runtime.sentMessages)).toStrictEqual({
             message: {
                 message: 'Invalid TinkerNorth message payload',
                 type: 'error'
@@ -323,7 +334,7 @@ describe('bindCastRuntime', () => {
         runtime.receiveCustomMessage(TINKERNORTH_CUSTOM_NAMESPACE, {
             command: 'UnknownAction'
         });
-        expect(runtime.sentMessages.at(-1)).toStrictEqual({
+        expect(lastItem(runtime.sentMessages)).toStrictEqual({
             message: {
                 message: 'Unsupported TinkerNorth command: UnknownAction',
                 type: 'error'
@@ -563,7 +574,7 @@ describe('bindCastRuntime', () => {
             options: { index: 2 },
             serverAddress: 'https://jf.example'
         });
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 30,
             index: 2,
             inPlaceTrackId: 102,
@@ -576,7 +587,7 @@ describe('bindCastRuntime', () => {
             options: { index: 3 },
             serverAddress: 'https://jf.example'
         });
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 30,
             index: 3,
             type: 'SetAudioStreamIndexRequested'
@@ -616,7 +627,7 @@ describe('bindCastRuntime', () => {
             options: { index: 2 },
             serverAddress: 'https://jf.example'
         });
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 30,
             index: 2,
             type: 'SetAudioStreamIndexRequested'
@@ -636,7 +647,7 @@ describe('bindCastRuntime', () => {
             options: { index: 2 },
             serverAddress: 'https://jf.example'
         });
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             currentMediaTimeSec: 30,
             index: 2,
             type: 'SetAudioStreamIndexRequested'
@@ -663,7 +674,7 @@ describe('bindCastRuntime', () => {
         });
 
         expect(runtime.invokeSetPlaybackRate(1.75)).toBe(false);
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             fromNativeCaf: true,
             playbackRate: 1.75,
             type: 'SetPlaybackRateRequested'
@@ -715,12 +726,12 @@ describe('bindCastRuntime', () => {
         });
         expect(Object.isFrozen(stored)).toBe(true);
 
-        if (!stored) {
+        if (stored === null) {
             throw new Error('Expected stored SessionTransferState');
         }
 
         expect(runtime.invokeResumeSession(stored)).toBe(true);
-        expect(events.at(-1)).toStrictEqual({
+        expect(lastItem(events)).toStrictEqual({
             transferState: stored,
             type: 'ResumeSessionRequested'
         });

@@ -1,8 +1,8 @@
-import type {
-    JellyfinSessionSummary,
-    PublicSystemInfo
-} from '../jellyfin/types';
-import { classifyServerAddress } from './networkDiagnostics';
+import type { JellyfinSessionSummary, PublicSystemInfo } from './jellyfinTypes';
+import {
+    classifyServerAddress,
+    type ServerAddressDiagnostics
+} from './networkDiagnostics';
 import type { ReceiverPreferences } from './preferences';
 
 export type ReachabilityLevel = 'error' | 'info' | 'ok' | 'warn';
@@ -78,6 +78,61 @@ export function buildConsoleInstallSnippet(
 }
 
 /**
+ * Resolve the HTTPS/HTTP transport reachability diagnostic check item.
+ * @param diag - Classified server address diagnostics.
+ * @param pageProtocol - Current hosting page protocol.
+ * @param serverAddress - Target Jellyfin server URL.
+ * @returns Frozen ReachabilityCheckItem for transport security.
+ */
+function buildTransportCheckItem(
+    diag: ServerAddressDiagnostics,
+    pageProtocol: string,
+    serverAddress: string
+): ReachabilityCheckItem {
+    if (diag.isHttps) {
+        return Object.freeze({
+            level: 'ok',
+            text: 'HTTPS transport enabled (verify your certificate is publicly trusted, not self-signed).'
+        });
+    }
+
+    if (isMixedContentBlocked(pageProtocol, serverAddress)) {
+        return Object.freeze({
+            level: 'error',
+            text: 'This HTTPS page cannot call an http:// server (browser mixed-content block). Use the Jellyfin Web Console snippet below or switch your server to HTTPS.'
+        });
+    }
+
+    return Object.freeze({
+        level: 'warn',
+        text: 'Plain HTTP is unencrypted on your LAN; trusted HTTPS is recommended for full Chromecast compatibility.'
+    });
+}
+
+/**
+ * Build a reachability check item summarizing successful PublicSystemInfo CORS probe metadata.
+ * @param publicInfo - Optional PublicSystemInfo returned by /System/Info/Public.
+ * @returns Frozen ReachabilityCheckItem or null when absent.
+ */
+function buildPublicInfoCheckItem(
+    publicInfo: PublicSystemInfo | null | undefined
+): ReachabilityCheckItem | null {
+    if (publicInfo === null || publicInfo === undefined) {
+        return null;
+    }
+
+    const rawName = publicInfo.ServerName?.trim() ?? '';
+    const serverName = rawName.length > 0 ? rawName : 'Jellyfin';
+    const version = publicInfo.Version?.trim() ?? '';
+    const label = version.length > 0 ? `${serverName} ${version}` : serverName;
+
+    return Object.freeze({
+        level: 'ok',
+        text: `Server reachable from this browser with CORS enabled (${label}).`
+    });
+}
+
+/**
  * Evaluate Chromecast and browser reachability checks for a Jellyfin server URL.
  * @param params - Server address, hosting page protocol, and optional probe outcome.
  * @returns Frozen list of actionable ReachabilityCheckItem diagnostics.
@@ -121,30 +176,9 @@ export function evaluateCastReachability(
         );
     }
 
-    if (diag.isHttps) {
-        items.push(
-            Object.freeze({
-                level: 'ok',
-                text: 'HTTPS transport enabled (verify your certificate is publicly trusted, not self-signed).'
-            })
-        );
-    } else if (
-        isMixedContentBlocked(params.pageProtocol, params.serverAddress)
-    ) {
-        items.push(
-            Object.freeze({
-                level: 'error',
-                text: 'This HTTPS page cannot call an http:// server (browser mixed-content block). Use the Jellyfin Web Console snippet below or switch your server to HTTPS.'
-            })
-        );
-    } else {
-        items.push(
-            Object.freeze({
-                level: 'warn',
-                text: 'Plain HTTP is unencrypted on your LAN; trusted HTTPS is recommended for full Chromecast compatibility.'
-            })
-        );
-    }
+    items.push(
+        buildTransportCheckItem(diag, params.pageProtocol, params.serverAddress)
+    );
 
     if (diag.isPrivateIp) {
         items.push(
@@ -155,19 +189,10 @@ export function evaluateCastReachability(
         );
     }
 
-    if (params.publicInfo) {
-        const rawName = params.publicInfo.ServerName?.trim() ?? '';
-        const serverName = rawName.length > 0 ? rawName : 'Jellyfin';
-        const version = params.publicInfo.Version?.trim() ?? '';
-        const label =
-            version.length > 0 ? `${serverName} ${version}` : serverName;
+    const publicInfoItem = buildPublicInfoCheckItem(params.publicInfo);
 
-        items.push(
-            Object.freeze({
-                level: 'ok',
-                text: `Server reachable from this browser with CORS enabled (${label}).`
-            })
-        );
+    if (publicInfoItem !== null) {
+        items.push(publicInfoItem);
     }
 
     const fetchError = params.fetchError?.trim() ?? '';
@@ -237,6 +262,52 @@ export function evaluatePreferenceDiagnostics(
 }
 
 /**
+ * Format an optional `[PlayMethod]` or `[PlayMethod: reasons]` suffix for a remote session play state.
+ * @param session - Active JellyfinSessionSummary.
+ * @returns Formatted play method suffix including leading space, or empty string when absent.
+ */
+function formatPlayMethodSuffix(session: JellyfinSessionSummary): string {
+    const playMethod = session.playMethod?.trim() ?? '';
+
+    if (playMethod.length === 0) {
+        return '';
+    }
+
+    const reasons = (session.transcodeReasons ?? [])
+        .map((reason) => reason.trim())
+        .filter((reason) => reason.length > 0);
+
+    return reasons.length > 0
+        ? ` [${playMethod}: ${reasons.join(', ')}]`
+        : ` [${playMethod}]`;
+}
+
+/**
+ * Format the play-state and transcode-method suffix for a Jellyfin remote session summary.
+ * @param session - Active JellyfinSessionSummary.
+ * @returns Concise play state label (e.g. 'Playing: Dune [DirectPlay]' or 'Idle / Ready').
+ */
+function formatSessionPlayState(session: JellyfinSessionSummary): string {
+    const rawTitle = session.NowPlayingItem?.Name?.trim() ?? '';
+    const rawSeries = session.NowPlayingItem?.SeriesName?.trim() ?? '';
+    const nowPlayingTitle =
+        rawSeries.length > 0 && rawTitle.length > 0
+            ? `${rawSeries} — ${rawTitle}`
+            : rawTitle;
+
+    if (nowPlayingTitle.length === 0) {
+        return 'Idle / Ready';
+    }
+
+    const basePlayState =
+        session.PlayState?.IsPaused === true
+            ? `Paused: ${nowPlayingTitle}`
+            : `Playing: ${nowPlayingTitle}`;
+
+    return `${basePlayState}${formatPlayMethodSuffix(session)}`;
+}
+
+/**
  * Format an active Jellyfin Cast session summary into clean selector and status labels.
  * @param session - Active JellyfinSessionSummary reported by Jellyfin /Sessions.
  * @returns Frozen RemoteSessionDisplay with option label, detail line, and normalized device name.
@@ -248,39 +319,13 @@ export function formatRemoteSessionSummary(
     const hasDeviceName = rawDeviceName.length > 0;
     const deviceName = hasDeviceName ? rawDeviceName : 'Chromecast';
     const version = session.ApplicationVersion?.trim() ?? '';
-    const label = version ? `${deviceName} (v${version})` : deviceName;
-    const rawTitle = session.NowPlayingItem?.Name?.trim() ?? '';
-    const rawSeries = session.NowPlayingItem?.SeriesName?.trim() ?? '';
-    const nowPlayingTitle =
-        rawSeries && rawTitle ? `${rawSeries} — ${rawTitle}` : rawTitle;
-    let playStateText: string;
-
-    if (nowPlayingTitle) {
-        const basePlayState =
-            session.PlayState?.IsPaused === true
-                ? `Paused: ${nowPlayingTitle}`
-                : `Playing: ${nowPlayingTitle}`;
-        const playMethod = session.playMethod?.trim() ?? '';
-
-        if (playMethod) {
-            const reasons = (session.transcodeReasons ?? [])
-                .map((reason) => reason.trim())
-                .filter((reason) => reason.length > 0);
-
-            playStateText =
-                reasons.length > 0
-                    ? `${basePlayState} [${playMethod}: ${reasons.join(', ')}]`
-                    : `${basePlayState} [${playMethod}]`;
-        } else {
-            playStateText = basePlayState;
-        }
-    } else {
-        playStateText = 'Idle / Ready';
-    }
-
-    const detail = version
-        ? `${deviceName} · v${version} · ${playStateText}`
-        : `${deviceName} · ${playStateText}`;
+    const label =
+        version.length > 0 ? `${deviceName} (v${version})` : deviceName;
+    const playStateText = formatSessionPlayState(session);
+    const detail =
+        version.length > 0
+            ? `${deviceName} · v${version} · ${playStateText}`
+            : `${deviceName} · ${playStateText}`;
 
     return Object.freeze({
         detail,

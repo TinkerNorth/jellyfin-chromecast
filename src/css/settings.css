@@ -114,13 +114,11 @@
     100% {
         transform: scale(0.92);
         opacity: 0.78;
-        filter: drop-shadow(0 0 6px rgb(136 192 208 / 35%));
     }
 
     50% {
         transform: scale(1.07);
         opacity: 1;
-        filter: drop-shadow(0 0 12px rgb(136 192 208 / 85%));
     }
 }
 
@@ -142,22 +140,17 @@
     18% {
         transform: scale(1.1);
         opacity: 1;
-        filter: drop-shadow(0 0 9px rgb(170 92 195 / 85%))
-            drop-shadow(0 0 4px rgb(0 164 220 / 65%));
     }
 
     45%,
     78% {
         transform: scale(0.92);
         opacity: 0.56;
-        filter: drop-shadow(0 0 3px rgb(0 164 220 / 20%));
     }
 
     100% {
         transform: scale(1.1);
         opacity: 1;
-        filter: drop-shadow(0 0 9px rgb(170 92 195 / 85%))
-            drop-shadow(0 0 4px rgb(0 164 220 / 65%));
     }
 }
 
@@ -166,21 +159,18 @@
     28% {
         transform: scale(0.92);
         opacity: 0.56;
-        filter: drop-shadow(0 0 3px rgb(136 192 208 / 20%));
     }
 
     50%,
     68% {
         transform: scale(1.1);
         opacity: 1;
-        filter: drop-shadow(0 0 10px rgb(136 192 208 / 90%));
     }
 
     95%,
     100% {
         transform: scale(0.92);
         opacity: 0.56;
-        filter: drop-shadow(0 0 3px rgb(136 192 208 / 20%));
     }
 }
 
@@ -2019,13 +2009,13 @@ html[data-theme='light'] {
     }
 }
 
-@media (width <= 720px) {
+@media (max-width: 720px) {
     .themePickerGrid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 }
 
-@media (width <= 640px) {
+@media (max-width: 640px) {
     .loaderPickerGrid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
@@ -2035,7 +2025,7 @@ html[data-theme='light'] {
     }
 }
 
-@media (width <= 540px) {
+@media (max-width: 540px) {
     .settingsShell {
         padding: 24px 14px 48px;
     }
@@ -2092,7 +2082,7 @@ html[data-theme='light'] {
     }
 }
 
-@media (width <= 380px) {
+@media (max-width: 380px) {
     .loaderPickerGrid,
     .themePickerGrid {
         grid-template-columns: 1fr;

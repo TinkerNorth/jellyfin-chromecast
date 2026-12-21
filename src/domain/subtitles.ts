@@ -1,5 +1,5 @@
-import { buildServerUrl } from '../jellyfin/client';
-import type { MediaStream } from '../jellyfin/types';
+import type { MediaStream } from './jellyfinTypes';
+import { buildServerUrl } from './serverUrl';
 
 export type ClientSubtitleFormat = 'ass' | 'pgs' | 'vtt';
 
@@ -91,21 +91,34 @@ const CLIENT_SUBTITLE_FORMAT_BY_CODEC: ReadonlyMap<
     ['webvtt', 'vtt']
 ]);
 
-const FONT_SCALE_BY_SIZE: Readonly<Record<string, number>> = Object.freeze({
-    extralarge: 1.4,
-    large: 1.2,
-    small: 0.9,
-    smaller: 0.75
-});
+const FONT_SCALE_BY_SIZE: ReadonlyMap<string, number> = new Map<string, number>(
+    [
+        ['extralarge', 1.4],
+        ['large', 1.2],
+        ['small', 0.9],
+        ['smaller', 0.75]
+    ]
+);
 
-const EDGE_TYPE_BY_SHADOW: Readonly<Record<string, SubtitleEdgeType>> =
-    Object.freeze({
-        depressed: 'DEPRESSED',
-        dropshadow: 'DROP_SHADOW',
-        none: 'NONE',
-        raised: 'RAISED',
-        uniform: 'OUTLINE'
-    });
+const EDGE_TYPE_BY_SHADOW: ReadonlyMap<string, SubtitleEdgeType> = new Map<
+    string,
+    SubtitleEdgeType
+>([
+    ['depressed', 'DEPRESSED'],
+    ['dropshadow', 'DROP_SHADOW'],
+    ['none', 'NONE'],
+    ['raised', 'RAISED'],
+    ['uniform', 'OUTLINE']
+]);
+
+/**
+ * Append opaque alpha ('FF') to 6-digit `#RRGGBB` hex colors while preserving `#RRGGBBAA` and non-hex color strings.
+ * @param color - Candidate CSS or hex color string.
+ * @returns Normalized CAF `#RRGGBBAA` hex color or original non-hex color string.
+ */
+function normalizeTrackHexColor(color: string): string {
+    return color.startsWith('#') && color.length === 7 ? `${color}FF` : color;
+}
 
 /**
  * Classify a Jellyfin subtitle codec for client-side canvas rendering (PGS bitmap, ASS/SSA vector, or WebVTT/SRT text).
@@ -115,9 +128,9 @@ const EDGE_TYPE_BY_SHADOW: Readonly<Record<string, SubtitleEdgeType>> =
 export function classifyClientSubtitleFormat(
     codec?: string | null
 ): ClientSubtitleFormat | null {
-    const normalized = codec?.trim().toLowerCase();
+    const normalized = codec?.trim().toLowerCase() ?? '';
 
-    if (!normalized) {
+    if (normalized.length === 0) {
         return null;
     }
 
@@ -134,15 +147,22 @@ export function resolveExternalSubtitleUrl(
     stream: MediaStream,
     serverAddress: string
 ): string | null {
-    if (!stream.DeliveryUrl) {
+    const deliveryUrl = stream.DeliveryUrl;
+
+    if (
+        deliveryUrl === null ||
+        deliveryUrl === undefined ||
+        deliveryUrl.length === 0
+    ) {
         return null;
     }
 
-    const url = stream.IsExternalUrl
-        ? stream.DeliveryUrl
-        : buildServerUrl(serverAddress, stream.DeliveryUrl);
+    const url =
+        stream.IsExternalUrl === true
+            ? deliveryUrl
+            : buildServerUrl(serverAddress, deliveryUrl);
 
-    return url || null;
+    return url.length > 0 ? url : null;
 }
 
 /**
@@ -164,7 +184,7 @@ export function resolveClientSubtitleSpec(
 
     const format = classifyClientSubtitleFormat(stream.Codec);
 
-    if (!format) {
+    if (format === null) {
         return null;
     }
 
@@ -182,7 +202,7 @@ export function resolveClientSubtitleSpec(
 
     const url = resolveExternalSubtitleUrl(stream, serverAddress);
 
-    if (!url) {
+    if (url === null) {
         return null;
     }
 
@@ -208,7 +228,7 @@ export function resolveSubtitleSwitchAction(
 ): SubtitleSwitchAction {
     const currentIsEncoded = currentStream?.DeliveryMethod === 'Encode';
 
-    if (targetIndex == null || targetIndex === -1) {
+    if (targetIndex === null || targetIndex === -1) {
         if (currentIsEncoded) {
             return Object.freeze({
                 kind: 'reload-stream',
@@ -219,7 +239,7 @@ export function resolveSubtitleSwitchAction(
         return Object.freeze({ kind: 'disable' });
     }
 
-    if (!targetStream) {
+    if (targetStream === undefined) {
         return Object.freeze({ kind: 'noop' });
     }
 
@@ -233,10 +253,10 @@ export function resolveSubtitleSwitchAction(
     if (targetStream.DeliveryMethod === 'External' && !currentIsEncoded) {
         const clientFormat = classifyClientSubtitleFormat(targetStream.Codec);
 
-        if (clientFormat) {
+        if (clientFormat !== null) {
             const url = resolveExternalSubtitleUrl(targetStream, serverAddress);
 
-            if (url) {
+            if (url !== null) {
                 return Object.freeze({
                     format: clientFormat,
                     kind: 'apply-client',
@@ -271,11 +291,11 @@ export function resolveSubtitleSwitchAction(
 export function resolveSubtitleFontScale(
     fontSize: string | null | undefined
 ): number {
-    if (!fontSize) {
+    if (fontSize === null || fontSize === undefined || fontSize.length === 0) {
         return 1;
     }
 
-    return FONT_SCALE_BY_SIZE[fontSize.toLowerCase()] ?? 1;
+    return FONT_SCALE_BY_SIZE.get(fontSize.toLowerCase()) ?? 1;
 }
 
 /**
@@ -287,19 +307,17 @@ export function resolveTextTrackStyle(
     appearance?: SubtitleAppearance | null
 ): TextTrackStyleSpec {
     const dropShadow = appearance?.dropShadow?.toLowerCase() ?? 'dropshadow';
-    const edgeType = EDGE_TYPE_BY_SHADOW[dropShadow] ?? 'DROP_SHADOW';
+    const edgeType = EDGE_TYPE_BY_SHADOW.get(dropShadow) ?? 'DROP_SHADOW';
     const backgroundHex = appearance?.textBackground ?? '#00000000';
     const foregroundHex = appearance?.textColor ?? '#FFFFFFFF';
 
     return Object.freeze({
-        backgroundColor:
-            backgroundHex.length === 7 ? `${backgroundHex}FF` : backgroundHex,
+        backgroundColor: normalizeTrackHexColor(backgroundHex),
         edgeColor: '#000000FF',
         edgeType,
         fontFamily: 'sans-serif',
         fontScale: resolveSubtitleFontScale(appearance?.fontSize),
-        foregroundColor:
-            foregroundHex.length === 7 ? `${foregroundHex}FF` : foregroundHex,
+        foregroundColor: normalizeTrackHexColor(foregroundHex),
         windowColor: '#00000000',
         windowType: 'NONE'
     });
@@ -336,7 +354,7 @@ export function applyHdrSubtitleDimming(
 
     const match = HEX_COLOR_PATTERN.exec(hexColor.trim());
 
-    if (!match) {
+    if (match === null) {
         return hexColor;
     }
 

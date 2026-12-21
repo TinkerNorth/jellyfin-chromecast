@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import type { JellyfinItem, MediaSourceInfo } from '../../jellyfin/types';
+import type { JellyfinItem, MediaSourceInfo } from '../jellyfinTypes';
 import {
     formatTranscodeReasonSummary,
     parseTranscodeReasons,
@@ -1311,5 +1311,71 @@ describe('resolveDeliveredStream, 3-layer stats, badges, and transcoded music', 
                 'fr'
             )
         ).toBe('Remuxage du conteneur');
+
+        // Edge cases: missing source video codec and audio-only container transcode without AudioCodec query param
+        const missingVideoCodecInfo = resolveDeliveredStream(
+            patchPlaybackSession(createEmptySession(), {
+                item: MOVIE,
+                itemId: MOVIE.Id ?? 'grinch-1',
+                mediaSource: {
+                    Container: 'mkv',
+                    MediaStreams: [{ Codec: null, Index: 0, Type: 'Video' }],
+                    TranscodingContainer: 'ts',
+                    TranscodingUrl:
+                        '/videos/grinch-1/master.m3u8?VideoCodec=h264'
+                },
+                playMethod: 'Transcode'
+            })
+        );
+
+        expect(missingVideoCodecInfo?.isVideoTranscoded).toBe(true);
+        expect(missingVideoCodecInfo?.videoCodec).toBe('h264');
+
+        const audioContainerOnly = resolveDeliveredStream(
+            patchPlaybackSession(createEmptySession(), {
+                item: AUDIO_ITEM,
+                itemId: AUDIO_ITEM.Id ?? 'trk-flac',
+                mediaSource: {
+                    Container: 'flac',
+                    MediaStreams: [{ Codec: 'flac', Index: 0, Type: 'Audio' }],
+                    TranscodingContainer: 'mp3',
+                    TranscodingUrl: '/Audio/trk-flac/universal'
+                },
+                playMethod: 'Transcode'
+            })
+        );
+
+        expect(audioContainerOnly?.isAudioTranscoded).toBe(true);
+        expect(audioContainerOnly?.audioCodec).toBe('mp3');
+
+        const audioSameContainer = resolveDeliveredStream(
+            patchPlaybackSession(createEmptySession(), {
+                item: AUDIO_ITEM,
+                itemId: AUDIO_ITEM.Id ?? 'trk-flac',
+                mediaSource: {
+                    Container: 'flac',
+                    MediaStreams: [{ Codec: 'flac', Index: 0, Type: 'Audio' }],
+                    TranscodingContainer: 'flac',
+                    TranscodingUrl: '/Audio/trk-flac/universal'
+                },
+                playMethod: 'Transcode'
+            })
+        );
+
+        expect(audioSameContainer?.isAudioTranscoded).toBe(false);
+
+        const audioMissingContainers = resolveDeliveredStream(
+            patchPlaybackSession(createEmptySession(), {
+                item: AUDIO_ITEM,
+                itemId: AUDIO_ITEM.Id ?? 'trk-flac',
+                mediaSource: {
+                    MediaStreams: [{ Codec: 'flac', Index: 0, Type: 'Audio' }],
+                    TranscodingUrl: '/Audio/trk-flac/universal'
+                },
+                playMethod: 'Transcode'
+            })
+        );
+
+        expect(audioMissingContainers?.isAudioTranscoded).toBe(false);
     });
 });

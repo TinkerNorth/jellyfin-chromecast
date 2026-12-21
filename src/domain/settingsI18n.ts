@@ -1,3 +1,4 @@
+import { readOwnProperty } from './guards';
 import { resolveLocale, type SupportedLocale } from './i18n';
 
 export const SETTINGS_LOCALE_PREF_VALUES = Object.freeze([
@@ -471,28 +472,68 @@ export function normalizeSettingsLocalePreference(
 }
 
 /**
- * Resolve the effective SupportedLocale for the companion settings page.
- * When `pref` is `'auto'`, uses `browserLocale` when explicitly supplied or falls back to `navigator.language`.
- * @param pref - Normalized companion settings locale preference.
- * @param browserLocale - Optional explicit browser locale tag (overrides `navigator.language`).
+ * Resolve the first supported locale from an explicit locale string or ordered list of BCP-47 tags.
+ * @param candidates - Optional locale string or ordered array of locale tags.
+ * @returns First matching SupportedLocale, defaulting to `'en'`.
+ */
+function resolveLocaleCandidates(
+    candidates: readonly string[] | string | null | undefined
+): SupportedLocale {
+    if (candidates === null || candidates === undefined) {
+        return 'en';
+    }
+
+    if (typeof candidates === 'string') {
+        return resolveLocale(candidates);
+    }
+
+    for (const candidate of candidates) {
+        const primary = candidate.trim().toLowerCase().split(/[-_]/)[0];
+
+        if (
+            primary === 'de' ||
+            primary === 'en' ||
+            primary === 'es' ||
+            primary === 'fr'
+        ) {
+            return primary;
+        }
+    }
+
+    return 'en';
+}
+
+/**
+ * Resolve the effective SupportedLocale for the companion settings page without reading browser globals.
+ * Accepts either a settings preference (`'auto' | 'de' | 'en' | 'es' | 'fr'`) with optional explicit browser locale(s),
+ * or an explicit locale string / prioritized locale array directly. Defaults to `'en'` when omitted.
+ * @param preferred - Settings locale preference, explicit BCP-47 tag, or ordered list of locale tags.
+ * @param browserLocale - Optional explicit browser locale tag or ordered list used when `preferred` is `'auto'`.
  * @returns Effective SupportedLocale (`'de' | 'en' | 'es' | 'fr'`).
  */
 export function resolveSettingsLocale(
-    pref: SettingsLocalePreference,
-    browserLocale?: string | null
+    preferred: readonly string[] | string | null = 'auto',
+    browserLocale?: readonly string[] | string | null
 ): SupportedLocale {
-    if (pref !== 'auto') {
-        return pref;
+    if (preferred === null) {
+        return 'en';
     }
 
-    const candidate =
-        browserLocale !== undefined
-            ? browserLocale
-            : typeof navigator !== 'undefined'
-              ? navigator.language
-              : null;
+    if (typeof preferred !== 'string') {
+        return resolveLocaleCandidates(preferred);
+    }
 
-    return resolveLocale(candidate);
+    const normalizedPref = normalizeSettingsLocalePreference(preferred);
+
+    if (normalizedPref !== 'auto') {
+        return normalizedPref;
+    }
+
+    if (preferred.trim().toLowerCase() !== 'auto') {
+        return resolveLocale(preferred);
+    }
+
+    return resolveLocaleCandidates(browserLocale);
 }
 
 /**
@@ -509,14 +550,12 @@ export function ts(
 ): string {
     const template = SETTINGS_MESSAGES[locale][key];
 
-    if (!params) {
+    if (params === undefined) {
         return template;
     }
 
     return template.replace(/\{(\w+)\}/g, (match, name: string) => {
-        const value = Object.prototype.hasOwnProperty.call(params, name)
-            ? params[name]
-            : undefined;
+        const value = readOwnProperty(params, name);
 
         return value !== undefined ? String(value) : match;
     });

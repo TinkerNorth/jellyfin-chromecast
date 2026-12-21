@@ -1,5 +1,18 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
+    decodeAmbientItems,
+    decodeDisplayPreferencesDto,
+    decodeJellyfinItem,
+    decodeJellyfinItemsResult,
+    decodeJellyfinUser,
+    decodeLiveStreamResponse,
+    decodeLyricResponseDto,
+    decodeMediaSegmentsResult,
+    decodePlaybackInfoResponse,
+    parseJellyfinItem
+} from '../decoders';
+import { defaultNowMs } from '../transport';
+import {
     buildAuthorizationHeader,
     buildImageUrl,
     buildItemsQueryParams,
@@ -66,6 +79,21 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 /**
+ * Assert that an unknown rejection is a JellyfinTimeoutError and narrow its type without type assertions.
+ * @param error - Caught error value.
+ * @returns Narrowed JellyfinTimeoutError instance.
+ */
+function assertTimeoutError(error: unknown): JellyfinTimeoutError {
+    expect(error).toBeInstanceOf(JellyfinTimeoutError);
+
+    if (!(error instanceof JellyfinTimeoutError)) {
+        throw new Error('Expected JellyfinTimeoutError');
+    }
+
+    return error;
+}
+
+/**
  * Read a header value from a RequestInit headers object.
  * @param init - RequestInit passed to fetch.
  * @param key - Header name.
@@ -78,7 +106,7 @@ function getRequestHeader(
     const headers = init?.headers;
 
     if (
-        headers &&
+        headers !== undefined &&
         typeof headers === 'object' &&
         !Array.isArray(headers) &&
         !(headers instanceof Headers)
@@ -507,8 +535,10 @@ describe('Jellyfin auth, URL, origin, and query helpers', () => {
 
 describe('createJellyfinClient', () => {
     test('calls all Jellyfin endpoints with MediaBrowser Authorization header, keepalive option, and AbortSignal', async () => {
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi.fn((url: string, init?: RequestInit) => {
             calls.push({ init, url });
 
@@ -627,7 +657,7 @@ describe('createJellyfinClient', () => {
         expect(calls[14]?.init?.keepalive).toBe(true);
 
         for (const call of calls) {
-            if (call.init?.keepalive) {
+            if (call.init?.keepalive === true) {
                 expect(call.init.signal).toBe(controller.signal);
             } else {
                 expect(call.init?.signal).toBeInstanceOf(AbortSignal);
@@ -644,7 +674,7 @@ describe('createJellyfinClient', () => {
         );
     });
 
-    test('uses default globalThis.fetch and Date.now clock when optional arguments are omitted', async () => {
+    test('uses default globalThis.fetch and performance.now monotonic clock when optional arguments are omitted', async () => {
         const globalFetch = vi.fn((url: string) => {
             if (url.includes('Playback/BitrateTest')) {
                 return Promise.resolve(new Response(new ArrayBuffer(500_000)));
@@ -657,7 +687,7 @@ describe('createJellyfinClient', () => {
 
         let fakeNow = 1_000;
 
-        vi.spyOn(Date, 'now').mockImplementation(() => {
+        vi.spyOn(performance, 'now').mockImplementation(() => {
             fakeNow += 3_000;
 
             return fakeNow;
@@ -884,8 +914,10 @@ describe('createJellyfinClient', () => {
                 }
             ]
         };
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi
             .fn((url: string, init?: RequestInit) => {
                 calls.push({ init, url });
@@ -979,8 +1011,10 @@ describe('createJellyfinClient', () => {
         const lyricsPayload: LyricResponseDto = {
             Lyrics: [{ Start: 12_000_000, Text: 'Hello world' }]
         };
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi
             .fn((url: string, init?: RequestInit) => {
                 calls.push({ init, url });
@@ -1051,8 +1085,10 @@ describe('createJellyfinClient', () => {
             CustomPrefs: { autoSkipIntro: 'true', showUpNext: 'false' },
             Id: 'usersettings'
         };
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi
             .fn((url: string, init?: RequestInit) => {
                 calls.push({ init, url });
@@ -1181,8 +1217,10 @@ describe('createJellyfinClient', () => {
 
     test('fetches resumable video items with expected query fields and AbortSignal', async () => {
         const resumeResult = { Items: [{ Id: 'movie-9', Name: 'Dune' }] };
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi.fn((url: string, init?: RequestInit) => {
             calls.push({ init, url });
 
@@ -1211,8 +1249,10 @@ describe('createJellyfinClient', () => {
     test('fetches binary and text resources attaching Authorization only for same-server URLs and failing on non-2xx', async () => {
         const supBytes = new Uint8Array([0x50, 0x47, 0x00, 0x01, 0xff]);
         const assText = '[Script Info]\nTitle: Sample\n';
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi
             .fn((url: string, init?: RequestInit) => {
                 calls.push({ init, url });
@@ -1485,13 +1525,10 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
         expect(vi.getTimerCount()).toBe(1);
         await vi.advanceTimersByTimeAsync(1);
 
-        const defaultError = await defaultRejection;
+        const defaultError = assertTimeoutError(await defaultRejection);
 
-        expect(defaultError).toBeInstanceOf(JellyfinTimeoutError);
-        expect((defaultError as JellyfinTimeoutError).timeoutMs).toBe(
-            DEFAULT_REQUEST_TIMEOUT_MS
-        );
-        expect((defaultError as JellyfinTimeoutError).url).toBe(
+        expect(defaultError.timeoutMs).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
+        expect(defaultError.url).toBe(
             'https://jellyfin.example/Items/slow-movie'
         );
         expect(vi.getTimerCount()).toBe(0);
@@ -1503,13 +1540,10 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
 
         await vi.advanceTimersByTimeAsync(750);
 
-        const customError = await customRejection;
+        const customError = assertTimeoutError(await customRejection);
 
-        expect(customError).toBeInstanceOf(JellyfinTimeoutError);
-        expect((customError as JellyfinTimeoutError).timeoutMs).toBe(750);
-        expect((customError as JellyfinTimeoutError).url).toBe(
-            'https://jellyfin.example/Users/Me'
-        );
+        expect(customError.timeoutMs).toBe(750);
+        expect(customError.url).toBe('https://jellyfin.example/Users/Me');
         expect(vi.getTimerCount()).toBe(0);
     });
 
@@ -1571,15 +1605,10 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
         );
 
         for (const [idx, entry] of defaultOptionalCalls.entries()) {
-            const caught = caughtErrors[idx];
+            const caught = assertTimeoutError(caughtErrors[idx]);
 
-            expect(caught).toBeInstanceOf(JellyfinTimeoutError);
-            expect((caught as JellyfinTimeoutError).timeoutMs).toBe(
-                OPTIONAL_REQUEST_TIMEOUT_MS
-            );
-            expect((caught as JellyfinTimeoutError).url).toBe(
-                entry.expectedUrl
-            );
+            expect(caught.timeoutMs).toBe(OPTIONAL_REQUEST_TIMEOUT_MS);
+            expect(caught.url).toBe(entry.expectedUrl);
         }
 
         expect(vi.getTimerCount()).toBe(0);
@@ -1593,10 +1622,9 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
 
         await vi.advanceTimersByTimeAsync(400);
 
-        const customError = await customRejection;
+        const customError = assertTimeoutError(await customRejection);
 
-        expect(customError).toBeInstanceOf(JellyfinTimeoutError);
-        expect((customError as JellyfinTimeoutError).timeoutMs).toBe(400);
+        expect(customError.timeoutMs).toBe(400);
         expect(vi.getTimerCount()).toBe(0);
     });
 
@@ -1627,22 +1655,20 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
 
         await vi.advanceTimersByTimeAsync(600);
 
-        const [binError, textError] = await Promise.all([
+        const [rawBinError, rawTextError] = await Promise.all([
             binRejection,
             textRejection
         ]);
+        const binError = assertTimeoutError(rawBinError);
+        const textError = assertTimeoutError(rawTextError);
 
-        expect(binError).toBeInstanceOf(JellyfinTimeoutError);
-        expect((binError as JellyfinTimeoutError).timeoutMs).toBe(600);
-        expect((binError as JellyfinTimeoutError).url).toBe(
+        expect(binError.timeoutMs).toBe(600);
+        expect(binError.url).toBe(
             'https://jellyfin.example/Videos/1/Subtitles/2/Stream.sup'
         );
 
-        expect(textError).toBeInstanceOf(JellyfinTimeoutError);
-        expect((textError as JellyfinTimeoutError).timeoutMs).toBe(600);
-        expect((textError as JellyfinTimeoutError).url).toBe(
-            'https://cdn.other.example/sub.ass'
-        );
+        expect(textError.timeoutMs).toBe(600);
+        expect(textError.url).toBe('https://cdn.other.example/sub.ass');
         expect(vi.getTimerCount()).toBe(0);
 
         const preAborted = new AbortController();
@@ -1756,27 +1782,23 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
 
         await vi.advanceTimersByTimeAsync(1);
 
-        const [itemError, binaryError, textError] = await Promise.all([
+        const [rawItemError, rawBinaryError, rawTextError] = await Promise.all([
             itemRejection,
             binaryRejection,
             textRejection
         ]);
+        const itemError = assertTimeoutError(rawItemError);
+        const binaryError = assertTimeoutError(rawBinaryError);
+        const textError = assertTimeoutError(rawTextError);
 
-        expect(itemError).toBeInstanceOf(JellyfinTimeoutError);
-        expect((itemError as JellyfinTimeoutError).timeoutMs).toBe(700);
-        expect((itemError as JellyfinTimeoutError).url).toBe(
-            'https://jellyfin.example/Items/slow-json'
-        );
-        expect(binaryError).toBeInstanceOf(JellyfinTimeoutError);
-        expect((binaryError as JellyfinTimeoutError).timeoutMs).toBe(700);
-        expect((binaryError as JellyfinTimeoutError).url).toBe(
+        expect(itemError.timeoutMs).toBe(700);
+        expect(itemError.url).toBe('https://jellyfin.example/Items/slow-json');
+        expect(binaryError.timeoutMs).toBe(700);
+        expect(binaryError.url).toBe(
             'https://jellyfin.example/Videos/1/Subtitles/2/Stream.sup'
         );
-        expect(textError).toBeInstanceOf(JellyfinTimeoutError);
-        expect((textError as JellyfinTimeoutError).timeoutMs).toBe(700);
-        expect((textError as JellyfinTimeoutError).url).toBe(
-            'https://cdn.other.example/sub.ass'
-        );
+        expect(textError.timeoutMs).toBe(700);
+        expect(textError.url).toBe('https://cdn.other.example/sub.ass');
         expect(capturedSignals[0]?.aborted).toBe(true);
         expect(capturedSignals[1]?.aborted).toBe(true);
         expect(capturedSignals[2]?.aborted).toBe(true);
@@ -1787,11 +1809,10 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
 
         await vi.advanceTimersByTimeAsync(1);
 
-        const bitrateError = await bitrateRejection;
+        const bitrateError = assertTimeoutError(await bitrateRejection);
 
-        expect(bitrateError).toBeInstanceOf(JellyfinTimeoutError);
-        expect((bitrateError as JellyfinTimeoutError).timeoutMs).toBe(5_000);
-        expect((bitrateError as JellyfinTimeoutError).url).toBe(
+        expect(bitrateError.timeoutMs).toBe(5_000);
+        expect(bitrateError.url).toBe(
             'https://jellyfin.example/Playback/BitrateTest?size=500000'
         );
         expect(capturedSignals[3]?.aborted).toBe(true);
@@ -1799,8 +1820,10 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
     });
 
     test('closes live streams with query parameter, optional keepalive, and empty-id no-op', async () => {
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi
             .fn((url: string, init?: RequestInit) => {
                 calls.push({ init, url });
@@ -1868,8 +1891,10 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
         const legacyItems = {
             Items: [{ Id: 'intro-legacy', Name: 'Legacy Pre-roll' }]
         };
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi
             .fn((url: string, init?: RequestInit) => {
                 calls.push({ init, url });
@@ -2072,18 +2097,17 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
 
         await vi.advanceTimersByTimeAsync(OPTIONAL_REQUEST_TIMEOUT_MS);
 
-        const caught = await introTimeout;
+        const caught = assertTimeoutError(await introTimeout);
 
-        expect(caught).toBeInstanceOf(JellyfinTimeoutError);
-        expect((caught as JellyfinTimeoutError).timeoutMs).toBe(
-            OPTIONAL_REQUEST_TIMEOUT_MS
-        );
+        expect(caught.timeoutMs).toBe(OPTIONAL_REQUEST_TIMEOUT_MS);
         expect(vi.getTimerCount()).toBe(0);
     });
 
     test('fetches ambient items across resume, latest (with/without userId, array and object responses), favorites, and random feeds', async () => {
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi
             .fn((url: string, init?: RequestInit) => {
                 calls.push({ init, url });
@@ -2268,8 +2292,10 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
                 Id: 'sess-null'
             }
         ];
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi
             .fn((url: string, init?: RequestInit) => {
                 calls.push({ init, url });
@@ -2694,8 +2720,10 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
     });
 
     test('dispatches playstate commands including Seek clamping, empty sessionId no-op, errors, and AbortSignal', async () => {
-        const calls: { readonly init?: RequestInit; readonly url: string }[] =
-            [];
+        const calls: {
+            readonly init?: RequestInit | undefined;
+            readonly url: string;
+        }[] = [];
         const mockFetch = vi.fn((url: string, init?: RequestInit) => {
             calls.push({ init, url });
 
@@ -3070,7 +3098,7 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
         const abortController = new AbortController();
         const abortFallbackFetch = vi
             .fn((_url: string, init?: RequestInit) => {
-                if (init?.signal?.aborted) {
+                if (init?.signal?.aborted === true) {
                     return Promise.reject(
                         new DOMException('Aborted', 'AbortError')
                     );
@@ -3085,7 +3113,7 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
                 abortController.abort();
 
                 return new Promise<Response>((_resolve, reject) => {
-                    if (init?.signal?.aborted) {
+                    if (init?.signal?.aborted === true) {
                         reject(new DOMException('Aborted', 'AbortError'));
                     }
                 });
@@ -3118,5 +3146,388 @@ describe('JellyfinTimeoutError, createTimeoutSignal, and request timeouts', () =
 
         expect(postPrimaryAbortFetch).toHaveBeenCalledTimes(1);
         expect(postPrimaryResult.map((s) => s.Id)).toStrictEqual(['sess-ctrl']);
+    });
+
+    test('handles 204/205/empty JSON responses cleanly, measures actual BitrateTest byteLength, and defaults to performance.now with Date.now fallback', async () => {
+        const emptyClient = createJellyfinClient(
+            AUTH,
+            vi
+                .fn<() => Promise<Response>>()
+                .mockResolvedValueOnce(new Response(null, { status: 204 }))
+                .mockResolvedValueOnce(new Response(null, { status: 205 }))
+                .mockResolvedValueOnce(new Response('   ', { status: 200 }))
+                .mockResolvedValueOnce(new Response(null, { status: 204 }))
+        );
+
+        await expect(
+            emptyClient.getDisplayPreferences(
+                'tinkernorth-cast',
+                'usersettings'
+            )
+        ).resolves.toBeNull();
+        await expect(emptyClient.getAudioLyrics('track-1')).resolves.toBeNull();
+        await expect(
+            emptyClient.getMediaSegments('movie-1')
+        ).resolves.toStrictEqual({ Items: [] });
+        await expect(emptyClient.getItem('missing')).rejects.toThrow(
+            'Invalid JellyfinItem response'
+        );
+
+        // Actual arrayBuffer.byteLength governs BitrateTest throughput (not requested size param)
+        let clockMs = 1_000;
+        const shortBodyFetch = vi.fn(() => {
+            clockMs += 1_000;
+
+            return Promise.resolve(new Response(new ArrayBuffer(200_000)));
+        });
+        const shortBodyClient = createJellyfinClient(
+            AUTH,
+            shortBodyFetch,
+            () => clockMs
+        );
+        const measuredBitrate = await shortBodyClient.detectBitrate();
+
+        // 200_000 bytes in 1.0s = 1_600_000 bps -> 80% safe = 1_280_000 bps (stops at first probe)
+        expect(measuredBitrate).toBe(1_280_000);
+        expect(shortBodyFetch).toHaveBeenCalledTimes(1);
+
+        // defaultNowMs prefers monotonic performance.now() and falls back to Date.now() when unavailable
+        const perfNow = vi.fn(() => 42_123.5);
+
+        vi.stubGlobal('performance', { now: perfNow });
+        expect(defaultNowMs()).toBe(42_123.5);
+        expect(perfNow).toHaveBeenCalledTimes(1);
+
+        const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(99_000);
+
+        vi.stubGlobal('performance', undefined);
+        expect(defaultNowMs()).toBe(99_000);
+        expect(dateNowSpy).toHaveBeenCalledTimes(1);
+
+        const keepaliveCalls: (RequestInit | undefined)[] = [];
+        const keepaliveClient = createJellyfinClient(
+            AUTH,
+            vi.fn((_url: string, init?: RequestInit) => {
+                keepaliveCalls.push(init);
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            })
+        );
+
+        await keepaliveClient.closeLiveStream(
+            'live-no-signal',
+            undefined,
+            true
+        );
+        expect(keepaliveCalls[0]?.keepalive).toBe(true);
+        expect(keepaliveCalls[0]?.signal).toBeUndefined();
+    });
+
+    test('validates all Jellyfin DTO decoders across nested structures, null fields, and malformed entries', () => {
+        expect(parseJellyfinItem(null)).toBeNull();
+        expect(parseJellyfinItem('not-an-object')).toBeNull();
+        expect(() => decodeJellyfinItem(null)).toThrow(
+            'Invalid JellyfinItem response'
+        );
+
+        const richItem = decodeJellyfinItem({
+            Album: 'OST',
+            AlbumArtist: null,
+            Artists: ['Composer', 42, null],
+            BackdropImageTags: null,
+            Chapters: [
+                null,
+                { Name: 'Opening', StartPositionTicks: 0 },
+                { Name: null, StartPositionTicks: null }
+            ],
+            CurrentProgram: { Id: 'prog-1', Name: 'Live News' },
+            Id: 'item-rich',
+            ImageTags: { Bad: 99, Primary: 'tag-1' },
+            IsFolder: false,
+            MediaSources: [
+                'bad',
+                {
+                    Bitrate: 8_000_000,
+                    Container: 'mkv',
+                    Id: 'src-1',
+                    IsInfiniteStream: null,
+                    MediaAttachments: [
+                        null,
+                        {
+                            Codec: 'ttf',
+                            FileName: 'font.ttf',
+                            Index: 2,
+                            MimeType: 'font/ttf'
+                        },
+                        {
+                            FileName: 'no-index.ttf'
+                        }
+                    ],
+                    MediaStreams: [
+                        null,
+                        {
+                            BitDepth: 10,
+                            Codec: 'hevc',
+                            DeliveryMethod: 'External',
+                            Index: 0,
+                            IsDefault: true,
+                            Type: 'Video',
+                            VideoRangeType: 'HDR10'
+                        },
+                        {
+                            DeliveryMethod: null,
+                            Index: 1,
+                            VideoRangeType: null
+                        },
+                        {
+                            DeliveryMethod: 'InvalidMethod',
+                            Index: 2,
+                            VideoRangeType: 'InvalidRange'
+                        }
+                    ],
+                    RequiredHttpHeaders: {
+                        'X-Bad': 123,
+                        'X-Token': 'abc'
+                    },
+                    RunTimeTicks: null,
+                    SupportsDirectPlay: true
+                }
+            ],
+            MediaStreams: null,
+            Name: 'Movie',
+            ProductionYear: 2026,
+            RunTimeTicks: null,
+            Trickplay: {
+                badSource: 'not-a-record',
+                'src-1': {
+                    '160': 'invalid',
+                    '240': { Height: 180 },
+                    '320': {
+                        Bandwidth: 500_000,
+                        Height: 180,
+                        Interval: 10_000,
+                        ThumbnailCount: 50,
+                        TileHeight: 10,
+                        TileWidth: 10,
+                        Width: 320
+                    },
+                    '480': {
+                        Bandwidth: null,
+                        Height: 270,
+                        Interval: 10_000,
+                        ThumbnailCount: 50,
+                        TileHeight: 10,
+                        TileWidth: 10,
+                        Width: 480
+                    },
+                    '640': {
+                        Height: 360,
+                        Interval: 10_000,
+                        ThumbnailCount: 50,
+                        TileHeight: 10,
+                        TileWidth: 10,
+                        Width: 640
+                    }
+                }
+            },
+            UserData: {
+                PlaybackPositionTicks: 1000,
+                Played: true,
+                PlayedPercentage: null,
+                UnplayedItemCount: 3
+            }
+        });
+
+        expect(richItem.Id).toBe('item-rich');
+        expect(richItem.Artists).toStrictEqual(['Composer']);
+        expect(richItem.BackdropImageTags).toBeNull();
+        expect(richItem.CurrentProgram).toStrictEqual({
+            Id: 'prog-1',
+            Name: 'Live News'
+        });
+        expect(richItem.ImageTags).toStrictEqual({ Primary: 'tag-1' });
+        expect(richItem.MediaSources?.[0]?.RequiredHttpHeaders).toStrictEqual({
+            'X-Token': 'abc'
+        });
+        expect(
+            richItem.MediaSources?.[0]?.MediaStreams?.[0]?.DeliveryMethod
+        ).toBe('External');
+        expect(
+            richItem.MediaSources?.[0]?.MediaStreams?.[0]?.VideoRangeType
+        ).toBe('HDR10');
+        expect(
+            richItem.MediaSources?.[0]?.MediaStreams?.[1]?.DeliveryMethod
+        ).toBeNull();
+        expect(
+            richItem.MediaSources?.[0]?.MediaStreams?.[1]?.VideoRangeType
+        ).toBeNull();
+        expect(
+            richItem.MediaSources?.[0]?.MediaStreams?.[2]?.DeliveryMethod
+        ).toBeUndefined();
+        expect(richItem.Trickplay?.['src-1']?.['320']?.Bandwidth).toBe(500_000);
+        expect(richItem.Trickplay?.['src-1']?.['480']?.Bandwidth).toBeNull();
+        expect(richItem.UserData?.Played).toBe(true);
+
+        const nullNested = decodeJellyfinItem({
+            Chapters: null,
+            CurrentProgram: null,
+            ImageTags: null,
+            IsFolder: null,
+            MediaSources: null,
+            Trickplay: null,
+            UserData: null
+        });
+
+        expect(nullNested).toStrictEqual({
+            Chapters: null,
+            CurrentProgram: null,
+            ImageTags: null,
+            IsFolder: null,
+            MediaSources: null,
+            Trickplay: null,
+            UserData: null
+        });
+
+        expect(decodeJellyfinItemsResult(null)).toStrictEqual({});
+        expect(
+            decodeJellyfinItemsResult({
+                Items: [{ Id: 'a' }, 'skip'],
+                TotalRecordCount: 1
+            })
+        ).toStrictEqual({ Items: [{ Id: 'a' }], TotalRecordCount: 1 });
+
+        expect(decodeAmbientItems([{ Id: 'a' }, null])).toStrictEqual([
+            { Id: 'a' }
+        ]);
+        expect(decodeAmbientItems({ Items: null })).toStrictEqual([]);
+
+        expect(decodeJellyfinUser(null)).toStrictEqual({});
+        expect(decodeJellyfinUser({})).toStrictEqual({});
+        expect(
+            decodeJellyfinUser({ Configuration: null, Id: 'u-1' })
+        ).toStrictEqual({ Configuration: null, Id: 'u-1' });
+        expect(
+            decodeJellyfinUser({
+                Configuration: { EnableNextEpisodeAutoPlay: true },
+                Id: 'u-2'
+            })
+        ).toStrictEqual({
+            Configuration: { EnableNextEpisodeAutoPlay: true },
+            Id: 'u-2'
+        });
+
+        expect(decodePlaybackInfoResponse(null)).toStrictEqual({});
+        expect(
+            decodePlaybackInfoResponse({
+                ErrorCode: null,
+                MediaSources: [{ Id: 's-1' }],
+                PlaySessionId: 'ps-1'
+            })
+        ).toStrictEqual({
+            ErrorCode: null,
+            MediaSources: [{ Id: 's-1' }],
+            PlaySessionId: 'ps-1'
+        });
+
+        expect(decodeLiveStreamResponse(null)).toStrictEqual({});
+        expect(decodeLiveStreamResponse({ MediaSource: null })).toStrictEqual({
+            MediaSource: null
+        });
+        expect(
+            decodeLiveStreamResponse({ MediaSource: { Id: 'live-1' } })
+        ).toStrictEqual({ MediaSource: { Id: 'live-1' } });
+        expect(decodeLiveStreamResponse({ MediaSource: 'bad' })).toStrictEqual(
+            {}
+        );
+
+        expect(decodeMediaSegmentsResult(null)).toStrictEqual({ Items: [] });
+        expect(decodeMediaSegmentsResult({})).toStrictEqual({});
+        expect(
+            decodeMediaSegmentsResult({
+                Items: [
+                    null,
+                    {
+                        EndTicks: 10,
+                        Id: 'bad-type',
+                        StartTicks: 0,
+                        Type: 'Bad'
+                    },
+                    {
+                        EndTicks: 100,
+                        Id: 'seg-1',
+                        ItemId: 'item-1',
+                        StartTicks: 10,
+                        Type: 'Intro'
+                    },
+                    {
+                        EndTicks: 200,
+                        Id: 'seg-2',
+                        StartTicks: 150,
+                        Type: 'Outro'
+                    }
+                ]
+            })
+        ).toStrictEqual({
+            Items: [
+                {
+                    EndTicks: 100,
+                    Id: 'seg-1',
+                    ItemId: 'item-1',
+                    StartTicks: 10,
+                    Type: 'Intro'
+                },
+                {
+                    EndTicks: 200,
+                    Id: 'seg-2',
+                    StartTicks: 150,
+                    Type: 'Outro'
+                }
+            ]
+        });
+
+        expect(decodeLyricResponseDto(null)).toBeNull();
+        expect(decodeLyricResponseDto({})).toStrictEqual({});
+        expect(
+            decodeLyricResponseDto({
+                Lyrics: [
+                    null,
+                    { Start: 100 },
+                    { Start: null, Text: 'Line 1' },
+                    { Start: 500, Text: 'Line 2' },
+                    { Text: 'Line 3' }
+                ]
+            })
+        ).toStrictEqual({
+            Lyrics: [
+                { Start: null, Text: 'Line 1' },
+                { Start: 500, Text: 'Line 2' },
+                { Text: 'Line 3' }
+            ]
+        });
+
+        expect(decodeDisplayPreferencesDto(null)).toBeNull();
+        expect(decodeDisplayPreferencesDto({})).toStrictEqual({});
+        expect(
+            decodeDisplayPreferencesDto({
+                Client: 'tinkernorth-cast',
+                CustomPrefs: null,
+                Id: 'usersettings'
+            })
+        ).toStrictEqual({
+            Client: 'tinkernorth-cast',
+            CustomPrefs: null,
+            Id: 'usersettings'
+        });
+        expect(
+            decodeDisplayPreferencesDto({
+                Client: 'tinkernorth-cast',
+                CustomPrefs: { bad: 123, ok: 'yes', unset: null },
+                Id: 'usersettings'
+            })
+        ).toStrictEqual({
+            Client: 'tinkernorth-cast',
+            CustomPrefs: { ok: 'yes', unset: null },
+            Id: 'usersettings'
+        });
     });
 });

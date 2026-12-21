@@ -4,7 +4,7 @@ import type {
     PlaybackProgressPayload,
     PlayMethod,
     RepeatMode
-} from '../jellyfin/types';
+} from './jellyfinTypes';
 import { secondsToTicks } from './mediaSource';
 import type { EffectiveOutputCapabilities, MediaCustomData } from './metadata';
 
@@ -133,17 +133,23 @@ export function createPlaybackSession(
         hasReportedStart: false,
         isChangingStream,
         item,
-        itemId: customData.itemId || null,
+        itemId: customData.itemId.length > 0 ? customData.itemId : null,
         liveStreamId: customData.liveStreamId,
         mediaSource,
-        mediaSourceId: customData.mediaSourceId || null,
-        ...(customData.outputCapabilities
+        mediaSourceId:
+            customData.mediaSourceId.length > 0
+                ? customData.mediaSourceId
+                : null,
+        ...(customData.outputCapabilities !== undefined
             ? { outputCapabilities: customData.outputCapabilities }
             : {}),
         playbackRate,
         playMethod: customData.playMethod,
         playNextItemBool: false,
-        playSessionId: customData.playSessionId || null,
+        playSessionId:
+            customData.playSessionId.length > 0
+                ? customData.playSessionId
+                : null,
         runtimeTicks: customData.runtimeTicks,
         startPositionTicks: customData.startPositionTicks,
         subtitleStreamIndex: customData.subtitleStreamIndex
@@ -238,7 +244,9 @@ export function buildSenderReportingData(
     return Object.freeze({
         ItemId: session.itemId,
         MediaSourceId: session.mediaSourceId,
-        ...(nextMediaType ? { NextMediaType: nextMediaType } : {}),
+        ...(nextMediaType !== undefined && nextMediaType.length > 0
+            ? { NextMediaType: nextMediaType }
+            : {}),
         NowPlayingItem: session.item,
         PlayState: Object.freeze({ ...reportingParams })
     });

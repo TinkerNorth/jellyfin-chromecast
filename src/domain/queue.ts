@@ -1,4 +1,4 @@
-import type { JellyfinItem, RepeatMode } from '../jellyfin/types';
+import type { JellyfinItem, RepeatMode } from './jellyfinTypes';
 
 export interface PlaybackQueue {
     readonly currentIndex: number;
@@ -207,7 +207,7 @@ export function jumpToQueueIndex(
 ): QueueStepResult {
     const item = queue.items[index];
 
-    if (!item) {
+    if (item === undefined) {
         return Object.freeze({ item: null, queue });
     }
 
@@ -221,7 +221,7 @@ export function jumpToQueueIndex(
 }
 
 /**
- * Fisher-Yates shuffle all upcoming queue items strictly after currentIndex without interrupting active playback.
+ * Fisher-Yates shuffle all upcoming queue items strictly after currentIndex in O(N) time without interrupting active playback.
  * @param queue - Existing queue.
  * @param randomFn - Optional uniform [0, 1) random generator for deterministic testing.
  * @returns Frozen updated PlaybackQueue.
@@ -243,9 +243,13 @@ export function shuffleRemainingQueue(
         const j = Math.floor(clamped * (i + 1));
 
         if (i !== j) {
-            const swapped = remaining.splice(j, 1, ...remaining.splice(i, 1));
+            const saved = remaining.slice(i, i + 1);
 
-            remaining.splice(i, 0, ...swapped);
+            remaining.copyWithin(i, j, j + 1);
+
+            for (const item of saved) {
+                remaining[j] = item;
+            }
         }
     }
 
@@ -295,7 +299,7 @@ export function getNextQueueItem(
 
     const item = queue.items[nextIndex];
 
-    if (!item) {
+    if (item === undefined) {
         return null;
     }
 
@@ -338,7 +342,7 @@ export function advanceQueue(
 ): QueueStepResult {
     const next = getNextQueueItem(queue, repeatMode);
 
-    if (!next) {
+    if (next === null) {
         return Object.freeze({ item: null, queue });
     }
 
@@ -369,7 +373,7 @@ export function retreatQueue(
             : queue.currentIndex - 1;
     const item = queue.items[previousIndex];
 
-    if (!item) {
+    if (item === undefined) {
         return Object.freeze({ item: null, queue });
     }
 

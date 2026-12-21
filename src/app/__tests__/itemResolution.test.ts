@@ -70,6 +70,9 @@ describe('itemResolution', () => {
             )
         ).toStrictEqual([{ Id: 'resolved-1' }]);
         expect(
+            await resolveRequestedItems(client, [{ Type: 'Playlist' }], true)
+        ).toStrictEqual([{ Id: 'resolved-1' }]);
+        expect(
             await resolveRequestedItems(
                 client,
                 [{ Id: 'art-1', Type: 'MusicArtist' }],
@@ -88,6 +91,13 @@ describe('itemResolution', () => {
         ).toStrictEqual([{ Id: 'resolved-1' }]);
         expect(
             await resolveRequestedItems(client, [{ Type: 'MusicGenre' }], true)
+        ).toStrictEqual([{ Id: 'resolved-1' }]);
+        expect(
+            await resolveRequestedItems(
+                client,
+                [{ IsFolder: true, Type: 'Folder' }],
+                true
+            )
         ).toStrictEqual([{ Id: 'resolved-1' }]);
 
         for (const folderType of [
@@ -114,18 +124,20 @@ describe('itemResolution', () => {
         }
 
         expect(urls[0]).toContain('ParentId=pl-1');
-        expect(urls[1]).toContain('ArtistIds=art-1');
-        expect(urls[2]).not.toContain('ArtistIds=');
-        expect(urls[3]).toContain('Genres=Jazz');
-        expect(urls[4]).not.toContain('Genres=');
-        expect(urls[5]).toContain('ParentId=id-Folder');
-        expect(urls[5]).toContain('MediaTypes=Audio%2CPhoto%2CVideo');
-        expect(urls[6]).toContain('ParentId=id-MusicAlbum');
-        expect(urls[7]).toContain('ParentId=id-PhotoAlbum');
+        expect(urls[1]).not.toContain('ParentId=');
+        expect(urls[2]).toContain('ArtistIds=art-1');
+        expect(urls[3]).not.toContain('ArtistIds=');
+        expect(urls[4]).toContain('Genres=Jazz');
+        expect(urls[5]).not.toContain('Genres=');
+        expect(urls[6]).not.toContain('ParentId=');
+        expect(urls[7]).toContain('ParentId=id-Folder');
         expect(urls[7]).toContain('MediaTypes=Audio%2CPhoto%2CVideo');
-        expect(urls[8]).toContain('ParentId=id-Series');
-        expect(urls[9]).toContain('ParentId=id-Season');
-        expect(urls[10]).toContain('ParentId=id-BoxSet');
+        expect(urls[8]).toContain('ParentId=id-MusicAlbum');
+        expect(urls[9]).toContain('ParentId=id-PhotoAlbum');
+        expect(urls[9]).toContain('MediaTypes=Audio%2CPhoto%2CVideo');
+        expect(urls[10]).toContain('ParentId=id-Series');
+        expect(urls[11]).toContain('ParentId=id-Season');
+        expect(urls[12]).toContain('ParentId=id-BoxSet');
 
         returnMissingItems = true;
         expect(
@@ -228,13 +240,12 @@ describe('itemResolution', () => {
             ep2
         ]);
 
-        fetchedEpisodeResponse = {
-            Items: [{ Id: 'ep-no-id', Type: 'Episode' }]
-        };
+        const countBeforeMissingId = urls.length;
+
         expect(
             await resolveRequestedItems(client, [{ Type: 'Episode' }], true)
-        ).toStrictEqual([{ Id: 'ep-no-id', Type: 'Episode' }]);
-        expect(urls.at(-1)).not.toContain('Ids=');
+        ).toStrictEqual([{ Type: 'Episode' }]);
+        expect(urls).toHaveLength(countBeforeMissingId);
 
         fetchedEpisodeResponse = {
             Items: [{ Id: 'ep-2', SeriesId: 'series-1', Type: 'Episode' }]
@@ -323,10 +334,46 @@ describe('itemResolution', () => {
         expect(urls[6]).toContain('ParentId=ser-1');
         expect(urls[7]).toContain('ParentId=pl-1');
 
+        expect(
+            await resolveShuffleItems(client, { Type: 'BoxSet' })
+        ).toStrictEqual([{ Id: 's-1' }]);
+        expect(urls[8]).not.toContain('ParentId=');
+
         emptyResponse = true;
         expect(
             await resolveShuffleItems(client, { Id: 'box-2', Type: 'BoxSet' })
         ).toStrictEqual([]);
+    });
+
+    test('propagates AbortError and aborted-signal rejections from resolveWithCinemaIntros instead of swallowing them', async () => {
+        const movie = { Id: 'movie-1', Name: 'Dune', Type: 'Movie' };
+        const abortErr = new Error('Cancelled');
+
+        abortErr.name = 'AbortError';
+
+        const abortingClient = createJellyfinClient(AUTH, () =>
+            Promise.reject(abortErr)
+        );
+
+        await expect(
+            resolveWithCinemaIntros(abortingClient, [movie])
+        ).rejects.toMatchObject({ name: 'AbortError' });
+
+        const controller = new AbortController();
+
+        controller.abort();
+
+        const networkAfterAbortClient = createJellyfinClient(AUTH, () =>
+            Promise.reject(new Error('network reset during abort'))
+        );
+
+        await expect(
+            resolveWithCinemaIntros(
+                networkAfterAbortClient,
+                [movie],
+                controller.signal
+            )
+        ).rejects.toThrow('network reset during abort');
     });
 
     test('prepends Cinema Intros before a single Movie when enabled and falls back gracefully on empty or failing intro requests', async () => {

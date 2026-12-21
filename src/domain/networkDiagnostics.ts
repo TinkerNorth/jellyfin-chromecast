@@ -25,6 +25,13 @@ const LOOPBACK_IPV4_RE = /^127(?:\.\d{1,3}){3}$/;
 const PRIVATE_IPV4_RE =
     /^(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2})$/;
 const PRIVATE_IPV6_RE = /^(?:f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/;
+const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set([
+    '0.0.0.0',
+    '::',
+    '::1',
+    '::ffff:7f00:1',
+    'localhost'
+]);
 const LOCAL_ONLY_SUFFIXES = [
     '.local',
     '.lan',
@@ -50,6 +57,19 @@ function stripTrailingDots(value: string): string {
 }
 
 /**
+ * Check whether a normalized lowercase hostname resolves to a loopback or unspecified local address.
+ * @param hostname - Lowercase stripped hostname.
+ * @returns True when hostname is loopback.
+ */
+function isLoopbackHostname(hostname: string): boolean {
+    return (
+        LOOPBACK_HOSTNAMES.has(hostname) ||
+        hostname.endsWith('.localhost') ||
+        LOOPBACK_IPV4_RE.test(hostname)
+    );
+}
+
+/**
  * Parse and classify a Jellyfin server URL for Cast reachability diagnostics.
  * @param serverAddress - Candidate Jellyfin server URL string.
  * @returns Frozen ServerAddressDiagnostics classification.
@@ -59,7 +79,7 @@ export function classifyServerAddress(
 ): ServerAddressDiagnostics {
     const trimmed = serverAddress.trim();
 
-    if (!trimmed) {
+    if (trimmed.length === 0) {
         return INVALID_SERVER_DIAGNOSTICS;
     }
 
@@ -78,7 +98,7 @@ export function classifyServerAddress(
               ? 'https:'
               : null;
 
-    if (!protocol) {
+    if (protocol === null) {
         return INVALID_SERVER_DIAGNOSTICS;
     }
 
@@ -86,18 +106,11 @@ export function classifyServerAddress(
         parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
     );
 
-    if (!hostname) {
+    if (hostname.length === 0) {
         return INVALID_SERVER_DIAGNOSTICS;
     }
 
-    const isLoopback =
-        hostname === 'localhost' ||
-        hostname.endsWith('.localhost') ||
-        hostname === '::1' ||
-        hostname === '::' ||
-        hostname === '::ffff:7f00:1' ||
-        hostname === '0.0.0.0' ||
-        LOOPBACK_IPV4_RE.test(hostname);
+    const isLoopback = isLoopbackHostname(hostname);
     const isPrivateIp =
         PRIVATE_IPV4_RE.test(hostname) || PRIVATE_IPV6_RE.test(hostname);
     const isLocalOnlyHostname =

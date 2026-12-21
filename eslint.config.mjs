@@ -7,23 +7,143 @@ import promise from 'eslint-plugin-promise';
 import globals from 'globals';
 import { configs as tsConfigs, parser as tsParser } from 'typescript-eslint';
 
+const LAYER_ZONES = [
+    {
+        from: [
+            './src/app',
+            './src/cast',
+            './src/jellyfin',
+            './src/subtitles',
+            './src/ui',
+            './src/main.ts',
+            './src/settings.ts'
+        ],
+        message:
+            'src/domain must remain pure and must not import outer layers.',
+        target: './src/domain'
+    },
+    {
+        from: [
+            './src/app',
+            './src/cast',
+            './src/jellyfin',
+            './src/ui',
+            './src/main.ts',
+            './src/settings.ts'
+        ],
+        message:
+            'src/subtitles may only import from src/subtitles and src/domain.',
+        target: './src/subtitles'
+    },
+    {
+        from: [
+            './src/app',
+            './src/jellyfin',
+            './src/subtitles',
+            './src/ui',
+            './src/main.ts',
+            './src/settings.ts'
+        ],
+        message: 'src/cast may only import from src/cast and src/domain.',
+        target: './src/cast'
+    },
+    {
+        from: [
+            './src/app',
+            './src/cast',
+            './src/subtitles',
+            './src/ui',
+            './src/main.ts',
+            './src/settings.ts'
+        ],
+        message:
+            'src/jellyfin may only import from src/jellyfin and src/domain.',
+        target: './src/jellyfin'
+    },
+    {
+        from: ['./src/app', './src/cast', './src/main.ts', './src/settings.ts'],
+        message:
+            'src/ui must not import from src/app, src/cast, or composition roots.',
+        target: './src/ui'
+    },
+    {
+        from: ['./src/main.ts', './src/settings.ts'],
+        message: 'src/app must not import composition roots.',
+        target: './src/app'
+    },
+    {
+        from: './src/settings.ts',
+        message: 'src/main.ts must not import src/settings.ts.',
+        target: './src/main.ts'
+    },
+    {
+        from: ['./src/main.ts', './src/cast', './src/app', './src/subtitles'],
+        message:
+            'src/settings.ts must not import receiver-only layers or src/main.ts.',
+        target: './src/settings.ts'
+    }
+];
+
+const PURE_DOMAIN_BANNED_GLOBALS = [
+    'atob',
+    'btoa',
+    'Buffer',
+    'cancelAnimationFrame',
+    'cast',
+    'clearInterval',
+    'clearTimeout',
+    'CompressionStream',
+    'crypto',
+    'DecompressionStream',
+    'document',
+    'fetch',
+    'globalThis',
+    'history',
+    'indexedDB',
+    'localStorage',
+    'location',
+    'matchMedia',
+    'navigator',
+    'performance',
+    'process',
+    'requestAnimationFrame',
+    'screen',
+    'self',
+    'sessionStorage',
+    'setInterval',
+    'setTimeout',
+    'structuredClone',
+    'TextDecoder',
+    'TextEncoder',
+    'window',
+    'XMLHttpRequest'
+];
+
+const RUNTIME_BANNED_GLOBALS = ['Buffer', 'process', 'structuredClone'];
+
 export default [
+    {
+        ignores: [
+            'dist/**',
+            'coverage/**',
+            'test-results/**',
+            'playwright-report/**'
+        ]
+    },
+    {
+        linterOptions: {
+            noInlineConfig: true,
+            reportUnusedDisableDirectives: 'error'
+        }
+    },
     eslint.configs.recommended,
-    jsdoc({ config: 'flat/recommended' }),
-    eslintPluginPrettierRecommended,
+    jsdoc({ config: 'flat/recommended-typescript-error' }),
     ...tsConfigs.strictTypeChecked,
     ...tsConfigs.stylisticTypeChecked,
     promise.configs['flat/recommended'],
     importX.flatConfigs.recommended,
     importX.flatConfigs.typescript,
-    {
-        ignores: [
-            'dist/*',
-            'coverage/*',
-            'test-results/*',
-            'playwright-report/*'
-        ]
-    },
+    eslintPluginPrettierRecommended,
     {
         settings: {
             'import-x/resolver-next': [
@@ -42,7 +162,7 @@ export default [
         languageOptions: {
             globals: {
                 ...globals.browser,
-                ...globals.es2022
+                ...globals.es2021
             },
             parser: tsParser,
             parserOptions: {
@@ -51,36 +171,109 @@ export default [
             }
         },
         rules: {
+            '@typescript-eslint/consistent-type-assertions': [
+                'error',
+                { assertionStyle: 'never' }
+            ],
             '@typescript-eslint/consistent-type-imports': 'error',
             '@typescript-eslint/explicit-function-return-type': 'error',
+            '@typescript-eslint/explicit-member-accessibility': 'error',
+            '@typescript-eslint/method-signature-style': ['error', 'property'],
             '@typescript-eslint/no-explicit-any': 'error',
+            '@typescript-eslint/no-shadow': 'error',
+            '@typescript-eslint/no-unnecessary-qualifier': 'error',
             '@typescript-eslint/no-unnecessary-type-assertion': 'error',
             '@typescript-eslint/no-unused-expressions': 'error',
             '@typescript-eslint/no-unused-vars': [
                 'error',
                 { argsIgnorePattern: '^_' }
             ],
+            '@typescript-eslint/no-useless-empty-export': 'error',
+            '@typescript-eslint/prefer-readonly': 'error',
             '@typescript-eslint/restrict-template-expressions': [
                 'error',
                 { allowBoolean: true, allowNumber: true }
             ],
+            '@typescript-eslint/strict-boolean-expressions': [
+                'error',
+                {
+                    allowNullableBoolean: false,
+                    allowNullableNumber: false,
+                    allowNullableObject: false,
+                    allowNullableString: false,
+                    allowNumber: false,
+                    allowString: false
+                }
+            ],
+            '@typescript-eslint/switch-exhaustiveness-check': 'error',
             curly: 'error',
+            eqeqeq: ['error', 'always'],
             'import-x/newline-after-import': 'error',
             'import-x/no-cycle': 'error',
             'import-x/order': 'error',
             'jsdoc/check-indentation': 'error',
-            'jsdoc/check-param-names': 'error',
-            'jsdoc/check-property-names': 'error',
             'jsdoc/check-syntax': 'error',
-            'jsdoc/check-tag-names': 'error',
-            'jsdoc/no-types': 'error',
             'jsdoc/require-description': 'error',
             'jsdoc/require-hyphen-before-param-description': 'error',
-            'jsdoc/require-jsdoc': 'error',
-            'jsdoc/require-param-description': 'error',
-            'jsdoc/require-param-type': 'off',
-            'jsdoc/require-returns-type': 'off',
-            'jsdoc/valid-types': 'off',
+            'no-console': 'error',
+            'no-else-return': 'error',
+            'no-eval': 'error',
+            'no-implicit-coercion': 'error',
+            'no-param-reassign': 'error',
+            'no-restricted-properties': [
+                'error',
+                {
+                    message:
+                        'Use textContent, createElement, replaceChildren or append instead of innerHTML.',
+                    property: 'innerHTML'
+                },
+                {
+                    message:
+                        'Use textContent, createElement, replaceChildren or append instead of outerHTML.',
+                    property: 'outerHTML'
+                },
+                {
+                    message:
+                        'Use createElement with append or replaceChildren instead of insertAdjacentHTML.',
+                    property: 'insertAdjacentHTML'
+                },
+                {
+                    message: 'Do not assign HTML strings to srcdoc.',
+                    property: 'srcdoc'
+                },
+                {
+                    message: 'Do not use document.write.',
+                    object: 'document',
+                    property: 'write'
+                },
+                {
+                    message: 'Do not use document.writeln.',
+                    object: 'document',
+                    property: 'writeln'
+                }
+            ],
+            'no-restricted-syntax': [
+                'error',
+                {
+                    message:
+                        'Anonymous class expressions are forbidden; declare a named top-level class or function.',
+                    selector: 'ClassExpression'
+                },
+                {
+                    message:
+                        'Inner class declarations inside functions or callbacks are forbidden; move to top-level.',
+                    selector:
+                        ':matches(FunctionDeclaration, FunctionExpression, ArrowFunctionExpression, MethodDefinition) ClassDeclaration'
+                },
+                {
+                    message:
+                        'Anonymous function expressions are forbidden; use a named function declaration or arrow.',
+                    selector:
+                        ':not(MethodDefinition, Property[method=true]) > FunctionExpression:not([id])'
+                }
+            ],
+            'no-unneeded-ternary': 'error',
+            'object-shorthand': 'error',
             'padding-line-between-statements': [
                 'error',
                 { blankLine: 'always', next: '*', prev: 'directive' },
@@ -122,7 +315,6 @@ export default [
                 },
                 { blankLine: 'always', next: 'return', prev: '*' }
             ],
-            'prefer-arrow-callback': 'error',
             'prefer-template': 'error',
             'promise/no-nesting': 'error',
             'promise/no-return-in-finally': 'error',
@@ -134,6 +326,80 @@ export default [
                 { caseSensitive: false, minKeys: 2, natural: true }
             ],
             'sort-vars': 'error'
+        }
+    },
+    {
+        files: ['src/**/*.ts'],
+        rules: {
+            'import-x/no-restricted-paths': [
+                'error',
+                {
+                    basePath: import.meta.dirname,
+                    zones: LAYER_ZONES
+                }
+            ]
+        }
+    },
+    {
+        files: ['src/**/*.ts'],
+        ignores: ['**/__tests__/**', 'src/test/**'],
+        rules: {
+            complexity: ['error', 15],
+            'import-x/no-extraneous-dependencies': [
+                'error',
+                { devDependencies: false }
+            ],
+            'import-x/no-restricted-paths': [
+                'error',
+                {
+                    basePath: import.meta.dirname,
+                    zones: [
+                        ...LAYER_ZONES,
+                        {
+                            from: './src/test',
+                            message:
+                                'Runtime modules must not import from src/test.',
+                            target: './src'
+                        }
+                    ]
+                }
+            ],
+            'max-depth': ['error', 4],
+            'max-lines': [
+                'error',
+                { max: 700, skipBlankLines: true, skipComments: true }
+            ],
+            'max-lines-per-function': [
+                'error',
+                { max: 100, skipBlankLines: true, skipComments: true }
+            ],
+            'max-nested-callbacks': ['error', 3],
+            'max-params': ['error', 6],
+            'no-restricted-globals': ['error', ...RUNTIME_BANNED_GLOBALS]
+        }
+    },
+    {
+        files: ['src/domain/**/*.ts'],
+        ignores: ['**/__tests__/**'],
+        rules: {
+            'no-restricted-globals': ['error', ...PURE_DOMAIN_BANNED_GLOBALS]
+        }
+    },
+    {
+        files: [
+            'src/app/**/*.ts',
+            'src/jellyfin/**/*.ts',
+            'src/subtitles/**/*.ts',
+            'src/ui/**/*.ts',
+            'src/settings.ts'
+        ],
+        ignores: ['**/__tests__/**'],
+        rules: {
+            'no-restricted-globals': [
+                'error',
+                ...RUNTIME_BANNED_GLOBALS,
+                'cast'
+            ]
         }
     }
 ];

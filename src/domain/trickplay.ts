@@ -1,5 +1,6 @@
-import { buildServerUrl } from '../jellyfin/client';
-import type { JellyfinItem, TrickplayInfo } from '../jellyfin/types';
+import { readOwnProperty } from './guards';
+import type { JellyfinItem, TrickplayInfo } from './jellyfinTypes';
+import { buildServerUrl } from './serverUrl';
 
 export interface TrickplayTilePreview {
     readonly height: number;
@@ -40,6 +41,7 @@ function selectTrickplayVariant(
 
 /**
  * Resolve the Jellyfin Trickplay tile sprite URL and crop offset for a target seek timestamp.
+ * Uses own-property lookup on `item.Trickplay` to prevent prototype-chain collisions on untrusted mediaSourceId keys.
  * @param item - Active JellyfinItem containing optional Trickplay metadata.
  * @param mediaSourceId - Active MediaSourceId key inside item.Trickplay.
  * @param timeSec - Target seek timestamp in seconds.
@@ -52,26 +54,36 @@ export function resolveTrickplayPreview(
     timeSec: number,
     serverAddress: string
 ): TrickplayTilePreview | null {
-    if (!item?.Id || !item.Trickplay || !serverAddress.trim()) {
+    const itemId = item?.Id;
+    const trickplay = item?.Trickplay;
+
+    if (
+        itemId === undefined ||
+        itemId.length === 0 ||
+        trickplay === null ||
+        trickplay === undefined ||
+        serverAddress.trim().length === 0
+    ) {
         return null;
     }
 
-    const matchedVariants = mediaSourceId
-        ? item.Trickplay[mediaSourceId]
-        : undefined;
+    const matchedVariants =
+        mediaSourceId !== null && mediaSourceId.length > 0
+            ? readOwnProperty(trickplay, mediaSourceId)
+            : undefined;
     const sourceEntry =
-        mediaSourceId && matchedVariants
+        mediaSourceId !== null && matchedVariants !== undefined
             ? ([mediaSourceId, matchedVariants] as const)
-            : Object.entries(item.Trickplay)[0];
+            : Object.entries(trickplay)[0];
 
-    if (!sourceEntry) {
+    if (sourceEntry === undefined) {
         return null;
     }
 
     const [resolvedSourceId, bySource] = sourceEntry;
     const info = selectTrickplayVariant(bySource);
 
-    if (!info) {
+    if (info === null) {
         return null;
     }
 
@@ -90,7 +102,7 @@ export function resolveTrickplayPreview(
     const params = new URLSearchParams({ mediaSourceId: resolvedSourceId });
     const url = buildServerUrl(
         serverAddress,
-        `Videos/${encodeURIComponent(item.Id)}/Trickplay/${info.Width}/${tileIndex}.jpg?${params.toString()}`
+        `Videos/${encodeURIComponent(itemId)}/Trickplay/${info.Width}/${tileIndex}.jpg?${params.toString()}`
     );
 
     return Object.freeze({
