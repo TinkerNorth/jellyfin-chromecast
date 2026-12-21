@@ -23,6 +23,7 @@ import { FakeCastRuntime, mountReceiverDom } from '../../test/fakeCastRuntime';
 import { createDomRenderer } from '../../ui/renderer';
 import {
     createReceiver,
+    INITIAL_TRANSCODE_STALL_WATCHDOG_MS,
     STALL_WATCHDOG_MS,
     type ReceiverController
 } from '../receiver';
@@ -8143,5 +8144,402 @@ describe('createReceiver end-to-end integration', () => {
             12_000_000
         );
         expect(runtime.streamingBandwidthHintBps).toBeGreaterThan(12_000_000);
+    });
+
+    test('uses 30s cold-start stall watchdog for initial Transcode buffering without pre-first-frame seek nudge', async () => {
+        vi.useFakeTimers();
+        runtime.autoEmitOnLoad = false;
+
+        const playbackRequests: PlaybackInfoRequest[] = [];
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                const req = JSON.parse(
+                    typeof init?.body === 'string' ? init.body : '{}'
+                ) as PlaybackInfoRequest;
+
+                playbackRequests.push(req);
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                Id: 'src-4k-dovi-tx',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'hevc',
+                                        Height: 2160,
+                                        Index: 0,
+                                        Type: 'Video',
+                                        VideoRangeType: 'DOVIWithHDR10',
+                                        Width: 3840
+                                    }
+                                ],
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: false,
+                                SupportsDirectStream: false,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl: '/videos/movie-a/tx.m3u8'
+                            }
+                        ],
+                        PlaySessionId: `ps-cold-tx-${playbackRequests.length}`
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.5.6',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 40_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(receiver.getState().phase).toBe('loading');
+        expect(receiver.getState().hasRenderedFirstFrame).toBe(false);
+        expect(receiver.getState().session.playMethod).toBe('Transcode');
+        expect(playbackRequests).toHaveLength(1);
+
+        runtime.emitBuffering();
+        expect(receiver.getState().phase).toBe('buffering');
+
+        // At 15s (STALL_WATCHDOG_MS) and 29s, cold-start transcode is still within its 30s grace period
+        await vi.advanceTimersByTimeAsync(STALL_WATCHDOG_MS);
+        expect(receiver.getState().phase).toBe('buffering');
+        expect(runtime.seekCalls).toStrictEqual([]);
+        expect(receiver.getState().recovery.stallNudgeUsed).toBe(false);
+        expect(playbackRequests).toHaveLength(1);
+
+        await vi.advanceTimersByTimeAsync(
+            INITIAL_TRANSCODE_STALL_WATCHDOG_MS - STALL_WATCHDOG_MS - 1_000
+        );
+        expect(receiver.getState().phase).toBe('buffering');
+        expect(playbackRequests).toHaveLength(1);
+
+        // At 30s (INITIAL_TRANSCODE_STALL_WATCHDOG_MS), stall fires and escalates directly without a +0.1s seek nudge
+        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(runtime.seekCalls).toStrictEqual([]);
+        expect(receiver.getState().recovery.stallNudgeUsed).toBe(false);
+        expect(receiver.getState().recovery.overrides.disableDolbyVision).toBe(
+            true
+        );
+        expect(playbackRequests).toHaveLength(2);
+    });
+
+    test('keeps 15s stall watchdog for initial DirectPlay buffering and mid-playback Transcode rebuffers', async () => {
+        vi.useFakeTimers();
+        runtime.autoEmitOnLoad = false;
+
+        let mode: 'direct' | 'transcode' = 'direct';
+        const playbackRequests: PlaybackInfoRequest[] = [];
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.endsWith('/Items/movie-b')) {
+                return Promise.resolve(jsonOk(MOVIE_B));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                const req = JSON.parse(
+                    typeof init?.body === 'string' ? init.body : '{}'
+                ) as PlaybackInfoRequest;
+
+                playbackRequests.push(req);
+
+                if (mode === 'direct') {
+                    return Promise.resolve(
+                        jsonOk({
+                            MediaSources: [
+                                {
+                                    Container: 'mp4',
+                                    Id: 'src-direct-hdr',
+                                    MediaStreams: [
+                                        {
+                                            Codec: 'hevc',
+                                            Height: 2160,
+                                            Index: 0,
+                                            Type: 'Video',
+                                            VideoRangeType: 'HDR10',
+                                            Width: 3840
+                                        }
+                                    ],
+                                    Protocol: 'Http',
+                                    RunTimeTicks: 36_000_000_000,
+                                    SupportsDirectPlay: true,
+                                    SupportsDirectStream: true,
+                                    SupportsTranscoding: true
+                                }
+                            ],
+                            PlaySessionId: `ps-dp-${playbackRequests.length}`
+                        })
+                    );
+                }
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                Id: 'src-mid-tx',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'hevc',
+                                        Height: 2160,
+                                        Index: 0,
+                                        Type: 'Video',
+                                        VideoRangeType: 'HDR10',
+                                        Width: 3840
+                                    }
+                                ],
+                                RunTimeTicks: 42_000_000_000,
+                                SupportsDirectPlay: false,
+                                SupportsDirectStream: false,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl: '/videos/movie-b/tx.m3u8'
+                            }
+                        ],
+                        PlaySessionId: `ps-tx-${playbackRequests.length}`
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.5.6',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        // 1. Initial DirectPlay buffering still fires at 15s (and skips +0.1s nudge before first frame)
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 40_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(receiver.getState().hasRenderedFirstFrame).toBe(false);
+        expect(receiver.getState().session.playMethod).toBe('DirectPlay');
+        runtime.emitBuffering();
+
+        await vi.advanceTimersByTimeAsync(STALL_WATCHDOG_MS - 1_000);
+        expect(receiver.getState().phase).toBe('buffering');
+        expect(playbackRequests).toHaveLength(1);
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(runtime.seekCalls).toStrictEqual([]);
+        expect(receiver.getState().recovery.stallNudgeUsed).toBe(false);
+        expect(receiver.getState().recovery.overrides.disableHdr).toBe(true);
+        expect(playbackRequests).toHaveLength(2);
+
+        // 2. Mid-playback Transcode rebuffer (after hasRenderedFirstFrame === true) fires at 15s and issues +0.1s nudge first
+        mode = 'transcode';
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 40_000_000,
+            options: { items: [MOVIE_B] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(receiver.getState().session.playMethod).toBe('Transcode');
+        runtime.emitPlaying(0);
+        runtime.emitTimeUpdate(40);
+        expect(receiver.getState().hasRenderedFirstFrame).toBe(true);
+
+        const requestsBeforeRebuffer = playbackRequests.length;
+
+        runtime.emitBuffering();
+        expect(receiver.getState().phase).toBe('buffering');
+
+        await vi.advanceTimersByTimeAsync(STALL_WATCHDOG_MS);
+        expect(runtime.seekCalls).toStrictEqual([40.1]);
+        expect(receiver.getState().recovery.stallNudgeUsed).toBe(true);
+        expect(receiver.getState().phase).toBe('buffering');
+        expect(playbackRequests).toHaveLength(requestsBeforeRebuffer);
+
+        // Second 15s stall while still buffering escalates to surgical recovery
+        await vi.advanceTimersByTimeAsync(STALL_WATCHDOG_MS);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(receiver.getState().recovery.overrides.disableHdr).toBe(true);
+        expect(playbackRequests).toHaveLength(requestsBeforeRebuffer + 1);
+    });
+
+    test('uses 30s stall watchdog and skips +0.1s seek nudge during mid-playback Transcode stream reloads (isChangingStream === true)', async () => {
+        vi.useFakeTimers();
+        runtime.autoEmitOnLoad = false;
+
+        const playbackRequests: PlaybackInfoRequest[] = [];
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                const req = JSON.parse(
+                    typeof init?.body === 'string' ? init.body : '{}'
+                ) as PlaybackInfoRequest;
+
+                playbackRequests.push(req);
+
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Container: 'mkv',
+                                DefaultAudioStreamIndex: 1,
+                                Id: 'src-mid-reload-tx',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'hevc',
+                                        Height: 2160,
+                                        Index: 0,
+                                        Type: 'Video',
+                                        VideoRangeType: 'HDR10',
+                                        Width: 3840
+                                    },
+                                    {
+                                        Channels: 6,
+                                        Codec: 'eac3',
+                                        Index: 1,
+                                        Language: 'eng',
+                                        Type: 'Audio'
+                                    },
+                                    {
+                                        Channels: 6,
+                                        Codec: 'eac3',
+                                        Index: 2,
+                                        Language: 'fra',
+                                        Type: 'Audio'
+                                    }
+                                ],
+                                RunTimeTicks: 36_000_000_000,
+                                SupportsDirectPlay: false,
+                                SupportsDirectStream: false,
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl: '/videos/movie-a/tx.m3u8'
+                            }
+                        ],
+                        PlaySessionId: `ps-reload-tx-${playbackRequests.length}`
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '4.5.6',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'PlayNow',
+            maxBitrate: 40_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        runtime.emitPlaying(0);
+        runtime.emitTimeUpdate(60);
+        expect(receiver.getState().hasRenderedFirstFrame).toBe(true);
+        expect(receiver.getState().session.isChangingStream).toBe(false);
+        expect(playbackRequests).toHaveLength(1);
+
+        // Trigger a mid-playback Transcode stream reload via audio track switch
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'tok-1',
+            command: 'SetAudioStreamIndex',
+            options: { index: 2 },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(playbackRequests).toHaveLength(2);
+        expect(receiver.getState().phase).toBe('loading');
+        expect(receiver.getState().hasRenderedFirstFrame).toBe(true);
+        expect(receiver.getState().session.isChangingStream).toBe(true);
+        expect(receiver.getState().session.playMethod).toBe('Transcode');
+
+        runtime.emitBuffering();
+        expect(receiver.getState().phase).toBe('buffering');
+
+        // At 15s (STALL_WATCHDOG_MS) and 29s, stream-reload Transcode is still inside its 30s grace window
+        await vi.advanceTimersByTimeAsync(STALL_WATCHDOG_MS);
+        expect(receiver.getState().phase).toBe('buffering');
+        expect(runtime.seekCalls).toStrictEqual([]);
+        expect(receiver.getState().recovery.stallNudgeUsed).toBe(false);
+        expect(playbackRequests).toHaveLength(2);
+
+        await vi.advanceTimersByTimeAsync(
+            INITIAL_TRANSCODE_STALL_WATCHDOG_MS - STALL_WATCHDOG_MS - 1_000
+        );
+        expect(receiver.getState().phase).toBe('buffering');
+        expect(playbackRequests).toHaveLength(2);
+
+        // At 30s, stall fires, NEVER issues a bogus +0.1s PlayerSeek nudge, and escalates directly to recovery
+        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(runtime.seekCalls).toStrictEqual([]);
+        expect(receiver.getState().recovery.stallNudgeUsed).toBe(false);
+        expect(receiver.getState().recovery.overrides.disableHdr).toBe(true);
+        expect(playbackRequests).toHaveLength(3);
     });
 });

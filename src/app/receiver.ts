@@ -97,6 +97,7 @@ import {
     type BitrateResolver
 } from './playbackResolver';
 
+export const INITIAL_TRANSCODE_STALL_WATCHDOG_MS = 30_000;
 export const STALL_WATCHDOG_MS = 15_000;
 
 export interface ReceiverDependencies {
@@ -1330,12 +1331,18 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
     }
 
     /**
-     * Arm a one-shot stall watchdog timeout when none is currently pending.
+     * Arm a one-shot buffering stall watchdog timeout when none is currently pending, using a 30s grace period for initial cold-start or stream-reload transcodes and 15s for DirectPlay or steady-state mid-playback rebuffers.
      */
     function armStallWatchdog(): void {
         if (stallWatchdogTimer !== null) {
             return;
         }
+
+        const timeoutMs =
+            (!state.hasRenderedFirstFrame || state.session.isChangingStream) &&
+            state.session.playMethod === 'Transcode'
+                ? INITIAL_TRANSCODE_STALL_WATCHDOG_MS
+                : STALL_WATCHDOG_MS;
 
         stallWatchdogTimer = setTimeout(() => {
             stallWatchdogTimer = null;
@@ -1343,7 +1350,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 currentMediaTimeSec: deps.castRuntime.getCurrentTimeSec(),
                 type: 'PlaybackStalled'
             });
-        }, STALL_WATCHDOG_MS);
+        }, timeoutMs);
     }
 
     /**

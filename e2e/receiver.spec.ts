@@ -68,10 +68,15 @@ interface TestServerHandle {
 }
 
 interface E2eQueueItem {
+    readonly autoplay?: boolean;
     readonly itemId?: number;
     readonly media?: {
         readonly contentId?: string;
         readonly contentType?: string;
+        readonly customData?: {
+            readonly itemId?: string;
+            readonly jellyfinQueuePlaceholder?: boolean;
+        };
         readonly metadata?: {
             readonly title?: string;
         };
@@ -79,7 +84,11 @@ interface E2eQueueItem {
 }
 
 interface E2eInsertedQueueItem {
+    readonly autoplay?: boolean;
     readonly contentId?: string;
+    readonly customData?: {
+        readonly jellyfinQueuePlaceholder?: boolean;
+    } | null;
     readonly hasOwnItemId: boolean;
     readonly itemId?: number;
 }
@@ -172,8 +181,10 @@ interface E2eBridge {
     readonly getPlaybackRate: () => number;
     readonly getPlayerState: () => string;
     readonly getQueueItems: () => E2eQueueItem[];
+    readonly getRemovedQueueIdBatches: () => (readonly number[])[];
     readonly getSeekCalls: () => number[];
     readonly getStartOptionsInfo: () => E2eStartOptionsInfo;
+    readonly invokeLoadInterceptor: (request: unknown) => unknown;
     readonly invokeResumeSession: (state: unknown) => unknown;
     readonly invokeStoreSession: () => E2eTransferSnapshot | null;
     readonly probeManifestAuth: (url: string) => string | null;
@@ -186,10 +197,21 @@ interface E2eBridge {
 
 declare global {
     interface Window {
+        __canDisplayTypeOverride?: (
+            mime: string,
+            codec?: string,
+            width?: number,
+            height?: number,
+            framerate?: number
+        ) => boolean;
         __cspViolations?: CspViolationEntry[];
         __deviceCapsOverride?: Readonly<Record<string, boolean>>;
         __enableHevcCapability?: boolean;
         __holdCafReady?: boolean;
+        __systemVolumeOverride?: {
+            readonly level: number;
+            readonly muted: boolean;
+        } | null;
         __testCast?: E2eBridge;
         __xss?: boolean;
     }
@@ -263,7 +285,9 @@ const CAF_BROWSER_STUB = `
     const loadCalls = [];
     const seekCalls = [];
     const insertedQueueBatches = [];
+    const removedQueueIdBatches = [];
     let queueItems = [];
+    let currentQueueItemId = null;
     let nextQueueItemId = 1;
     let currentPlaybackRate = 1;
     let currentTimeSec = 0;
@@ -341,13 +365,16 @@ const CAF_BROWSER_STUB = `
 
     const queueManager = {
         getCurrentItem: () => {
-            if (playerState === 'IDLE' || !mediaInfo) {
+            if (
+                playerState === 'IDLE' ||
+                !mediaInfo ||
+                typeof currentQueueItemId !== 'number'
+            ) {
                 return null;
             }
-            const activeItemId = mediaInfo.customData?.itemId;
             return (
                 queueItems.find(
-                    (entry) => entry.media?.contentId === activeItemId
+                    (entry) => entry.itemId === currentQueueItemId
                 ) ?? null
             );
         },
@@ -357,7 +384,9 @@ const CAF_BROWSER_STUB = `
                 return;
             }
             const incomingSnapshot = items.map((entry) => ({
+                autoplay: entry?.autoplay,
                 contentId: entry?.media?.contentId,
+                customData: entry?.media?.customData ?? null,
                 hasOwnItemId: entry ? entry.itemId !== undefined : false,
                 itemId: entry?.itemId
             }));
@@ -379,6 +408,7 @@ const CAF_BROWSER_STUB = `
                 const assignedId = nextQueueItemId;
                 nextQueueItemId += 1;
                 return {
+                    autoplay: entry.autoplay,
                     itemId: assignedId,
                     media: entry.media ?? null
                 };
@@ -395,8 +425,18 @@ const CAF_BROWSER_STUB = `
             queueItems.push(...assigned);
         },
         removeItems: (itemIds) => {
-            const toRemove = new Set(itemIds ?? []);
+            const ids = Array.isArray(itemIds) ? [...itemIds] : [];
+            if (ids.length > 0) {
+                removedQueueIdBatches.push(ids);
+            }
+            const toRemove = new Set(ids);
             queueItems = queueItems.filter((item) => !toRemove.has(item.itemId));
+            if (
+                typeof currentQueueItemId === 'number' &&
+                toRemove.has(currentQueueItemId)
+            ) {
+                currentQueueItemId = null;
+            }
         }
     };
 
@@ -470,10 +510,23 @@ const CAF_BROWSER_STUB = `
             activeTrackIds = req.activeTrackIds ? [...req.activeTrackIds] : [];
             if (holdIdleOnLoad) {
                 playerState = 'IDLE';
+                currentQueueItemId = null;
+                queueItems = [];
                 return;
             }
             syncMockVideoState(0, true);
             playerState = 'BUFFERING';
+            currentQueueItemId = nextQueueItemId;
+            nextQueueItemId += 1;
+            queueItems = mediaInfo
+                ? [
+                      {
+                          autoplay: req.autoplay !== false,
+                          itemId: currentQueueItemId,
+                          media: mediaInfo
+                      }
+                  ]
+                : [];
             emitPlayer('PLAYER_LOADING', { media: mediaInfo });
             emitPlayer('BUFFERING', { isBuffering: true });
             emitPlayer('PLAYER_LOAD_COMPLETE', { media: mediaInfo });
@@ -530,6 +583,7 @@ const CAF_BROWSER_STUB = `
             const t = currentTimeSec;
             syncMockVideoState(0, true);
             playerState = 'IDLE';
+            currentQueueItemId = null;
             emitPlayer('MEDIA_FINISHED', {
                 currentMediaTime: t,
                 endedReason: 'STOPPED'
@@ -549,13 +603,27 @@ const CAF_BROWSER_STUB = `
                 systemListeners.get(t).add(fn);
             }
         },
-        canDisplayType: (mime, codec) =>
-            (mime === 'video/mp4' &&
-                (!codec ||
-                    codec.startsWith('avc1') ||
-                    (Boolean(window.__enableHevcCapability) &&
-                        codec.startsWith('hev1')))) ||
-            (mime === 'audio/mp4' && (codec === 'ec-3' || codec === 'ac-3')),
+        canDisplayType: (mime, codec, width, height, framerate) => {
+            if (typeof window.__canDisplayTypeOverride === 'function') {
+                return Boolean(
+                    window.__canDisplayTypeOverride(
+                        mime,
+                        codec,
+                        width,
+                        height,
+                        framerate
+                    )
+                );
+            }
+            return (
+                (mime === 'video/mp4' &&
+                    (!codec ||
+                        codec.startsWith('avc1') ||
+                        (Boolean(window.__enableHevcCapability) &&
+                            codec.startsWith('hev1')))) ||
+                (mime === 'audio/mp4' && (codec === 'ec-3' || codec === 'ac-3'))
+            );
+        },
         getDeviceCapabilities: () => ({
             cast_lite_only: false,
             display_supported: true,
@@ -571,6 +639,10 @@ const CAF_BROWSER_STUB = `
         }),
         getPlayerManager: () => playerManager,
         getSenders: () => [{ id: 'phone-sender', userAgent: 'JellyfinAndroid' }],
+        getSystemVolume: () =>
+            window.__systemVolumeOverride !== undefined
+                ? window.__systemVolumeOverride
+                : { level: 1, muted: false },
         removeCustomMessageListener: (ns, fn) => {
             customListeners.get(ns)?.delete(fn);
         },
@@ -638,6 +710,7 @@ const CAF_BROWSER_STUB = `
                 MessageType: {
                     EDIT_AUDIO_TRACKS: 'EDIT_AUDIO_TRACKS',
                     EDIT_TRACKS_INFO: 'EDIT_TRACKS_INFO',
+                    LOAD: 'LOAD',
                     QUEUE_UPDATE: 'QUEUE_UPDATE',
                     RESUME_SESSION: 'RESUME_SESSION',
                     SEEK: 'SEEK',
@@ -777,6 +850,8 @@ const CAF_BROWSER_STUB = `
         getPlaybackRate: () => currentPlaybackRate,
         getPlayerState: () => playerState,
         getQueueItems: () => [...queueItems],
+        getRemovedQueueIdBatches: () =>
+            removedQueueIdBatches.map((batch) => [...batch]),
         getSeekCalls: () => [...seekCalls],
         getStartOptionsInfo: () => {
             const streaming =
@@ -795,6 +870,10 @@ const CAF_BROWSER_STUB = `
                 skipMplLoad: startOptions?.skipMplLoad ?? null,
                 useShakaForHls: startOptions?.useShakaForHls ?? null
             };
+        },
+        invokeLoadInterceptor: (request) => {
+            const interceptor = interceptors.get('LOAD');
+            return interceptor ? interceptor(request) : request;
         },
         invokeResumeSession: (state) => {
             const interceptor = interceptors.get('RESUME_SESSION');
@@ -2548,6 +2627,122 @@ async function startTestServer(
                         }
                     ],
                     PlaySessionId: 'ps-e2e-b'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/ep-hevc-4k/PlaybackInfo') {
+                const reqProfile =
+                    isRecord(parsedBody) &&
+                    isRecord(parsedBody['DeviceProfile'])
+                        ? parsedBody['DeviceProfile']
+                        : null;
+                const reqCodecProfiles = reqProfile
+                    ? readRecordArray(reqProfile, 'CodecProfiles')
+                    : [];
+                const allowsHevc = reqCodecProfiles.some(
+                    (cp) => cp['Type'] === 'Video' && cp['Codec'] === 'hevc'
+                );
+
+                if (allowsHevc) {
+                    sendJson(res, {
+                        MediaSources: [
+                            {
+                                Bitrate: 22_000_000,
+                                Container: 'mp4',
+                                DefaultAudioStreamIndex: 1,
+                                DefaultSubtitleStreamIndex: null,
+                                Id: 'src-ep-hevc-4k',
+                                MediaStreams: [
+                                    {
+                                        Codec: 'hevc',
+                                        Height: 2160,
+                                        Index: 0,
+                                        Type: 'Video',
+                                        VideoRange: 'SDR',
+                                        VideoRangeType: 'SDR',
+                                        Width: 3840
+                                    },
+                                    {
+                                        Channels: 2,
+                                        Codec: 'aac',
+                                        DisplayTitle: 'English 2.0 AAC',
+                                        Index: 1,
+                                        Language: 'eng',
+                                        Type: 'Audio'
+                                    }
+                                ],
+                                Protocol: 'Http',
+                                RunTimeTicks: 3_600_000_000,
+                                SupportsDirectPlay: true,
+                                SupportsDirectStream: true,
+                                SupportsTranscoding: true
+                            }
+                        ],
+                        PlaySessionId: 'ps-e2e-ep-hevc-4k-direct'
+                    });
+
+                    return;
+                }
+
+                sendJson(res, {
+                    MediaSources: [
+                        {
+                            Bitrate: 22_000_000,
+                            Container: 'mkv',
+                            DefaultAudioStreamIndex: 1,
+                            DefaultSubtitleStreamIndex: null,
+                            Id: 'src-ep-hevc-4k',
+                            MediaStreams: [
+                                {
+                                    Codec: 'hevc',
+                                    Height: 2160,
+                                    Index: 0,
+                                    Type: 'Video',
+                                    VideoRange: 'SDR',
+                                    VideoRangeType: 'SDR',
+                                    Width: 3840
+                                },
+                                {
+                                    Channels: 2,
+                                    Codec: 'aac',
+                                    DisplayTitle: 'English 2.0 AAC',
+                                    Index: 1,
+                                    Language: 'eng',
+                                    Type: 'Audio'
+                                }
+                            ],
+                            Protocol: 'Http',
+                            RunTimeTicks: 3_600_000_000,
+                            SupportsDirectPlay: false,
+                            SupportsDirectStream: false,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl:
+                                '/api/videos/ep-hevc-4k/main.m3u8?VideoCodec=h264&AudioCodec=aac&MaxWidth=1920&MaxHeight=1080&SegmentContainer=mp4&TranscodeReasons=VideoCodecNotSupported'
+                        }
+                    ],
+                    PlaySessionId: 'ps-e2e-ep-hevc-4k-h264-tx'
+                });
+
+                return;
+            }
+
+            if (pathname === '/api/Items/ep-hevc-4k') {
+                sendJson(res, {
+                    BackdropImageTags: ['ep-hevc-4k-bd'],
+                    Id: 'ep-hevc-4k',
+                    ImageTags: { Primary: 'ep-hevc-4k-primary' },
+                    IndexNumber: 1,
+                    MediaType: 'Video',
+                    Name: 'Ultra 4K Episode',
+                    ParentIndexNumber: 1,
+                    RunTimeTicks: 3_600_000_000,
+                    SeriesId: 'series-ultra',
+                    SeriesName: 'Chromecast Ultra Odyssey',
+                    Type: 'Episode'
                 });
 
                 return;
@@ -4910,7 +5105,10 @@ test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, play
 
         const queueOrder = await page.evaluate(() =>
             (window.__testCast?.getQueueItems() ?? []).map(
-                (item) => item.media?.contentId ?? ''
+                (item) =>
+                    item.media?.customData?.itemId ??
+                    item.media?.contentId ??
+                    ''
             )
         );
 
@@ -4920,7 +5118,7 @@ test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, play
             () => window.__testCast?.getInsertedQueueBatches() ?? []
         );
 
-        expect(insertedBatches.length).toBeGreaterThanOrEqual(3);
+        expect(insertedBatches.length).toBeGreaterThanOrEqual(2);
 
         for (const batch of insertedBatches) {
             for (const item of batch.items) {
@@ -6484,7 +6682,7 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
             Data: {
                 Command: 'Unpause',
                 PositionTicks: 600_000_000,
-                When: new Date(Date.now() + 1_200).toISOString()
+                When: new Date(Date.now() + 3_000).toISOString()
             },
             MessageType: 'SyncPlayCommand'
         });
@@ -10885,7 +11083,7 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
             () => window.__testCast?.getInsertedQueueBatches() ?? []
         );
 
-        expect(queueInsertAudit.length).toBeGreaterThanOrEqual(4);
+        expect(queueInsertAudit.length).toBeGreaterThanOrEqual(3);
 
         for (const batch of queueInsertAudit) {
             expect(batch.items.length).toBeGreaterThan(0);
@@ -10895,6 +11093,492 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
                 expect(item.itemId).toBeUndefined();
             }
         }
+
+        await expectZeroBrowserErrors(diagnostics);
+    } finally {
+        await server.close();
+    }
+});
+
+interface VideoCodecResolutionBounds {
+    readonly height: number;
+    readonly maxLevel: number | null;
+    readonly width: number;
+}
+
+/**
+ * Extract Width, Height, and VideoLevel LessThanEqual bounds from DeviceProfile Video CodecProfiles for a codec.
+ * @param codecProfiles - DeviceProfile CodecProfiles array.
+ * @param codec - Video codec identifier (e.g. 'h264', 'hevc').
+ * @returns List of constrained resolution bounds advertised for the codec.
+ */
+function extractVideoResolutionBounds(
+    codecProfiles: readonly Readonly<Record<string, unknown>>[],
+    codec: string
+): readonly VideoCodecResolutionBounds[] {
+    const bounds: VideoCodecResolutionBounds[] = [];
+
+    for (const profile of codecProfiles) {
+        if (profile['Type'] !== 'Video' || profile['Codec'] !== codec) {
+            continue;
+        }
+
+        const conditions = readRecordArray(profile, 'Conditions');
+        let height: number | null = null;
+        let maxLevel: number | null = null;
+        let width: number | null = null;
+
+        for (const cond of conditions) {
+            if (cond['Condition'] !== 'LessThanEqual') {
+                continue;
+            }
+
+            const value = Number(cond['Value']);
+
+            if (!Number.isFinite(value)) {
+                continue;
+            }
+
+            if (cond['Property'] === 'Width') {
+                width = value;
+            } else if (cond['Property'] === 'Height') {
+                height = value;
+            } else if (cond['Property'] === 'VideoLevel') {
+                maxLevel = value;
+            }
+        }
+
+        if (width !== null && height !== null) {
+            bounds.push({ height, maxLevel, width });
+        }
+    }
+
+    return bounds;
+}
+
+test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, initial Cast volume sync without boot OSD, CAF QueueManager placeholder safety & LOAD interceptor, non-recoverable error cleanup, and 30s cold-start transcode watchdog without pre-first-frame seek nudge', async ({
+    page
+}) => {
+    const server = await startTestServer();
+    const diagnostics = await attachBrowserDiagnostics(page);
+
+    try {
+        await page.clock.install();
+        await page.addInitScript(() => {
+            window.__deviceCapsOverride = { is_hdr_supported: true };
+            window.__systemVolumeOverride = { level: 0.46, muted: false };
+            window.__canDisplayTypeOverride = (
+                mime: string,
+                codec?: string,
+                width?: number,
+                height?: number
+            ): boolean => {
+                if (mime === 'audio/mp4') {
+                    return codec === 'ec-3' || codec === 'ac-3';
+                }
+
+                if (mime !== 'video/mp4') {
+                    return false;
+                }
+
+                if (!codec) {
+                    return true;
+                }
+
+                const avcMatch = /^avc1\.[0-9a-f]{4}([0-9a-f]{2})$/i.exec(
+                    codec
+                );
+
+                if (avcMatch?.[1]) {
+                    const level = Number.parseInt(avcMatch[1], 16);
+
+                    if (level > 42) {
+                        return false;
+                    }
+
+                    // Reproduce Chrome 90 CastOS false-positive: accepts 3840x2160 on H.264 Level 4.2
+                    return (
+                        (width === undefined || width <= 3840) &&
+                        (height === undefined || height <= 2160)
+                    );
+                }
+
+                const hevcMatch = /^hev1\.\d+\.\d+\.L(\d+)\.B0$/i.exec(codec);
+
+                if (hevcMatch?.[1]) {
+                    const level = Number.parseInt(hevcMatch[1], 10);
+
+                    if (level > 153) {
+                        return false;
+                    }
+
+                    return (
+                        (width === undefined || width <= 3840) &&
+                        (height === undefined || height <= 2160)
+                    );
+                }
+
+                return false;
+            };
+        });
+
+        await page.goto(server.receiverUrl, { waitUntil: 'networkidle' });
+
+        // Verify mock faithfully reproduces Chrome 90 CastOS's H.264 L4.2 4K false-positive and initial boot has ZERO volume OSD toast
+        const bootSnapshot = await page.evaluate(() => {
+            const osdToast = document.getElementById('osd-toast');
+            const ctx = window.__canDisplayTypeOverride;
+
+            return {
+                h264L42False4k: ctx
+                    ? ctx('video/mp4', 'avc1.64002a', 3840, 2160)
+                    : false,
+                h264L51Supported: ctx ? ctx('video/mp4', 'avc1.640033') : true,
+                hevcL514kSupported: ctx
+                    ? ctx('video/mp4', 'hev1.1.6.L153.B0', 3840, 2160)
+                    : false,
+                osdHidden: osdToast?.classList.contains('d-none') ?? false,
+                osdText: osdToast?.textContent.trim() ?? ''
+            };
+        });
+
+        expect(bootSnapshot).toStrictEqual({
+            h264L42False4k: true,
+            h264L51Supported: false,
+            hevcL514kSupported: true,
+            osdHidden: true,
+            osdText: ''
+        });
+
+        // Start a multi-episode queue starting on 4K SDR HEVC episode + 1080p next episode
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'ep-hevc-4k',
+                            Name: 'Ultra 4K Episode',
+                            Type: 'Episode'
+                        },
+                        {
+                            Id: 'ep-2',
+                            Name: 'Second Episode',
+                            Type: 'Episode'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room Ultra',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
+                document.body.classList.contains('playback')
+        );
+
+        await expect
+            .poll(
+                () =>
+                    server.requests.filter(
+                        (r) =>
+                            r.method === 'POST' &&
+                            r.url === '/api/Sessions/Playing'
+                    ).length
+            )
+            .toBe(1);
+
+        // 1. Initial Cast system volume sync: very first POST /Sessions/Playing reports VolumeLevel 46 and IsMuted false
+        const firstPlayingReq = server.requests.find(
+            (r) => r.method === 'POST' && r.url === '/api/Sessions/Playing'
+        );
+        const firstPlayingBody = isRecord(firstPlayingReq?.body)
+            ? firstPlayingReq.body
+            : null;
+
+        expect(firstPlayingBody?.['ItemId']).toBe('ep-hevc-4k');
+        expect(firstPlayingBody?.['VolumeLevel']).toBe(46);
+        expect(firstPlayingBody?.['IsMuted']).toBe(false);
+
+        // 2. ITU H.264/HEVC level-to-resolution cap in initial PlaybackInfo DeviceProfile
+        const initialPlaybackReqs = server.requests.filter(
+            (r) =>
+                r.method === 'POST' &&
+                r.url === '/api/Items/ep-hevc-4k/PlaybackInfo'
+        );
+
+        expect(initialPlaybackReqs).toHaveLength(1);
+
+        const firstPbBody = isRecord(initialPlaybackReqs[0]?.body)
+            ? initialPlaybackReqs[0].body
+            : null;
+        const firstDeviceProfile =
+            firstPbBody && isRecord(firstPbBody['DeviceProfile'])
+                ? firstPbBody['DeviceProfile']
+                : null;
+        const firstCodecProfiles = firstDeviceProfile
+            ? readRecordArray(firstDeviceProfile, 'CodecProfiles')
+            : [];
+        const initialHevcBounds = extractVideoResolutionBounds(
+            firstCodecProfiles,
+            'hevc'
+        );
+        const initialH264Bounds = extractVideoResolutionBounds(
+            firstCodecProfiles,
+            'h264'
+        );
+
+        expect(initialHevcBounds.length).toBeGreaterThan(0);
+
+        for (const bound of initialHevcBounds) {
+            expect(bound.width).toBe(3840);
+            expect(bound.height).toBe(2160);
+            expect(bound.maxLevel).toBe(153);
+        }
+
+        expect(initialH264Bounds.length).toBeGreaterThan(0);
+
+        for (const bound of initialH264Bounds) {
+            expect(bound.maxLevel).toBe(42);
+            expect(bound.height).toBeLessThanOrEqual(1080);
+            expect(
+                Math.ceil(bound.width / 16) * Math.ceil(bound.height / 16) * 256
+            ).toBeLessThanOrEqual(2_228_224);
+            expect(bound.width).toBe(1998);
+        }
+
+        // 3. CAF QueueManager holds active loaded item (itemId: 1) + non-duplicate placeholder nextItem
+        const syncedQueue = await page.evaluate(
+            () => window.__testCast?.getQueueItems() ?? []
+        );
+
+        expect(syncedQueue).toHaveLength(2);
+        expect(syncedQueue[0]?.itemId).toBe(1);
+        expect(syncedQueue[0]?.media?.customData?.itemId).toBe('ep-hevc-4k');
+        expect(
+            syncedQueue[0]?.media?.customData?.jellyfinQueuePlaceholder
+        ).toBeUndefined();
+        expect(syncedQueue[1]?.itemId).toBe(2);
+        expect(syncedQueue[1]?.autoplay).toBe(false);
+        expect(syncedQueue[1]?.media?.contentId).toBe('ep-2');
+        expect(syncedQueue[1]?.media?.customData).toStrictEqual({
+            jellyfinQueuePlaceholder: true
+        });
+
+        // 4. CAF MessageType.LOAD interceptor rejects placeholder items, clears placeholders, and records ZERO player_error breadcrumbs
+        const loadInterceptorCheck = await page.evaluate(() => {
+            const placeholderResult = window.__testCast?.invokeLoadInterceptor({
+                media: {
+                    contentId: 'ep-2',
+                    customData: { jellyfinQueuePlaceholder: true }
+                }
+            });
+            const queueAfterPlaceholderLoad =
+                window.__testCast?.getQueueItems() ?? [];
+            const realRequest = {
+                media: {
+                    contentId: 'http://127.0.0.1/Videos/movie-b/stream.mp4',
+                    customData: { itemId: 'movie-b' }
+                }
+            };
+            const realResult =
+                window.__testCast?.invokeLoadInterceptor(realRequest);
+            const rawBreadcrumbs =
+                window.localStorage.getItem('tinkernorth:breadcrumbs:v1') ?? '';
+
+            return {
+                placeholderResult,
+                queueAfterPlaceholderLoad,
+                rawBreadcrumbs,
+                realPassThrough: realResult === realRequest
+            };
+        });
+
+        expect(loadInterceptorCheck.placeholderResult).toBeNull();
+        expect(loadInterceptorCheck.queueAfterPlaceholderLoad).toHaveLength(1);
+        expect(loadInterceptorCheck.queueAfterPlaceholderLoad[0]?.itemId).toBe(
+            1
+        );
+        expect(loadInterceptorCheck.realPassThrough).toBe(true);
+        expect(loadInterceptorCheck.rawBreadcrumbs).not.toContain(
+            'player_error'
+        );
+
+        // Re-populate queue placeholders via PlayLast so non-recoverable error cleanup is actively exercised
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayLast',
+                options: { items: [{ Id: 'movie-b', Type: 'Movie' }] },
+                receiverName: 'Living Room Ultra',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getQueueItems().length ?? 0) === 3
+        );
+
+        // 5. Non-recoverable error synchronously clears non-current placeholders before recovery retry,
+        // and H.264 fallback (disableHevc: true) keeps strict <= 1080p H.264 cap
+        const errorCleanupSnapshot = await page.evaluate(() => {
+            const queueBefore = window.__testCast?.getQueueItems() ?? [];
+            const placeholderIds = queueBefore
+                .filter((entry) => entry.itemId !== 1)
+                .map((entry) => entry.itemId);
+
+            window.__testCast?.emitError('905');
+
+            const queueImmediatelyAfter =
+                window.__testCast?.getQueueItems() ?? [];
+            const removedBatches =
+                window.__testCast?.getRemovedQueueIdBatches() ?? [];
+
+            return {
+                lastRemovedBatch: removedBatches.at(-1) ?? [],
+                placeholderIds,
+                queueImmediatelyAfter
+            };
+        });
+
+        expect(errorCleanupSnapshot.placeholderIds).toHaveLength(2);
+        expect(errorCleanupSnapshot.lastRemovedBatch).toStrictEqual(
+            errorCleanupSnapshot.placeholderIds
+        );
+        expect(errorCleanupSnapshot.queueImmediatelyAfter).toHaveLength(1);
+        expect(errorCleanupSnapshot.queueImmediatelyAfter[0]?.itemId).toBe(1);
+
+        // Wait for H.264 fallback retry (Load #2) to arrive
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 2 &&
+                document.body.classList.contains('playback')
+        );
+
+        const retryPlaybackReqs = server.requests.filter(
+            (r) =>
+                r.method === 'POST' &&
+                r.url === '/api/Items/ep-hevc-4k/PlaybackInfo'
+        );
+
+        expect(retryPlaybackReqs).toHaveLength(2);
+
+        const retryPbBody = isRecord(retryPlaybackReqs[1]?.body)
+            ? retryPlaybackReqs[1].body
+            : null;
+        const retryDeviceProfile =
+            retryPbBody && isRecord(retryPbBody['DeviceProfile'])
+                ? retryPbBody['DeviceProfile']
+                : null;
+        const retryCodecProfiles = retryDeviceProfile
+            ? readRecordArray(retryDeviceProfile, 'CodecProfiles')
+            : [];
+        const retryDirectPlayProfiles = retryDeviceProfile
+            ? readRecordArray(retryDeviceProfile, 'DirectPlayProfiles')
+            : [];
+        const retryTranscodingProfiles = retryDeviceProfile
+            ? readRecordArray(retryDeviceProfile, 'TranscodingProfiles')
+            : [];
+        const retryH264Bounds = extractVideoResolutionBounds(
+            retryCodecProfiles,
+            'h264'
+        );
+
+        expect(
+            retryCodecProfiles.some(
+                (cp) => cp['Type'] === 'Video' && cp['Codec'] === 'hevc'
+            )
+        ).toBe(false);
+        expect(
+            retryDirectPlayProfiles.some(
+                (dp) =>
+                    dp['Type'] === 'Video' &&
+                    typeof dp['VideoCodec'] === 'string' &&
+                    dp['VideoCodec'].includes('hevc')
+            )
+        ).toBe(false);
+        expect(
+            retryTranscodingProfiles.some(
+                (tp) =>
+                    tp['Type'] === 'Video' &&
+                    typeof tp['VideoCodec'] === 'string' &&
+                    tp['VideoCodec'].includes('hevc')
+            )
+        ).toBe(false);
+        expect(retryH264Bounds.length).toBeGreaterThan(0);
+
+        for (const bound of retryH264Bounds) {
+            expect(bound.maxLevel).toBe(42);
+            expect(bound.height).toBeLessThanOrEqual(1080);
+            expect(
+                Math.ceil(bound.width / 16) * Math.ceil(bound.height / 16) * 256
+            ).toBeLessThanOrEqual(2_228_224);
+            expect(bound.width).toBe(1998);
+        }
+
+        // 6. Cold-start Transcode stall watchdog uses 30s grace (does NOT fire at 20s)
+        // and skips +0.1s PlayerSeek stall nudge before first frame is rendered
+        await page.evaluate((apiBaseUrl: string) => {
+            window.__testCast?.setHoldPlaying(true);
+            window.__testCast?.sendLegacy({
+                accessToken: 'e2e-token',
+                command: 'PlayNow',
+                maxBitrate: 40_000_000,
+                options: {
+                    items: [
+                        {
+                            Id: 'movie-hdr-tx',
+                            Name: 'Cold-Start Transcode Feature',
+                            Type: 'Movie'
+                        }
+                    ]
+                },
+                receiverName: 'Living Room Ultra',
+                serverAddress: apiBaseUrl
+            });
+        }, server.apiBaseUrl);
+
+        await page.waitForFunction(
+            () =>
+                (window.__testCast?.getLoadCalls().length ?? 0) === 3 &&
+                document.body.classList.contains('loading')
+        );
+
+        await page.clock.fastForward(20_000);
+
+        const at20s = await page.evaluate(() => ({
+            bodyHasError: document.body.classList.contains('error'),
+            bodyHasLoading: document.body.classList.contains('loading'),
+            loadCount: window.__testCast?.getLoadCalls().length ?? 0,
+            seekCalls: window.__testCast?.getSeekCalls() ?? []
+        }));
+
+        expect(at20s).toStrictEqual({
+            bodyHasError: false,
+            bodyHasLoading: true,
+            loadCount: 3,
+            seekCalls: []
+        });
+
+        await page.clock.fastForward(11_000);
+
+        await page.waitForFunction(
+            () => (window.__testCast?.getLoadCalls().length ?? 0) === 4
+        );
+
+        const postStallState = await page.evaluate(() => ({
+            loadCount: window.__testCast?.getLoadCalls().length ?? 0,
+            seekCalls: window.__testCast?.getSeekCalls() ?? []
+        }));
+
+        expect(postStallState).toStrictEqual({
+            loadCount: 4,
+            seekCalls: []
+        });
 
         await expectZeroBrowserErrors(diagnostics);
     } finally {

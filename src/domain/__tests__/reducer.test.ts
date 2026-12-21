@@ -10819,4 +10819,218 @@ describe('reduceReceiver FSM', () => {
             false
         );
     });
+
+    test('skips +0.1s stall seek nudge before hasRenderedFirstFrame and preserves post-first-frame nudge-then-recover sequence', () => {
+        const transcodeHls4kSource: MediaSourceInfo = {
+            Container: 'mkv',
+            Id: 'src-4k-hls-tx',
+            MediaStreams: [
+                {
+                    Codec: 'hevc',
+                    Height: 2160,
+                    Index: 0,
+                    Type: 'Video',
+                    VideoRangeType: 'DOVIWithHDR10',
+                    Width: 3840
+                }
+            ],
+            RunTimeTicks: 36_000_000_000,
+            SupportsDirectPlay: false,
+            SupportsDirectStream: false,
+            SupportsTranscoding: true,
+            TranscodingContainer: 'mp4',
+            TranscodingSubProtocol: 'hls',
+            TranscodingUrl: '/videos/movie-a/main.m3u8'
+        };
+
+        let coldStart = reduceReceiver(
+            createInitialState(),
+            { auth: AUTH, type: 'Authenticate' },
+            1_000
+        ).state;
+
+        coldStart = reduceReceiver(
+            coldStart,
+            {
+                mode: 'PlayNow',
+                options: { items: [MOVIE_A] },
+                type: 'PlayRequested'
+            },
+            1_100
+        ).state;
+        coldStart = reduceReceiver(
+            coldStart,
+            {
+                generation: coldStart.loadGeneration,
+                items: [MOVIE_A],
+                options: { items: [MOVIE_A] },
+                type: 'PlayItemsResolved'
+            },
+            1_200
+        ).state;
+
+        const coldStream = buildStreamInfo(
+            MOVIE_A,
+            transcodeHls4kSource,
+            0,
+            AUTH.serverAddress,
+            AUTH.accessToken
+        );
+
+        coldStart = reduceReceiver(
+            coldStart,
+            {
+                currentMediaTimeSec: 0,
+                generation: coldStart.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-cold-tx',
+                    MOVIE_A,
+                    coldStream,
+                    AUTH.serverAddress
+                ),
+                mediaSource: transcodeHls4kSource,
+                type: 'PlaybackReady'
+            },
+            1_300
+        ).state;
+        coldStart = reduceReceiver(
+            coldStart,
+            { type: 'PlayerBuffering' },
+            1_400
+        ).state;
+
+        expect(coldStart.hasRenderedFirstFrame).toBe(false);
+        expect(coldStart.session.canClientSeek).toBe(true);
+        expect(coldStart.recovery.stallNudgeUsed).toBe(false);
+
+        const coldStall = reduceReceiver(
+            coldStart,
+            { currentMediaTimeSec: 0, type: 'PlaybackStalled' },
+            31_400
+        );
+
+        expect(coldStall.state.recovery.stallNudgeUsed).toBe(false);
+        expect(coldStall.effects.some((e) => e.type === 'PlayerSeek')).toBe(
+            false
+        );
+        expect(coldStall.state.phase).toBe('resolving');
+        expect(coldStall.state.recovery.overrides.disableDolbyVision).toBe(
+            true
+        );
+        expect(
+            coldStall.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(true);
+
+        const postFirstFrame = reduceReceiver(
+            reduceReceiver(
+                coldStart,
+                { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+                2_000
+            ).state,
+            { type: 'PlayerBuffering' },
+            10_000
+        ).state;
+
+        expect(postFirstFrame.hasRenderedFirstFrame).toBe(true);
+        expect(postFirstFrame.session.canClientSeek).toBe(true);
+        expect(postFirstFrame.recovery.stallNudgeUsed).toBe(false);
+
+        const firstMidStall = reduceReceiver(
+            postFirstFrame,
+            { currentMediaTimeSec: 18, type: 'PlaybackStalled' },
+            25_000
+        );
+
+        expect(firstMidStall.state.recovery.stallNudgeUsed).toBe(true);
+        expect(firstMidStall.state.phase).toBe('buffering');
+        expect(firstMidStall.effects).toStrictEqual([
+            { positionSec: 18.1, type: 'PlayerSeek' }
+        ]);
+
+        const secondMidStall = reduceReceiver(
+            firstMidStall.state,
+            { currentMediaTimeSec: 18.1, type: 'PlaybackStalled' },
+            40_000
+        );
+
+        expect(secondMidStall.state.phase).toBe('resolving');
+        expect(secondMidStall.state.recovery.overrides.disableDolbyVision).toBe(
+            true
+        );
+        expect(
+            secondMidStall.effects.some((e) => e.type === 'PlayerSeek')
+        ).toBe(false);
+        expect(
+            secondMidStall.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(true);
+
+        // Mid-playback stream reload (hasRenderedFirstFrame === true, isChangingStream === true) skips +0.1s PlayerSeek nudge and escalates directly
+        const playingForReload = reduceReceiver(
+            coldStart,
+            { currentMediaTimeSec: 0, type: 'PlayerPlaying' },
+            2_000
+        ).state;
+        const reloadRequested = reduceReceiver(
+            playingForReload,
+            {
+                currentMediaTimeSec: 45,
+                index: 2,
+                type: 'SetAudioStreamIndexRequested'
+            },
+            3_000
+        ).state;
+        const reloadStream = buildStreamInfo(
+            MOVIE_A,
+            transcodeHls4kSource,
+            450_000_000,
+            AUTH.serverAddress,
+            AUTH.accessToken
+        );
+        const reloadCommitted = reduceReceiver(
+            reloadRequested,
+            {
+                currentMediaTimeSec: 45,
+                generation: reloadRequested.loadGeneration,
+                item: MOVIE_A,
+                loadSpec: buildMediaLoadSpec(
+                    'ps-reload-tx',
+                    MOVIE_A,
+                    reloadStream,
+                    AUTH.serverAddress
+                ),
+                mediaSource: transcodeHls4kSource,
+                type: 'PlaybackReady'
+            },
+            3_100
+        ).state;
+        const reloadBuffering = reduceReceiver(
+            reloadCommitted,
+            { type: 'PlayerBuffering' },
+            3_200
+        ).state;
+
+        expect(reloadBuffering.hasRenderedFirstFrame).toBe(true);
+        expect(reloadBuffering.session.isChangingStream).toBe(true);
+        expect(reloadBuffering.session.canClientSeek).toBe(true);
+        expect(reloadBuffering.recovery.stallNudgeUsed).toBe(false);
+
+        const reloadStall = reduceReceiver(
+            reloadBuffering,
+            { currentMediaTimeSec: 0, type: 'PlaybackStalled' },
+            33_200
+        );
+
+        expect(reloadStall.state.recovery.stallNudgeUsed).toBe(false);
+        expect(reloadStall.effects.some((e) => e.type === 'PlayerSeek')).toBe(
+            false
+        );
+        expect(reloadStall.state.phase).toBe('resolving');
+        expect(reloadStall.state.recovery.overrides.disableDolbyVision).toBe(
+            true
+        );
+        expect(
+            reloadStall.effects.some((e) => e.type === 'ResolvePlayback')
+        ).toBe(true);
+    });
 });

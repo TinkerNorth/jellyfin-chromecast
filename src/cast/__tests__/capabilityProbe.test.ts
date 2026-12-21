@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import {
     formatCodecString,
+    getMaxLumaSamplesForCodecLevel,
     getMinimumBitDepth,
     probeDeviceCapabilities,
     type CanDisplayTypeFn,
@@ -82,6 +83,55 @@ describe('formatCodecString and getMinimumBitDepth', () => {
         expect(getMinimumBitDepth('h264', 'high 10')).toBe(8);
         expect(getMinimumBitDepth('av1', 'professional')).toBe(8);
         expect(getMinimumBitDepth('vp8', '')).toBe(8);
+    });
+
+    test('resolves ITU-T Table A-1 / A.1 max luma samples for H.264 and HEVC levels and leaves other codecs uncapped', () => {
+        expect(getMaxLumaSamplesForCodecLevel('h264', 0)).toBeNull();
+        expect(getMaxLumaSamplesForCodecLevel('h264', -10)).toBeNull();
+        expect(getMaxLumaSamplesForCodecLevel('h264', Number.NaN)).toBeNull();
+        expect(
+            getMaxLumaSamplesForCodecLevel('h264', Number.POSITIVE_INFINITY)
+        ).toBeNull();
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 0)).toBeNull();
+        expect(getMaxLumaSamplesForCodecLevel('hevc', -30)).toBeNull();
+
+        expect(getMaxLumaSamplesForCodecLevel('av1', 19)).toBeNull();
+        expect(getMaxLumaSamplesForCodecLevel('vp8', 10)).toBeNull();
+        expect(getMaxLumaSamplesForCodecLevel('vp9', 62)).toBeNull();
+
+        expect(getMaxLumaSamplesForCodecLevel('h264', 10)).toBe(25_344);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 11)).toBe(101_376);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 12)).toBe(101_376);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 13)).toBe(101_376);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 20)).toBe(101_376);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 21)).toBe(202_752);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 22)).toBe(414_720);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 30)).toBe(414_720);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 31)).toBe(921_600);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 32)).toBe(1_310_720);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 40)).toBe(2_097_152);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 41)).toBe(2_097_152);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 42)).toBe(2_228_224);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 50)).toBe(5_652_480);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 51)).toBe(9_437_184);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 52)).toBe(9_437_184);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 60)).toBe(35_651_584);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 61)).toBe(35_651_584);
+        expect(getMaxLumaSamplesForCodecLevel('h264', 62)).toBe(35_651_584);
+
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 30)).toBe(36_864);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 60)).toBe(122_880);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 63)).toBe(245_760);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 90)).toBe(552_960);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 93)).toBe(983_040);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 120)).toBe(2_228_224);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 123)).toBe(2_228_224);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 150)).toBe(8_912_896);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 153)).toBe(8_912_896);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 156)).toBe(8_912_896);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 180)).toBe(35_651_584);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 183)).toBe(35_651_584);
+        expect(getMaxLumaSamplesForCodecLevel('hevc', 186)).toBe(35_651_584);
     });
 });
 
@@ -664,7 +714,7 @@ describe('probeDeviceCapabilities', () => {
         expect(h264High?.maxLevel).toBe(41);
         expect(h264High?.maxResolution).toStrictEqual({
             height: 1080,
-            width: 2052
+            width: 1920
         });
         expect(h264High?.ranges).toStrictEqual(['SDR', 'DOVIWithSDR']);
 
@@ -1175,5 +1225,202 @@ describe('probeDeviceCapabilities', () => {
         expect(ultra.webmVideoCodecs).toStrictEqual(['vp9', 'vp8']);
         expect(ultra.hlsFmp4VideoCodecs).toStrictEqual(['hevc', 'h264']);
         expect(ultra.hlsFmp4VideoCodecs).not.toContain('vp9');
+    });
+
+    test('caps H.264 and HEVC resolutions to ITU level luma ceilings even when Chrome 90 CastOS reports 4K true on lower levels', () => {
+        const probedH264Dimensions: {
+            readonly height: number;
+            readonly width: number;
+        }[] = [];
+        const chrome90UltraCanDisplay: CanDisplayTypeFn = (
+            mimeType,
+            codec = '',
+            width = 0,
+            height = 0
+        ): boolean => {
+            if (mimeType !== 'video/mp4') {
+                return false;
+            }
+
+            if (codec.startsWith('avc1.')) {
+                const level = Number.parseInt(codec.slice(-2), 16);
+
+                if (level > 42) {
+                    return false;
+                }
+
+                if (width > 0 && height > 0) {
+                    probedH264Dimensions.push({ height, width });
+                }
+
+                // Chrome 90 CastOS quirk: answers true for 3840x2160 on avc1.64002a (Level 4.2)
+                return width <= 3840 && height <= 2160;
+            }
+
+            if (codec.startsWith('hev1.')) {
+                const match = /\.L(\d+)\.B0$/.exec(codec);
+
+                return (
+                    match !== null &&
+                    Number(match[1]) <= 153 &&
+                    width <= 3840 &&
+                    height <= 2160
+                );
+            }
+
+            return false;
+        };
+
+        const ultra = probeDeviceCapabilities(chrome90UltraCanDisplay, {
+            displaySupported: true,
+            dvSupported: true,
+            hdrSupported: true
+        });
+        const h264High = findCodec(ultra.videoCodecs, 'h264')?.profiles.find(
+            (p) => p.profile === 'high'
+        );
+        const hevcMain10 = findCodec(ultra.videoCodecs, 'hevc')?.profiles.find(
+            (p) => p.profile === 'main 10'
+        );
+
+        expect(h264High?.maxLevel).toBe(42);
+        expect(h264High?.maxResolution).toStrictEqual({
+            height: 1080,
+            width: 1998
+        });
+        expect(
+            probedH264Dimensions.every(
+                (dim) =>
+                    Math.ceil(dim.width / 16) *
+                        Math.ceil(dim.height / 16) *
+                        256 <=
+                    2_228_224
+            )
+        ).toBe(true);
+        expect(
+            probedH264Dimensions.some(
+                (dim) => dim.width === 2052 && dim.height === 1080
+            )
+        ).toBe(false);
+        expect(probedH264Dimensions.some((dim) => dim.height > 1080)).toBe(
+            false
+        );
+        expect(hevcMain10?.maxLevel).toBe(153);
+        expect(hevcMain10?.maxResolution).toStrictEqual({
+            height: 2160,
+            width: 3840
+        });
+        expect(ultra.maxDefaultBitrate).toBe(40_000_000);
+
+        // H.264 Level 4.1 (8,192 MBs = 2,097,152) selects exact 1920x1080 (8,160 MBs) and rejects 1998x1080 (8,500 MBs) and 2052x1080 (8,772 MBs)
+        const h264L41 = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0) => {
+                if (mimeType !== 'video/mp4' || !codec.startsWith('avc1.')) {
+                    return false;
+                }
+
+                const level = Number.parseInt(codec.slice(-2), 16);
+
+                return level <= 41 && width <= 3840 && height <= 2160;
+            },
+            { displaySupported: true, hdrSupported: false }
+        );
+        const h264L41High = findCodec(
+            h264L41.videoCodecs,
+            'h264'
+        )?.profiles.find((p) => p.profile === 'high');
+
+        expect(h264L41High?.maxLevel).toBe(41);
+        expect(h264L41High?.maxResolution).toStrictEqual({
+            height: 1080,
+            width: 1920
+        });
+        expect(h264L41.maxDefaultBitrate).toBe(20_000_000);
+
+        // H.264 Level 4.2-only device with Chrome 90 4K quirk stays at 1080p HD default bitrate tier
+        const h264L42Only = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0) => {
+                if (mimeType !== 'video/mp4' || !codec.startsWith('avc1.')) {
+                    return false;
+                }
+
+                const level = Number.parseInt(codec.slice(-2), 16);
+
+                if (level > 42) {
+                    return false;
+                }
+
+                // Reject 1.9/1.85 cinema widths but lie true for 16:9 4K and tall/4:3/16:10 aspects
+                if (width > 1920 && height === 1080) {
+                    return false;
+                }
+
+                return width <= 3840 && height <= 2160;
+            },
+            { displaySupported: true, hdrSupported: false }
+        );
+
+        expect(
+            findCodec(h264L42Only.videoCodecs, 'h264')?.profiles[0]
+                ?.maxResolution
+        ).toStrictEqual({ height: 1080, width: 1920 });
+        expect(h264L42Only.maxDefaultBitrate).toBe(20_000_000);
+
+        // H.264 Level 5.0 strictly rejects 3840x2160 (cap 5,652,480 luma samples)
+        const h264L50 = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0) => {
+                if (mimeType !== 'video/mp4' || !codec.startsWith('avc1.')) {
+                    return false;
+                }
+
+                const level = Number.parseInt(codec.slice(-2), 16);
+
+                return level <= 50 && width <= 3840 && height <= 2160;
+            },
+            { displaySupported: true, hdrSupported: false }
+        );
+        const h264L50High = findCodec(
+            h264L50.videoCodecs,
+            'h264'
+        )?.profiles.find((p) => p.profile === 'high');
+
+        expect(h264L50High?.maxLevel).toBe(50);
+        expect(h264L50High?.maxResolution).toStrictEqual({
+            height: 1440,
+            width: 3456
+        });
+        expect(
+            (h264L50High?.maxResolution.width ?? 0) *
+                (h264L50High?.maxResolution.height ?? 0)
+        ).toBeLessThanOrEqual(5_652_480);
+
+        // HEVC Level 4.1 (123) strictly rejects 1440p and 2160p even when canDisplayType returns true
+        const hevcL41 = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0) => {
+                if (mimeType !== 'video/mp4' || !codec.startsWith('hev1.')) {
+                    return false;
+                }
+
+                const match = /\.L(\d+)\.B0$/.exec(codec);
+
+                return (
+                    match !== null &&
+                    Number(match[1]) <= 123 &&
+                    width <= 3840 &&
+                    height <= 2160
+                );
+            },
+            { displaySupported: true, hdrSupported: false }
+        );
+        const hevcL41Main = findCodec(
+            hevcL41.videoCodecs,
+            'hevc'
+        )?.profiles.find((p) => p.profile === 'main');
+
+        expect(hevcL41Main?.maxLevel).toBe(123);
+        expect(hevcL41Main?.maxResolution).toStrictEqual({
+            height: 1080,
+            width: 2052
+        });
     });
 });

@@ -100,8 +100,22 @@ interface CastMediaPlayerElement extends HTMLElement {
     getMediaElement?: () => HTMLMediaElement | null;
 }
 
+type CastReceiverContextWithVolume = framework.CastReceiverContext & {
+    readonly getSystemVolume?: () => unknown;
+};
+
 interface LoadStartMetadata {
     readonly isLive: boolean;
+}
+
+interface PendingQueueSync {
+    readonly currentIndex: number;
+    readonly items: readonly CastQueueSyncItem[];
+}
+
+interface SystemVolumeSnapshot {
+    readonly level: number;
+    readonly muted: boolean;
 }
 
 /**
@@ -277,6 +291,7 @@ function buildCafMetadata(spec: MediaMetadataSpec): CastMetadataInstance {
 
 /**
  * Build a CAF QueueItem from a pure CastQueueSyncItem descriptor.
+ * Marks synthetic placeholder entries with customData and disables CAF autoplay.
  * @param item - Queue item specification.
  * @returns CAF QueueItem instance.
  */
@@ -288,13 +303,51 @@ function buildCafQueueItem(
 
     mediaInfo.contentId = item.contentId;
     mediaInfo.contentType = item.contentType;
+    mediaInfo.customData = { jellyfinQueuePlaceholder: true };
     mediaInfo.metadata = buildCafMetadata(item.metadata);
 
     const queueItem = new messages.QueueItem();
 
+    queueItem.autoplay = false;
     queueItem.media = mediaInfo;
 
     return queueItem;
+}
+
+/**
+ * Check whether a CAF MediaInformation object is a synthetic Jellyfin queue placeholder item.
+ * @param media - Candidate CAF MediaInformation payload.
+ * @returns True when customData marks the item as a Jellyfin queue placeholder.
+ */
+function isQueuePlaceholderMedia(media: unknown): boolean {
+    return (
+        isRecord(media) &&
+        isRecord(media['customData']) &&
+        media['customData']['jellyfinQueuePlaceholder'] === true
+    );
+}
+
+/**
+ * Parse and clamp a CAF SystemVolumeData payload to a finite level in [0, 1] and boolean muted flag.
+ * @param value - Untrusted CAF volume payload.
+ * @returns Normalized SystemVolumeSnapshot or null when invalid.
+ */
+function parseSystemVolume(value: unknown): SystemVolumeSnapshot | null {
+    if (!isRecord(value)) {
+        return null;
+    }
+
+    const level = readFiniteNumber(value['level']);
+    const muted = value['muted'];
+
+    if (level === null || typeof muted !== 'boolean') {
+        return null;
+    }
+
+    return {
+        level: Math.min(1, Math.max(0, level)),
+        muted
+    };
 }
 
 /**
@@ -592,11 +645,173 @@ export function createCafRuntime(): CastRuntimePort {
     const playerManager = context.getPlayerManager();
     const stopHooks = new Set<() => void>();
     let activeBufferProfile: CastBufferProfile = 'balanced';
+    let activeLoadId = 0;
     let activePlaybackConfig: framework.PlaybackConfig | null = null;
     let authProvider: CastAuthHeaderProvider | null = null;
     let handlingLocalRateRequest = false;
+    let loadInFlight = false;
     let pendingAutoResumeDurationSec = DEFAULT_AUTO_RESUME_DURATION_SEC;
+    let pendingQueueSync: PendingQueueSync | null = null;
     let streamingBandwidthHintBps: number | null = null;
+
+    /**
+     * Safely read all numeric queue item IDs from CAF's QueueManager.
+     * @param queueManager - Active CAF QueueManager instance.
+     * @returns Numeric queue item IDs currently present in CAF.
+     */
+    function readQueueItemIds(queueManager: framework.QueueManager): number[] {
+        const rawItems: unknown = queueManager.getItems();
+        const existingItems: readonly unknown[] = Array.isArray(rawItems)
+            ? rawItems
+            : [];
+        const ids: number[] = [];
+
+        for (const entry of existingItems) {
+            if (isRecord(entry) && typeof entry['itemId'] === 'number') {
+                ids.push(entry['itemId']);
+            }
+        }
+
+        return ids;
+    }
+
+    /**
+     * Remove synthetic queue placeholder items from CAF's QueueManager safely.
+     * @param removeCurrent - When true, also remove the current queue item.
+     */
+    function clearQueuePlaceholders(removeCurrent: boolean): void {
+        try {
+            const queueManager = playerManager.getQueueManager();
+
+            if (!queueManager) {
+                return;
+            }
+
+            const currentItemId = removeCurrent
+                ? undefined
+                : queueManager.getCurrentItem()?.itemId;
+            const removableIds = readQueueItemIds(queueManager).filter(
+                (id) => id !== currentItemId
+            );
+
+            if (removableIds.length > 0) {
+                queueManager.removeItems(removableIds);
+            }
+        } catch {
+            return;
+        }
+    }
+
+    /**
+     * Synchronize surrounding placeholder queue items around the active CAF queue item.
+     * Defers synchronization while a load is in flight or CAF has no active currentItemId yet.
+     * @param items - Ordered queue items to reflect around the active item.
+     * @param currentIndex - Zero-based index of the currently playing item.
+     * @returns True when synchronization completed immediately, false when unavailable, deferred, or failed.
+     */
+    function applyQueueSync(
+        items: readonly CastQueueSyncItem[],
+        currentIndex: number
+    ): boolean {
+        try {
+            if (items.length === 0) {
+                pendingQueueSync = null;
+
+                if (!loadInFlight) {
+                    clearQueuePlaceholders(true);
+                }
+
+                return !loadInFlight;
+            }
+
+            if (loadInFlight) {
+                pendingQueueSync = { currentIndex, items };
+
+                return false;
+            }
+
+            const queueManager = playerManager.getQueueManager();
+
+            if (!queueManager) {
+                return false;
+            }
+
+            const existingIds = readQueueItemIds(queueManager);
+            const currentItemId = queueManager.getCurrentItem()?.itemId;
+
+            if (typeof currentItemId !== 'number') {
+                pendingQueueSync = { currentIndex, items };
+
+                return false;
+            }
+
+            const safeStartIndex = Number.isFinite(currentIndex)
+                ? Math.max(
+                      0,
+                      Math.min(Math.trunc(currentIndex), items.length - 1)
+                  )
+                : 0;
+            const removableIds = existingIds.filter(
+                (id) => id !== currentItemId
+            );
+
+            if (removableIds.length > 0) {
+                queueManager.removeItems(removableIds);
+            }
+
+            const prevItems = items
+                .slice(0, safeStartIndex)
+                .map(buildCafQueueItem);
+            const nextItems = items
+                .slice(safeStartIndex + 1)
+                .map(buildCafQueueItem);
+
+            if (prevItems.length > 0) {
+                queueManager.insertItems(prevItems, currentItemId);
+            }
+
+            if (nextItems.length > 0) {
+                queueManager.insertItems(nextItems);
+            }
+
+            pendingQueueSync = null;
+
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * Flush any deferred queue synchronization once CAF finishes loading and exposes an active queue item.
+     */
+    function flushPendingQueueSync(): void {
+        if (loadInFlight || !pendingQueueSync) {
+            return;
+        }
+
+        const pending = pendingQueueSync;
+
+        applyQueueSync(pending.items, pending.currentIndex);
+    }
+
+    /**
+     * Safely read the Cast device's initial system volume snapshot once CAF is ready.
+     * @returns Normalized SystemVolumeSnapshot or null when unavailable.
+     */
+    function readInitialSystemVolume(): SystemVolumeSnapshot | null {
+        const volContext: CastReceiverContextWithVolume = context;
+
+        if (typeof volContext.getSystemVolume !== 'function') {
+            return null;
+        }
+
+        try {
+            return parseSystemVolume(volContext.getSystemVolume());
+        } catch {
+            return null;
+        }
+    }
 
     /**
      * Read the number of currently connected Cast senders safely.
@@ -913,6 +1128,19 @@ export function createCafRuntime(): CastRuntimePort {
                 );
             };
 
+            register<framework.messages.LoadRequestData>(
+                MessageType.LOAD,
+                (request) => {
+                    if (isQueuePlaceholderMedia(request.media)) {
+                        clearQueuePlaceholders(false);
+
+                        return null;
+                    }
+
+                    return request;
+                }
+            );
+
             register<framework.messages.SeekRequestData>(
                 MessageType.SEEK,
                 (request) => {
@@ -1051,6 +1279,7 @@ export function createCafRuntime(): CastRuntimePort {
             );
 
             return (): void => {
+                register(MessageType.LOAD, null);
                 register(MessageType.SEEK, null);
                 register(MessageType.EDIT_TRACKS_INFO, null);
                 register(MessageType.EDIT_AUDIO_TRACKS, null);
@@ -1062,6 +1291,10 @@ export function createCafRuntime(): CastRuntimePort {
             };
         },
         loadMedia: async (spec: MediaLoadSpec): Promise<void> => {
+            const loadId = ++activeLoadId;
+
+            loadInFlight = true;
+
             const loadMeta: LoadStartMetadata = {
                 isLive: spec.streamType === 'LIVE'
             };
@@ -1154,11 +1387,22 @@ export function createCafRuntime(): CastRuntimePort {
             try {
                 await playerManager.load(loadRequest);
             } catch (error) {
-                for (const onStop of stopHooks) {
-                    onStop();
+                if (loadId === activeLoadId) {
+                    loadInFlight = false;
+                    pendingQueueSync = null;
+                    clearQueuePlaceholders(false);
+
+                    for (const onStop of stopHooks) {
+                        onStop();
+                    }
                 }
 
                 throw error;
+            }
+
+            if (loadId === activeLoadId) {
+                loadInFlight = false;
+                flushPendingQueueSync();
             }
         },
         pause: (): void => {
@@ -1328,6 +1572,11 @@ export function createCafRuntime(): CastRuntimePort {
             context.start(options);
         },
         stop: (): void => {
+            activeLoadId += 1;
+            loadInFlight = false;
+            pendingQueueSync = null;
+            clearQueuePlaceholders(true);
+
             for (const onStop of stopHooks) {
                 onStop();
             }
@@ -1520,6 +1769,7 @@ export function createCafRuntime(): CastRuntimePort {
             };
             const onLoadComplete = (): void => {
                 awaitingMediaReset = false;
+                flushPendingQueueSync();
                 tryPromotePlayback(resolveCastMediaElement());
                 callbacks.onLoadComplete();
             };
@@ -1539,6 +1789,8 @@ export function createCafRuntime(): CastRuntimePort {
                 const recoverable = severity === ErrorSeverity.RECOVERABLE;
 
                 if (!recoverable) {
+                    pendingQueueSync = null;
+                    clearQueuePlaceholders(false);
                     disarmPlaybackTransitionState();
                 }
 
@@ -1710,6 +1962,15 @@ export function createCafRuntime(): CastRuntimePort {
             const { EventType } = cast.framework.system;
             const onReady = (): void => {
                 callbacks.onReady();
+
+                const initialVolume = readInitialSystemVolume();
+
+                if (initialVolume) {
+                    callbacks.onVolumeChanged(
+                        initialVolume.level,
+                        initialVolume.muted
+                    );
+                }
             };
             const onSenderConnected = (): void => {
                 callbacks.onSenderConnected?.(readConnectedSenderCount());
@@ -1722,20 +1983,12 @@ export function createCafRuntime(): CastRuntimePort {
             };
             const onVolume = (event: framework.system.Event): void => {
                 const record: unknown = event;
-                const volumeData =
-                    isRecord(record) && isRecord(record['data'])
-                        ? record['data']
-                        : null;
+                const volume = isRecord(record)
+                    ? parseSystemVolume(record['data'])
+                    : null;
 
-                if (
-                    volumeData &&
-                    typeof volumeData['level'] === 'number' &&
-                    typeof volumeData['muted'] === 'boolean'
-                ) {
-                    callbacks.onVolumeChanged(
-                        volumeData['level'],
-                        volumeData['muted']
-                    );
+                if (volume) {
+                    callbacks.onVolumeChanged(volume.level, volume.muted);
                 }
             };
 
@@ -1772,65 +2025,7 @@ export function createCafRuntime(): CastRuntimePort {
             items: readonly CastQueueSyncItem[],
             currentIndex: number
         ): void => {
-            const queueManager = playerManager.getQueueManager();
-
-            if (!queueManager) {
-                return;
-            }
-
-            const existingIds = queueManager
-                .getItems()
-                .map((entry) => entry.itemId)
-                .filter((id): id is number => typeof id === 'number');
-
-            if (items.length === 0) {
-                if (existingIds.length > 0) {
-                    queueManager.removeItems(existingIds);
-                }
-
-                return;
-            }
-
-            const safeStartIndex = Number.isFinite(currentIndex)
-                ? Math.max(
-                      0,
-                      Math.min(Math.trunc(currentIndex), items.length - 1)
-                  )
-                : 0;
-            const currentItemId = queueManager.getCurrentItem()?.itemId;
-
-            if (typeof currentItemId === 'number') {
-                const removableIds = existingIds.filter(
-                    (id) => id !== currentItemId
-                );
-
-                if (removableIds.length > 0) {
-                    queueManager.removeItems(removableIds);
-                }
-
-                const prevItems = items
-                    .slice(0, safeStartIndex)
-                    .map(buildCafQueueItem);
-                const nextItems = items
-                    .slice(safeStartIndex + 1)
-                    .map(buildCafQueueItem);
-
-                if (prevItems.length > 0) {
-                    queueManager.insertItems(prevItems, currentItemId);
-                }
-
-                if (nextItems.length > 0) {
-                    queueManager.insertItems(nextItems);
-                }
-
-                return;
-            }
-
-            if (existingIds.length > 0) {
-                queueManager.removeItems(existingIds);
-            }
-
-            queueManager.insertItems(items.map(buildCafQueueItem));
+            applyQueueSync(items, currentIndex);
         }
     });
 }

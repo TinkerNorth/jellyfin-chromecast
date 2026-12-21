@@ -207,6 +207,7 @@ class MockSetPlaybackRateRequestData {
  * In-memory stand-in for cast.framework.messages.QueueItem.
  */
 class MockQueueItem {
+    public autoplay?: boolean;
     public itemId?: number;
     public media?: MockMediaInformation;
     public readonly receivedArgs: readonly unknown[];
@@ -334,10 +335,15 @@ interface MockCafHarness {
     ) => void;
     readonly setPlaybackRateValue: (rate: number) => void;
     readonly setPlayerState: (state: string) => void;
+    readonly setQueueItemsProvider: (provider: (() => unknown) | null) => void;
     readonly setQueueManagerAvailable: (available: boolean) => void;
+    readonly setQueueManagerError: (err: Error | null) => void;
     readonly setSenders: (senders: readonly { readonly id: string }[]) => void;
     readonly setSendersProvider: (provider: (() => unknown) | null) => void;
     readonly setStatsProvider: (provider: () => unknown) => void;
+    readonly setSystemVolumeProvider: (
+        provider: (() => unknown) | undefined
+    ) => void;
     readonly setTextManagerError: (err: Error | null) => void;
     readonly setTracks: (tracks: readonly MockTrackEntry[]) => void;
     readonly systemListeners: Map<string, Set<MockListener>>;
@@ -387,7 +393,9 @@ function installMockCaf(): MockCafHarness {
     let playbackInfoHandler: MockPlaybackInfoHandler | null = null;
     let playbackRateValue = 1;
     let playerStateValue = 'PLAYING';
+    let queueItemsProvider: (() => unknown) | null = null;
     let queueManagerAvailable = true;
+    let queueManagerError: Error | null = null;
     let senders: readonly { readonly id: string }[] = [];
     let sendersProvider: (() => unknown) | null = null;
     let startOptions: MockCastReceiverOptions | null = null;
@@ -495,9 +503,8 @@ function installMockCaf(): MockCafHarness {
     const queueManager = {
         getCurrentItem: (): { readonly itemId?: number } | null =>
             currentQueueItem,
-        getItems: (): readonly { readonly itemId?: number }[] => [
-            ...existingQueueItems
-        ],
+        getItems: (): unknown =>
+            queueItemsProvider ? queueItemsProvider() : [...existingQueueItems],
         insertItems: (items: MockQueueItem[], insertBefore?: number): void => {
             insertedQueueBatches.push({
                 ...(insertBefore !== undefined ? { insertBefore } : {}),
@@ -530,8 +537,13 @@ function installMockCaf(): MockCafHarness {
             { readonly customData?: unknown } | null | undefined => mediaInfo,
         getPlaybackRate: (): number => playbackRateValue,
         getPlayerState: (): string => playerStateValue,
-        getQueueManager: (): typeof queueManager | null =>
-            queueManagerAvailable ? queueManager : null,
+        getQueueManager: (): typeof queueManager | null => {
+            if (queueManagerError) {
+                throw queueManagerError;
+            }
+
+            return queueManagerAvailable ? queueManager : null;
+        },
         getStats: (): unknown => statsProvider(),
         getTextTracksManager: (): typeof textTracksManager => {
             if (textManagerError) {
@@ -562,7 +574,27 @@ function installMockCaf(): MockCafHarness {
         stop
     };
 
-    const context = {
+    const context: {
+        addCustomMessageListener: (
+            namespace: string,
+            listener: MockListener
+        ) => void;
+        addEventListener: (type: string, listener: MockListener) => void;
+        canDisplayType: typeof canDisplayType;
+        getDeviceCapabilities: () =>
+            Readonly<Record<string, boolean>> | null | undefined;
+        getPlayerManager: () => typeof playerManager;
+        getSenders: () => unknown;
+        getSystemVolume?: () => unknown;
+        removeCustomMessageListener: (
+            namespace: string,
+            listener: MockListener
+        ) => void;
+        removeEventListener: (type: string, listener: MockListener) => void;
+        sendCustomMessage: typeof sendCustomMessage;
+        setApplicationState: typeof setApplicationState;
+        start: (options: MockCastReceiverOptions) => void;
+    } = {
         addCustomMessageListener: (
             namespace: string,
             listener: MockListener
@@ -654,6 +686,7 @@ function installMockCaf(): MockCafHarness {
                 MessageType: {
                     EDIT_AUDIO_TRACKS: 'EDIT_AUDIO_TRACKS',
                     EDIT_TRACKS_INFO: 'EDIT_TRACKS_INFO',
+                    LOAD: 'LOAD',
                     QUEUE_UPDATE: 'QUEUE_UPDATE',
                     RESUME_SESSION: 'RESUME_SESSION',
                     SEEK: 'SEEK',
@@ -811,8 +844,14 @@ function installMockCaf(): MockCafHarness {
         setPlayerState: (state): void => {
             playerStateValue = state;
         },
+        setQueueItemsProvider: (provider): void => {
+            queueItemsProvider = provider;
+        },
         setQueueManagerAvailable: (available): void => {
             queueManagerAvailable = available;
+        },
+        setQueueManagerError: (err): void => {
+            queueManagerError = err;
         },
         setSenders: (next): void => {
             senders = next;
@@ -823,6 +862,13 @@ function installMockCaf(): MockCafHarness {
         },
         setStatsProvider: (provider): void => {
             statsProvider = provider;
+        },
+        setSystemVolumeProvider: (provider): void => {
+            if (provider === undefined) {
+                delete context.getSystemVolume;
+            } else {
+                context.getSystemVolume = (): unknown => provider();
+            }
         },
         setTextManagerError: (err): void => {
             textManagerError = err;
@@ -2021,7 +2067,7 @@ describe('createCafRuntime', () => {
         expect(onSetPlaybackRate).toHaveBeenCalledWith(1.25);
     });
 
-    test('installs and cleans up all 8 CAF interceptors including stream transfer, playback rate, and audio tracks', () => {
+    test('installs and cleans up all 9 CAF interceptors including placeholder LOAD cancellation, stream transfer, playback rate, and audio tracks', () => {
         const env = installMockCaf();
         const runtime = createCafRuntime();
 
@@ -2046,6 +2092,7 @@ describe('createCafRuntime', () => {
         };
 
         const cleanup = runtime.installInterceptors(handlers);
+        const loadInterceptor = env.interceptors.get('LOAD');
         const seekInterceptor = env.interceptors.get('SEEK');
         const editTracksInterceptor = env.interceptors.get('EDIT_TRACKS_INFO');
         const editAudioInterceptor = env.interceptors.get('EDIT_AUDIO_TRACKS');
@@ -2055,6 +2102,7 @@ describe('createCafRuntime', () => {
         const stopInterceptor = env.interceptors.get('STOP');
         const queueUpdateInterceptor = env.interceptors.get('QUEUE_UPDATE');
 
+        expect(loadInterceptor).toBeTypeOf('function');
         expect(seekInterceptor).toBeTypeOf('function');
         expect(editTracksInterceptor).toBeTypeOf('function');
         expect(editAudioInterceptor).toBeTypeOf('function');
@@ -2063,6 +2111,45 @@ describe('createCafRuntime', () => {
         expect(resumeSessionInterceptor).toBeTypeOf('function');
         expect(stopInterceptor).toBeTypeOf('function');
         expect(queueUpdateInterceptor).toBeTypeOf('function');
+
+        const loadMissingMedia = { requestId: 10 };
+        const loadNoCustomData = {
+            media: { contentId: 'https://jf.example/a' }
+        };
+        const loadNonPlaceholder = {
+            media: {
+                contentId: 'https://jf.example/real.m3u8',
+                customData: { jellyfinQueuePlaceholder: false }
+            }
+        };
+        const loadPlaceholder = {
+            media: {
+                contentId: 'raw-jellyfin-uuid-2',
+                customData: { jellyfinQueuePlaceholder: true }
+            }
+        };
+
+        expect(loadInterceptor?.(loadMissingMedia)).toBe(loadMissingMedia);
+        expect(loadInterceptor?.(loadNoCustomData)).toBe(loadNoCustomData);
+        expect(loadInterceptor?.(loadNonPlaceholder)).toBe(loadNonPlaceholder);
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(0);
+
+        env.setCurrentQueueItem({ itemId: 500 });
+        env.setExistingQueueItems([
+            { itemId: 500 },
+            { itemId: 501 },
+            { itemId: 502 }
+        ]);
+        expect(loadInterceptor?.(loadPlaceholder)).toBeNull();
+        expect(env.getRemovedQueueIdBatches()).toStrictEqual([[501, 502]]);
+
+        // Placeholder LOAD still returns null safely when QueueManager is unavailable or throws
+        env.setQueueManagerAvailable(false);
+        expect(loadInterceptor?.(loadPlaceholder)).toBeNull();
+        env.setQueueManagerAvailable(true);
+        env.setQueueManagerError(new Error('QueueManager unavailable'));
+        expect(loadInterceptor?.(loadPlaceholder)).toBeNull();
+        env.setQueueManagerError(null);
 
         const seekNoTime = { requestId: 1 };
 
@@ -2446,6 +2533,7 @@ describe('createCafRuntime', () => {
 
         cleanup();
 
+        expect(env.interceptors.get('LOAD')).toBeNull();
         expect(env.interceptors.get('SEEK')).toBeNull();
         expect(env.interceptors.get('EDIT_TRACKS_INFO')).toBeNull();
         expect(env.interceptors.get('EDIT_AUDIO_TRACKS')).toBeNull();
@@ -3482,6 +3570,71 @@ describe('createCafRuntime', () => {
         unsubMinimal();
     });
 
+    test('syncs initial Cast system volume on READY safely after callbacks.onReady()', () => {
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+        const trace: string[] = [];
+        const onReady = vi.fn(() => {
+            trace.push('onReady');
+        });
+        const onVolumeChanged = vi.fn((level: number, muted: boolean) => {
+            trace.push(`volume:${level}:${muted}`);
+        });
+
+        const unsubscribe = runtime.subscribeSystemEvents({
+            onReady,
+            onShutdown: vi.fn(),
+            onVolumeChanged
+        });
+
+        // 1. Valid initial volume (e.g. Chromecast Ultra at 46% unmuted) fires after onReady()
+        env.setSystemVolumeProvider(() => ({ level: 0.46, muted: false }));
+        env.dispatchSystemEvent('ready');
+        expect(trace).toStrictEqual(['onReady', 'volume:0.46:false']);
+
+        // 2. Muted zero volume and out-of-range finite levels clamp cleanly to [0, 1]
+        env.setSystemVolumeProvider(() => ({ level: 0, muted: true }));
+        env.dispatchSystemEvent('ready');
+        expect(onVolumeChanged).toHaveBeenLastCalledWith(0, true);
+
+        env.setSystemVolumeProvider(() => ({ level: 1.5, muted: false }));
+        env.dispatchSystemEvent('ready');
+        expect(onVolumeChanged).toHaveBeenLastCalledWith(1, false);
+
+        env.setSystemVolumeProvider(() => ({ level: -0.25, muted: true }));
+        env.dispatchSystemEvent('ready');
+        expect(onVolumeChanged).toHaveBeenLastCalledWith(0, true);
+
+        expect(onVolumeChanged).toHaveBeenCalledTimes(4);
+
+        // 3. Missing getSystemVolume, throwing getter, and invalid payloads never call onVolumeChanged
+        env.setSystemVolumeProvider(undefined);
+        env.dispatchSystemEvent('ready');
+
+        env.setSystemVolumeProvider(() => {
+            throw new Error('System volume unavailable');
+        });
+        env.dispatchSystemEvent('ready');
+
+        const invalidVolumes: readonly unknown[] = [
+            null,
+            undefined,
+            '0.5',
+            { level: Number.NaN, muted: false },
+            { level: Number.POSITIVE_INFINITY, muted: false },
+            { level: '0.46', muted: false },
+            { level: 0.46, muted: 'false' }
+        ];
+
+        for (const payload of invalidVolumes) {
+            env.setSystemVolumeProvider(() => payload);
+            env.dispatchSystemEvent('ready');
+        }
+
+        expect(onVolumeChanged).toHaveBeenCalledTimes(4);
+        unsubscribe();
+    });
+
     test('reports connected sender count and device UI capabilities safely across edge cases', () => {
         const env = installMockCaf();
         const runtime = createCafRuntime();
@@ -3798,7 +3951,7 @@ describe('createCafRuntime', () => {
         expect(runtime.getPlaybackTelemetry()).toBeNull();
     });
 
-    test('synchronizes Cast QueueManager preserving current item for QUEUE_PREV and full order when idle', () => {
+    test('synchronizes Cast QueueManager preserving current item, defers when idle until load/loadComplete, marks placeholders autoplay=false, and clears placeholders on stop/non-recoverable error', async () => {
         const env = installMockCaf();
         const runtime = createCafRuntime();
 
@@ -3863,6 +4016,12 @@ describe('createCafRuntime', () => {
         expect(
             env.getInsertedQueueBatches()[0]?.items[0]?.itemId
         ).toBeUndefined();
+        expect(env.getInsertedQueueBatches()[0]?.items[0]?.autoplay).toBe(
+            false
+        );
+        expect(
+            env.getInsertedQueueBatches()[0]?.items[0]?.media?.customData
+        ).toStrictEqual({ jellyfinQueuePlaceholder: true });
         expect(
             env.getInsertedQueueBatches()[0]?.items[0]?.media?.contentId
         ).toBe('https://jf.example/Videos/1/stream.mp4');
@@ -3874,6 +4033,12 @@ describe('createCafRuntime', () => {
         expect(
             env.getInsertedQueueBatches()[1]?.items[0]?.itemId
         ).toBeUndefined();
+        expect(env.getInsertedQueueBatches()[1]?.items[0]?.autoplay).toBe(
+            false
+        );
+        expect(
+            env.getInsertedQueueBatches()[1]?.items[0]?.media?.customData
+        ).toStrictEqual({ jellyfinQueuePlaceholder: true });
         expect(
             env.getInsertedQueueBatches()[1]?.items[0]?.media?.contentId
         ).toBe('https://jf.example/Audio/3/stream.mp3');
@@ -3906,52 +4071,142 @@ describe('createCafRuntime', () => {
             'https://jf.example/Videos/1/stream.mp4',
             'https://jf.example/Videos/2/stream.mp4'
         ]);
+        expect(
+            env.getInsertedQueueBatches()[3]?.items[1]?.media?.metadata
+        ).toBeInstanceOf(MockTvShowMediaMetadata);
 
         runtime.syncQueue(syncItems.slice(0, 1), Number.NaN);
         expect(env.getInsertedQueueBatches()).toHaveLength(4);
 
+        // When idle (no active currentItemId), syncQueue MUST defer instead of inserting raw-UUID items
         env.setCurrentQueueItem(null);
-        env.setExistingQueueItems([{ itemId: 101 }, { itemId: 102 }]);
+        env.setExistingQueueItems([]);
         runtime.syncQueue(syncItems, 1);
-        expect(env.getRemovedQueueIdBatches()).toStrictEqual([
-            [11, 12],
-            [101, 102]
-        ]);
-        expect(env.getInsertedQueueBatches()).toHaveLength(5);
-        expect(env.getInsertedQueueBatches()[4]?.insertBefore).toBeUndefined();
+        expect(env.getInsertedQueueBatches()).toHaveLength(4);
+
+        // Flush deferred queue automatically once playerManager.load() resolves with currentItemId
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+            env.setCurrentQueueItem({ itemId: 777 });
+            env.setExistingQueueItems([{ itemId: 777 }]);
+
+            return Promise.resolve();
+        });
+        await runtime.loadMedia(createLoadSpec());
+        expect(env.getInsertedQueueBatches()).toHaveLength(6);
+        expect(env.getInsertedQueueBatches()[4]?.insertBefore).toBe(777);
         expect(
             env
                 .getInsertedQueueBatches()[4]
                 ?.items.map((item) => item.media?.contentId)
-        ).toStrictEqual([
-            'https://jf.example/Videos/1/stream.mp4',
-            'https://jf.example/Videos/2/stream.mp4',
-            'https://jf.example/Audio/3/stream.mp3'
-        ]);
-        expect(env.getInsertedQueueBatches()[4]?.items[0]).toBeInstanceOf(
-            MockQueueItem
-        );
+        ).toStrictEqual(['https://jf.example/Videos/1/stream.mp4']);
+        expect(env.getInsertedQueueBatches()[5]?.insertBefore).toBeUndefined();
         expect(
-            env.getInsertedQueueBatches()[4]?.items[1]?.media?.metadata
-        ).toBeInstanceOf(MockTvShowMediaMetadata);
+            env
+                .getInsertedQueueBatches()[5]
+                ?.items.map((item) => item.media?.contentId)
+        ).toStrictEqual(['https://jf.example/Audio/3/stream.mp3']);
 
-        env.setExistingQueueItems([]);
-        runtime.syncQueue(syncItems, 0);
-        expect(env.getRemovedQueueIdBatches()).toHaveLength(2);
+        // Subsequent PLAYER_LOAD_COMPLETE is a no-op once already flushed
+        const errorTrace: string[] = [];
+        const onError = vi.fn(() => {
+            errorTrace.push(
+                `onError:removed=${env.getRemovedQueueIdBatches().length}`
+            );
+        });
+        const unsubscribe = runtime.subscribePlayerEvents({
+            onBuffering: vi.fn(),
+            onError,
+            onLoadComplete: vi.fn(),
+            onMediaFinished: vi.fn(),
+            onPaused: vi.fn(),
+            onPlaying: vi.fn(),
+            onTimeUpdate: vi.fn()
+        });
+
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
         expect(env.getInsertedQueueBatches()).toHaveLength(6);
 
+        // If loadMedia resolves before CAF populates currentItemId, PLAYER_LOAD_COMPLETE flushes pendingQueueSync
+        env.setCurrentQueueItem(null);
+        runtime.syncQueue(syncItems, 1);
+        await runtime.loadMedia(createLoadSpec());
+        expect(env.getInsertedQueueBatches()).toHaveLength(6);
+
+        env.setCurrentQueueItem({ itemId: 888 });
+        env.setExistingQueueItems([{ itemId: 888 }]);
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+        expect(env.getInsertedQueueBatches()).toHaveLength(8);
+        expect(env.getInsertedQueueBatches()[6]?.insertBefore).toBe(888);
+        expect(env.getInsertedQueueBatches()[7]?.insertBefore).toBeUndefined();
+
+        // Non-recoverable ERROR clears pendingQueueSync and non-current placeholders BEFORE invoking callbacks.onError
+        env.setCurrentQueueItem(null);
+        runtime.syncQueue(syncItems, 1);
+        env.setCurrentQueueItem({ itemId: 888 });
+        env.setExistingQueueItems([
+            { itemId: 887 },
+            { itemId: 888 },
+            { itemId: 889 }
+        ]);
+        // Recoverable error preserves placeholders and pendingQueueSync
+        env.dispatchPlayerEvent('ERROR', {
+            detailedErrorCode: 104,
+            severity: 1
+        });
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(1);
+
+        env.dispatchPlayerEvent('ERROR', {
+            detailedErrorCode: 905,
+            severity: 2
+        });
+        expect(env.getRemovedQueueIdBatches()).toStrictEqual([
+            [11, 12],
+            [887, 889]
+        ]);
+        expect(errorTrace).toStrictEqual([
+            'onError:removed=1',
+            'onError:removed=2'
+        ]);
+
+        // Pending sync was cancelled by non-recoverable error so PLAYER_LOAD_COMPLETE does not resurrect it
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+        expect(env.getInsertedQueueBatches()).toHaveLength(8);
+
+        // stop() cancels pendingQueueSync and removes ALL queue items (including current)
+        env.setCurrentQueueItem(null);
+        runtime.syncQueue(syncItems, 1);
+        env.setCurrentQueueItem({ itemId: 888 });
+        env.setExistingQueueItems([{ itemId: 888 }, { itemId: 890 }]);
+        runtime.stop();
+        expect(env.getRemovedQueueIdBatches()).toStrictEqual([
+            [11, 12],
+            [887, 889],
+            [888, 890]
+        ]);
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+        expect(env.getInsertedQueueBatches()).toHaveLength(8);
+
+        // Clearing queue with empty items removes existing items and cancels any pending sync
+        env.setCurrentQueueItem(null);
+        runtime.syncQueue(syncItems, 1);
         env.setExistingQueueItems([{ itemId: 101 }, { itemId: 102 }]);
         runtime.syncQueue([], 0);
         expect(env.getRemovedQueueIdBatches()).toStrictEqual([
             [11, 12],
-            [101, 102],
+            [887, 889],
+            [888, 890],
             [101, 102]
         ]);
-        expect(env.getInsertedQueueBatches()).toHaveLength(6);
+        env.setCurrentQueueItem({ itemId: 900 });
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+        expect(env.getInsertedQueueBatches()).toHaveLength(8);
 
         env.setExistingQueueItems([]);
         runtime.syncQueue([], 0);
-        expect(env.getRemovedQueueIdBatches()).toHaveLength(3);
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(4);
+
+        unsubscribe();
 
         // Regression test: inserted QueueItems must NEVER carry itemId so CAF InsertQueueItems assigns IDs
         // without failing with INVALID_REQUEST INVALID_PARAMS ("Item contains an itemId at index: 0")
@@ -4010,7 +4265,382 @@ describe('createCafRuntime', () => {
             for (const inserted of batch.items) {
                 expect(inserted.receivedArgs).toStrictEqual([]);
                 expect(inserted.itemId).toBeUndefined();
+                expect(inserted.autoplay).toBe(false);
+                expect(inserted.media?.customData).toStrictEqual({
+                    jellyfinQueuePlaceholder: true
+                });
             }
         }
+    });
+
+    test('defers queue sync while loadMedia is in-flight, isolates rapid load races, cleans up standalone load failures, and catches QueueManager errors safely', async () => {
+        /**
+         * Create a manually controlled deferred promise for deterministic async load-race tests.
+         * @returns Deferred promise handle with resolve and reject triggers.
+         */
+        function createDeferred(): {
+            readonly promise: Promise<void>;
+            readonly reject: (error: Error) => void;
+            readonly resolve: () => void;
+        } {
+            let rejectFn: (error: Error) => void = (): void => undefined;
+            let resolveFn: () => void = (): void => undefined;
+            const promise = new Promise<void>((resolve, reject) => {
+                resolveFn = resolve;
+                rejectFn = reject;
+            });
+
+            return {
+                promise,
+                reject: (error: Error): void => {
+                    rejectFn(error);
+                },
+                resolve: (): void => {
+                    resolveFn();
+                }
+            };
+        }
+
+        const env = installMockCaf();
+        const runtime = createCafRuntime();
+        const video = installMockNativeVideo({
+            currentTime: 42,
+            paused: false,
+            readyState: 4
+        });
+        const onLoadComplete = vi.fn();
+        const onPlaying = vi.fn();
+        const unsubscribe = runtime.subscribePlayerEvents({
+            onBuffering: vi.fn(),
+            onError: vi.fn(),
+            onLoadComplete,
+            onMediaFinished: vi.fn(),
+            onPaused: vi.fn(),
+            onPlaying,
+            onTimeUpdate: vi.fn()
+        });
+
+        const queueA: readonly CastQueueSyncItem[] = [
+            {
+                contentId: 'https://jf.example/Videos/a1/stream.mp4',
+                contentType: 'video/mp4',
+                itemId: 1,
+                metadata: { kind: 'movie', posterUrl: null, title: 'A1' }
+            },
+            {
+                contentId: 'https://jf.example/Videos/a2/stream.mp4',
+                contentType: 'video/mp4',
+                itemId: 2,
+                metadata: { kind: 'movie', posterUrl: null, title: 'A2' }
+            }
+        ];
+        const queueB: readonly CastQueueSyncItem[] = [
+            {
+                contentId: 'https://jf.example/Videos/b1/stream.mp4',
+                contentType: 'video/mp4',
+                itemId: 1,
+                metadata: { kind: 'movie', posterUrl: null, title: 'B1' }
+            },
+            {
+                contentId: 'https://jf.example/Videos/b2/stream.mp4',
+                contentType: 'video/mp4',
+                itemId: 2,
+                metadata: { kind: 'movie', posterUrl: null, title: 'B2' }
+            },
+            {
+                contentId: 'https://jf.example/Videos/b3/stream.mp4',
+                contentType: 'video/mp4',
+                itemId: 3,
+                metadata: { kind: 'movie', posterUrl: null, title: 'B3' }
+            }
+        ];
+
+        // 1. syncQueue() while loadMedia() is in-flight with a stale outgoing currentItemId defers instead of mutating outgoing queue
+        env.setCurrentQueueItem({ itemId: 100 });
+        env.setExistingQueueItems([{ itemId: 99 }, { itemId: 100 }]);
+
+        const firstLoadDeferred = createDeferred();
+
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+
+            return firstLoadDeferred.promise;
+        });
+
+        const firstLoadPromise = runtime.loadMedia(createLoadSpec());
+
+        // Outgoing currentItemId (100) is still present in CAF, but loadInFlight must force deferral
+        runtime.syncQueue(queueA, 0);
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(0);
+        expect(env.getInsertedQueueBatches()).toHaveLength(0);
+
+        // PLAYER_LOAD_COMPLETE arriving while loadInFlight is true must NOT flush onto stale outgoing item 100
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(0);
+        expect(env.getInsertedQueueBatches()).toHaveLength(0);
+        expect(onLoadComplete).toHaveBeenCalledTimes(1);
+
+        // Once loadMedia() resolves with the new itemId (200), deferred queueA flushes cleanly onto 200
+        env.setCurrentQueueItem({ itemId: 200 });
+        env.setExistingQueueItems([{ itemId: 200 }]);
+        firstLoadDeferred.resolve();
+        await firstLoadPromise;
+
+        expect(env.getInsertedQueueBatches()).toHaveLength(1);
+        expect(env.getInsertedQueueBatches()[0]?.insertBefore).toBeUndefined();
+        expect(
+            env
+                .getInsertedQueueBatches()[0]
+                ?.items.map((item) => item.media?.contentId)
+        ).toStrictEqual(['https://jf.example/Videos/a2/stream.mp4']);
+
+        // 2. syncQueue([], 0) while loadMedia() is in-flight clears pendingQueueSync WITHOUT mutating the outgoing queue
+        const emptyClearDeferred = createDeferred();
+
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+
+            return emptyClearDeferred.promise;
+        });
+        env.setCurrentQueueItem({ itemId: 200 });
+        env.setExistingQueueItems([{ itemId: 200 }, { itemId: 201 }]);
+
+        const emptyClearLoadPromise = runtime.loadMedia(createLoadSpec());
+
+        runtime.syncQueue(queueA, 0);
+        runtime.syncQueue([], 0);
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(0);
+        expect(env.getInsertedQueueBatches()).toHaveLength(1);
+
+        env.setCurrentQueueItem({ itemId: 250 });
+        env.setExistingQueueItems([{ itemId: 250 }]);
+        emptyClearDeferred.resolve();
+        await emptyClearLoadPromise;
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(0);
+        expect(env.getInsertedQueueBatches()).toHaveLength(1);
+
+        // 3. Rapid loadMedia(A) -> loadMedia(B): stale A rejecting after B starts MUST NOT clobber B's awaitingFirstFrame/awaitingMediaReset, placeholders, or pendingQueueSync
+        video.element.readyState = 4;
+        video.element.paused = false;
+        video.element.currentTime = 120;
+        env.setCurrentQueueItem({ itemId: 250 });
+        env.setExistingQueueItems([{ itemId: 250 }, { itemId: 251 }]);
+
+        const loadADeferred = createDeferred();
+        const loadBDeferred = createDeferred();
+
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+
+            return loadADeferred.promise;
+        });
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+
+            return loadBDeferred.promise;
+        });
+
+        const loadAPromise = runtime.loadMedia(createLoadSpec());
+        const loadBPromise = runtime.loadMedia(createLoadSpec());
+
+        runtime.syncQueue(queueB, 1);
+
+        // Reject stale A after B has started
+        loadADeferred.reject(new Error('Stale A aborted'));
+        await expect(loadAPromise).rejects.toThrow('Stale A aborted');
+
+        // Stale A rejection must NOT remove placeholders or disarm B's awaitingMediaReset/awaitingFirstFrame
+        expect(env.getRemovedQueueIdBatches()).toHaveLength(0);
+        expect(env.getInsertedQueueBatches()).toHaveLength(1);
+
+        // Stale outgoing native playing event before loadstart is STILL blocked because B's awaitingMediaReset survived A's rejection
+        const playingCountBeforeB = onPlaying.mock.calls.length;
+
+        video.dispatch('playing');
+        expect(onPlaying).toHaveBeenCalledTimes(playingCountBeforeB);
+
+        // B's new media resets and plays -> B's awaitingFirstFrame survived A's rejection and promotes immediately
+        video.dispatch('loadstart');
+        video.element.readyState = 3;
+        video.element.currentTime = 0.2;
+        video.element.paused = false;
+        video.dispatch('playing');
+        expect(onPlaying).toHaveBeenCalledTimes(playingCountBeforeB + 1);
+
+        // Resolving B flushes B's preserved pendingQueueSync onto B's itemId (300)
+        env.setCurrentQueueItem({ itemId: 300 });
+        env.setExistingQueueItems([{ itemId: 300 }]);
+        loadBDeferred.resolve();
+        await loadBPromise;
+
+        expect(env.getInsertedQueueBatches()).toHaveLength(3);
+        expect(env.getInsertedQueueBatches()[1]?.insertBefore).toBe(300);
+        expect(
+            env
+                .getInsertedQueueBatches()[1]
+                ?.items.map((item) => item.media?.contentId)
+        ).toStrictEqual(['https://jf.example/Videos/b1/stream.mp4']);
+        expect(env.getInsertedQueueBatches()[2]?.insertBefore).toBeUndefined();
+        expect(
+            env
+                .getInsertedQueueBatches()[2]
+                ?.items.map((item) => item.media?.contentId)
+        ).toStrictEqual(['https://jf.example/Videos/b3/stream.mp4']);
+
+        // 4. Rapid loadMedia(A) -> loadMedia(B): stale A resolving after B starts MUST NOT clear loadInFlight or flush B's pendingQueueSync prematurely
+        const staleADeferred = createDeferred();
+        const freshBDeferred = createDeferred();
+
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+
+            return staleADeferred.promise;
+        });
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+
+            return freshBDeferred.promise;
+        });
+
+        env.setCurrentQueueItem({ itemId: 300 });
+        env.setExistingQueueItems([{ itemId: 300 }]);
+
+        const staleAPromise = runtime.loadMedia(createLoadSpec());
+        const freshBPromise = runtime.loadMedia(createLoadSpec());
+
+        runtime.syncQueue(queueA, 0);
+
+        // Stale A resolves while B is still in flight -> must NOT flush queueA onto stale 300
+        staleADeferred.resolve();
+        await staleAPromise;
+        expect(env.getInsertedQueueBatches()).toHaveLength(3);
+
+        // Fresh B resolves with itemId 400 -> now queueA flushes onto 400
+        env.setCurrentQueueItem({ itemId: 400 });
+        env.setExistingQueueItems([{ itemId: 400 }]);
+        freshBDeferred.resolve();
+        await freshBPromise;
+        expect(env.getInsertedQueueBatches()).toHaveLength(4);
+        expect(
+            env
+                .getInsertedQueueBatches()[3]
+                ?.items.map((item) => item.media?.contentId)
+        ).toStrictEqual(['https://jf.example/Videos/a2/stream.mp4']);
+
+        // 5. Standalone loadMedia() rejection clears pendingQueueSync AND non-current placeholders so nothing leaks to a future load
+        const standaloneDeferred = createDeferred();
+
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+
+            return standaloneDeferred.promise;
+        });
+        env.setCurrentQueueItem({ itemId: 400 });
+        env.setExistingQueueItems([
+            { itemId: 399 },
+            { itemId: 400 },
+            { itemId: 401 }
+        ]);
+
+        const standalonePromise = runtime.loadMedia(createLoadSpec());
+
+        runtime.syncQueue(queueB, 1);
+        standaloneDeferred.reject(new Error('Standalone CAF load failure'));
+        await expect(standalonePromise).rejects.toThrow(
+            'Standalone CAF load failure'
+        );
+
+        expect(env.getRemovedQueueIdBatches()).toStrictEqual([[399, 401]]);
+
+        // Future loadMedia() resolving must NOT inherit the rejected load's pendingQueueSync
+        env.setCurrentQueueItem({ itemId: 500 });
+        env.setExistingQueueItems([{ itemId: 500 }]);
+        await runtime.loadMedia(createLoadSpec());
+        expect(env.getInsertedQueueBatches()).toHaveLength(4);
+
+        // 6. stop() invalidates an in-flight loadMedia() so late settlement never flushes stale queues
+        const stoppedLoadDeferred = createDeferred();
+
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+
+            return stoppedLoadDeferred.promise;
+        });
+        env.setCurrentQueueItem({ itemId: 500 });
+        env.setExistingQueueItems([{ itemId: 500 }, { itemId: 501 }]);
+
+        const stoppedLoadPromise = runtime.loadMedia(createLoadSpec());
+
+        runtime.syncQueue(queueA, 0);
+        runtime.stop();
+        expect(env.getRemovedQueueIdBatches()).toStrictEqual([
+            [399, 401],
+            [500, 501]
+        ]);
+
+        env.setCurrentQueueItem({ itemId: 550 });
+        env.setExistingQueueItems([{ itemId: 550 }]);
+        stoppedLoadDeferred.resolve();
+        await stoppedLoadPromise;
+        expect(env.getInsertedQueueBatches()).toHaveLength(4);
+
+        // 7. QueueManager throwing or returning non-array / non-record getItems() NEVER throws out of syncQueue(), rejects loadMedia(), or aborts onLoadComplete
+        env.setQueueItemsProvider(() => null);
+        env.setCurrentQueueItem({ itemId: 600 });
+        expect(() => {
+            runtime.syncQueue(queueA, 0);
+        }).not.toThrow();
+        expect(env.getInsertedQueueBatches()).toHaveLength(5);
+
+        env.setQueueItemsProvider(() => [
+            null,
+            { itemId: undefined },
+            { itemId: 599 },
+            { itemId: 600 }
+        ]);
+        runtime.syncQueue(queueA, 0);
+        expect(env.getRemovedQueueIdBatches().at(-1)).toStrictEqual([599]);
+        env.setQueueItemsProvider(null);
+
+        env.setQueueManagerError(new Error('QueueManager crashed'));
+        expect(() => {
+            runtime.syncQueue(queueA, 0);
+        }).not.toThrow();
+
+        // Defer a sync while in-flight, then make QueueManager throw during loadMedia() flush -> loadMedia() still resolves cleanly
+        const throwingFlushDeferred = createDeferred();
+
+        env.mocks.load.mockImplementationOnce((request) => {
+            env.getLoadedRequests().push(request);
+
+            return throwingFlushDeferred.promise;
+        });
+        env.setQueueManagerError(null);
+
+        const throwingFlushPromise = runtime.loadMedia(createLoadSpec());
+
+        runtime.syncQueue(queueA, 0);
+        env.setQueueManagerError(new Error('QueueManager threw on flush'));
+        throwingFlushDeferred.resolve();
+        await expect(throwingFlushPromise).resolves.toBeUndefined();
+
+        // PLAYER_LOAD_COMPLETE when QueueManager throws inside flushPendingQueueSync still promotes video playback AND invokes callbacks.onLoadComplete
+        const loadCompleteCountBefore = onLoadComplete.mock.calls.length;
+        const playingCountBeforeErrorFlush = onPlaying.mock.calls.length;
+
+        video.element.readyState = 4;
+        video.element.paused = false;
+        video.element.currentTime = 1.5;
+        env.dispatchPlayerEvent('PLAYER_LOAD_COMPLETE');
+
+        expect(onPlaying).toHaveBeenCalledTimes(
+            playingCountBeforeErrorFlush + 1
+        );
+        expect(onLoadComplete).toHaveBeenCalledTimes(
+            loadCompleteCountBefore + 1
+        );
+
+        env.setQueueManagerError(null);
+        unsubscribe();
     });
 });
