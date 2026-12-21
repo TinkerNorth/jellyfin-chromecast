@@ -1,5 +1,5 @@
-import type { MediaSegmentDto, MediaSegmentType } from '../jellyfin/types';
 import { type SupportedLocale, t } from './i18n';
+import type { MediaSegmentDto, MediaSegmentType } from './jellyfinTypes';
 import { ticksToSeconds } from './mediaSource';
 
 export interface SegmentPreferences {
@@ -38,7 +38,7 @@ const SKIPPABLE_TYPES = new Set<MediaSegmentType>([
 export function normalizeMediaSegments(
     items: readonly MediaSegmentDto[] | null | undefined
 ): readonly MediaSegment[] {
-    if (!items || items.length === 0) {
+    if (items === null || items === undefined || items.length === 0) {
         return Object.freeze([]);
     }
 
@@ -48,7 +48,7 @@ export function normalizeMediaSegments(
         const startSec = ticksToSeconds(entry.StartTicks);
         const endSec = ticksToSeconds(entry.EndTicks);
 
-        if (endSec <= startSec || !entry.Id) {
+        if (endSec <= startSec || entry.Id.length === 0) {
             continue;
         }
 
@@ -113,7 +113,7 @@ export function formatSegmentSkipLabel(
             return t('skippedPreview', locale);
         case 'Outro':
             return t('skipOutro', locale);
-        default:
+        case 'Unknown':
             return 'Skipped Segment';
     }
 }
@@ -158,7 +158,7 @@ export function evaluateMediaSegments(
             skippableSegment ??= segment;
 
             if (
-                !autoSkipSegment &&
+                autoSkipSegment === null &&
                 shouldAutoSkip(segment, prefs) &&
                 !skippedIds.includes(segment.id)
             ) {

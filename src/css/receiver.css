@@ -241,13 +241,11 @@ body.is-shutting-down::after {
     100% {
         transform: scale(0.92);
         opacity: 0.78;
-        filter: drop-shadow(0 0 6px rgb(136 192 208 / 35%));
     }
 
     50% {
         transform: scale(1.07);
         opacity: 1;
-        filter: drop-shadow(0 0 14px rgb(136 192 208 / 85%));
     }
 }
 
@@ -269,22 +267,17 @@ body.is-shutting-down::after {
     18% {
         transform: scale(1.1);
         opacity: 1;
-        filter: drop-shadow(0 0 10px rgb(170 92 195 / 85%))
-            drop-shadow(0 0 5px rgb(0 164 220 / 65%));
     }
 
     45%,
     78% {
         transform: scale(0.92);
         opacity: 0.56;
-        filter: drop-shadow(0 0 3px rgb(0 164 220 / 20%));
     }
 
     100% {
         transform: scale(1.1);
         opacity: 1;
-        filter: drop-shadow(0 0 10px rgb(170 92 195 / 85%))
-            drop-shadow(0 0 5px rgb(0 164 220 / 65%));
     }
 }
 
@@ -293,27 +286,24 @@ body.is-shutting-down::after {
     28% {
         transform: scale(0.92);
         opacity: 0.56;
-        filter: drop-shadow(0 0 3px rgb(136 192 208 / 20%));
     }
 
     50%,
     68% {
         transform: scale(1.1);
         opacity: 1;
-        filter: drop-shadow(0 0 11px rgb(136 192 208 / 90%));
     }
 
     95%,
     100% {
         transform: scale(0.92);
         opacity: 0.56;
-        filter: drop-shadow(0 0 3px rgb(136 192 208 / 20%));
     }
 }
 
 @keyframes tn-relay-beam {
     0% {
-        left: -45%;
+        transform: translateX(-105%);
         opacity: 0.2;
     }
 
@@ -322,12 +312,12 @@ body.is-shutting-down::after {
     }
 
     48% {
-        left: 100%;
+        transform: translateX(215%);
         opacity: 0.2;
     }
 
     52% {
-        left: 100%;
+        transform: translateX(215%);
         opacity: 0.2;
     }
 
@@ -337,7 +327,7 @@ body.is-shutting-down::after {
 
     98%,
     100% {
-        left: -45%;
+        transform: translateX(-105%);
         opacity: 0.2;
     }
 }
@@ -444,6 +434,18 @@ body.is-shutting-down::after {
 }
 
 @keyframes lyric-roll-up {
+    from {
+        opacity: 0.25;
+        transform: translateY(10px);
+    }
+
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+@keyframes lyric-roll-up-alt {
     from {
         opacity: 0.25;
         transform: translateY(10px);
@@ -707,7 +709,6 @@ body.hud-bottom-active > #subtitle-canvas {
     width: clamp(36px, 3.6vw, 68px);
     height: clamp(36px, 3.6vw, 68px);
     flex-shrink: 0;
-    filter: drop-shadow(0 0 8px rgb(136 192 208 / 35%));
     animation: tn-spin 0.9s linear infinite;
 }
 
@@ -821,8 +822,7 @@ body.hud-bottom-active > #subtitle-canvas {
 
 .tn-loader-relay-beam {
     position: absolute;
-    top: 0;
-    bottom: 0;
+    inset: 0 auto 0 0;
     width: 48%;
     border-radius: 9999px;
     background: linear-gradient(
@@ -2354,6 +2354,10 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     animation: lyric-roll-up 280ms var(--tn-ease-out);
 }
 
+.lyricActive.lyric-enter-alt {
+    animation: lyric-roll-up-alt 280ms var(--tn-ease-out);
+}
+
 .musicLyrics.is-large-lyrics {
     gap: 14px;
     min-height: 9.5vw;
@@ -2526,7 +2530,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     width: 100%;
     height: 100%;
     object-fit: contain;
-    filter: drop-shadow(0 12px 48px rgb(0 0 0 / 65%));
+    filter: drop-shadow(0 6px 16px rgb(0 0 0 / 48%));
     opacity: 0;
     transition: opacity 900ms cubic-bezier(0.4, 0, 0.2, 1);
 }
@@ -3358,6 +3362,10 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
 .pauseHud.is-dimmed .pauseBottomScrim,
 .pauseHud.is-dimmed .pauseBottomBar {
     opacity: 0;
+}
+
+.pauseHud:not(.is-dimmed) .pauseDimmerInner {
+    animation: none;
 }
 
 .pauseHud.is-dimmed .pauseDimmer {
@@ -4262,7 +4270,6 @@ body.music .musicVisualizer.is-hidden {
 
 .musicContent.is-paused .musicEqBar,
 .musicVisualizer.is-paused .musicEqBar,
-body.music.paused .musicEqBar,
 body.music.is-paused .musicEqBar {
     animation-play-state: paused;
 }
@@ -4282,6 +4289,13 @@ body.waiting:not(.is-branded-idle) > #waiting-container {
     transition:
         opacity 420ms var(--tn-ease-out),
         visibility 0s linear 0s;
+}
+
+body.waiting:not(.is-branded-idle) > #boot-stage,
+body.waiting.is-branded-idle > #waiting-container-backdrop,
+body.waiting.is-branded-idle > #waiting-backdrop-alt,
+body.waiting.is-branded-idle > #waiting-container {
+    display: none;
 }
 
 body.loading > #loading-overlay {
@@ -4355,7 +4369,7 @@ body.waiting.is-branded-idle .waitingBrandedInner {
 body.waiting.is-branded-idle .waitingMeta {
     opacity: 0;
     visibility: hidden;
-    animation-play-state: paused;
+    animation: none;
 }
 
 /* Corner Lockup visibility rules (hidden on boot, branded idle, clean video, serene photo, dimmed pause) */
@@ -4384,6 +4398,10 @@ body.playback.is-paused:not(.is-dimmed) .cornerLockup {
 body.is-ambient-minimal #waiting-description,
 body.is-ambient-minimal #waiting-label {
     display: none;
+}
+
+body.waiting.is-ambient-minimal .waitingMeta {
+    animation: none;
 }
 
 body.waiting.is-ambient-minimal:not(.is-branded-idle) .cornerLockup,
@@ -4461,7 +4479,13 @@ body.is-lite .tn-lockup-centered::before {
 body.is-lite .musicBackdrop,
 body.is-lite .audiobookBackdrop,
 body.is-lite .photoBgLayer {
+    inset: 0;
     filter: brightness(0.28);
+    transform: none;
+}
+
+body.is-lite .photoFgLayer {
+    filter: none;
 }
 
 body.is-lite > #waiting-container-backdrop.backdropActive,
@@ -4482,7 +4506,6 @@ body.is-touch .segmentToast {
     font-size: clamp(15px, 1.5vw, 24px);
 }
 
-body.is-touch.paused:not(.is-dimmed) #touch-controls,
 body.is-touch.playback.is-paused:not(.is-dimmed) #touch-controls {
     display: flex;
 }
@@ -4529,6 +4552,7 @@ body.is-dpad .upNextOverlay {
     .liveTvBar,
     .waitingClock,
     .lyricActive.lyric-enter,
+    .lyricActive.lyric-enter-alt,
     .musicEqBar,
     .tn-loader-shimmer-bar,
     .tn-loader-ring,

@@ -1,5 +1,8 @@
 import { t, type SupportedLocale } from './i18n';
-import { classifyServerAddress } from './networkDiagnostics';
+import {
+    classifyServerAddress,
+    type ServerAddressDiagnostics
+} from './networkDiagnostics';
 
 export interface ResolutionFailureInput {
     readonly errorCode: string;
@@ -63,14 +66,14 @@ export function formatResolutionFailureBanner(
         return `Jellyfin request failed (HTTP ${input.httpStatus}).`;
     }
 
-    if (input.isTimeout || input.isConnectionError) {
+    if (input.isTimeout === true || input.isConnectionError) {
         const diag = classifyServerAddress(input.serverAddress ?? '');
 
         if (diag.isLoopback) {
             return 'Cannot reach localhost from Chromecast. Connect using your server LAN IP or domain.';
         }
 
-        if (input.isTimeout) {
+        if (input.isTimeout === true) {
             return 'Timed out connecting to Jellyfin. Verify the server is reachable from your Chromecast.';
         }
 
@@ -99,7 +102,40 @@ export function formatResolutionFailureBanner(
  * @returns Compact technical code string.
  */
 function formatHttpTechCode(httpStatus: number, code: string): string {
-    return code ? `HTTP ${httpStatus} · ${code}` : `HTTP ${httpStatus}`;
+    return code.length > 0
+        ? `HTTP ${httpStatus} · ${code}`
+        : `HTTP ${httpStatus}`;
+}
+
+/**
+ * Resolve living-room guidance text for a network or connection error.
+ * @param diag - Classified server address diagnostics.
+ * @param isExhausted - True when all automatic reconnect retries are exhausted.
+ * @param locale - Target SupportedLocale.
+ * @returns Actionable network guidance message.
+ */
+function resolveNetworkGuidance(
+    diag: ServerAddressDiagnostics,
+    isExhausted: boolean,
+    locale: SupportedLocale
+): string {
+    if (isExhausted) {
+        return t('errNetworkExhausted', locale);
+    }
+
+    if (diag.isLoopback) {
+        return "Chromecast can't reach localhost. Connect using your server's LAN IP or domain.";
+    }
+
+    if (diag.isLocalOnlyHostname) {
+        return "Chromecast can't look up local hostnames. Try your server's LAN IP or public domain.";
+    }
+
+    if (diag.isHttps) {
+        return 'Secure connection failed. Check that your server uses a publicly trusted HTTPS certificate.';
+    }
+
+    return 'Check that your Jellyfin server is online and on the same network.';
 }
 
 /**
@@ -124,12 +160,16 @@ function finalizeRecoveryError(
             : {}),
         guidance: core.guidance,
         headline: core.headline,
-        ...(input.itemTitle ? { itemTitle: input.itemTitle } : {}),
+        ...(input.itemTitle !== undefined && input.itemTitle.length > 0
+            ? { itemTitle: input.itemTitle }
+            : {}),
         kind: core.kind,
         ...(input.maxRetries !== undefined
             ? { maxRetries: input.maxRetries }
             : {}),
-        ...(input.nextItemTitle ? { nextItemTitle: input.nextItemTitle } : {}),
+        ...(input.nextItemTitle !== undefined && input.nextItemTitle.length > 0
+            ? { nextItemTitle: input.nextItemTitle }
+            : {}),
         ...(input.nextRetryAtMs !== undefined
             ? { nextRetryAtMs: input.nextRetryAtMs }
             : {}),
@@ -139,8 +179,93 @@ function finalizeRecoveryError(
         ...(input.skipNextAtMs !== undefined
             ? { skipNextAtMs: input.skipNextAtMs }
             : {}),
-        ...(core.steps ? { steps: core.steps } : {}),
+        ...(core.steps !== undefined ? { steps: core.steps } : {}),
         techCode: core.techCode
+    });
+}
+
+/**
+ * Build a RecoveryErrorState for HTTP status failures (401/403 auth, 404 not found, 5xx server, or generic HTTP).
+ * @param input - Structured error input context.
+ * @param httpStatus - Numeric HTTP status code.
+ * @param code - Trimmed error code string.
+ * @param locale - Active SupportedLocale.
+ * @returns Frozen RecoveryErrorState.
+ */
+function buildHttpRecoveryError(
+    input: StructuredErrorInput,
+    httpStatus: number,
+    code: string,
+    locale: SupportedLocale
+): RecoveryErrorState {
+    if (httpStatus === 401 || httpStatus === 403) {
+        const step1 = t('errAuthStep1', locale);
+        const step2 = t('errAuthStep2', locale);
+
+        return finalizeRecoveryError(input, {
+            guidance: step2,
+            headline: t(
+                httpStatus === 403
+                    ? 'errAuthForbiddenHeadline'
+                    : 'errAuthExpiredHeadline',
+                locale
+            ),
+            kind: 'auth',
+            steps: Object.freeze([step1, step2]),
+            techCode: formatHttpTechCode(httpStatus, code)
+        });
+    }
+
+    if (httpStatus === 404) {
+        return finalizeRecoveryError(input, {
+            guidance: t('errNotFoundBody', locale),
+            headline: t('errNotFoundHeadline', locale),
+            kind: 'not_found',
+            techCode: formatHttpTechCode(404, code)
+        });
+    }
+
+    return finalizeRecoveryError(input, {
+        guidance: t('errFatalGuidance', locale),
+        headline: t(
+            httpStatus >= 500 ? 'errServerHeadline' : 'errFatalHeadline',
+            locale
+        ),
+        kind: 'fatal',
+        techCode: formatHttpTechCode(httpStatus, code)
+    });
+}
+
+/**
+ * Build a RecoveryErrorState for connection or timeout failures.
+ * @param input - Structured error input context.
+ * @param code - Trimmed error code string.
+ * @param locale - Active SupportedLocale.
+ * @returns Frozen RecoveryErrorState.
+ */
+function buildNetworkRecoveryError(
+    input: StructuredErrorInput,
+    code: string,
+    locale: SupportedLocale
+): RecoveryErrorState {
+    const diag = classifyServerAddress(input.serverAddress ?? '');
+    const isExhausted =
+        input.maxRetries !== undefined &&
+        input.retryAttempt !== undefined &&
+        input.retryAttempt >= input.maxRetries &&
+        input.nextRetryAtMs === undefined;
+    const netCode =
+        code.length > 0
+            ? code
+            : input.isTimeout === true
+              ? 'Timeout'
+              : 'ConnectionError';
+
+    return finalizeRecoveryError(input, {
+        guidance: resolveNetworkGuidance(diag, isExhausted, locale),
+        headline: t('errNetworkHeadline', locale),
+        kind: 'network',
+        techCode: diag.isValid ? `${diag.hostname} · ${netCode}` : netCode
     });
 }
 
@@ -155,100 +280,29 @@ export function buildStructuredRecoveryError(
     const locale = input.locale ?? 'en';
     const code = input.errorCode.trim();
 
-    if (input.httpStatus === 401 || input.httpStatus === 403) {
-        const step1 = t('errAuthStep1', locale);
-        const step2 = t('errAuthStep2', locale);
-
-        return finalizeRecoveryError(input, {
-            guidance: step2,
-            headline: t(
-                input.httpStatus === 403
-                    ? 'errAuthForbiddenHeadline'
-                    : 'errAuthExpiredHeadline',
-                locale
-            ),
-            kind: 'auth',
-            steps: Object.freeze([step1, step2]),
-            techCode: formatHttpTechCode(input.httpStatus, code)
-        });
+    if (input.httpStatus !== undefined) {
+        return buildHttpRecoveryError(input, input.httpStatus, code, locale);
     }
 
-    if (
-        input.httpStatus === 404 ||
-        code === 'NoCompatibleStream' ||
-        code === 'NO_PLAYABLE_SOURCE'
-    ) {
+    if (code === 'NoCompatibleStream' || code === 'NO_PLAYABLE_SOURCE') {
         return finalizeRecoveryError(input, {
-            guidance: t(
-                input.httpStatus === 404
-                    ? 'errNotFoundBody'
-                    : 'errNoStreamBody',
-                locale
-            ),
+            guidance: t('errNoStreamBody', locale),
             headline: t('errNotFoundHeadline', locale),
             kind: 'not_found',
-            techCode:
-                input.httpStatus === 404 ? formatHttpTechCode(404, code) : code
+            techCode: code
         });
     }
 
-    if (input.httpStatus !== undefined) {
-        return finalizeRecoveryError(input, {
-            guidance: t('errFatalGuidance', locale),
-            headline: t(
-                input.httpStatus >= 500
-                    ? 'errServerHeadline'
-                    : 'errFatalHeadline',
-                locale
-            ),
-            kind: 'fatal',
-            techCode: formatHttpTechCode(input.httpStatus, code)
-        });
+    if (input.isConnectionError === true || input.isTimeout === true) {
+        return buildNetworkRecoveryError(input, code, locale);
     }
 
-    if (input.isConnectionError || input.isTimeout) {
-        const diag = classifyServerAddress(input.serverAddress ?? '');
-        const isExhausted =
-            input.maxRetries !== undefined &&
-            input.retryAttempt !== undefined &&
-            input.retryAttempt >= input.maxRetries &&
-            input.nextRetryAtMs === undefined;
-
-        let guidance: string;
-
-        if (isExhausted) {
-            guidance = t('errNetworkExhausted', locale);
-        } else if (diag.isLoopback) {
-            guidance =
-                "Chromecast can't reach localhost. Connect using your server's LAN IP or domain.";
-        } else if (diag.isLocalOnlyHostname) {
-            guidance =
-                "Chromecast can't look up local hostnames. Try your server's LAN IP or public domain.";
-        } else if (diag.isHttps) {
-            guidance =
-                'Secure connection failed. Check that your server uses a publicly trusted HTTPS certificate.';
-        } else {
-            guidance =
-                'Check that your Jellyfin server is online and on the same network.';
-        }
-
-        const netCode =
-            code || (input.isTimeout ? 'Timeout' : 'ConnectionError');
-
-        return finalizeRecoveryError(input, {
-            guidance,
-            headline: t('errNetworkHeadline', locale),
-            kind: 'network',
-            techCode: diag.isValid ? `${diag.hostname} · ${netCode}` : netCode
-        });
-    }
-
-    if (input.isStall || code === 'PlaybackStalled') {
+    if (input.isStall === true || code === 'PlaybackStalled') {
         return finalizeRecoveryError(input, {
             guidance: t('errFatalGuidance', locale),
             headline: t('errStallHeadline', locale),
             kind: 'fatal',
-            techCode: code || 'PlaybackStalled'
+            techCode: code.length > 0 ? code : 'PlaybackStalled'
         });
     }
 
@@ -256,6 +310,6 @@ export function buildStructuredRecoveryError(
         guidance: t('errFatalGuidance', locale),
         headline: t('errFatalHeadline', locale),
         kind: 'fatal',
-        techCode: code || 'MediaError'
+        techCode: code.length > 0 ? code : 'MediaError'
     });
 }

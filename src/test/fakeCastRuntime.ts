@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { RawDeviceCapabilities } from '../cast/capabilityProbe';
 import type {
     CastAuthHeaderProvider,
     CastBufferProfile,
@@ -13,6 +12,8 @@ import type {
     CastTextTrackInfo,
     PlaybackTelemetry
 } from '../cast/types';
+import type { RawDeviceCapabilities } from '../domain/capabilities';
+import { matchesLanguageTag, normalizeLanguageTag } from '../domain/guards';
 import type { MediaLoadSpec, SessionTransferState } from '../domain/metadata';
 import type { BusMessage } from '../domain/state';
 import type { TextTrackStyleSpec } from '../domain/subtitles';
@@ -41,41 +42,6 @@ export interface FakeAudioTrackFixture {
 
 const MAX_PLAYBACK_RATE = 2;
 const MIN_PLAYBACK_RATE = 0.5;
-
-/**
- * Normalize an RFC 5646 language tag for prefix matching.
- * @param language - Candidate language string.
- * @returns Lowercase hyphenated tag or empty string.
- */
-function normalizeLanguageTag(language: string | null | undefined): string {
-    return language ? language.trim().toLowerCase().replace(/_/g, '-') : '';
-}
-
-/**
- * Compare a fixture track language against a normalized RFC 5646 language prefix.
- * @param trackLanguage - Track language tag.
- * @param targetLanguage - Normalized target tag.
- * @returns True when tags match exactly or by RFC 5646 prefix.
- */
-function matchesLanguageTag(
-    trackLanguage: string | undefined,
-    targetLanguage: string
-): boolean {
-    const track = normalizeLanguageTag(trackLanguage);
-
-    if (!track) {
-        return false;
-    }
-
-    if (track === targetLanguage) {
-        return true;
-    }
-
-    return (
-        track.startsWith(`${targetLanguage}-`) ||
-        targetLanguage.startsWith(`${track}-`)
-    );
-}
 
 /**
  * Strongly typed in-memory implementation of CastRuntimePort for unit and integration tests.
@@ -313,7 +279,9 @@ export class FakeCastRuntime implements CastRuntimePort {
         for (const sub of [...this.playerSubscribers]) {
             sub.onError({
                 currentMediaTimeSec: this.currentTimeSec,
-                detailedErrorCode,
+                ...(detailedErrorCode !== undefined
+                    ? { detailedErrorCode }
+                    : {}),
                 recoverable
             });
         }
@@ -422,7 +390,7 @@ export class FakeCastRuntime implements CastRuntimePort {
     ): () => void {
         let bucket = this.customListeners.get(namespace);
 
-        if (!bucket) {
+        if (bucket === undefined) {
             bucket = new Set();
             this.customListeners.set(namespace, bucket);
         }
@@ -452,7 +420,7 @@ export class FakeCastRuntime implements CastRuntimePort {
             (track) => track.trackId === trackId
         );
 
-        if (byId) {
+        if (byId !== undefined) {
             this.activeAudioTrackId = byId.trackId;
 
             return true;
@@ -460,12 +428,12 @@ export class FakeCastRuntime implements CastRuntimePort {
 
         const normalizedLanguage = normalizeLanguageTag(language);
 
-        if (normalizedLanguage) {
+        if (normalizedLanguage.length > 0) {
             const byLanguage = this.availableAudioTracks.find((track) =>
                 matchesLanguageTag(track.language, normalizedLanguage)
             );
 
-            if (byLanguage) {
+            if (byLanguage !== undefined) {
                 this.activeAudioTrackId = byLanguage.trackId;
 
                 return true;
@@ -514,7 +482,11 @@ export class FakeCastRuntime implements CastRuntimePort {
         }
 
         if (mimeType === 'video/mp4') {
-            return !codecs || codecs.startsWith('avc1');
+            return (
+                codecs === undefined ||
+                codecs.length === 0 ||
+                codecs.startsWith('avc1')
+            );
         }
 
         return false;
@@ -538,14 +510,24 @@ export class FakeCastRuntime implements CastRuntimePort {
             (track) => track.trackId === audioStreamIndex
         );
 
-        if (exactMatch) {
+        if (exactMatch !== undefined) {
             return exactMatch.trackId;
         }
 
         const normalizedLanguage = normalizeLanguageTag(language);
 
-        if (!normalizedLanguage) {
+        if (normalizedLanguage.length === 0) {
             return undefined;
+        }
+
+        const exactLanguageMatches = this.availableAudioTracks.filter(
+            (track) =>
+                normalizeLanguageTag(track.language) === normalizedLanguage
+        );
+        const [exactFirst, exactSecond] = exactLanguageMatches;
+
+        if (exactFirst !== undefined && exactSecond === undefined) {
+            return exactFirst.trackId;
         }
 
         const matches = this.availableAudioTracks.filter((track) =>
@@ -553,7 +535,9 @@ export class FakeCastRuntime implements CastRuntimePort {
         );
         const [firstMatch, secondMatch] = matches;
 
-        return firstMatch && !secondMatch ? firstMatch.trackId : undefined;
+        return firstMatch !== undefined && secondMatch === undefined
+            ? firstMatch.trackId
+            : undefined;
     }
 
     /**
@@ -623,7 +607,7 @@ export class FakeCastRuntime implements CastRuntimePort {
      * @returns Promise resolving after load completes.
      */
     public loadMedia(spec: MediaLoadSpec): Promise<void> {
-        if (this.loadError) {
+        if (this.loadError !== null) {
             return Promise.reject(this.loadError);
         }
 
@@ -695,7 +679,7 @@ export class FakeCastRuntime implements CastRuntimePort {
     public setApplicationState(statusText: string): void {
         const trimmed = statusText.trim();
 
-        if (!trimmed) {
+        if (trimmed.length === 0) {
             return;
         }
 
@@ -838,14 +822,21 @@ const RECEIVER_INDEX_HTML = readFileSync(
  * @param doc - Target Document.
  */
 export function mountReceiverDom(doc: Document): void {
-    const match = /<body[^>]*>([\s\S]*)<\/body>/i.exec(RECEIVER_INDEX_HTML);
+    const parserCtor = doc.defaultView?.DOMParser ?? DOMParser;
+    const parsed = new parserCtor().parseFromString(
+        RECEIVER_INDEX_HTML,
+        'text/html'
+    );
+    const importedNodes = Array.from(parsed.body.childNodes, (node) =>
+        doc.importNode(node, true)
+    );
 
-    if (!match?.[1]) {
+    if (importedNodes.length === 0) {
         throw new Error('Failed to extract <body> from src/index.html');
     }
 
     doc.body.className = 'boot';
     doc.body.dataset['loader'] = 'shimmer-nord';
     doc.body.style.display = '';
-    doc.body.innerHTML = match[1];
+    doc.body.replaceChildren(...importedNodes);
 }

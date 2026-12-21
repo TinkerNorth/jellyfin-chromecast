@@ -18,7 +18,6 @@ const ALL_KEYS: readonly MessageKey[] = [
     'breadcrumbsTitle',
     'bufferingAudio',
     'bufferingVideo',
-    'captionsLabel',
     'chapterNext',
     'chapterPrevious',
     'cinemaIntroUpNext',
@@ -49,12 +48,9 @@ const ALL_KEYS: readonly MessageKey[] = [
     'loadingPhoto',
     'loadingVideo',
     'mutedBadge',
-    'noControllerConnected',
     'optimizingStream',
     'pausedBadge',
-    'pauseLabel',
     'playbackRecovered',
-    'playLabel',
     'readyToCast',
     'reconnectingJellyfin',
     'remainingTime',
@@ -64,10 +60,8 @@ const ALL_KEYS: readonly MessageKey[] = [
     'retryingIn',
     'returningToAmbient',
     'shuffleOn',
-    'shuttingDown',
     'skipOutro',
     'skippedCommercial',
-    'skippedCredits',
     'skippedIntro',
     'skippedPreview',
     'skippedRecap',
@@ -140,7 +134,6 @@ describe('t', () => {
         expect(t('bootContactingJellyfin')).toBe('Contacting Jellyfin…');
         expect(t('readyToCast')).toBe('Ready to cast');
         expect(t('skippedCommercial')).toBe('Skipped Ad');
-        expect(t('skippedCredits')).toBe('Skipped Credits');
         expect(t('skippedIntro')).toBe('Skipped Intro');
         expect(t('skippedPreview')).toBe('Skipped Preview');
         expect(t('skippedRecap')).toBe('Skipped Recap');
@@ -164,10 +157,7 @@ describe('t', () => {
         expect(t('breadcrumbsTitle', 'de')).toBe('Letzte Ereignisse');
         expect(t('breadcrumbsTitle', 'es')).toBe('Eventos recientes');
         expect(t('breadcrumbsTitle', 'fr')).toBe('Événements récents');
-        expect(t('captionsLabel', 'en')).toBe('Subtitles');
         expect(t('continueWatchingShelf', 'en')).toBe('Continue Watching');
-        expect(t('pauseLabel', 'en')).toBe('Paused');
-        expect(t('playLabel', 'en')).toBe('Playing');
         expect(t('skipOutro', 'en')).toBe('Skipping credits');
         expect(t('skipOutro', 'de')).toBe('Abspann wird übersprungen');
         expect(t('skipOutro', 'es')).toBe('Saltando créditos');
@@ -302,6 +292,15 @@ describe('formatLocaleClock', () => {
         expect(
             formatLocaleClock(afternoonFive, true, 'not-a-valid-locale!!!')
         ).toBe('14:05');
+
+        // Exercise memoization cache hits and bounded cache clear (>32 unique locale keys)
+        expect(formatLocaleClock(afternoonFive, true, 'de_AT')).toBe('14:05');
+
+        for (let i = 0; i < 40; i += 1) {
+            expect(
+                formatLocaleClock(afternoonFive, true, `en-u-nu-latn-${i}`)
+            ).toBeTruthy();
+        }
     });
 });
 
@@ -313,16 +312,18 @@ describe('formatAmbientDate', () => {
         expect(formatAmbientDate(1e20, 'fr')).toBe('');
     });
 
-    test('formats localized short weekday, month, and day across all supported locales', () => {
+    test('formats localized short weekday, month, and day across all supported locales with memoized formatters', () => {
         const sampleMs = new Date(2026, 11, 20, 12, 0).getTime();
 
         expect(formatAmbientDate(sampleMs)).toContain('20');
+        expect(formatAmbientDate(sampleMs, 'en')).toContain('20');
 
         for (const locale of ALL_LOCALES) {
             const formatted = formatAmbientDate(sampleMs, locale);
 
             expect(formatted.length).toBeGreaterThan(0);
             expect(formatted).toContain('20');
+            expect(formatAmbientDate(sampleMs, locale)).toBe(formatted);
         }
     });
 });

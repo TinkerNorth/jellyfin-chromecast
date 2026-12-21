@@ -40,6 +40,14 @@ interface FocusedShelfContext {
     readonly shelf: HTMLElement;
 }
 
+interface KeyActionContext {
+    readonly doc: Document;
+    readonly event: KeyboardEvent;
+    readonly handlers: InputControllerHandlers;
+}
+
+type KeyActionHandler = (ctx: KeyActionContext) => void;
+
 const BROWSE_CARD_SELECTOR = '[data-browse-item-id]';
 const SEEK_STEP_SEC = 30;
 const SUBTITLE_OFFSET_STEP_MS = 500;
@@ -142,7 +150,7 @@ const TOUCH_CONTROL_ACTIONS: ReadonlyMap<
  * @returns True when the element is visible.
  */
 function isElementVisible(element: HTMLElement): boolean {
-    return !element.classList.contains('d-none') && !element.hidden;
+    return !element.classList.contains('d-none') && element.hidden === false;
 }
 
 /**
@@ -172,7 +180,7 @@ function getFocusedShelfContext(doc: Document): FocusedShelfContext | null {
     const shelf = doc.getElementById('browse-shelf');
     const activeEl = doc.activeElement;
 
-    if (!shelf || !(activeEl instanceof HTMLElement)) {
+    if (shelf === null || !(activeEl instanceof HTMLElement)) {
         return null;
     }
 
@@ -186,8 +194,9 @@ function getFocusedShelfContext(doc: Document): FocusedShelfContext | null {
  */
 function readBrowseItemId(element: Element): string | null {
     const card = element.closest(BROWSE_CARD_SELECTOR);
-    const rawId = card ? card.getAttribute('data-browse-item-id') : null;
-    const trimmed = rawId ? rawId.trim() : '';
+    const rawId =
+        card !== null ? card.getAttribute('data-browse-item-id') : null;
+    const trimmed = rawId !== null ? rawId.trim() : '';
 
     return trimmed.length > 0 ? trimmed : null;
 }
@@ -201,15 +210,260 @@ function moveShelfFocus(context: FocusedShelfContext, delta: -1 | 1): void {
     const cards = getVisibleBrowseCards(context.shelf);
     const currentCard =
         context.activeEl.closest<HTMLElement>(BROWSE_CARD_SELECTOR);
-    const currentIndex = currentCard ? cards.indexOf(currentCard) : -1;
+    const currentIndex = currentCard !== null ? cards.indexOf(currentCard) : -1;
     const nextIndex =
         currentIndex < 0
             ? 0
             : Math.max(0, Math.min(cards.length - 1, currentIndex + delta));
     const nextCard = cards[nextIndex];
 
-    if (nextCard) {
+    if (nextCard !== undefined) {
         nextCard.focus();
+    }
+}
+
+/**
+ * Blur focus from `#browse-shelf` when pressing D-pad down.
+ * @param ctx - Key action context.
+ */
+function handleArrowDown(ctx: KeyActionContext): void {
+    const focused = getFocusedShelfContext(ctx.doc);
+
+    if (focused !== null) {
+        focused.activeEl.blur();
+    }
+}
+
+/**
+ * Handle ArrowLeft: chapter skip with Shift, shelf focus move when focused, otherwise rewind seek.
+ * @param ctx - Key action context.
+ */
+function handleArrowLeft(ctx: KeyActionContext): void {
+    if (ctx.event.shiftKey) {
+        ctx.handlers.onPreviousChapter?.();
+
+        return;
+    }
+
+    const focused = getFocusedShelfContext(ctx.doc);
+
+    if (focused !== null) {
+        moveShelfFocus(focused, -1);
+
+        return;
+    }
+
+    ctx.handlers.onSeekBySec(-SEEK_STEP_SEC);
+}
+
+/**
+ * Handle ArrowRight: chapter skip with Shift, shelf focus move when focused, otherwise forward seek.
+ * @param ctx - Key action context.
+ */
+function handleArrowRight(ctx: KeyActionContext): void {
+    if (ctx.event.shiftKey) {
+        ctx.handlers.onNextChapter?.();
+
+        return;
+    }
+
+    const focused = getFocusedShelfContext(ctx.doc);
+
+    if (focused !== null) {
+        moveShelfFocus(focused, 1);
+
+        return;
+    }
+
+    ctx.handlers.onSeekBySec(SEEK_STEP_SEC);
+}
+
+/**
+ * Focus the first visible browse shelf card when pressing D-pad up.
+ * @param ctx - Key action context.
+ */
+function handleArrowUp(ctx: KeyActionContext): void {
+    const shelf = ctx.doc.getElementById('browse-shelf');
+
+    if (shelf === null || !isElementVisible(shelf)) {
+        return;
+    }
+
+    const [firstCard] = getVisibleBrowseCards(shelf);
+
+    if (firstCard !== undefined) {
+        firstCard.focus();
+    }
+}
+
+/**
+ * Select the focused browse card item when focus is on a valid shelf card, else toggle play/pause.
+ * @param ctx - Key action context.
+ */
+function handlePlayOrSelect(ctx: KeyActionContext): void {
+    const focused = getFocusedShelfContext(ctx.doc);
+    const itemId = focused !== null ? readBrowseItemId(focused.activeEl) : null;
+
+    if (itemId !== null) {
+        ctx.handlers.onPlayBrowseItem(itemId);
+
+        return;
+    }
+
+    ctx.handlers.onPlayPause();
+}
+
+const KEY_ACTION_HANDLERS: Readonly<Record<KeyAction, KeyActionHandler>> =
+    Object.freeze({
+        arrowDown: handleArrowDown,
+        arrowLeft: handleArrowLeft,
+        arrowRight: handleArrowRight,
+        arrowUp: handleArrowUp,
+        cycleCaptions: (ctx): void => {
+            ctx.handlers.onCycleCaptions();
+        },
+        cycleSleepTimer: (ctx): void => {
+            ctx.handlers.onCycleSleepTimer();
+        },
+        nextChapter: (ctx): void => {
+            ctx.handlers.onNextChapter?.();
+        },
+        nextTrack: (ctx): void => {
+            ctx.handlers.onNextTrack();
+        },
+        playOrSelect: handlePlayOrSelect,
+        prevChapter: (ctx): void => {
+            ctx.handlers.onPreviousChapter?.();
+        },
+        prevTrack: (ctx): void => {
+            ctx.handlers.onPrevTrack();
+        },
+        resetSubtitleOffset: (ctx): void => {
+            ctx.handlers.onResetSubtitleOffset?.();
+        },
+        stop: (ctx): void => {
+            ctx.handlers.onStop();
+        },
+        subtitleOffsetBack: (ctx): void => {
+            ctx.handlers.onAdjustSubtitleOffset?.(-SUBTITLE_OFFSET_STEP_MS);
+        },
+        subtitleOffsetForward: (ctx): void => {
+            ctx.handlers.onAdjustSubtitleOffset?.(SUBTITLE_OFFSET_STEP_MS);
+        },
+        toggleStats: (ctx): void => {
+            ctx.handlers.onToggleStats();
+        }
+    });
+
+/**
+ * Dispatch a delegated keydown event through the remote key action map.
+ * @param doc - Target Document.
+ * @param event - Incoming KeyboardEvent.
+ * @param handlers - Action callbacks.
+ */
+function handleDocumentKeyDown(
+    doc: Document,
+    event: KeyboardEvent,
+    handlers: InputControllerHandlers
+): void {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+        return;
+    }
+
+    const action = KEY_ACTIONS.get(event.key) ?? KEY_ACTIONS.get(event.code);
+
+    if (action === undefined) {
+        return;
+    }
+
+    event.preventDefault();
+    KEY_ACTION_HANDLERS[action]({ doc, event, handlers });
+}
+
+/**
+ * Handle click/tap scrubbing along `#pause-progress-track` when visible and not dimmed.
+ * @param doc - Target Document.
+ * @param scrubTrack - Matched `#pause-progress-track` element.
+ * @param clientX - Horizontal pointer coordinate.
+ * @param handlers - Action callbacks.
+ */
+function handleScrubTrackClick(
+    doc: Document,
+    scrubTrack: HTMLElement,
+    clientX: number,
+    handlers: InputControllerHandlers
+): void {
+    if (
+        doc.body.classList.contains('is-dimmed') ||
+        !isElementVisible(scrubTrack)
+    ) {
+        return;
+    }
+
+    const rect = scrubTrack.getBoundingClientRect();
+
+    if (rect.width <= 0) {
+        return;
+    }
+
+    const fraction = Math.max(
+        0,
+        Math.min(1, (clientX - rect.left) / rect.width)
+    );
+
+    handlers.onScrubToFraction?.(fraction);
+}
+
+/**
+ * Dispatch delegated pointer/touch clicks across browse cards, touch buttons, scrub track, and video stage.
+ * @param doc - Target Document.
+ * @param event - Incoming MouseEvent.
+ * @param handlers - Action callbacks.
+ */
+function handleDocumentClick(
+    doc: Document,
+    event: MouseEvent,
+    handlers: InputControllerHandlers
+): void {
+    const target = event.target;
+
+    if (!(target instanceof Element)) {
+        return;
+    }
+
+    const browseItemId = readBrowseItemId(target);
+
+    if (browseItemId !== null) {
+        handlers.onPlayBrowseItem(browseItemId);
+
+        return;
+    }
+
+    const touchButton = target.closest(TOUCH_BUTTON_SELECTOR);
+    const touchAction =
+        touchButton !== null
+            ? TOUCH_CONTROL_ACTIONS.get(touchButton.id)
+            : undefined;
+
+    if (touchAction !== undefined) {
+        touchAction(handlers);
+
+        return;
+    }
+
+    const scrubTrack = target.closest<HTMLElement>('#pause-progress-track');
+
+    if (scrubTrack !== null) {
+        handleScrubTrackClick(doc, scrubTrack, event.clientX, handlers);
+
+        return;
+    }
+
+    if (
+        target.closest('#video-player') !== null &&
+        doc.body.classList.contains('playback')
+    ) {
+        handlers.onPlayPause();
     }
 }
 
@@ -226,180 +480,11 @@ export function createInputController(
     let disposed = false;
 
     const onKeyDown = (event: KeyboardEvent): void => {
-        if (event.altKey || event.ctrlKey || event.metaKey) {
-            return;
-        }
-
-        const action =
-            KEY_ACTIONS.get(event.key) ?? KEY_ACTIONS.get(event.code);
-
-        if (!action) {
-            return;
-        }
-
-        event.preventDefault();
-
-        switch (action) {
-            case 'arrowDown': {
-                const focused = getFocusedShelfContext(doc);
-
-                if (focused) {
-                    focused.activeEl.blur();
-                }
-
-                break;
-            }
-            case 'arrowLeft': {
-                if (event.shiftKey) {
-                    handlers.onPreviousChapter?.();
-
-                    break;
-                }
-
-                const focused = getFocusedShelfContext(doc);
-
-                if (focused) {
-                    moveShelfFocus(focused, -1);
-                } else {
-                    handlers.onSeekBySec(-SEEK_STEP_SEC);
-                }
-
-                break;
-            }
-            case 'arrowRight': {
-                if (event.shiftKey) {
-                    handlers.onNextChapter?.();
-
-                    break;
-                }
-
-                const focused = getFocusedShelfContext(doc);
-
-                if (focused) {
-                    moveShelfFocus(focused, 1);
-                } else {
-                    handlers.onSeekBySec(SEEK_STEP_SEC);
-                }
-
-                break;
-            }
-            case 'arrowUp': {
-                const shelf = doc.getElementById('browse-shelf');
-
-                if (shelf && isElementVisible(shelf)) {
-                    const [firstCard] = getVisibleBrowseCards(shelf);
-
-                    if (firstCard) {
-                        firstCard.focus();
-                    }
-                }
-
-                break;
-            }
-            case 'cycleCaptions':
-                handlers.onCycleCaptions();
-                break;
-            case 'cycleSleepTimer':
-                handlers.onCycleSleepTimer();
-                break;
-            case 'nextChapter':
-                handlers.onNextChapter?.();
-                break;
-            case 'nextTrack':
-                handlers.onNextTrack();
-                break;
-            case 'playOrSelect': {
-                const focused = getFocusedShelfContext(doc);
-                const itemId = focused
-                    ? readBrowseItemId(focused.activeEl)
-                    : null;
-
-                if (itemId) {
-                    handlers.onPlayBrowseItem(itemId);
-                } else {
-                    handlers.onPlayPause();
-                }
-
-                break;
-            }
-            case 'prevChapter':
-                handlers.onPreviousChapter?.();
-                break;
-            case 'prevTrack':
-                handlers.onPrevTrack();
-                break;
-            case 'resetSubtitleOffset':
-                handlers.onResetSubtitleOffset?.();
-                break;
-            case 'stop':
-                handlers.onStop();
-                break;
-            case 'subtitleOffsetBack':
-                handlers.onAdjustSubtitleOffset?.(-SUBTITLE_OFFSET_STEP_MS);
-                break;
-            case 'subtitleOffsetForward':
-                handlers.onAdjustSubtitleOffset?.(SUBTITLE_OFFSET_STEP_MS);
-                break;
-            case 'toggleStats':
-                handlers.onToggleStats();
-                break;
-        }
+        handleDocumentKeyDown(doc, event, handlers);
     };
 
     const onClick = (event: MouseEvent): void => {
-        const target = event.target;
-
-        if (!(target instanceof Element)) {
-            return;
-        }
-
-        const browseItemId = readBrowseItemId(target);
-
-        if (browseItemId) {
-            handlers.onPlayBrowseItem(browseItemId);
-
-            return;
-        }
-
-        const touchButton = target.closest(TOUCH_BUTTON_SELECTOR);
-        const touchAction = touchButton
-            ? TOUCH_CONTROL_ACTIONS.get(touchButton.id)
-            : undefined;
-
-        if (touchAction) {
-            touchAction(handlers);
-
-            return;
-        }
-
-        const scrubTrack = target.closest<HTMLElement>('#pause-progress-track');
-
-        if (scrubTrack) {
-            if (
-                !doc.body.classList.contains('is-dimmed') &&
-                isElementVisible(scrubTrack)
-            ) {
-                const rect = scrubTrack.getBoundingClientRect();
-
-                if (rect.width > 0) {
-                    const fraction = Math.max(
-                        0,
-                        Math.min(1, (event.clientX - rect.left) / rect.width)
-                    );
-
-                    handlers.onScrubToFraction?.(fraction);
-                }
-            }
-
-            return;
-        }
-
-        if (
-            target.closest('#video-player') &&
-            doc.body.classList.contains('playback')
-        ) {
-            handlers.onPlayPause();
-        }
+        handleDocumentClick(doc, event, handlers);
     };
 
     doc.addEventListener('keydown', onKeyDown);

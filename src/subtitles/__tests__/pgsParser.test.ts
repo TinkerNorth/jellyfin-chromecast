@@ -4,7 +4,9 @@ import {
     DEFAULT_TRAILING_PGS_CUE_DURATION_SEC,
     findActivePgsCue,
     findActivePgsCueIndex,
+    MAX_PGS_CUE_PIXELS,
     MAX_PGS_OBJECT_PIXELS,
+    MAX_PGS_ODS_BYTES,
     parsePgsSup,
     type PgsCue
 } from '../pgsParser';
@@ -138,11 +140,11 @@ function buildPcsPayload(
     for (const obj of options.objects) {
         pushUint16(out, obj.objectId);
         out.push(obj.windowId ?? 0);
-        out.push(obj.crop ? 0x40 : 0x00);
+        out.push(obj.crop !== undefined ? 0x40 : 0x00);
         pushUint16(out, obj.x);
         pushUint16(out, obj.y);
 
-        if (obj.crop) {
+        if (obj.crop !== undefined) {
             pushUint16(out, obj.crop.x);
             pushUint16(out, obj.crop.y);
             pushUint16(out, obj.crop.width);
@@ -339,7 +341,7 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
             y: 900
         });
 
-        const bitmaps = cue ? decodePgsCueBitmaps(cue) : [];
+        const bitmaps = cue !== undefined ? decodePgsCueBitmaps(cue) : [];
 
         expect(Object.isFrozen(bitmaps)).toBe(true);
         expect(bitmaps).toHaveLength(1);
@@ -665,17 +667,20 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
         ]);
     });
 
-    test('reassembles multi-fragment ODS packets and ignores orphan fragments', () => {
+    test('reassembles multi-fragment ODS packets, drops assemblies exceeding MAX_PGS_ODS_BYTES, and ignores orphan fragments', () => {
         const chunk1 = [0x01, 0x02];
         const chunk2 = [0x00, 0x00];
         const chunk3 = [0x02, 0x01, 0x00, 0x00];
 
-        const stream = concatBuffers([
+        const oversizedPackets: Uint8Array[] = [
             buildPgsPacket(
                 3.0,
                 SEG_PCS,
                 buildPcsPayload({
-                    objects: [{ objectId: 7, x: 10, y: 20 }]
+                    objects: [
+                        { objectId: 7, x: 10, y: 20 },
+                        { objectId: 8, x: 30, y: 40 }
+                    ]
                 })
             ),
             buildPgsPacket(
@@ -717,11 +722,47 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
                 3.0,
                 SEG_ODS,
                 buildOdsContinuationPayload(7, 0x40, chunk3)
+            )
+        ];
+
+        // Object 8 sends > 4 MiB of malformed non-isLast ODS continuation chunks and must be dropped
+        const largeChunkBytes = new Array<number>(65_000).fill(0x01);
+
+        oversizedPackets.push(
+            buildPgsPacket(
+                3.0,
+                SEG_ODS,
+                buildOdsFirstPayload(8, 0x80, 10, 10, largeChunkBytes)
+            )
+        );
+
+        const continuationCount =
+            Math.ceil(MAX_PGS_ODS_BYTES / largeChunkBytes.length) + 1;
+
+        for (let idx = 0; idx < continuationCount; idx += 1) {
+            oversizedPackets.push(
+                buildPgsPacket(
+                    3.0,
+                    SEG_ODS,
+                    buildOdsContinuationPayload(8, 0x00, largeChunkBytes)
+                )
+            );
+        }
+
+        oversizedPackets.push(
+            buildPgsPacket(
+                3.0,
+                SEG_ODS,
+                buildOdsContinuationPayload(8, 0x40, [0x00, 0x00])
             ),
             buildPgsPacket(3.0, SEG_END, [])
-        ]);
+        );
 
-        const cues = parsePgsSup(stream);
+        const cues = parsePgsSup(concatBuffers(oversizedPackets));
+
+        expect(cues).toHaveLength(1);
+        expect(cues[0]?.objects.map((obj) => obj.objectId)).toEqual([7]);
+
         const bitmap = decodePgsCueBitmaps(requireDefined(cues[0]))[0];
 
         expect(bitmap?.width).toBe(2);
@@ -1067,8 +1108,9 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
         );
     });
 
-    test('rejects oversized ODS objects exceeding MAX_PGS_OBJECT_PIXELS during parse and lazy decode', () => {
+    test('enforces MAX_PGS_OBJECT_PIXELS and per-cue MAX_PGS_CUE_PIXELS ceilings during parse and lazy decode', () => {
         expect(MAX_PGS_OBJECT_PIXELS).toBe(4096 * 2160);
+        expect(MAX_PGS_CUE_PIXELS).toBe(4096 * 2160);
 
         const stream = concatBuffers([
             buildPgsPacket(
@@ -1088,13 +1130,11 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
                 SEG_PDS,
                 buildPdsPayload(0, [[1, 235, 128, 128, 255]])
             ),
-            // Oversized single-fragment ODS (65535 x 65535 = 4.29B pixels)
             buildPgsPacket(
                 1.0,
                 SEG_ODS,
                 buildOdsFirstPayload(1, 0xc0, 65535, 65535, [0x00, 0x00])
             ),
-            // Oversized multi-fragment ODS (4096 x 2161 = MAX + 4096) with follow-up last fragment
             buildPgsPacket(
                 1.0,
                 SEG_ODS,
@@ -1105,13 +1145,11 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
                 SEG_ODS,
                 buildOdsContinuationPayload(2, 0x40, [0x00, 0x00])
             ),
-            // Exact boundary object (4096 x 2160 === MAX_PGS_OBJECT_PIXELS) is retained cleanly
             buildPgsPacket(
                 1.0,
                 SEG_ODS,
                 buildOdsFirstPayload(3, 0xc0, 4096, 2160, [0x00, 0x00])
             ),
-            // Normal valid 1x1 object
             buildPgsPacket(
                 1.0,
                 SEG_ODS,
@@ -1132,6 +1170,7 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
         const syntheticOversizedCue: PgsCue = Object.freeze({
             endSec: 5,
             objects: Object.freeze([
+                // Exceeds MAX_PGS_CUE_PIXELS directly (5000x5000 > 4096x2160)
                 Object.freeze({
                     cropHeight: 0,
                     cropped: false,
@@ -1148,6 +1187,57 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
                     x: 0,
                     y: 0
                 }),
+                // Cropped bounds fit inside MAX_PGS_CUE_PIXELS (10x10), but source object exceeds MAX_PGS_OBJECT_PIXELS
+                Object.freeze({
+                    cropHeight: 10,
+                    cropped: true,
+                    cropWidth: 10,
+                    cropX: 0,
+                    cropY: 0,
+                    height: 5000,
+                    objectId: 11,
+                    paletteId: 0,
+                    rleData: new Uint8Array([0x01, 0x00, 0x00]),
+                    width: 5000,
+                    window: null,
+                    windowId: 0,
+                    x: 0,
+                    y: 0
+                }),
+                // Two 3000x2000 objects: first fits (6M <= 8.84M), second pushes total to 12M > 8.84M so it is skipped
+                Object.freeze({
+                    cropHeight: 0,
+                    cropped: false,
+                    cropWidth: 0,
+                    cropX: 0,
+                    cropY: 0,
+                    height: 2000,
+                    objectId: 12,
+                    paletteId: 0,
+                    rleData: new Uint8Array([0x00, 0x00]),
+                    width: 3000,
+                    window: null,
+                    windowId: 0,
+                    x: 1,
+                    y: 2
+                }),
+                Object.freeze({
+                    cropHeight: 0,
+                    cropped: false,
+                    cropWidth: 0,
+                    cropX: 0,
+                    cropY: 0,
+                    height: 2000,
+                    objectId: 13,
+                    paletteId: 0,
+                    rleData: new Uint8Array([0x00, 0x00]),
+                    width: 3000,
+                    window: null,
+                    windowId: 0,
+                    x: 3,
+                    y: 4
+                }),
+                // Small 1x1 object still fits within remaining per-cue budget
                 Object.freeze({
                     cropHeight: 0,
                     cropped: false,
@@ -1155,7 +1245,7 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
                     cropX: 0,
                     cropY: 0,
                     height: 1,
-                    objectId: 11,
+                    objectId: 14,
                     paletteId: 0,
                     rleData: new Uint8Array([0x01, 0x00, 0x00]),
                     width: 1,
@@ -1178,11 +1268,92 @@ describe('parsePgsSup and decodePgsCueBitmaps', () => {
 
         const decoded = decodePgsCueBitmaps(syntheticOversizedCue);
 
-        expect(decoded).toHaveLength(1);
-        expect(decoded[0]?.x).toBe(5);
-        expect(decoded[0]?.y).toBe(6);
-        expect(decoded[0]?.width).toBe(1);
-        expect(decoded[0]?.height).toBe(1);
+        expect(decoded).toHaveLength(2);
+        expect(decoded[0]?.width).toBe(3000);
+        expect(decoded[0]?.height).toBe(2000);
+        expect(decoded[1]?.x).toBe(5);
+        expect(decoded[1]?.y).toBe(6);
+        expect(decoded[1]?.width).toBe(1);
+        expect(decoded[1]?.height).toBe(1);
+    });
+
+    test('sorts non-monotonic PTS cues ascending and clamps overlapping endSec bounds so binary search stays valid', () => {
+        const stream = concatBuffers([
+            // Cue at 10s..12s arrives first
+            buildPgsPacket(
+                10.0,
+                SEG_PCS,
+                buildPcsPayload({
+                    objects: [{ objectId: 1, x: 10, y: 10 }],
+                    state: 0x80
+                })
+            ),
+            buildPgsPacket(
+                10.0,
+                SEG_PDS,
+                buildPdsPayload(0, [[1, 235, 128, 128, 255]])
+            ),
+            buildPgsPacket(
+                10.0,
+                SEG_ODS,
+                buildOdsFirstPayload(1, 0xc0, 1, 1, [1, 0, 0])
+            ),
+            buildPgsPacket(10.0, SEG_END, []),
+            buildPgsPacket(
+                12.0,
+                SEG_PCS,
+                buildPcsPayload({ objects: [], state: 0x00 })
+            ),
+            buildPgsPacket(12.0, SEG_END, []),
+
+            // Corrupted resync emits cue at 5s..14s (out of order AND overlapping 10s!)
+            buildPgsPacket(
+                5.0,
+                SEG_PCS,
+                buildPcsPayload({
+                    objects: [{ objectId: 1, x: 20, y: 20 }],
+                    state: 0x00
+                })
+            ),
+            buildPgsPacket(5.0, SEG_END, []),
+            buildPgsPacket(
+                14.0,
+                SEG_PCS,
+                buildPcsPayload({ objects: [], state: 0x00 })
+            ),
+            buildPgsPacket(14.0, SEG_END, []),
+
+            // Later cue at 15s..18s
+            buildPgsPacket(
+                15.0,
+                SEG_PCS,
+                buildPcsPayload({
+                    objects: [{ objectId: 1, x: 30, y: 30 }],
+                    state: 0x00
+                })
+            ),
+            buildPgsPacket(15.0, SEG_END, []),
+            buildPgsPacket(
+                18.0,
+                SEG_PCS,
+                buildPcsPayload({ objects: [], state: 0x00 })
+            ),
+            buildPgsPacket(18.0, SEG_END, [])
+        ]);
+
+        const cues = parsePgsSup(stream);
+
+        expect(cues).toHaveLength(3);
+        expect(cues.map((cue) => [cue.startSec, cue.endSec])).toEqual([
+            [5, 10],
+            [10, 12],
+            [15, 18]
+        ]);
+
+        expect(findActivePgsCueIndex(cues, 6.0)).toBe(0);
+        expect(findActivePgsCueIndex(cues, 11.0)).toBe(1);
+        expect(findActivePgsCueIndex(cues, 13.0)).toBe(-1);
+        expect(findActivePgsCueIndex(cues, 16.0)).toBe(2);
     });
 });
 

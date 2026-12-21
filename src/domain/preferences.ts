@@ -1,258 +1,68 @@
-export type AmbientFeedSource =
-    'branded' | 'favorites' | 'latest' | 'random' | 'resume';
+import { isRecord, readOwnProperty } from './guards';
+import {
+    AMBIENT_FEED_SOURCES,
+    AMBIENT_ROTATION_SECS,
+    BUFFER_PROFILES,
+    CODEC_BADGE_DURATION_SECS,
+    DEFAULT_RECEIVER_PREFERENCES,
+    DEVICE_PROFILES_PREF_KEY,
+    LOADER_STYLE_IDS,
+    LYRICS_FONT_SIZES,
+    MAX_DEVICE_PROFILE_ENTRIES_SCANNED,
+    MAX_DEVICE_PROFILES,
+    MAX_DEVICE_PROFILES_JSON_LENGTH,
+    MAX_RESOLUTION_CAPS,
+    PAUSE_HUD_STYLES,
+    SUBTITLE_BG_OPACITIES,
+    SUBTITLE_EDGE_PREFS,
+    SUBTITLE_FONT_SIZE_PREFS,
+    SUBTITLE_OVERRIDE_MODES,
+    TV_THEME_IDS,
+    UI_SCALE_IDS,
+    UP_NEXT_WINDOW_SECS,
+    type DeviceProfileMap,
+    type ReceiverPreferences
+} from './preferencesSchema';
 
-export type BufferProfile = 'balanced' | 'fast' | 'stable';
-
-export type LoaderStyleId =
-    | 'dual-relay'
-    | 'dual-swap'
-    | 'pulse-tn'
-    | 'ring-nord'
-    | 'shimmer-dual'
-    | 'shimmer-nord';
-
-export type LyricsFontSize = 'large' | 'normal';
-
-export type MaxResolutionCap = '1080p' | '4k' | 'auto';
-
-export type PauseHudStyle = 'minimal' | 'rich';
-
-export type SubtitleEdgePref =
-    'depressed' | 'dropshadow' | 'none' | 'raised' | 'uniform';
-
-export type SubtitleFontSizePref =
-    'extralarge' | 'large' | 'normal' | 'small' | 'smaller';
-
-export type SubtitleOverrideMode = 'follow' | 'override';
-
-export type TvThemeId = 'cinema' | 'jellyfin' | 'nord' | 'oled';
-
-export type UiScaleId = 'compact' | 'large' | 'standard';
-
-export interface CuratedAccentPreset {
-    readonly hex: string;
-    readonly id: string;
-    readonly label: string;
-}
-
-export const CURATED_ACCENT_PRESETS: readonly CuratedAccentPreset[] =
-    Object.freeze([
-        Object.freeze({
-            hex: '#88C0D0',
-            id: 'nord-frost',
-            label: 'Nord Frost'
-        }),
-        Object.freeze({
-            hex: '#00A4DC',
-            id: 'jellyfin-cyan',
-            label: 'Jellyfin Cyan'
-        }),
-        Object.freeze({
-            hex: '#D08770',
-            id: 'aurora-amber',
-            label: 'Aurora Amber'
-        }),
-        Object.freeze({
-            hex: '#A3BE8C',
-            id: 'aurora-green',
-            label: 'Aurora Green'
-        }),
-        Object.freeze({
-            hex: '#B48EAD',
-            id: 'aurora-purple',
-            label: 'Aurora Purple'
-        }),
-        Object.freeze({
-            hex: '#BF616A',
-            id: 'aurora-rose',
-            label: 'Aurora Rose'
-        })
-    ]);
-
-export const AMBIENT_FEED_SOURCES: readonly AmbientFeedSource[] = Object.freeze(
-    ['branded', 'favorites', 'latest', 'random', 'resume']
-);
-
-export const AMBIENT_ROTATION_SECS: readonly number[] = Object.freeze([
-    15, 30, 60
-]);
-
-export const BUFFER_PROFILES: readonly BufferProfile[] = Object.freeze([
-    'balanced',
-    'fast',
-    'stable'
-]);
-
-export const CODEC_BADGE_DURATION_SECS: readonly number[] = Object.freeze([
-    0, 3, 5, 8
-]);
-
-export const LOADER_STYLE_IDS: readonly LoaderStyleId[] = Object.freeze([
-    'shimmer-nord',
-    'shimmer-dual',
-    'ring-nord',
-    'pulse-tn',
-    'dual-relay',
-    'dual-swap'
-]);
-
-export const LYRICS_FONT_SIZES: readonly LyricsFontSize[] = Object.freeze([
-    'large',
-    'normal'
-]);
-
-export const MAX_RESOLUTION_CAPS: readonly MaxResolutionCap[] = Object.freeze([
-    '1080p',
-    '4k',
-    'auto'
-]);
-
-export const PAUSE_HUD_STYLES: readonly PauseHudStyle[] = Object.freeze([
-    'minimal',
-    'rich'
-]);
-
-export const SUBTITLE_BG_OPACITIES: readonly number[] = Object.freeze([
-    0, 40, 75
-]);
-
-export const SUBTITLE_EDGE_PREFS: readonly SubtitleEdgePref[] = Object.freeze([
-    'depressed',
-    'dropshadow',
-    'none',
-    'raised',
-    'uniform'
-]);
-
-export const SUBTITLE_FONT_SIZE_PREFS: readonly SubtitleFontSizePref[] =
-    Object.freeze(['extralarge', 'large', 'normal', 'small', 'smaller']);
-
-export const SUBTITLE_OVERRIDE_MODES: readonly SubtitleOverrideMode[] =
-    Object.freeze(['follow', 'override']);
-
-export const TV_THEME_IDS: readonly TvThemeId[] = Object.freeze([
-    'cinema',
-    'jellyfin',
-    'nord',
-    'oled'
-]);
-
-export const UI_SCALE_IDS: readonly UiScaleId[] = Object.freeze([
-    'compact',
-    'large',
-    'standard'
-]);
-
-export const UP_NEXT_WINDOW_SECS: readonly number[] = Object.freeze([
-    15, 30, 45
-]);
-
-export interface ReceiverPreferences {
-    readonly ambientClock24h: boolean;
-    readonly ambientFeedSource: AmbientFeedSource;
-    readonly ambientMinimalMode: boolean;
-    readonly ambientRotationSec: number;
-    readonly autoPlayNext: boolean;
-    readonly autoSkipIntro: boolean;
-    readonly autoSkipOutro: boolean;
-    readonly autoSkipRecap: boolean;
-    readonly bufferProfile: BufferProfile;
-    readonly codecBadgeDurationSec: number;
-    readonly customAccentHex: string;
-    readonly disableDolbyVision: boolean;
-    readonly disableHevc: boolean;
-    readonly enableAssSubtitles: boolean;
-    readonly enableCinemaIntros: boolean;
-    readonly enableClientSubtitles: boolean;
-    readonly enableHdr: boolean;
-    readonly enablePgsSubtitles: boolean;
-    readonly enableSurroundSound: boolean;
-    readonly forceStereoDownmix: boolean;
-    readonly loaderStyle: LoaderStyleId;
-    readonly lyricsFontSize: LyricsFontSize;
-    readonly maxBitrateCap: number | null;
-    readonly maxResolutionCap: MaxResolutionCap;
-    readonly pauseDimDelaySec: number;
-    readonly pauseHudStyle: PauseHudStyle;
-    readonly photoKenBurns: boolean;
-    readonly photoSlideshowSec: number;
-    readonly showAmbientDate: boolean;
-    readonly showAmbientFanart: boolean;
-    readonly showCodecBadges: boolean;
-    readonly showMusicVisualizer: boolean;
-    readonly showOsdToasts: boolean;
-    readonly showStatsOverlay: boolean;
-    readonly showUpNext: boolean;
-    readonly subtitleBgOpacity: number;
-    readonly subtitleEdgeStyle: SubtitleEdgePref;
-    readonly subtitleFontSize: SubtitleFontSizePref;
-    readonly subtitleHdrDimming: boolean;
-    readonly subtitleOverrideMode: SubtitleOverrideMode;
-    readonly subtitleTextColor: string;
-    readonly subtitleVerticalOffset: number;
-    readonly tvTheme: TvThemeId;
-    readonly uiScale: UiScaleId;
-    readonly upNextWindowSec: number;
-}
-
-export type DeviceProfileMap = Readonly<
-    Record<string, Partial<ReceiverPreferences>>
->;
-
-export const RECEIVER_PREFERENCES_CLIENT = 'tinkernorth-cast';
-export const RECEIVER_PREFERENCES_ID = 'usersettings';
-export const DEVICE_PROFILES_PREF_KEY = 'deviceProfiles';
-export const MAX_DEVICE_PROFILES = 12;
-export const MAX_DEVICE_PROFILES_JSON_LENGTH = 32_768;
-export const MAX_DEVICE_PROFILE_ENTRIES_SCANNED = 64;
-
-export const DEFAULT_RECEIVER_PREFERENCES: ReceiverPreferences = Object.freeze({
-    ambientClock24h: false,
-    ambientFeedSource: 'resume',
-    ambientMinimalMode: false,
-    ambientRotationSec: 30,
-    autoPlayNext: true,
-    autoSkipIntro: true,
-    autoSkipOutro: false,
-    autoSkipRecap: false,
-    bufferProfile: 'balanced',
-    codecBadgeDurationSec: 5,
-    customAccentHex: '',
-    disableDolbyVision: false,
-    disableHevc: false,
-    enableAssSubtitles: true,
-    enableCinemaIntros: false,
-    enableClientSubtitles: true,
-    enableHdr: true,
-    enablePgsSubtitles: true,
-    enableSurroundSound: true,
-    forceStereoDownmix: false,
-    loaderStyle: 'shimmer-nord',
-    lyricsFontSize: 'normal',
-    maxBitrateCap: null,
-    maxResolutionCap: 'auto',
-    pauseDimDelaySec: 120,
-    pauseHudStyle: 'rich',
-    photoKenBurns: true,
-    photoSlideshowSec: 8,
-    showAmbientDate: false,
-    showAmbientFanart: true,
-    showCodecBadges: true,
-    showMusicVisualizer: true,
-    showOsdToasts: true,
-    showStatsOverlay: false,
-    showUpNext: true,
-    subtitleBgOpacity: 0,
-    subtitleEdgeStyle: 'dropshadow',
-    subtitleFontSize: 'normal',
-    subtitleHdrDimming: true,
-    subtitleOverrideMode: 'follow',
-    subtitleTextColor: '#FFFFFF',
-    subtitleVerticalOffset: 0,
-    tvTheme: 'nord',
-    uiScale: 'standard',
-    upNextWindowSec: 30
-});
+export {
+    AMBIENT_FEED_SOURCES,
+    AMBIENT_ROTATION_SECS,
+    BUFFER_PROFILES,
+    CODEC_BADGE_DURATION_SECS,
+    CURATED_ACCENT_PRESETS,
+    DEFAULT_RECEIVER_PREFERENCES,
+    DEVICE_PROFILES_PREF_KEY,
+    LOADER_STYLE_IDS,
+    LYRICS_FONT_SIZES,
+    MAX_DEVICE_PROFILE_ENTRIES_SCANNED,
+    MAX_DEVICE_PROFILES,
+    MAX_DEVICE_PROFILES_JSON_LENGTH,
+    MAX_RESOLUTION_CAPS,
+    PAUSE_HUD_STYLES,
+    RECEIVER_PREFERENCES_CLIENT,
+    RECEIVER_PREFERENCES_ID,
+    SUBTITLE_BG_OPACITIES,
+    SUBTITLE_EDGE_PREFS,
+    SUBTITLE_FONT_SIZE_PREFS,
+    SUBTITLE_OVERRIDE_MODES,
+    TV_THEME_IDS,
+    UI_SCALE_IDS,
+    UP_NEXT_WINDOW_SECS,
+    type AmbientFeedSource,
+    type BufferProfile,
+    type CuratedAccentPreset,
+    type DeviceProfileMap,
+    type LoaderStyleId,
+    type LyricsFontSize,
+    type MaxResolutionCap,
+    type PauseHudStyle,
+    type ReceiverPreferences,
+    type SubtitleEdgePref,
+    type SubtitleFontSizePref,
+    type SubtitleOverrideMode,
+    type TvThemeId,
+    type UiScaleId
+} from './preferencesSchema';
 
 const VALID_PAUSE_DIM_DELAYS: readonly number[] = Object.freeze([
     0, 60, 120, 300
@@ -266,7 +76,11 @@ const MIN_SUBTITLE_VERTICAL_OFFSET = -10;
 const MAX_SUBTITLE_VERTICAL_OFFSET = 10;
 const INVALID_PREF = Symbol('invalid-pref');
 const EMPTY_DEVICE_PROFILES: DeviceProfileMap = Object.freeze({});
-const BLOCKED_PROFILE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const BLOCKED_PROFILE_KEYS: ReadonlySet<string> = new Set([
+    '__proto__',
+    'constructor',
+    'prototype'
+]);
 
 type ParsedValue<T> = T | typeof INVALID_PREF;
 
@@ -364,22 +178,12 @@ const ALLOWED_INT_PREF_ENTRIES: readonly (readonly [
 ]);
 
 /**
- * Check whether an unknown value is a non-null, non-array plain object record.
- * @param value - Candidate value to inspect.
- * @returns True when value is a plain object record.
+ * Parse a JSON string into an unknown value without type assertions.
+ * @param raw - Raw JSON text.
+ * @returns Parsed JSON value.
  */
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * Resolve a parsed preference value or fall back to the provided default.
- * @param parsed - Candidate parsed value or INVALID_PREF sentinel.
- * @param fallback - Default value when parsing failed.
- * @returns Validated value or fallback.
- */
-function parseOrFallback<T>(parsed: ParsedValue<T>, fallback: T): T {
-    return parsed === INVALID_PREF ? fallback : parsed;
+function parseJsonUnknown(raw: string): unknown {
+    return JSON.parse(raw);
 }
 
 /**
@@ -479,7 +283,7 @@ function tryParseAllowedIntPref(
     } else if (typeof raw === 'string') {
         const trimmed = raw.trim();
 
-        if (!trimmed) {
+        if (trimmed.length === 0) {
             return INVALID_PREF;
         }
 
@@ -537,13 +341,13 @@ function tryParseCustomAccentHex(raw: unknown): ParsedValue<string> {
 
     const trimmed = raw.trim();
 
-    if (!trimmed) {
+    if (trimmed.length === 0) {
         return '';
     }
 
     const normalized = normalizeCustomAccentHex(trimmed);
 
-    return normalized || INVALID_PREF;
+    return normalized.length > 0 ? normalized : INVALID_PREF;
 }
 
 /**
@@ -565,7 +369,7 @@ function tryParseClampedIntPref(
     } else if (typeof raw === 'string') {
         const trimmed = raw.trim();
 
-        if (!trimmed) {
+        if (trimmed.length === 0) {
             return INVALID_PREF;
         }
 
@@ -584,7 +388,7 @@ function tryParseClampedIntPref(
 /**
  * Validate and copy an explicitly present enum preference override into a partial record.
  * @param target - Destination mutable partial preferences record.
- * @param raw - Source unknown record from a device profile entry.
+ * @param raw - Source unknown record.
  * @param key - Preference key to inspect via own-property lookup.
  * @param allowed - Allowed enum values for the key.
  */
@@ -594,11 +398,13 @@ function assignEnumOverride<K extends EnumPrefKey>(
     key: K,
     allowed: readonly ReceiverPreferences[K][]
 ): void {
-    if (!Object.prototype.hasOwnProperty.call(raw, key)) {
+    const rawValue = readOwnProperty(raw, key);
+
+    if (rawValue === undefined) {
         return;
     }
 
-    const parsed = tryParseEnumPref(raw[key], allowed);
+    const parsed = tryParseEnumPref(rawValue, allowed);
 
     if (parsed !== INVALID_PREF) {
         target[key] = parsed;
@@ -606,8 +412,94 @@ function assignEnumOverride<K extends EnumPrefKey>(
 }
 
 /**
- * Parse only explicitly present, valid preference overrides from a device profile entry.
- * @param raw - Raw profile entry record.
+ * Parse all enum preference overrides present on a raw preferences record.
+ * @param target - Destination mutable partial preferences record.
+ * @param raw - Source unknown record.
+ */
+function assignAllEnumOverrides(
+    target: MutablePartialPreferences,
+    raw: Readonly<Record<string, unknown>>
+): void {
+    assignEnumOverride(target, raw, 'ambientFeedSource', AMBIENT_FEED_SOURCES);
+    assignEnumOverride(target, raw, 'bufferProfile', BUFFER_PROFILES);
+    assignEnumOverride(target, raw, 'loaderStyle', LOADER_STYLE_IDS);
+    assignEnumOverride(target, raw, 'lyricsFontSize', LYRICS_FONT_SIZES);
+    assignEnumOverride(target, raw, 'maxResolutionCap', MAX_RESOLUTION_CAPS);
+    assignEnumOverride(target, raw, 'pauseHudStyle', PAUSE_HUD_STYLES);
+    assignEnumOverride(target, raw, 'subtitleEdgeStyle', SUBTITLE_EDGE_PREFS);
+    assignEnumOverride(
+        target,
+        raw,
+        'subtitleFontSize',
+        SUBTITLE_FONT_SIZE_PREFS
+    );
+    assignEnumOverride(
+        target,
+        raw,
+        'subtitleOverrideMode',
+        SUBTITLE_OVERRIDE_MODES
+    );
+    assignEnumOverride(target, raw, 'tvTheme', TV_THEME_IDS);
+    assignEnumOverride(target, raw, 'uiScale', UI_SCALE_IDS);
+}
+
+/**
+ * Parse custom accent, bitrate cap, subtitle text color, and subtitle vertical offset fields.
+ * @param target - Destination mutable partial preferences record.
+ * @param raw - Source unknown record.
+ */
+function assignSpecialOverrides(
+    target: MutablePartialPreferences,
+    raw: Readonly<Record<string, unknown>>
+): void {
+    const rawAccent = readOwnProperty(raw, 'customAccentHex');
+
+    if (rawAccent !== undefined) {
+        const parsed = tryParseCustomAccentHex(rawAccent);
+
+        if (parsed !== INVALID_PREF) {
+            target.customAccentHex = parsed;
+        }
+    }
+
+    const rawBitrate = readOwnProperty(raw, 'maxBitrateCap');
+
+    if (rawBitrate !== undefined) {
+        const parsed = tryParseBitrateCap(rawBitrate);
+
+        if (parsed !== INVALID_PREF) {
+            target.maxBitrateCap = parsed;
+        }
+    }
+
+    const rawTextColor = readOwnProperty(raw, 'subtitleTextColor');
+
+    if (rawTextColor !== undefined) {
+        const parsed = tryParseHexColorPref(rawTextColor);
+
+        if (parsed !== INVALID_PREF) {
+            target.subtitleTextColor = parsed;
+        }
+    }
+
+    const rawOffset = readOwnProperty(raw, 'subtitleVerticalOffset');
+
+    if (rawOffset !== undefined) {
+        const parsed = tryParseClampedIntPref(
+            rawOffset,
+            MIN_SUBTITLE_VERTICAL_OFFSET,
+            MAX_SUBTITLE_VERTICAL_OFFSET
+        );
+
+        if (parsed !== INVALID_PREF) {
+            target.subtitleVerticalOffset = parsed;
+        }
+    }
+}
+
+/**
+ * Parse only explicitly present, valid preference overrides from a raw preferences record.
+ * @param raw - Raw preferences or device profile entry record.
  * @returns Validated partial preferences object.
  */
 function parsePartialPreferences(
@@ -616,8 +508,10 @@ function parsePartialPreferences(
     const result: MutablePartialPreferences = {};
 
     for (const key of BOOLEAN_PREF_KEYS) {
-        if (Object.prototype.hasOwnProperty.call(raw, key)) {
-            const parsed = tryParseBooleanPref(raw[key]);
+        const rawValue = readOwnProperty(raw, key);
+
+        if (rawValue !== undefined) {
+            const parsed = tryParseBooleanPref(rawValue);
 
             if (parsed !== INVALID_PREF) {
                 result[key] = parsed;
@@ -626,8 +520,10 @@ function parsePartialPreferences(
     }
 
     for (const [key, allowed] of ALLOWED_INT_PREF_ENTRIES) {
-        if (Object.prototype.hasOwnProperty.call(raw, key)) {
-            const parsed = tryParseAllowedIntPref(raw[key], allowed);
+        const rawValue = readOwnProperty(raw, key);
+
+        if (rawValue !== undefined) {
+            const parsed = tryParseAllowedIntPref(rawValue, allowed);
 
             if (parsed !== INVALID_PREF) {
                 result[key] = parsed;
@@ -635,63 +531,8 @@ function parsePartialPreferences(
         }
     }
 
-    assignEnumOverride(result, raw, 'ambientFeedSource', AMBIENT_FEED_SOURCES);
-    assignEnumOverride(result, raw, 'bufferProfile', BUFFER_PROFILES);
-    assignEnumOverride(result, raw, 'loaderStyle', LOADER_STYLE_IDS);
-    assignEnumOverride(result, raw, 'lyricsFontSize', LYRICS_FONT_SIZES);
-    assignEnumOverride(result, raw, 'maxResolutionCap', MAX_RESOLUTION_CAPS);
-    assignEnumOverride(result, raw, 'pauseHudStyle', PAUSE_HUD_STYLES);
-    assignEnumOverride(result, raw, 'subtitleEdgeStyle', SUBTITLE_EDGE_PREFS);
-    assignEnumOverride(
-        result,
-        raw,
-        'subtitleFontSize',
-        SUBTITLE_FONT_SIZE_PREFS
-    );
-    assignEnumOverride(
-        result,
-        raw,
-        'subtitleOverrideMode',
-        SUBTITLE_OVERRIDE_MODES
-    );
-    assignEnumOverride(result, raw, 'tvTheme', TV_THEME_IDS);
-    assignEnumOverride(result, raw, 'uiScale', UI_SCALE_IDS);
-
-    if (Object.prototype.hasOwnProperty.call(raw, 'customAccentHex')) {
-        const parsed = tryParseCustomAccentHex(raw['customAccentHex']);
-
-        if (parsed !== INVALID_PREF) {
-            result.customAccentHex = parsed;
-        }
-    }
-
-    if (Object.prototype.hasOwnProperty.call(raw, 'maxBitrateCap')) {
-        const parsed = tryParseBitrateCap(raw['maxBitrateCap']);
-
-        if (parsed !== INVALID_PREF) {
-            result.maxBitrateCap = parsed;
-        }
-    }
-
-    if (Object.prototype.hasOwnProperty.call(raw, 'subtitleTextColor')) {
-        const parsed = tryParseHexColorPref(raw['subtitleTextColor']);
-
-        if (parsed !== INVALID_PREF) {
-            result.subtitleTextColor = parsed;
-        }
-    }
-
-    if (Object.prototype.hasOwnProperty.call(raw, 'subtitleVerticalOffset')) {
-        const parsed = tryParseClampedIntPref(
-            raw['subtitleVerticalOffset'],
-            MIN_SUBTITLE_VERTICAL_OFFSET,
-            MAX_SUBTITLE_VERTICAL_OFFSET
-        );
-
-        if (parsed !== INVALID_PREF) {
-            result.subtitleVerticalOffset = parsed;
-        }
-    }
+    assignAllEnumOverrides(result, raw);
+    assignSpecialOverrides(result, raw);
 
     return result;
 }
@@ -706,213 +547,13 @@ export function parseReceiverPreferences(
     raw: Readonly<Record<string, unknown>> | null | undefined,
     base: ReceiverPreferences = DEFAULT_RECEIVER_PREFERENCES
 ): ReceiverPreferences {
-    if (!raw) {
+    if (raw === null || raw === undefined) {
         return base;
     }
 
     return Object.freeze({
-        ambientClock24h: parseOrFallback(
-            tryParseBooleanPref(raw['ambientClock24h']),
-            base.ambientClock24h
-        ),
-        ambientFeedSource: parseOrFallback(
-            tryParseEnumPref(raw['ambientFeedSource'], AMBIENT_FEED_SOURCES),
-            base.ambientFeedSource
-        ),
-        ambientMinimalMode: parseOrFallback(
-            tryParseBooleanPref(raw['ambientMinimalMode']),
-            base.ambientMinimalMode
-        ),
-        ambientRotationSec: parseOrFallback(
-            tryParseAllowedIntPref(
-                raw['ambientRotationSec'],
-                AMBIENT_ROTATION_SECS
-            ),
-            base.ambientRotationSec
-        ),
-        autoPlayNext: parseOrFallback(
-            tryParseBooleanPref(raw['autoPlayNext']),
-            base.autoPlayNext
-        ),
-        autoSkipIntro: parseOrFallback(
-            tryParseBooleanPref(raw['autoSkipIntro']),
-            base.autoSkipIntro
-        ),
-        autoSkipOutro: parseOrFallback(
-            tryParseBooleanPref(raw['autoSkipOutro']),
-            base.autoSkipOutro
-        ),
-        autoSkipRecap: parseOrFallback(
-            tryParseBooleanPref(raw['autoSkipRecap']),
-            base.autoSkipRecap
-        ),
-        bufferProfile: parseOrFallback(
-            tryParseEnumPref(raw['bufferProfile'], BUFFER_PROFILES),
-            base.bufferProfile
-        ),
-        codecBadgeDurationSec: parseOrFallback(
-            tryParseAllowedIntPref(
-                raw['codecBadgeDurationSec'],
-                CODEC_BADGE_DURATION_SECS
-            ),
-            base.codecBadgeDurationSec
-        ),
-        customAccentHex: parseOrFallback(
-            tryParseCustomAccentHex(raw['customAccentHex']),
-            base.customAccentHex
-        ),
-        disableDolbyVision: parseOrFallback(
-            tryParseBooleanPref(raw['disableDolbyVision']),
-            base.disableDolbyVision
-        ),
-        disableHevc: parseOrFallback(
-            tryParseBooleanPref(raw['disableHevc']),
-            base.disableHevc
-        ),
-        enableAssSubtitles: parseOrFallback(
-            tryParseBooleanPref(raw['enableAssSubtitles']),
-            base.enableAssSubtitles
-        ),
-        enableCinemaIntros: parseOrFallback(
-            tryParseBooleanPref(raw['enableCinemaIntros']),
-            base.enableCinemaIntros
-        ),
-        enableClientSubtitles: parseOrFallback(
-            tryParseBooleanPref(raw['enableClientSubtitles']),
-            base.enableClientSubtitles
-        ),
-        enableHdr: parseOrFallback(
-            tryParseBooleanPref(raw['enableHdr']),
-            base.enableHdr
-        ),
-        enablePgsSubtitles: parseOrFallback(
-            tryParseBooleanPref(raw['enablePgsSubtitles']),
-            base.enablePgsSubtitles
-        ),
-        enableSurroundSound: parseOrFallback(
-            tryParseBooleanPref(raw['enableSurroundSound']),
-            base.enableSurroundSound
-        ),
-        forceStereoDownmix: parseOrFallback(
-            tryParseBooleanPref(raw['forceStereoDownmix']),
-            base.forceStereoDownmix
-        ),
-        loaderStyle: parseOrFallback(
-            tryParseEnumPref(raw['loaderStyle'], LOADER_STYLE_IDS),
-            base.loaderStyle
-        ),
-        lyricsFontSize: parseOrFallback(
-            tryParseEnumPref(raw['lyricsFontSize'], LYRICS_FONT_SIZES),
-            base.lyricsFontSize
-        ),
-        maxBitrateCap: parseOrFallback(
-            tryParseBitrateCap(raw['maxBitrateCap']),
-            base.maxBitrateCap
-        ),
-        maxResolutionCap: parseOrFallback(
-            tryParseEnumPref(raw['maxResolutionCap'], MAX_RESOLUTION_CAPS),
-            base.maxResolutionCap
-        ),
-        pauseDimDelaySec: parseOrFallback(
-            tryParseAllowedIntPref(
-                raw['pauseDimDelaySec'],
-                VALID_PAUSE_DIM_DELAYS
-            ),
-            base.pauseDimDelaySec
-        ),
-        pauseHudStyle: parseOrFallback(
-            tryParseEnumPref(raw['pauseHudStyle'], PAUSE_HUD_STYLES),
-            base.pauseHudStyle
-        ),
-        photoKenBurns: parseOrFallback(
-            tryParseBooleanPref(raw['photoKenBurns']),
-            base.photoKenBurns
-        ),
-        photoSlideshowSec: parseOrFallback(
-            tryParseAllowedIntPref(
-                raw['photoSlideshowSec'],
-                VALID_PHOTO_SLIDESHOW_SECS
-            ),
-            base.photoSlideshowSec
-        ),
-        showAmbientDate: parseOrFallback(
-            tryParseBooleanPref(raw['showAmbientDate']),
-            base.showAmbientDate
-        ),
-        showAmbientFanart: parseOrFallback(
-            tryParseBooleanPref(raw['showAmbientFanart']),
-            base.showAmbientFanart
-        ),
-        showCodecBadges: parseOrFallback(
-            tryParseBooleanPref(raw['showCodecBadges']),
-            base.showCodecBadges
-        ),
-        showMusicVisualizer: parseOrFallback(
-            tryParseBooleanPref(raw['showMusicVisualizer']),
-            base.showMusicVisualizer
-        ),
-        showOsdToasts: parseOrFallback(
-            tryParseBooleanPref(raw['showOsdToasts']),
-            base.showOsdToasts
-        ),
-        showStatsOverlay: parseOrFallback(
-            tryParseBooleanPref(raw['showStatsOverlay']),
-            base.showStatsOverlay
-        ),
-        showUpNext: parseOrFallback(
-            tryParseBooleanPref(raw['showUpNext']),
-            base.showUpNext
-        ),
-        subtitleBgOpacity: parseOrFallback(
-            tryParseAllowedIntPref(
-                raw['subtitleBgOpacity'],
-                SUBTITLE_BG_OPACITIES
-            ),
-            base.subtitleBgOpacity
-        ),
-        subtitleEdgeStyle: parseOrFallback(
-            tryParseEnumPref(raw['subtitleEdgeStyle'], SUBTITLE_EDGE_PREFS),
-            base.subtitleEdgeStyle
-        ),
-        subtitleFontSize: parseOrFallback(
-            tryParseEnumPref(raw['subtitleFontSize'], SUBTITLE_FONT_SIZE_PREFS),
-            base.subtitleFontSize
-        ),
-        subtitleHdrDimming: parseOrFallback(
-            tryParseBooleanPref(raw['subtitleHdrDimming']),
-            base.subtitleHdrDimming
-        ),
-        subtitleOverrideMode: parseOrFallback(
-            tryParseEnumPref(
-                raw['subtitleOverrideMode'],
-                SUBTITLE_OVERRIDE_MODES
-            ),
-            base.subtitleOverrideMode
-        ),
-        subtitleTextColor: parseOrFallback(
-            tryParseHexColorPref(raw['subtitleTextColor']),
-            base.subtitleTextColor
-        ),
-        subtitleVerticalOffset: parseOrFallback(
-            tryParseClampedIntPref(
-                raw['subtitleVerticalOffset'],
-                MIN_SUBTITLE_VERTICAL_OFFSET,
-                MAX_SUBTITLE_VERTICAL_OFFSET
-            ),
-            base.subtitleVerticalOffset
-        ),
-        tvTheme: parseOrFallback(
-            tryParseEnumPref(raw['tvTheme'], TV_THEME_IDS),
-            base.tvTheme
-        ),
-        uiScale: parseOrFallback(
-            tryParseEnumPref(raw['uiScale'], UI_SCALE_IDS),
-            base.uiScale
-        ),
-        upNextWindowSec: parseOrFallback(
-            tryParseAllowedIntPref(raw['upNextWindowSec'], UP_NEXT_WINDOW_SECS),
-            base.upNextWindowSec
-        )
+        ...base,
+        ...parsePartialPreferences(raw)
     });
 }
 
@@ -947,7 +588,8 @@ export function serializeReceiverPreferences(
         forceStereoDownmix: String(prefs.forceStereoDownmix),
         loaderStyle: prefs.loaderStyle,
         lyricsFontSize: prefs.lyricsFontSize,
-        maxBitrateCap: prefs.maxBitrateCap ? String(prefs.maxBitrateCap) : '',
+        maxBitrateCap:
+            prefs.maxBitrateCap !== null ? String(prefs.maxBitrateCap) : '',
         maxResolutionCap: prefs.maxResolutionCap,
         pauseDimDelaySec: String(prefs.pauseDimDelaySec),
         pauseHudStyle: prefs.pauseHudStyle,
@@ -988,32 +630,45 @@ export function normalizeDeviceProfileKey(deviceName: string): string {
 }
 
 /**
+ * Parse a raw JSON string or object candidate into a plain record for device profile extraction.
+ * @param raw - Raw JSON string or object map.
+ * @returns Validated plain record, or null when malformed or over size limit.
+ */
+function parseDeviceProfilesRecord(
+    raw: unknown
+): Readonly<Record<string, unknown>> | null {
+    let parsed: unknown = raw;
+
+    if (typeof raw === 'string') {
+        if (raw.length > MAX_DEVICE_PROFILES_JSON_LENGTH) {
+            return null;
+        }
+
+        const trimmed = raw.trim();
+
+        if (trimmed.length === 0) {
+            return null;
+        }
+
+        try {
+            parsed = parseJsonUnknown(trimmed);
+        } catch {
+            return null;
+        }
+    }
+
+    return isRecord(parsed) ? parsed : null;
+}
+
+/**
  * Parse a JSON string or plain record of per-device partial preference overrides.
  * @param raw - JSON string or object map from Jellyfin CustomPrefs['deviceProfiles'].
  * @returns Frozen DeviceProfileMap capped to MAX_DEVICE_PROFILES validated entries.
  */
 export function parseDeviceProfiles(raw: unknown): DeviceProfileMap {
-    let parsed: unknown = raw;
+    const record = parseDeviceProfilesRecord(raw);
 
-    if (typeof raw === 'string') {
-        if (raw.length > MAX_DEVICE_PROFILES_JSON_LENGTH) {
-            return EMPTY_DEVICE_PROFILES;
-        }
-
-        const trimmed = raw.trim();
-
-        if (!trimmed) {
-            return EMPTY_DEVICE_PROFILES;
-        }
-
-        try {
-            parsed = JSON.parse(trimmed) as unknown;
-        } catch {
-            return EMPTY_DEVICE_PROFILES;
-        }
-    }
-
-    if (!isPlainRecord(parsed)) {
+    if (record === null) {
         return EMPTY_DEVICE_PROFILES;
     }
 
@@ -1021,7 +676,7 @@ export function parseDeviceProfiles(raw: unknown): DeviceProfileMap {
     let count = 0;
     let scanned = 0;
 
-    for (const [rawKey, rawEntry] of Object.entries(parsed)) {
+    for (const [rawKey, rawEntry] of Object.entries(record)) {
         if (scanned >= MAX_DEVICE_PROFILE_ENTRIES_SCANNED) {
             break;
         }
@@ -1030,11 +685,11 @@ export function parseDeviceProfiles(raw: unknown): DeviceProfileMap {
 
         const normalizedKey = normalizeDeviceProfileKey(rawKey);
 
-        if (!normalizedKey || BLOCKED_PROFILE_KEYS.has(normalizedKey)) {
-            continue;
-        }
-
-        if (!isPlainRecord(rawEntry)) {
+        if (
+            normalizedKey.length === 0 ||
+            BLOCKED_PROFILE_KEYS.has(normalizedKey) ||
+            !isRecord(rawEntry)
+        ) {
             continue;
         }
 
@@ -1067,13 +722,21 @@ export function parseDeviceProfiles(raw: unknown): DeviceProfileMap {
  * Compare two `[key, value]` entries in deterministic ascending UTF-16 code-unit order.
  * @param a - First key-value entry.
  * @param b - Second key-value entry.
- * @returns -1 when a's key precedes b's key, otherwise 1.
+ * @returns -1 when a precedes b, 1 when a follows b, or 0 when equal.
  */
-function compareEntryKey(
+export function compareEntryKey(
     a: readonly [string, unknown],
     b: readonly [string, unknown]
 ): number {
-    return a[0] < b[0] ? -1 : 1;
+    if (a[0] < b[0]) {
+        return -1;
+    }
+
+    if (a[0] > b[0]) {
+        return 1;
+    }
+
+    return 0;
 }
 
 /**
@@ -1118,13 +781,17 @@ export function resolveDevicePreferences(
     profiles: DeviceProfileMap,
     deviceName?: string | null
 ): ReceiverPreferences {
-    if (!deviceName) {
+    if (
+        deviceName === null ||
+        deviceName === undefined ||
+        deviceName.length === 0
+    ) {
         return globalPrefs;
     }
 
     const normalizedTarget = normalizeDeviceProfileKey(deviceName);
 
-    if (!normalizedTarget) {
+    if (normalizedTarget.length === 0) {
         return globalPrefs;
     }
 
@@ -1150,9 +817,8 @@ export function parseCustomPrefsBundle(
 }> {
     const preferences = parseReceiverPreferences(raw);
     const rawProfiles =
-        raw &&
-        Object.prototype.hasOwnProperty.call(raw, DEVICE_PROFILES_PREF_KEY)
-            ? raw[DEVICE_PROFILES_PREF_KEY]
+        raw !== null && raw !== undefined
+            ? readOwnProperty(raw, DEVICE_PROFILES_PREF_KEY)
             : undefined;
     const deviceProfiles = parseDeviceProfiles(rawProfiles);
 

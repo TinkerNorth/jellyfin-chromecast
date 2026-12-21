@@ -2,13 +2,16 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
     appendBreadcrumb,
     BREADCRUMBS_STORAGE_KEY,
-    type DiagnosticBreadcrumb,
     formatBreadcrumbTrail,
     MAX_BREADCRUMBS,
     readPersistedBreadcrumbs,
     readSessionBreadcrumbs,
     writePersistedBreadcrumbs,
-    writeSessionBreadcrumbs
+    writeSessionBreadcrumbs,
+    type BreadcrumbReadStorage,
+    type BreadcrumbStorage,
+    type BreadcrumbWriteStorage,
+    type DiagnosticBreadcrumb
 } from '../breadcrumbs';
 
 afterEach(() => {
@@ -144,11 +147,11 @@ describe('breadcrumbs module', () => {
         ]);
     });
 
-    test('reads and validates persisted breadcrumbs from storage safely', () => {
+    test('reads and validates persisted breadcrumbs from explicit storage safely', () => {
         expect(readSessionBreadcrumbs(null)).toStrictEqual([]);
         expect(readSessionBreadcrumbs()).toStrictEqual([]);
 
-        const throwingStorage: Pick<Storage, 'getItem'> = {
+        const throwingStorage: BreadcrumbReadStorage = {
             getItem: (): string | null => {
                 throw new Error('SecurityError');
             }
@@ -156,19 +159,25 @@ describe('breadcrumbs module', () => {
 
         expect(readSessionBreadcrumbs(throwingStorage)).toStrictEqual([]);
 
-        const emptyStorage: Pick<Storage, 'getItem'> = {
+        const emptyStorage: BreadcrumbReadStorage = {
             getItem: (): string | null => null
         };
 
         expect(readSessionBreadcrumbs(emptyStorage)).toStrictEqual([]);
 
-        const badJsonStorage: Pick<Storage, 'getItem'> = {
+        const blankStringStorage: BreadcrumbReadStorage = {
+            getItem: (): string | null => ''
+        };
+
+        expect(readSessionBreadcrumbs(blankStringStorage)).toStrictEqual([]);
+
+        const badJsonStorage: BreadcrumbReadStorage = {
             getItem: (): string | null => '{broken-json'
         };
 
         expect(readSessionBreadcrumbs(badJsonStorage)).toStrictEqual([]);
 
-        const nonArrayStorage: Pick<Storage, 'getItem'> = {
+        const nonArrayStorage: BreadcrumbReadStorage = {
             getItem: (): string | null => JSON.stringify({ kind: 'boot' })
         };
 
@@ -193,7 +202,7 @@ describe('breadcrumbs module', () => {
             }
         ];
 
-        const mixedStorage: Pick<Storage, 'getItem'> = {
+        const mixedStorage: BreadcrumbReadStorage = {
             getItem: (): string | null => JSON.stringify(mixedPayload)
         };
 
@@ -216,7 +225,7 @@ describe('breadcrumbs module', () => {
                 timestampMs: idx
             })
         );
-        const overflowStorage: Pick<Storage, 'getItem'> = {
+        const overflowStorage: BreadcrumbReadStorage = {
             getItem: (): string | null => JSON.stringify(overflowEntries)
         };
         const capped = readSessionBreadcrumbs(overflowStorage);
@@ -226,14 +235,17 @@ describe('breadcrumbs module', () => {
         expect(capped[MAX_BREADCRUMBS - 1]?.detail).toBe('d-23');
     });
 
-    test('writes breadcrumbs safely to explicit and global sessionStorage while ignoring errors', () => {
+    test('writes breadcrumbs safely to injected session storage while ignoring errors and never reading globals', () => {
         const store = new Map<string, string>();
-        const mockStorage: Pick<Storage, 'getItem' | 'setItem'> = {
+        const mockStorage: BreadcrumbStorage = {
             getItem: (key: string): string | null => store.get(key) ?? null,
             setItem: (key: string, value: string): void => {
                 store.set(key, value);
             }
         };
+
+        // Even if global sessionStorage exists, omitting storage never touches it (pure domain invariant).
+        vi.stubGlobal('sessionStorage', mockStorage);
 
         const manyEntries: DiagnosticBreadcrumb[] = Array.from(
             { length: MAX_BREADCRUMBS + 3 },
@@ -247,6 +259,7 @@ describe('breadcrumbs module', () => {
         writeSessionBreadcrumbs(manyEntries, null);
         writeSessionBreadcrumbs(manyEntries);
         expect(store.size).toBe(0);
+        expect(readSessionBreadcrumbs()).toStrictEqual([]);
 
         writeSessionBreadcrumbs(manyEntries, mockStorage);
         expect(store.has(BREADCRUMBS_STORAGE_KEY)).toBe(true);
@@ -256,16 +269,7 @@ describe('breadcrumbs module', () => {
         expect(roundTripped).toHaveLength(MAX_BREADCRUMBS);
         expect(roundTripped[0]?.detail).toBe('entry-3');
 
-        vi.stubGlobal('sessionStorage', mockStorage);
-        store.clear();
-        writeSessionBreadcrumbs([
-            { detail: 'via global', kind: 'auth', timestampMs: 42 }
-        ]);
-        expect(readSessionBreadcrumbs()).toStrictEqual([
-            { detail: 'via global', kind: 'auth', timestampMs: 42 }
-        ]);
-
-        const failingStorage: Pick<Storage, 'setItem'> = {
+        const failingStorage: BreadcrumbWriteStorage = {
             setItem: (): void => {
                 throw new Error('QuotaExceededError');
             }
@@ -279,23 +283,23 @@ describe('breadcrumbs module', () => {
         }).not.toThrow();
     });
 
-    test('persists and reads crash-surviving breadcrumbs via localStorage with automatic sessionStorage fallback', () => {
+    test('persists and reads crash-surviving breadcrumbs via explicit primary and fallback storage without touching globals', () => {
         const localMap = new Map<string, string>();
         const sessionMap = new Map<string, string>();
-        const localMock: Pick<Storage, 'getItem' | 'setItem'> = {
+        const localMock: BreadcrumbStorage = {
             getItem: (key: string): string | null => localMap.get(key) ?? null,
             setItem: (key: string, value: string): void => {
                 localMap.set(key, value);
             }
         };
-        const sessionMock: Pick<Storage, 'getItem' | 'setItem'> = {
+        const sessionMock: BreadcrumbStorage = {
             getItem: (key: string): string | null =>
                 sessionMap.get(key) ?? null,
             setItem: (key: string, value: string): void => {
                 sessionMap.set(key, value);
             }
         };
-        const throwingMock: Pick<Storage, 'getItem' | 'setItem'> = {
+        const throwingMock: BreadcrumbStorage = {
             getItem: (): string | null => {
                 throw new Error('SecurityError');
             },
@@ -304,27 +308,23 @@ describe('breadcrumbs module', () => {
             }
         };
 
-        // Explicit null skips all storage access
+        // Omitting storage or passing null safely no-ops without touching global localStorage/sessionStorage
         vi.stubGlobal('localStorage', localMock);
         vi.stubGlobal('sessionStorage', sessionMock);
+        writePersistedBreadcrumbs([
+            { detail: 'skip-default', kind: 'boot', timestampMs: 1 }
+        ]);
         writePersistedBreadcrumbs(
-            [{ detail: 'skip', kind: 'boot', timestampMs: 1 }],
+            [{ detail: 'skip-null', kind: 'boot', timestampMs: 2 }],
+            null,
             null
         );
         expect(localMap.size).toBe(0);
         expect(sessionMap.size).toBe(0);
-        expect(readPersistedBreadcrumbs(null)).toStrictEqual([]);
+        expect(readPersistedBreadcrumbs()).toStrictEqual([]);
+        expect(readPersistedBreadcrumbs(null, null)).toStrictEqual([]);
 
-        // Explicit storage overrides globals and sanitizes secrets on write
-        const explicitMap = new Map<string, string>();
-        const explicitMock: Pick<Storage, 'getItem' | 'setItem'> = {
-            getItem: (key: string): string | null =>
-                explicitMap.get(key) ?? null,
-            setItem: (key: string, value: string): void => {
-                explicitMap.set(key, value);
-            }
-        };
-
+        // Explicit primary storage sanitizes secrets on write and is preferred over fallback
         writePersistedBreadcrumbs(
             [
                 {
@@ -333,24 +333,16 @@ describe('breadcrumbs module', () => {
                     timestampMs: 100
                 }
             ],
-            explicitMock
+            localMock,
+            sessionMock
         );
-        expect(localMap.size).toBe(0);
-        expect(readPersistedBreadcrumbs(explicitMock)).toStrictEqual([
+        expect(localMap.has(BREADCRUMBS_STORAGE_KEY)).toBe(true);
+        expect(sessionMap.size).toBe(0);
+        expect(readPersistedBreadcrumbs(localMock, sessionMock)).toStrictEqual([
             { detail: 'load done', kind: 'play', timestampMs: 100 }
         ]);
 
-        // Default prefers localStorage when available
-        writePersistedBreadcrumbs([
-            { detail: 'oom-safe', kind: 'boot', timestampMs: 200 }
-        ]);
-        expect(localMap.has(BREADCRUMBS_STORAGE_KEY)).toBe(true);
-        expect(sessionMap.size).toBe(0);
-        expect(readPersistedBreadcrumbs()).toStrictEqual([
-            { detail: 'oom-safe', kind: 'boot', timestampMs: 200 }
-        ]);
-
-        // When localStorage is empty, readPersistedBreadcrumbs falls back to sessionStorage
+        // When primary is empty, readPersistedBreadcrumbs falls back to fallbackStorage
         localMap.clear();
         sessionMap.set(
             BREADCRUMBS_STORAGE_KEY,
@@ -358,37 +350,45 @@ describe('breadcrumbs module', () => {
                 { detail: 'from-session', kind: 'ws', timestampMs: 300 }
             ])
         );
-        expect(readPersistedBreadcrumbs()).toStrictEqual([
+        expect(readPersistedBreadcrumbs(localMock, sessionMock)).toStrictEqual([
             { detail: 'from-session', kind: 'ws', timestampMs: 300 }
         ]);
 
-        // When localStorage throws, both read and write fall back to sessionStorage cleanly
-        vi.stubGlobal('localStorage', throwingMock);
+        // When primary throws, both read and write fall back to fallbackStorage cleanly
         sessionMap.clear();
-        writePersistedBreadcrumbs([
-            { detail: 'fallback-write', kind: 'err', timestampMs: 400 }
-        ]);
+        writePersistedBreadcrumbs(
+            [{ detail: 'fallback-write', kind: 'err', timestampMs: 400 }],
+            throwingMock,
+            sessionMock
+        );
         expect(sessionMap.has(BREADCRUMBS_STORAGE_KEY)).toBe(true);
-        expect(readPersistedBreadcrumbs()).toStrictEqual([
+        expect(
+            readPersistedBreadcrumbs(throwingMock, sessionMock)
+        ).toStrictEqual([
             { detail: 'fallback-write', kind: 'err', timestampMs: 400 }
         ]);
 
-        // When localStorage is undefined, falls back to sessionStorage; when both unavailable/throwing, degrades safely
-        vi.stubGlobal('localStorage', undefined);
+        // When primary is null/undefined, falls back cleanly to fallbackStorage
         sessionMap.clear();
-        writePersistedBreadcrumbs([
-            { detail: 'undef-local', kind: 'net', timestampMs: 500 }
-        ]);
-        expect(readPersistedBreadcrumbs()).toStrictEqual([
-            { detail: 'undef-local', kind: 'net', timestampMs: 500 }
+        writePersistedBreadcrumbs(
+            [{ detail: 'null-primary', kind: 'net', timestampMs: 500 }],
+            null,
+            sessionMock
+        );
+        expect(readPersistedBreadcrumbs(null, sessionMock)).toStrictEqual([
+            { detail: 'null-primary', kind: 'net', timestampMs: 500 }
         ]);
 
-        vi.stubGlobal('sessionStorage', throwingMock);
+        // When both throw, degrades safely without throwing
         expect(() => {
-            writePersistedBreadcrumbs([
-                { detail: 'both-fail', kind: 'err', timestampMs: 600 }
-            ]);
+            writePersistedBreadcrumbs(
+                [{ detail: 'both-fail', kind: 'err', timestampMs: 600 }],
+                throwingMock,
+                throwingMock
+            );
         }).not.toThrow();
-        expect(readPersistedBreadcrumbs()).toStrictEqual([]);
+        expect(
+            readPersistedBreadcrumbs(throwingMock, throwingMock)
+        ).toStrictEqual([]);
     });
 });

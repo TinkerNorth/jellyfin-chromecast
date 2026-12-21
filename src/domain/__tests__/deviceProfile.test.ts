@@ -1,17 +1,17 @@
 import { describe, expect, test } from 'vitest';
-import {
-    formatCodecString,
-    getMinimumBitDepth,
-    probeDeviceCapabilities,
-    type CanDisplayTypeFn,
-    type DeviceCapabilitiesSnapshot
-} from '../../cast/capabilityProbe';
+import type {
+    DeviceCapabilitiesSnapshot,
+    ProbedVideoCodec,
+    ProbedVideoProfile,
+    VideoCodec
+} from '../capabilities';
 import type {
     CodecProfile,
     DeviceProfile,
     ProfileCondition,
-    TranscodingProfile
-} from '../../jellyfin/types';
+    TranscodingProfile,
+    VideoRangeType
+} from '../jellyfinTypes';
 import {
     applyCapabilityOverrides,
     buildDeviceProfile,
@@ -47,139 +47,253 @@ interface MockDeviceOptions {
 }
 
 /**
- * Create a deterministic canDisplayType mock for capability probing tests.
- * @param options - Simulated device capabilities.
- * @returns CanDisplayTypeFn mock.
- */
-function createCanDisplayType(options: MockDeviceOptions): CanDisplayTypeFn {
-    const maxWidth = options.maxWidth ?? 1920;
-    const maxHeight = options.maxHeight ?? 1080;
-
-    return (
-        mimeType,
-        codec = '',
-        width = 0,
-        height = 0,
-        framerate
-    ): boolean => {
-        if (width > maxWidth || height > maxHeight) {
-            return false;
-        }
-
-        if (
-            options.maxFramerate !== undefined &&
-            framerate !== undefined &&
-            framerate > options.maxFramerate
-        ) {
-            return false;
-        }
-
-        if (mimeType === 'audio/mp4') {
-            switch (codec) {
-                case 'ac-3':
-                    return options.ac3 ?? false;
-                case 'ec-3':
-                    return options.eac3 ?? false;
-                case 'dtsc':
-                    return options.dts ?? false;
-                case 'opus':
-                    return options.opusInMp4 ?? false;
-                case 'flac':
-                    return options.flacInMp4 ?? false;
-                case 'alac':
-                    return options.alac ?? false;
-                default:
-                    return false;
-            }
-        }
-
-        if (mimeType === 'video/mp4') {
-            if (codec.startsWith('avc1')) {
-                return true;
-            }
-
-            if (codec.startsWith('hev1')) {
-                return options.hevc ?? false;
-            }
-
-            if (codec.startsWith('vp09')) {
-                return options.vp9InMp4 ?? false;
-            }
-
-            if (codec.startsWith('av01')) {
-                return options.av1 ?? false;
-            }
-
-            if (
-                codec.startsWith('dvhe') ||
-                codec.startsWith('dvav') ||
-                codec.startsWith('dav1')
-            ) {
-                return options.dovi ?? false;
-            }
-
-            return false;
-        }
-
-        if (mimeType === 'video/webm') {
-            if (codec === 'vp8') {
-                return true;
-            }
-
-            if (codec.startsWith('vp09')) {
-                return options.vp9 ?? true;
-            }
-
-            if (codec.startsWith('av01')) {
-                return options.av1 ?? false;
-            }
-
-            if (codec.startsWith('dav1')) {
-                return options.dovi ?? false;
-            }
-
-            return false;
-        }
-
-        return false;
-    };
-}
-
-/**
- * Probe capabilities for a simulated Cast device.
+ * Build a pure DeviceCapabilitiesSnapshot fixture for unit testing deviceProfile without importing cast/capabilityProbe.
  * @param options - Simulated device capabilities.
  * @returns Frozen DeviceCapabilitiesSnapshot.
  */
 function probeMockCapabilities(
     options: MockDeviceOptions
 ): DeviceCapabilitiesSnapshot {
-    return probeDeviceCapabilities(createCanDisplayType(options), {
-        ...(options.castLiteOnly !== undefined
-            ? { castLiteOnly: options.castLiteOnly }
-            : {}),
-        displaySupported: options.display ?? true,
-        ...(options.atmos !== undefined
-            ? { dolbyAtmosSupported: options.atmos }
-            : {}),
-        ...(options.dpadInputSupported !== undefined
-            ? { dpadInputSupported: options.dpadInputSupported }
-            : {}),
-        ...(options.dvSupported !== undefined
-            ? { dvSupported: options.dvSupported }
-            : {}),
-        hdrSupported: options.hdr ?? false,
-        ...(options.hiResAudio !== undefined
-            ? { hiResAudioSupported: options.hiResAudio }
-            : {}),
-        ...(options.isGroup !== undefined ? { isGroup: options.isGroup } : {}),
-        ...(options.sleepTimerOverlaySupported !== undefined
-            ? {
-                  sleepTimerOverlaySupported: options.sleepTimerOverlaySupported
-              }
-            : {}),
-        ...(options.touchInputSupported !== undefined
-            ? { touchInputSupported: options.touchInputSupported }
-            : {})
+    const displaySupported = options.display ?? true;
+    const maxWidth = options.maxWidth ?? 1920;
+    const maxHeight = options.maxHeight ?? 1080;
+    const ac3Supported = options.ac3 ?? false;
+    const eac3Supported = options.eac3 ?? false;
+    const dtsSupported = options.dts ?? false;
+    const surroundSupported =
+        ac3Supported ||
+        eac3Supported ||
+        dtsSupported ||
+        (options.atmos ?? false);
+    const hdrSupported = options.hdr ?? false;
+    const dvSupported = options.dvSupported ?? options.dovi ?? false;
+    const res = Object.freeze({ height: maxHeight, width: maxWidth });
+    const sdrRanges: readonly VideoRangeType[] = Object.freeze(['SDR']);
+    const hdrRanges: readonly VideoRangeType[] = Object.freeze([
+        'SDR',
+        ...(hdrSupported ? (['HDR10', 'HDR10Plus', 'HLG'] as const) : []),
+        ...(dvSupported || options.dovi === true
+            ? (['DOVI', 'DOVIWithSDR', 'DOVIWithHLG', 'DOVIWithHDR10'] as const)
+            : [])
+    ]);
+    const hasTenBitOutput =
+        hdrSupported || dvSupported || options.dovi === true;
+
+    const videoCodecs: ProbedVideoCodec[] = [];
+
+    if (displaySupported) {
+        if (options.av1 === true) {
+            videoCodecs.push(
+                Object.freeze({
+                    codec: 'av1',
+                    profiles: Object.freeze([
+                        Object.freeze({
+                            maxBitDepth: hasTenBitOutput ? 10 : 8,
+                            maxLevel: 13,
+                            maxResolution: res,
+                            minBitDepth: 8,
+                            profile: 'main',
+                            ranges: hasTenBitOutput ? hdrRanges : sdrRanges
+                        })
+                    ])
+                })
+            );
+        }
+
+        if (options.hevc === true) {
+            const hevcProfiles: ProbedVideoProfile[] = [];
+
+            if (hasTenBitOutput) {
+                hevcProfiles.push(
+                    Object.freeze({
+                        maxBitDepth: 10,
+                        maxLevel: 150,
+                        maxResolution: res,
+                        minBitDepth: 8,
+                        profile: 'main 10',
+                        ranges: hdrRanges
+                    })
+                );
+            }
+
+            hevcProfiles.push(
+                Object.freeze({
+                    maxBitDepth: 8,
+                    maxLevel: 150,
+                    maxResolution: res,
+                    minBitDepth: 8,
+                    profile: 'main',
+                    ranges: sdrRanges
+                })
+            );
+
+            videoCodecs.push(
+                Object.freeze({
+                    codec: 'hevc',
+                    profiles: Object.freeze(hevcProfiles)
+                })
+            );
+        }
+
+        if (options.vp9 ?? true) {
+            const vp9Profiles: ProbedVideoProfile[] = [
+                ...(hasTenBitOutput
+                    ? [
+                          Object.freeze({
+                              maxBitDepth: 10,
+                              maxLevel: 62,
+                              maxResolution: res,
+                              minBitDepth: 10,
+                              profile: 'Profile 2',
+                              ranges: hdrRanges
+                          })
+                      ]
+                    : []),
+                Object.freeze({
+                    maxBitDepth: 8,
+                    maxLevel: 62,
+                    maxResolution: res,
+                    minBitDepth: 8,
+                    profile: 'Profile 1',
+                    ranges: sdrRanges
+                }),
+                Object.freeze({
+                    maxBitDepth: 8,
+                    maxLevel: 62,
+                    maxResolution: res,
+                    minBitDepth: 8,
+                    profile: 'Profile 0',
+                    ranges: sdrRanges
+                })
+            ];
+
+            videoCodecs.push(
+                Object.freeze({
+                    codec: 'vp9',
+                    profiles: Object.freeze(vp9Profiles)
+                })
+            );
+        }
+
+        videoCodecs.push(
+            Object.freeze({
+                codec: 'h264',
+                profiles: Object.freeze(
+                    ['high', 'main', 'baseline', 'constrained baseline'].map(
+                        (profile) =>
+                            Object.freeze({
+                                maxBitDepth: 8,
+                                maxLevel: 52,
+                                maxResolution: res,
+                                minBitDepth: 8,
+                                profile,
+                                ranges: sdrRanges
+                            })
+                    )
+                )
+            }),
+            Object.freeze({
+                codec: 'vp8',
+                profiles: Object.freeze([
+                    Object.freeze({
+                        maxBitDepth: 8,
+                        maxLevel: 0,
+                        maxResolution: res,
+                        minBitDepth: 8,
+                        profile: 'vp8',
+                        ranges: sdrRanges
+                    })
+                ])
+            })
+        );
+    }
+
+    const mp4VideoCodecs: VideoCodec[] = displaySupported
+        ? [
+              ...(options.av1 === true ? (['av1'] as const) : []),
+              ...(options.hevc === true ? (['hevc'] as const) : []),
+              ...(options.vp9InMp4 === true ? (['vp9'] as const) : []),
+              'h264'
+          ]
+        : [];
+    const hlsFmp4VideoCodecs: VideoCodec[] = displaySupported
+        ? [
+              ...(options.av1 === true ? (['av1'] as const) : []),
+              ...(options.hevc === true ? (['hevc'] as const) : []),
+              'h264'
+          ]
+        : [];
+    const webmVideoCodecs: VideoCodec[] = displaySupported
+        ? [
+              ...(options.av1 === true ? (['av1'] as const) : []),
+              ...((options.vp9 ?? true) ? (['vp9'] as const) : []),
+              'vp8'
+          ]
+        : [];
+
+    return Object.freeze({
+        ac3Supported,
+        audioCodecs: Object.freeze([
+            'opus',
+            'vorbis',
+            'mp3',
+            'aac',
+            'flac',
+            'wav',
+            ...(options.alac === true ? ['alac'] : []),
+            ...(ac3Supported ? ['ac3'] : []),
+            ...(eac3Supported ? ['eac3'] : []),
+            ...(dtsSupported ? ['dts'] : [])
+        ]),
+        castLiteOnly: options.castLiteOnly ?? false,
+        displaySupported,
+        dpadInputSupported: options.dpadInputSupported ?? false,
+        dtsSupported,
+        dvSupported,
+        eac3Supported,
+        hdrSupported,
+        hiResAudioSupported: options.hiResAudio ?? false,
+        hlsFmp4AudioCodecs: Object.freeze([
+            ...(eac3Supported ? ['eac3'] : []),
+            ...(ac3Supported ? ['ac3'] : []),
+            'aac',
+            ...(options.opusInMp4 === true ? ['opus'] : []),
+            ...(options.flacInMp4 === true ? ['flac'] : [])
+        ]),
+        hlsFmp4VideoCodecs: Object.freeze(hlsFmp4VideoCodecs),
+        hlsTsAudioCodecs: Object.freeze([
+            ...(eac3Supported ? ['eac3'] : []),
+            ...(ac3Supported ? ['ac3'] : []),
+            'aac',
+            'mp3'
+        ]),
+        hlsTsVideoCodecs: Object.freeze(
+            displaySupported ? (['h264'] as const) : ([] as const)
+        ),
+        isGroup: options.isGroup ?? false,
+        maxDefaultBitrate: !displaySupported
+            ? 1_000_000
+            : maxWidth >= 3840
+              ? 40_000_000
+              : 20_000_000,
+        maxFramerate: options.maxFramerate ?? 60,
+        mp4AudioCodecs: Object.freeze([
+            ...(eac3Supported ? ['eac3'] : []),
+            ...(ac3Supported ? ['ac3'] : []),
+            'aac',
+            'mp3',
+            ...(options.opusInMp4 === true ? ['opus'] : []),
+            ...(options.flacInMp4 === true ? ['flac'] : []),
+            ...(options.alac === true ? ['alac'] : []),
+            ...(dtsSupported ? ['dts'] : [])
+        ]),
+        mp4VideoCodecs: Object.freeze(mp4VideoCodecs),
+        sleepTimerOverlaySupported: options.sleepTimerOverlaySupported ?? false,
+        surroundSupported,
+        touchInputSupported: options.touchInputSupported ?? false,
+        videoCodecs: Object.freeze(videoCodecs),
+        webmAudioCodecs: Object.freeze(['opus', 'vorbis']),
+        webmVideoCodecs: Object.freeze(webmVideoCodecs)
     });
 }
 
@@ -237,41 +351,18 @@ function findChannelLimit(
     return entry?.Conditions.find((c) => c.Property === 'AudioChannels')?.Value;
 }
 
-describe('capabilityProbe and deviceProfile', () => {
-    test('formats RFC 6381 codec strings and minimum bit depths accurately', () => {
-        expect(formatCodecString('h264', 'high', 41)).toBe('avc1.640029');
-        expect(formatCodecString('h264', 'constrained baseline', 30)).toBe(
-            'avc1.42401e'
-        );
-        expect(formatCodecString('hevc', 'main', 90)).toBe('hev1.1.6.L90.B0');
-        expect(formatCodecString('hevc', 'main 10', 120)).toBe(
-            'hev1.2.4.L120.B0'
-        );
-        expect(formatCodecString('vp8')).toBe('vp8');
-        expect(formatCodecString('vp9', 'Profile 2', 50, 10)).toBe(
-            'vp09.02.50.10'
-        );
-        expect(formatCodecString('av1', 'professional', 12, 10)).toBe(
-            'av01.2.12M.10'
-        );
-        expect(getMinimumBitDepth('vp9', 'Profile 2')).toBe(10);
-        expect(getMinimumBitDepth('vp9', 'Profile 0')).toBe(8);
-        expect(getMinimumBitDepth('hevc', 'main 10')).toBe(8);
-    });
-
-    test('derives realistic device-tier default bitrates for 4K, 1080p, and audio-only devices', () => {
-        const fourK = probeMockCapabilities({
-            hevc: true,
-            maxHeight: 2160,
-            maxWidth: 3840
+describe('deviceProfile', () => {
+    test('omits FLAC quality CodecProfile when flac is absent from capabilities.audioCodecs', () => {
+        const base = probeMockCapabilities({ hiResAudio: true });
+        const withoutFlac: DeviceCapabilitiesSnapshot = Object.freeze({
+            ...base,
+            audioCodecs: base.audioCodecs.filter((codec) => codec !== 'flac')
         });
-        const hd = probeMockCapabilities({});
-        const audioOnly = probeMockCapabilities({ display: false });
+        const profile = buildDeviceProfile(withoutFlac, 20_000_000);
 
-        expect(fourK.maxDefaultBitrate).toBe(40_000_000);
-        expect(hd.maxDefaultBitrate).toBe(20_000_000);
-        expect(audioOnly.maxDefaultBitrate).toBe(1_000_000);
-        expect(audioOnly.videoCodecs).toStrictEqual([]);
+        expect(
+            profile.CodecProfiles.some((entry) => entry.Codec === 'flac')
+        ).toBe(false);
     });
 
     test('announces fMP4 HLS with BreakOnNonKeyFrames/CopyTimestamps, expanded surround/modern audio, and 320 kbps music ceiling', () => {
@@ -896,10 +987,16 @@ describe('capabilityProbe and deviceProfile', () => {
             )
         ).toBe(true);
 
-        const webmOnly = probeDeviceCapabilities(
-            (mime, codec) => mime === 'video/webm' && codec === 'vp8',
-            { displaySupported: true, hdrSupported: false }
-        );
+        const webmOnly: DeviceCapabilitiesSnapshot = Object.freeze({
+            ...probeMockCapabilities({ display: true }),
+            hlsFmp4AudioCodecs: Object.freeze([]),
+            hlsFmp4VideoCodecs: Object.freeze([]),
+            hlsTsAudioCodecs: Object.freeze(['aac']),
+            hlsTsVideoCodecs: Object.freeze([]),
+            mp4VideoCodecs: Object.freeze([]),
+            webmAudioCodecs: Object.freeze(['opus', 'vorbis']),
+            webmVideoCodecs: Object.freeze(['vp8'] as const)
+        });
         const webmProfile = buildDeviceProfile(webmOnly, 10_000_000);
 
         expect(
@@ -1198,9 +1295,7 @@ describe('capabilityProbe and deviceProfile', () => {
         const framerateConditions = tv30Fps.CodecProfiles.filter(
             (entry) => entry.Type === 'Video'
         ).flatMap((entry) =>
-            entry.Conditions.filter(
-                (c) => (c.Property as string) === 'VideoFramerate'
-            )
+            entry.Conditions.filter((c) => c.Property === 'VideoFramerate')
         );
 
         expect(framerateConditions.length).toBeGreaterThan(0);
@@ -1218,9 +1313,7 @@ describe('capabilityProbe and deviceProfile', () => {
 
         expect(
             tv60Fps.CodecProfiles.some((entry) =>
-                entry.Conditions.some(
-                    (c) => (c.Property as string) === 'VideoFramerate'
-                )
+                entry.Conditions.some((c) => c.Property === 'VideoFramerate')
             )
         ).toBe(false);
 

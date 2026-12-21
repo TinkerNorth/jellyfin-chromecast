@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { resolve as resolvePath } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { isRecord } from '../../domain/guards';
 import {
     CURATED_ACCENT_PRESETS,
     DEFAULT_RECEIVER_PREFERENCES,
@@ -38,35 +39,117 @@ import {
     normalizeServerUrl,
     parseCastReceiverApplications,
     parseDisplayPreferencesDto,
+    SettingsAppError,
     THEME_STORAGE_KEY,
     TINKERNORTH_CAST_APP_ID,
     TINKERNORTH_CAST_APP_NAME
 } from '../settingsApp';
 
-const SETTINGS_APP_SOURCE = readFileSync(
-    resolve(import.meta.dirname, '../settingsApp.ts'),
-    'utf8'
+const SETTINGS_SOURCE_PATHS = [
+    resolvePath(import.meta.dirname, '../settingsApp.ts'),
+    ...readdirSync(resolvePath(import.meta.dirname, '../settings'))
+        .filter((name) => name.endsWith('.ts'))
+        .map((name) => resolvePath(import.meta.dirname, '../settings', name))
+];
+const SETTINGS_APP_SOURCES = SETTINGS_SOURCE_PATHS.map((filePath) =>
+    readFileSync(filePath, 'utf8')
 );
 const SETTINGS_CSS = readFileSync(
-    resolve(import.meta.dirname, '../../css/settings.css'),
+    resolvePath(import.meta.dirname, '../../css/settings.css'),
     'utf8'
 );
 const SETTINGS_HTML = readFileSync(
-    resolve(import.meta.dirname, '../../settings.html'),
+    resolvePath(import.meta.dirname, '../../settings.html'),
     'utf8'
 );
 
 /**
- * Mount the real src/settings.html body markup into the Happy DOM document.
+ * Mount the real src/settings.html body markup into the Happy DOM document without innerHTML.
  */
 function mountSettingsDom(): void {
-    const match = /<body[^>]*>([\s\S]*)<\/body>/i.exec(SETTINGS_HTML);
+    const parsed = new DOMParser().parseFromString(SETTINGS_HTML, 'text/html');
+    const nodes = Array.from(parsed.body.childNodes, (node) =>
+        document.importNode(node, true)
+    );
 
-    if (!match?.[1]) {
-        throw new Error('Failed to extract <body> from src/settings.html');
+    document.body.replaceChildren(...nodes);
+}
+
+/**
+ * Extract the Authorization header string from a RequestInit safely without type assertions.
+ * @param headers - Optional HeadersInit value.
+ * @returns Authorization header string or empty string when absent.
+ */
+function readAuthHeader(headers: HeadersInit | undefined): string {
+    return new Headers(headers).get('Authorization') ?? '';
+}
+
+/**
+ * Parse a JSON string into a validated plain record without type assertions.
+ * @param raw - JSON string payload.
+ * @returns Plain key-value record.
+ */
+function parseJsonRecord(raw: unknown): Readonly<Record<string, unknown>> {
+    const parsed: unknown = JSON.parse(typeof raw === 'string' ? raw : '{}');
+
+    if (!isRecord(parsed)) {
+        throw new Error('Expected JSON payload to be a plain record');
     }
 
-    document.body.innerHTML = match[1];
+    return parsed;
+}
+
+/**
+ * Read a nested plain record property from a parent record safely.
+ * @param record - Parent record.
+ * @param key - Nested property name.
+ * @returns Nested plain record.
+ */
+function readRecordField(
+    record: Readonly<Record<string, unknown>>,
+    key: string
+): Readonly<Record<string, unknown>> {
+    const nested = record[key];
+
+    if (!isRecord(nested)) {
+        throw new Error(`Expected record property "${key}"`);
+    }
+
+    return nested;
+}
+
+/**
+ * Extract string-valued CustomPrefs from a serialized DisplayPreferences POST body.
+ * @param body - Fetch RequestInit body.
+ * @returns Plain Record<string, string> of CustomPrefs entries.
+ */
+function readCustomPrefsFromBody(
+    body: BodyInit | null | undefined
+): Record<string, string> {
+    const parsed = parseJsonRecord(body);
+    const rawCustom = readRecordField(parsed, 'CustomPrefs');
+    const result: Record<string, string> = {};
+
+    for (const [key, value] of Object.entries(rawCustom)) {
+        if (typeof value === 'string') {
+            result[key] = value;
+        }
+    }
+
+    return result;
+}
+
+/**
+ * Construct a real Response whose .json() method runs a custom implementation without type casts.
+ * @param onJson - Custom Promise factory for response.json().
+ * @returns Real Response instance with spied .json().
+ */
+function createCustomJsonResponse(onJson: () => Promise<unknown>): Response {
+    const response = new Response(null, { status: 200 });
+
+    vi.spyOn(response, 'json').mockImplementation(onJson);
+
+    return response;
 }
 
 /**
@@ -77,7 +160,7 @@ function mountSettingsDom(): void {
 function getEl(selector: string): HTMLElement {
     const element = document.querySelector<HTMLElement>(selector);
 
-    if (!element) {
+    if (element === null) {
         throw new Error(`Expected element matching ${selector}`);
     }
 
@@ -258,9 +341,7 @@ describe('settingsApp pure helpers', () => {
         expect(merged.CustomPrefs?.['unrelatedKey']).toBe('keep-me');
         expect(merged.CustomPrefs?.['autoSkipIntro']).toBe('false');
         expect(merged.CustomPrefs?.['maxBitrateCap']).toBe('25000000');
-        expect((merged as Record<string, unknown>)['RememberSorting']).toBe(
-            true
-        );
+        expect(Reflect.get(merged, 'RememberSorting')).toBe(true);
 
         const withProfiles = mergeDisplayPreferencesDto(
             existing,
@@ -736,11 +817,8 @@ describe('mountSettingsApp', () => {
             'https://jf.local/DisplayPreferences/usersettings?client=tinkernorth-cast&userId=user-42'
         );
 
-        const savedBody = JSON.parse(saveReq?.body ?? '{}') as Record<
-            string,
-            unknown
-        >;
-        const savedCustom = savedBody['CustomPrefs'] as Record<string, string>;
+        const savedBody = parseJsonRecord(saveReq?.body);
+        const savedCustom = readRecordField(savedBody, 'CustomPrefs');
 
         expect(savedBody['ShowSidebar']).toBe(true);
         expect(savedCustom['existingKey']).toBe('preserve-me');
@@ -842,11 +920,9 @@ describe('mountSettingsApp', () => {
         );
         expect(urls.some((u) => u.includes('/Sessions/Logout'))).toBe(false);
 
-        const parsedSaved = JSON.parse(lastSavedBody ?? '{}') as {
-            CustomPrefs: Record<string, string>;
-        };
+        const parsedCustom = readCustomPrefsFromBody(lastSavedBody);
 
-        expect(parsedSaved.CustomPrefs['maxBitrateCap']).toBe('18500000');
+        expect(parsedCustom['maxBitrateCap']).toBe('18500000');
 
         getTypedEl('#reset-defaults-button', HTMLButtonElement).click();
         expect(getTypedEl('#pref-max-bitrate', HTMLSelectElement).value).toBe(
@@ -861,7 +937,7 @@ describe('mountSettingsApp', () => {
 
         getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = 'custom';
         getTypedEl('#pref-max-bitrate', HTMLSelectElement).dispatchEvent(
-            new Event('change')
+            new Event('change', { bubbles: true })
         );
         expect(getEl('#custom-bitrate-row').classList.contains('d-none')).toBe(
             false
@@ -904,9 +980,7 @@ describe('mountSettingsApp', () => {
             }
 
             if (url.endsWith('/Sessions/Logout')) {
-                const headers = init?.headers as Record<string, string>;
-
-                logoutTokens.push(headers['Authorization'] ?? '');
+                logoutTokens.push(readAuthHeader(init?.headers));
 
                 if (failLogout) {
                     return Promise.reject(new TypeError('Network unreachable'));
@@ -1121,7 +1195,9 @@ describe('mountSettingsApp', () => {
         expect(getEl('#status-banner').textContent).toBe(
             'Jellyfin server returned HTTP 502.'
         );
+        expect(getTypedEl('#api-token', HTMLInputElement).value).toBe('');
 
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok';
         scenario = 'network-error';
         getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
             new Event('submit', { cancelable: true })
@@ -1450,7 +1526,7 @@ describe('mountSettingsApp', () => {
                 url.endsWith('/System/Configuration') &&
                 init?.method === 'POST'
             ) {
-                if (deferPost) {
+                if (deferPost !== null) {
                     return deferPost.promise;
                 }
 
@@ -1460,9 +1536,7 @@ describe('mountSettingsApp', () => {
                     );
                 }
 
-                const parsed = JSON.parse(
-                    typeof init.body === 'string' ? init.body : '{}'
-                ) as Record<string, unknown>;
+                const parsed = parseJsonRecord(init.body);
 
                 postedConfigs.push(parsed);
                 serverConfigBody = parsed;
@@ -1658,10 +1732,11 @@ describe('mountSettingsApp', () => {
             'meta[http-equiv="Content-Security-Policy"]'
         );
         const scriptEls = Array.from(parsedDoc.querySelectorAll('script'));
-        const cspIndex = cspMeta ? headChildren.indexOf(cspMeta) : -1;
-        const firstScriptIndex = scriptEls[0]
-            ? headChildren.indexOf(scriptEls[0])
-            : -1;
+        const cspIndex = cspMeta !== null ? headChildren.indexOf(cspMeta) : -1;
+        const firstScriptIndex =
+            scriptEls[0] !== undefined
+                ? headChildren.indexOf(scriptEls[0])
+                : -1;
         const cspContent = cspMeta?.getAttribute('content') ?? '';
 
         expect(referrerMeta?.getAttribute('content')).toBe('no-referrer');
@@ -1819,7 +1894,7 @@ describe('mountSettingsApp', () => {
             );
             appNoClipboard.dispose();
         } finally {
-            if (originalClipboard) {
+            if (originalClipboard !== undefined) {
                 Object.defineProperty(
                     window.navigator,
                     'clipboard',
@@ -2004,9 +2079,7 @@ describe('mountSettingsApp', () => {
 
         expect(enabledReq?.headers).toBeUndefined();
         expect(initReq?.method).toBe('POST');
-        expect(
-            (initReq?.headers as Record<string, string>)['Authorization']
-        ).toContain('MediaBrowser ');
+        expect(readAuthHeader(initReq?.headers)).toContain('MediaBrowser ');
         expect(pollReq?.headers).toBeUndefined();
         expect(exchangeReq?.body).toBe(
             JSON.stringify({ Secret: 'qc-secret-1' })
@@ -2342,20 +2415,16 @@ describe('mountSettingsApp', () => {
                     return Promise.resolve(jsonResponse(true));
                 }
 
-                const initResponse = {
-                    json: (): Promise<unknown> => {
-                        queueMicrotask(() => {
-                            preAbortedSleepApp.dispose();
-                        });
+                const initResponse = createCustomJsonResponse(() => {
+                    queueMicrotask(() => {
+                        preAbortedSleepApp.dispose();
+                    });
 
-                        return Promise.resolve({
-                            Code: '000222',
-                            Secret: 'qc-sec-sleep-aborted'
-                        });
-                    },
-                    ok: true,
-                    status: 200
-                } as unknown as Response;
+                    return Promise.resolve({
+                        Code: '000222',
+                        Secret: 'qc-sec-sleep-aborted'
+                    });
+                });
 
                 return Promise.resolve(initResponse);
             }),
@@ -2810,9 +2879,7 @@ describe('mountSettingsApp', () => {
             }
 
             if (url.endsWith('/Sessions/Logout')) {
-                const headers = init?.headers as Record<string, string>;
-
-                logoutHeaders.push(headers['Authorization'] ?? '');
+                logoutHeaders.push(readAuthHeader(init?.headers));
 
                 return Promise.resolve(new Response(null, { status: 204 }));
             }
@@ -2901,9 +2968,7 @@ describe('mountSettingsApp', () => {
                 }
 
                 if (url.endsWith('/Sessions/Logout')) {
-                    const headers = init?.headers as Record<string, string>;
-
-                    cancelPrefsLogout.push(headers['Authorization'] ?? '');
+                    cancelPrefsLogout.push(readAuthHeader(init?.headers));
 
                     return Promise.resolve(new Response(null, { status: 204 }));
                 }
@@ -2959,9 +3024,7 @@ describe('mountSettingsApp', () => {
                 }
 
                 if (url.endsWith('/Sessions/Logout')) {
-                    const headers = init?.headers as Record<string, string>;
-
-                    disposePrefsLogout.push(headers['Authorization'] ?? '');
+                    disposePrefsLogout.push(readAuthHeader(init?.headers));
 
                     return Promise.resolve(new Response(null, { status: 204 }));
                 }
@@ -2996,23 +3059,19 @@ describe('mountSettingsApp', () => {
             doc: document,
             fetchFn: vi.fn<FetchFn>((url, init) => {
                 if (url.endsWith('/Users/AuthenticateByName')) {
-                    const responseLike = {
-                        json: (): Promise<unknown> => {
-                            queueMicrotask(() => {
-                                getTypedEl(
-                                    '#quickconnect-cancel-button',
-                                    HTMLButtonElement
-                                ).click();
-                            });
+                    const responseLike = createCustomJsonResponse(() => {
+                        queueMicrotask(() => {
+                            getTypedEl(
+                                '#quickconnect-cancel-button',
+                                HTMLButtonElement
+                            ).click();
+                        });
 
-                            return Promise.resolve({
-                                AccessToken: 'pw-post-auth-cancel-tok',
-                                User: { Id: 'u-pac', Name: 'PostAuthCancel' }
-                            });
-                        },
-                        ok: true,
-                        status: 200
-                    } as unknown as Response;
+                        return Promise.resolve({
+                            AccessToken: 'pw-post-auth-cancel-tok',
+                            User: { Id: 'u-pac', Name: 'PostAuthCancel' }
+                        });
+                    });
 
                     return Promise.resolve(responseLike);
                 }
@@ -3024,9 +3083,7 @@ describe('mountSettingsApp', () => {
                 }
 
                 if (url.endsWith('/Sessions/Logout')) {
-                    const headers = init?.headers as Record<string, string>;
-
-                    postAuthCancelLogout.push(headers['Authorization'] ?? '');
+                    postAuthCancelLogout.push(readAuthHeader(init?.headers));
 
                     return Promise.resolve(new Response(null, { status: 204 }));
                 }
@@ -3082,9 +3139,7 @@ describe('mountSettingsApp', () => {
                 }
 
                 if (url.endsWith('/Sessions/Logout')) {
-                    const headers = init?.headers as Record<string, string>;
-
-                    postPromiseAllLogout.push(headers['Authorization'] ?? '');
+                    postPromiseAllLogout.push(readAuthHeader(init?.headers));
 
                     return Promise.resolve(new Response(null, { status: 204 }));
                 }
@@ -3166,9 +3221,7 @@ describe('mountSettingsApp', () => {
             }
 
             if (url.endsWith('/Sessions/Logout')) {
-                const headers = init?.headers as Record<string, string>;
-
-                logoutHeaders.push(headers['Authorization'] ?? '');
+                logoutHeaders.push(readAuthHeader(init?.headers));
 
                 return Promise.resolve(new Response(null, { status: 204 }));
             }
@@ -3240,12 +3293,9 @@ describe('mountSettingsApp', () => {
         let mode: 'hang-json' | 'invalid-json' = 'hang-json';
         const fetchMock = vi.fn<FetchFn>(() => {
             if (mode === 'hang-json') {
-                const hangingResponse = {
-                    json: (): Promise<unknown> =>
-                        new Promise<unknown>(() => undefined),
-                    ok: true,
-                    status: 200
-                } as unknown as Response;
+                const hangingResponse = createCustomJsonResponse(
+                    () => new Promise<unknown>(() => undefined)
+                );
 
                 return Promise.resolve(hangingResponse);
             }
@@ -3796,11 +3846,7 @@ describe('mountSettingsApp', () => {
                 url.includes('/DisplayPreferences/usersettings') &&
                 init?.method === 'POST'
             ) {
-                const parsed = JSON.parse(
-                    typeof init.body === 'string' ? init.body : '{}'
-                ) as { CustomPrefs: Record<string, string> };
-
-                savedPayloads.push(parsed.CustomPrefs);
+                savedPayloads.push(readCustomPrefsFromBody(init.body));
 
                 return Promise.resolve(new Response(null, { status: 204 }));
             }
@@ -4192,11 +4238,7 @@ describe('mountSettingsApp', () => {
                 url.includes('/DisplayPreferences/usersettings') &&
                 init?.method === 'POST'
             ) {
-                const parsed = JSON.parse(
-                    typeof init.body === 'string' ? init.body : '{}'
-                ) as { CustomPrefs: Record<string, string> };
-
-                savedPayloads.push(parsed.CustomPrefs);
+                savedPayloads.push(readCustomPrefsFromBody(init.body));
 
                 return Promise.resolve(new Response(null, { status: 204 }));
             }
@@ -4327,7 +4369,7 @@ describe('mountSettingsApp', () => {
         getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = 'custom';
         getTypedEl('#pref-max-bitrate-custom', HTMLInputElement).value = '';
         getTypedEl('#pref-max-bitrate', HTMLSelectElement).dispatchEvent(
-            new Event('change')
+            new Event('change', { bubbles: true })
         );
         expect(
             getEl('#preferences-diagnostics').classList.contains('d-none')
@@ -4339,7 +4381,7 @@ describe('mountSettingsApp', () => {
         getTypedEl(
             '#pref-subtitle-override-mode',
             HTMLSelectElement
-        ).dispatchEvent(new Event('change'));
+        ).dispatchEvent(new Event('change', { bubbles: true }));
         expect(
             getEl('#subtitle-override-controls').classList.contains('isDimmed')
         ).toBe(true);
@@ -4431,15 +4473,11 @@ describe('mountSettingsApp', () => {
                 url.includes('/DisplayPreferences/usersettings') &&
                 init?.method === 'POST'
             ) {
-                if (deferSave) {
+                if (deferSave !== null) {
                     return deferSave.promise;
                 }
 
-                const parsed = JSON.parse(
-                    typeof init.body === 'string' ? init.body : '{}'
-                ) as { CustomPrefs: Record<string, string> };
-
-                savedPayloads.push(parsed.CustomPrefs);
+                savedPayloads.push(readCustomPrefsFromBody(init.body));
 
                 return Promise.resolve(new Response(null, { status: 204 }));
             }
@@ -4689,7 +4727,7 @@ describe('mountSettingsApp', () => {
             }
 
             if (url.includes('/Sessions?activeWithinSeconds=960')) {
-                if (deferRefresh) {
+                if (deferRefresh !== null) {
                     return deferRefresh.promise;
                 }
 
@@ -4701,7 +4739,7 @@ describe('mountSettingsApp', () => {
             }
 
             if (url.includes('/Sessions/') && url.endsWith('/Command')) {
-                if (deferCommand) {
+                if (deferCommand !== null) {
                     return deferCommand.promise;
                 }
 
@@ -4712,9 +4750,7 @@ describe('mountSettingsApp', () => {
                 }
 
                 commands.push({
-                    body: JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as Record<string, unknown>,
+                    body: parseJsonRecord(init?.body),
                     url
                 });
 
@@ -4807,18 +4843,20 @@ describe('mountSettingsApp', () => {
         );
         expect(commands[0]?.body['Name']).toBe('SendString');
 
-        const previewArgs = commands[0]?.body['Arguments'] as Record<
-            string,
-            string
-        >;
-        const previewEnvelope = JSON.parse(
-            previewArgs['String'] ?? '{}'
-        ) as Record<string, unknown>;
+        const firstCommandBody = commands[0]?.body;
+
+        expect(firstCommandBody).toBeDefined();
+
+        const previewArgs =
+            firstCommandBody !== undefined
+                ? readRecordField(firstCommandBody, 'Arguments')
+                : {};
+        const previewEnvelope = parseJsonRecord(previewArgs['String']);
 
         expect(previewEnvelope['tinkernorth']).toBe('PreviewPreferences');
-        expect(
-            (previewEnvelope['patch'] as Record<string, unknown>)['tvTheme']
-        ).toBe('oled');
+        expect(readRecordField(previewEnvelope, 'patch')['tvTheme']).toBe(
+            'oled'
+        );
 
         getTypedEl('#pref-max-bitrate', HTMLSelectElement).value = 'custom';
         getTypedEl('#pref-max-bitrate-custom', HTMLInputElement).value = '-1';
@@ -5186,10 +5224,8 @@ describe('mountSettingsApp', () => {
             }
 
             if (url.endsWith('/Sessions/Logout')) {
-                const headers = init?.headers as Record<string, string>;
-
                 logoutCalls.push({
-                    auth: headers['Authorization'] ?? '',
+                    auth: readAuthHeader(init?.headers),
                     keepalive: init?.keepalive
                 });
 
@@ -5463,11 +5499,7 @@ describe('mountSettingsApp', () => {
                 url.includes('/DisplayPreferences/usersettings') &&
                 init?.method === 'POST'
             ) {
-                const parsed = JSON.parse(
-                    typeof init.body === 'string' ? init.body : '{}'
-                ) as { CustomPrefs: Record<string, string> };
-
-                savedPrefPayloads.push(parsed.CustomPrefs);
+                savedPrefPayloads.push(readCustomPrefsFromBody(init.body));
 
                 return Promise.resolve(new Response(null, { status: 204 }));
             }
@@ -5479,7 +5511,7 @@ describe('mountSettingsApp', () => {
             }
 
             if (url.includes('/Sessions/') && url.includes('/Playing/')) {
-                if (deferPlaystate) {
+                if (deferPlaystate !== null) {
                     return deferPlaystate.promise;
                 }
 
@@ -5493,7 +5525,7 @@ describe('mountSettingsApp', () => {
             }
 
             if (url.includes('/Sessions/') && url.endsWith('/Command')) {
-                if (deferCommand) {
+                if (deferCommand !== null) {
                     return deferCommand.promise;
                 }
 
@@ -5502,9 +5534,7 @@ describe('mountSettingsApp', () => {
                 }
 
                 commandCalls.push({
-                    body: JSON.parse(
-                        typeof init?.body === 'string' ? init.body : '{}'
-                    ) as Record<string, unknown>,
+                    body: parseJsonRecord(init?.body),
                     url
                 });
 
@@ -5940,11 +5970,7 @@ describe('mountSettingsApp', () => {
                 url.includes('/DisplayPreferences/usersettings') &&
                 init?.method === 'POST'
             ) {
-                const parsed = JSON.parse(
-                    typeof init.body === 'string' ? init.body : '{}'
-                ) as { CustomPrefs: Record<string, string> };
-
-                savedPayloads.push(parsed.CustomPrefs);
+                savedPayloads.push(readCustomPrefsFromBody(init.body));
 
                 return Promise.resolve(new Response(null, { status: 204 }));
             }
@@ -5981,12 +6007,20 @@ describe('mountSettingsApp', () => {
             );
         }
 
-        // Strict CSP & code hygiene checks across settings.html and settingsApp.ts
+        // Strict CSP, Safari CSS compatibility, & code hygiene checks across settings.html, settings.css, and all settings modules
         expect(parsedDoc.querySelectorAll('[style]')).toHaveLength(0);
-        expect(SETTINGS_APP_SOURCE).not.toMatch(/\.style\./);
-        expect(SETTINGS_APP_SOURCE).not.toContain('innerHTML');
-        expect(SETTINGS_APP_SOURCE).not.toContain('Object.hasOwn');
-        expect(SETTINGS_APP_SOURCE).not.toContain('.at(');
+        expect(SETTINGS_CSS).not.toContain('@media (width <=');
+        expect(SETTINGS_CSS).toContain('@media (max-width: 720px)');
+        expect(SETTINGS_CSS).toContain('@media (max-width: 640px)');
+        expect(SETTINGS_CSS).toContain('@media (max-width: 540px)');
+        expect(SETTINGS_CSS).toContain('@media (max-width: 380px)');
+
+        for (const sourceText of SETTINGS_APP_SOURCES) {
+            expect(sourceText).not.toMatch(/\.style\./);
+            expect(sourceText).not.toContain('innerHTML');
+            expect(sourceText).not.toContain('Object.hasOwn');
+            expect(sourceText).not.toContain('.at(');
+        }
 
         const picker = getTypedEl(
             '#pref-custom-accent-picker',
@@ -6178,9 +6212,9 @@ describe('mountSettingsApp', () => {
         mountSettingsDom();
         window.localStorage.removeItem(LOCALE_STORAGE_KEY);
 
-        const navLangSpy = vi
-            .spyOn(window.navigator, 'language', 'get')
-            .mockReturnValue('fr-CA');
+        const navLanguagesSpy = vi
+            .spyOn(window.navigator, 'languages', 'get')
+            .mockReturnValue(['ja-JP', 'fr-CA']);
         const autoFrApp = mountSettingsApp({
             clientVersion: '4.5.0',
             doc: document
@@ -6191,7 +6225,23 @@ describe('mountSettingsApp', () => {
             getTypedEl('#settings-locale-select', HTMLSelectElement).value
         ).toBe('auto');
         autoFrApp.dispose();
+
+        // Falls back to navigator.language when navigator.languages is empty
+        mountSettingsDom();
+        navLanguagesSpy.mockReturnValue([]);
+
+        const navLangSpy = vi
+            .spyOn(window.navigator, 'language', 'get')
+            .mockReturnValue('de-AT');
+        const autoDeFallbackApp = mountSettingsApp({
+            clientVersion: '4.5.0',
+            doc: document
+        });
+
+        expect(document.documentElement.lang).toBe('de');
+        autoDeFallbackApp.dispose();
         navLangSpy.mockRestore();
+        navLanguagesSpy.mockRestore();
 
         // Degrades cleanly when localStorage throws SecurityError
         mountSettingsDom();
@@ -6381,11 +6431,7 @@ describe('mountSettingsApp', () => {
                 url.includes('/DisplayPreferences/usersettings') &&
                 init?.method === 'POST'
             ) {
-                const parsed = JSON.parse(
-                    typeof init.body === 'string' ? init.body : '{}'
-                ) as { CustomPrefs: Record<string, string> };
-
-                savedPayloads.push(parsed.CustomPrefs);
+                savedPayloads.push(readCustomPrefsFromBody(init.body));
 
                 return Promise.resolve(new Response(null, { status: 204 }));
             }
@@ -6753,6 +6799,323 @@ describe('mountSettingsApp', () => {
         expect(getTypedEl('#save-button', HTMLButtonElement).disabled).toBe(
             false
         );
+
+        app.dispose();
+    });
+
+    test('enforces API token hygiene across auth success, sign-out, pagehide, and dispose', async () => {
+        let shouldFailAuth = true;
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/Me')) {
+                if (shouldFailAuth) {
+                    return Promise.resolve(new Response(null, { status: 401 }));
+                }
+
+                return Promise.resolve(
+                    jsonResponse({ Id: 'u-hygiene', Name: 'HygieneUser' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.6.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+        const tokenInput = getTypedEl('#api-token', HTMLInputElement);
+        const passwordInput = getTypedEl('#password', HTMLInputElement);
+
+        // Failed auth preserves the typed token so the user can retry
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        tokenInput.value = 'secret-api-token-1';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(app.getState().connected).toBe(false);
+        expect(tokenInput.value).toBe('secret-api-token-1');
+
+        // Successful token auth immediately clears the token input
+        shouldFailAuth = false;
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(app.getState().connected).toBe(true);
+        expect(tokenInput.value).toBe('');
+
+        // Re-typed token is cleared on pagehide
+        tokenInput.value = 'retyped-before-pagehide';
+        window.dispatchEvent(new Event('pagehide'));
+        expect(app.getState().connected).toBe(false);
+        expect(tokenInput.value).toBe('');
+
+        // Reconnect and verify disconnect clears any re-typed token
+        tokenInput.value = 'secret-api-token-2';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+        expect(tokenInput.value).toBe('');
+
+        tokenInput.value = 'retyped-before-disconnect';
+        getTypedEl('#disconnect-button', HTMLButtonElement).click();
+        await flushAsync();
+        expect(tokenInput.value).toBe('');
+
+        // Dispose clears both password and apiToken inputs even while disconnected
+        passwordInput.value = 'leftover-pw';
+        tokenInput.value = 'leftover-tok';
+        app.dispose();
+        expect(passwordInput.value).toBe('');
+        expect(tokenInput.value).toBe('');
+
+        // Second dispose call is idempotent
+        app.dispose();
+        expect(new SettingsAppError('boom').name).toBe('SettingsAppError');
+
+        // Post-dispose resolution of a stubbed Live TV refresh is safely ignored
+        mountSettingsDom();
+
+        let resolveDelayedSessions: (
+            sessions: readonly JellyfinSessionSummary[]
+        ) => void = () => undefined;
+        let refreshCount = 0;
+        const stubCreateClient: typeof createJellyfinClient = (
+            auth,
+            fetchArg,
+            nowArg,
+            opts
+        ): JellyfinClient => {
+            const base = createJellyfinClient(auth, fetchArg, nowArg, opts);
+
+            return Object.freeze({
+                ...base,
+                getActiveCastSessions: (): Promise<
+                    readonly JellyfinSessionSummary[]
+                > => {
+                    refreshCount += 1;
+
+                    if (refreshCount === 1) {
+                        return Promise.resolve([]);
+                    }
+
+                    return new Promise<readonly JellyfinSessionSummary[]>(
+                        (resolve) => {
+                            resolveDelayedSessions = resolve;
+                        }
+                    );
+                }
+            });
+        };
+        const appRefreshDispose = mountSettingsApp({
+            clientVersion: '4.6.0',
+            createClient: stubCreateClient,
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#live-remote-toggle', HTMLInputElement).checked = true;
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value =
+            'tok-refresh-dispose';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        getTypedEl('#remote-refresh-btn', HTMLButtonElement).click();
+        appRefreshDispose.dispose();
+        resolveDelayedSessions([
+            {
+                Client: 'Chromecast',
+                DeviceId: 'tv-late',
+                DeviceName: 'Late TV',
+                Id: 'sess-late',
+                SupportsRemoteControl: true
+            }
+        ]);
+        await flushAsync();
+        expect(
+            getTypedEl('#remote-session-select', HTMLSelectElement).value
+        ).toBe('');
+    });
+
+    test('registers preferences form change handler once without duplicate listeners on bitrate or subtitle override selects', () => {
+        const bitrateSelect = getTypedEl(
+            '#pref-max-bitrate',
+            HTMLSelectElement
+        );
+        const subtitleModeSelect = getTypedEl(
+            '#pref-subtitle-override-mode',
+            HTMLSelectElement
+        );
+        const bitrateAddSpy = vi.spyOn(bitrateSelect, 'addEventListener');
+        const subtitleAddSpy = vi.spyOn(subtitleModeSelect, 'addEventListener');
+
+        const app = mountSettingsApp({
+            clientVersion: '4.6.0',
+            doc: document
+        });
+
+        expect(
+            bitrateAddSpy.mock.calls.filter(([event]) => event === 'change')
+        ).toHaveLength(0);
+        expect(
+            subtitleAddSpy.mock.calls.filter(([event]) => event === 'change')
+        ).toHaveLength(0);
+
+        bitrateSelect.value = 'custom';
+        bitrateSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        expect(getEl('#custom-bitrate-row').classList.contains('d-none')).toBe(
+            false
+        );
+
+        subtitleModeSelect.value = 'override';
+        subtitleModeSelect.dispatchEvent(
+            new Event('change', { bubbles: true })
+        );
+        expect(
+            getEl('#subtitle-override-controls').classList.contains('isDimmed')
+        ).toBe(false);
+
+        app.dispose();
+
+        // After dispose, ListenerRegistry has removed the form change listener
+        bitrateSelect.value = '';
+        bitrateSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        expect(getEl('#custom-bitrate-row').classList.contains('d-none')).toBe(
+            false
+        );
+
+        bitrateAddSpy.mockRestore();
+        subtitleAddSpy.mockRestore();
+    });
+
+    test('enforces custom bitrate bounds [0.5, 500] Mbps and reports invalid custom accent hex instead of silently wiping it', async () => {
+        const savedPayloads: Record<string, string>[] = [];
+        const fetchMock = vi.fn<FetchFn>((url, init) => {
+            if (url.endsWith('/Users/Me')) {
+                return Promise.resolve(
+                    jsonResponse({ Id: 'u-bounds', Name: 'BoundsUser' })
+                );
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'GET'
+            ) {
+                return Promise.resolve(jsonResponse({ CustomPrefs: {} }));
+            }
+
+            if (
+                url.includes('/DisplayPreferences/usersettings') &&
+                init?.method === 'POST'
+            ) {
+                savedPayloads.push(readCustomPrefsFromBody(init.body));
+
+                return Promise.resolve(new Response(null, { status: 204 }));
+            }
+
+            return Promise.resolve(new Response(null, { status: 404 }));
+        });
+
+        const app = mountSettingsApp({
+            clientVersion: '4.6.0',
+            doc: document,
+            fetchFn: fetchMock
+        });
+
+        getTypedEl('#auth-mode-token', HTMLButtonElement).click();
+        getTypedEl('#server-url', HTMLInputElement).value = 'https://jf.local';
+        getTypedEl('#api-token', HTMLInputElement).value = 'tok-bounds';
+        getTypedEl('#connection-form', HTMLFormElement).dispatchEvent(
+            new Event('submit', { cancelable: true })
+        );
+        await flushAsync();
+
+        const bitrateSelect = getTypedEl(
+            '#pref-max-bitrate',
+            HTMLSelectElement
+        );
+        const bitrateInput = getTypedEl(
+            '#pref-max-bitrate-custom',
+            HTMLInputElement
+        );
+        const hexInput = getTypedEl(
+            '#pref-custom-accent-hex',
+            HTMLInputElement
+        );
+        const form = getTypedEl('#preferences-form', HTMLFormElement);
+
+        // Below minimum (0.5 Mbps) is rejected under novalidate
+        bitrateSelect.value = 'custom';
+        bitrateSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        bitrateInput.value = '0.2';
+        form.dispatchEvent(new Event('submit', { cancelable: true }));
+        expect(savedPayloads).toHaveLength(0);
+        expect(bitrateInput.getAttribute('aria-invalid')).toBe('true');
+        expect(getEl('#status-banner').textContent).toContain('0.5 and 500');
+
+        // Above maximum (500 Mbps) is rejected under novalidate
+        bitrateInput.value = '501';
+        form.dispatchEvent(new Event('submit', { cancelable: true }));
+        expect(savedPayloads).toHaveLength(0);
+        expect(bitrateInput.getAttribute('aria-invalid')).toBe('true');
+
+        // Boundary 0.5 Mbps succeeds and clears aria-invalid
+        bitrateInput.value = '0.5';
+        form.dispatchEvent(new Event('submit', { cancelable: true }));
+        await flushAsync();
+        expect(savedPayloads).toHaveLength(1);
+        expect(savedPayloads[0]?.['maxBitrateCap']).toBe('500000');
+        expect(bitrateInput.getAttribute('aria-invalid')).toBeNull();
+
+        // Boundary 500 Mbps succeeds
+        bitrateInput.value = '500';
+        form.dispatchEvent(new Event('submit', { cancelable: true }));
+        await flushAsync();
+        expect(savedPayloads).toHaveLength(2);
+        expect(savedPayloads[1]?.['maxBitrateCap']).toBe('500000000');
+
+        // Invalid custom accent hex on change preserves input, marks aria-invalid, and shows user feedback
+        hexInput.value = '#ZZZZZZ';
+        hexInput.dispatchEvent(new Event('change', { bubbles: true }));
+        expect(hexInput.value).toBe('#ZZZZZZ');
+        expect(hexInput.getAttribute('aria-invalid')).toBe('true');
+        expect(getEl('#status-banner').classList.contains('statusError')).toBe(
+            true
+        );
+        expect(getEl('#status-banner').textContent).toContain(
+            '6-digit hex accent color'
+        );
+
+        // Submitting Save while accent hex is invalid is blocked (never silently saves '')
+        form.dispatchEvent(new Event('submit', { cancelable: true }));
+        await flushAsync();
+        expect(savedPayloads).toHaveLength(2);
+
+        // Clearing hex input on change restores Theme Default and removes aria-invalid
+        hexInput.value = '   ';
+        hexInput.dispatchEvent(new Event('change', { bubbles: true }));
+        expect(hexInput.value).toBe('');
+        expect(hexInput.getAttribute('aria-invalid')).toBeNull();
+
+        form.dispatchEvent(new Event('submit', { cancelable: true }));
+        await flushAsync();
+        expect(savedPayloads).toHaveLength(3);
+        expect(savedPayloads[2]?.['customAccentHex']).toBe('');
 
         app.dispose();
     });

@@ -19,6 +19,7 @@ import type {
 } from '../../jellyfin/types';
 import {
     BITRATE_CACHE_TTL_MS,
+    BITRATE_FAILURE_COOLDOWN_MS,
     classifyFetchFailure,
     createBitrateResolver,
     isAbortError,
@@ -36,7 +37,10 @@ const AUTH = Object.freeze({
 
 const CAPS = probeDeviceCapabilities(
     (mimeType, codecs) =>
-        mimeType === 'video/mp4' && (!codecs || codecs.startsWith('avc1')),
+        mimeType === 'video/mp4' &&
+        (codecs === undefined ||
+            codecs.length === 0 ||
+            codecs.startsWith('avc1')),
     { displaySupported: true, hdrSupported: false }
 );
 
@@ -273,8 +277,8 @@ describe('createBitrateResolver', () => {
         expect(detectBitrate).toHaveBeenCalledTimes(1);
     });
 
-    test('rejects immediately on pre-aborted signal and falls back to ceiling on probe failure so subsequent probes can retry', async () => {
-        const now = 2_000;
+    test('rejects immediately on pre-aborted signal, applies negative-cache cooldown after probe failure, and retries after cooldown or server switch', async () => {
+        let now = 2_000;
         let shouldFail = true;
         const detectBitrate = vi.fn(() =>
             shouldFail
@@ -299,6 +303,7 @@ describe('createBitrateResolver', () => {
         ).rejects.toMatchObject({ name: 'AbortError' });
         expect(detectBitrate).not.toHaveBeenCalled();
 
+        // First failure falls back to ceiling and records failure cooldown timestamp
         expect(
             await resolver.resolve({
                 client,
@@ -307,7 +312,38 @@ describe('createBitrateResolver', () => {
         ).toBe(30_000_000);
         expect(detectBitrate).toHaveBeenCalledTimes(1);
 
+        // During cooldown window, subsequent playback starts do NOT re-probe or stall
         shouldFail = false;
+        now += BITRATE_FAILURE_COOLDOWN_MS - 1;
+        expect(
+            await resolver.resolve({
+                client,
+                maxBitrateOverride: null
+            })
+        ).toBe(30_000_000);
+        expect(detectBitrate).toHaveBeenCalledTimes(1);
+
+        // Switching to a different server bypasses the old server's failure cooldown
+        const otherClientBase = createJellyfinClient(
+            { ...AUTH, serverAddress: 'https://jf-other.example' },
+            () => Promise.resolve(new Response('{}', { status: 200 }))
+        );
+        const otherDetect = vi.fn(() => Promise.resolve(21_000_000));
+        const otherClient: JellyfinClient = {
+            ...otherClientBase,
+            detectBitrate: otherDetect
+        };
+
+        expect(
+            await resolver.resolve({
+                client: otherClient,
+                maxBitrateOverride: null
+            })
+        ).toBe(21_000_000);
+        expect(otherDetect).toHaveBeenCalledTimes(1);
+
+        // Once cooldown expires on the original server, probe retries and caches measured bitrate
+        now += 1;
         expect(
             await resolver.resolve({
                 client,
@@ -315,6 +351,35 @@ describe('createBitrateResolver', () => {
             })
         ).toBe(16_000_000);
         expect(detectBitrate).toHaveBeenCalledTimes(2);
+
+        // Stale rejected probe from an earlier server does not clobber the active server's cache or cooldown
+        let rejectSlowFail: ((err: Error) => void) | undefined;
+        const slowFailBase = createJellyfinClient(
+            { ...AUTH, serverAddress: 'https://jf-slow-fail.example' },
+            () => Promise.resolve(new Response('{}', { status: 200 }))
+        );
+        const slowFailClient: JellyfinClient = {
+            ...slowFailBase,
+            detectBitrate: vi.fn(
+                () =>
+                    new Promise<number>((_resolve, reject) => {
+                        rejectSlowFail = reject;
+                    })
+            )
+        };
+        const stalePendingFail = resolver.resolve({
+            client: slowFailClient,
+            maxBitrateOverride: null
+        });
+
+        expect(
+            await resolver.resolve({
+                client: otherClient,
+                maxBitrateOverride: null
+            })
+        ).toBe(21_000_000);
+        rejectSlowFail?.(new Error('late timeout'));
+        await expect(stalePendingFail).resolves.toBe(30_000_000);
     });
 
     test('never re-probes over an active stream after TTL expiry, invalidates on server switch, and ignores stale cross-server probes', async () => {
@@ -408,9 +473,13 @@ describe('resolvePlaybackForItem', () => {
             () => 10_000
         );
         const recordedRequests: PlaybackInfoRequest[] = [];
-        const getItem = vi.fn(() =>
-            Promise.resolve({ ...MOVIE, Id: undefined })
-        );
+        const movieWithoutId: JellyfinItem = {
+            MediaType: MOVIE.MediaType ?? null,
+            Name: MOVIE.Name ?? null,
+            RunTimeTicks: MOVIE.RunTimeTicks ?? null,
+            Type: MOVIE.Type ?? null
+        };
+        const getItem = vi.fn(() => Promise.resolve(movieWithoutId));
         const getPlaybackInfo = vi.fn(
             (_id: string, request: PlaybackInfoRequest) => {
                 recordedRequests.push(request);
@@ -559,7 +628,7 @@ describe('resolvePlaybackForItem', () => {
         const missingSessionClient = createMockClient({
             getPlaybackInfo: vi.fn(() =>
                 Promise.resolve({
-                    MediaSources: DIRECT_PLAY_INFO.MediaSources
+                    MediaSources: DIRECT_PLAY_INFO.MediaSources ?? []
                 })
             )
         });
@@ -987,7 +1056,8 @@ describe('resolvePlaybackForItem', () => {
         const hdrCaps = probeDeviceCapabilities(
             (mimeType, codecs) =>
                 mimeType === 'video/mp4' &&
-                (!codecs ||
+                (codecs === undefined ||
+                    codecs.length === 0 ||
                     codecs.startsWith('avc1') ||
                     codecs.startsWith('hvc1') ||
                     codecs.startsWith('ac-3')),
@@ -1143,7 +1213,8 @@ describe('resolvePlaybackForItem', () => {
         const hdrCaps = probeDeviceCapabilities(
             (mimeType, codecs) =>
                 mimeType === 'video/mp4' &&
-                (!codecs ||
+                (codecs === undefined ||
+                    codecs.length === 0 ||
                     codecs.startsWith('avc1') ||
                     codecs.startsWith('hvc1') ||
                     codecs.startsWith('ac-3')),
@@ -1502,5 +1573,133 @@ describe('resolvePlaybackForItem', () => {
         resolveSlowItem?.(MOVIE);
 
         expect(await pendingStale).toBeNull();
+    });
+
+    test('closes newly opened LiveStreamId immediately when superseded/aborted mid-open and skips openLiveStream when allowOpenLiveStream is false', async () => {
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        const closeLiveStream = vi.fn(() => Promise.resolve());
+        const abort = new AbortController();
+        const openLiveStream = vi.fn(() => {
+            abort.abort();
+
+            return Promise.resolve({
+                MediaSource: {
+                    Container: 'ts',
+                    Id: 'live-opened',
+                    LiveStreamId: 'ls-leaked-1',
+                    SupportsTranscoding: true,
+                    TranscodingContainer: 'mp4',
+                    TranscodingSubProtocol: 'hls',
+                    TranscodingUrl: '/live.m3u8'
+                }
+            });
+        });
+        const livePlaybackInfo: PlaybackInfoResponse = {
+            MediaSources: [
+                {
+                    Container: 'ts',
+                    Id: 'live-raw',
+                    OpenToken: 'open-tok',
+                    RequiresOpening: true,
+                    SupportsTranscoding: true,
+                    TranscodingContainer: 'mp4',
+                    TranscodingSubProtocol: 'hls',
+                    TranscodingUrl: '/live.m3u8'
+                }
+            ],
+            PlaySessionId: 'ps-live-leak'
+        };
+        const client = createMockClient({
+            closeLiveStream,
+            getPlaybackInfo: vi.fn(() => Promise.resolve(livePlaybackInfo)),
+            openLiveStream
+        });
+
+        expect(
+            await resolvePlaybackForItem({
+                bitrateResolver,
+                capabilities: CAPS,
+                client,
+                generation: 1,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: abort.signal,
+                skipItemLookup: true
+            })
+        ).toBeNull();
+        expect(openLiveStream).toHaveBeenCalledTimes(1);
+        expect(closeLiveStream).toHaveBeenCalledWith('ls-leaked-1');
+
+        // allowOpenLiveStream: false (used by speculative next-item prefetch) returns null without opening a LiveStream
+        openLiveStream.mockClear();
+        closeLiveStream.mockClear();
+
+        expect(
+            await resolvePlaybackForItem({
+                allowOpenLiveStream: false,
+                bitrateResolver,
+                capabilities: CAPS,
+                client,
+                generation: 2,
+                getCurrentTimeSec: () => 0,
+                isCurrentGeneration: () => true,
+                item: MOVIE,
+                maxBitrateOverride: 20_000_000,
+                options: { items: [] },
+                signal: new AbortController().signal,
+                skipItemLookup: true
+            })
+        ).toBeNull();
+        expect(openLiveStream).not.toHaveBeenCalled();
+        expect(closeLiveStream).not.toHaveBeenCalled();
+
+        // RequiresOpening without OpenToken omits OpenToken cleanly from OpenLiveStreamRequest
+        const noTokenRequests: OpenLiveStreamRequest[] = [];
+        const noTokenClient = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.resolve({
+                    MediaSources: [
+                        {
+                            Container: 'ts',
+                            Id: 'live-no-token',
+                            RequiresOpening: true,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl: '/live-no-tok.m3u8'
+                        }
+                    ],
+                    PlaySessionId: 'ps-no-tok'
+                })
+            ),
+            openLiveStream: vi.fn((req: OpenLiveStreamRequest) => {
+                noTokenRequests.push(req);
+
+                return Promise.resolve({});
+            })
+        });
+
+        const noTokenReady = await resolvePlaybackForItem({
+            bitrateResolver,
+            capabilities: CAPS,
+            client: noTokenClient,
+            generation: 3,
+            getCurrentTimeSec: () => 0,
+            isCurrentGeneration: () => true,
+            item: MOVIE,
+            maxBitrateOverride: 20_000_000,
+            options: { items: [] },
+            signal: new AbortController().signal,
+            skipItemLookup: true
+        });
+
+        expect(noTokenReady?.type).toBe('PlaybackReady');
+        expect(noTokenRequests[0]).not.toHaveProperty('OpenToken');
     });
 });

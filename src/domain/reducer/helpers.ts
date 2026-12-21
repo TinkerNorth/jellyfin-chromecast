@@ -1,41 +1,30 @@
-import { buildImageUrl, buildServerUrl } from '../../jellyfin/client';
+import { appendBreadcrumb, type DiagnosticBreadcrumb } from '../breadcrumbs';
+import { formatDisplayName } from '../formatting';
 import type {
     JellyfinItem,
     MediaAttachment,
     MediaSourceInfo
-} from '../../jellyfin/types';
-import { appendBreadcrumb, type DiagnosticBreadcrumb } from '../breadcrumbs';
-import { formatDisplayName } from '../formatting';
-import { getStreamByIndex, isPhotoItem, ticksToSeconds } from '../mediaSource';
+} from '../jellyfinTypes';
+import { isAudiobookItem, isPhotoItem } from '../mediaSource';
 import type { MediaLoadSpec } from '../metadata';
 import type { ReceiverPreferences } from '../preferences';
-import {
-    getNextQueueItem,
-    type PlaybackQueue,
-    type QueueStepResult
-} from '../queue';
+import { getNextQueueItem, type PlaybackQueue } from '../queue';
 import {
     type CapabilityOverrides,
     createInitialRecoveryState
 } from '../recovery';
-import {
-    buildReportingParams,
-    buildSenderReportingData,
-    createPlaybackSession,
-    patchPlaybackSession
-} from '../reporting';
+import { buildReportingParams, buildSenderReportingData } from '../reporting';
+import { buildImageUrl, buildServerUrl } from '../serverUrl';
 import type {
     OsdToastAccent,
     OsdToastKind,
     OsdToastState,
     PlayOptions,
     ReceiverEffect,
-    ReceiverState
+    ReceiverState,
+    SyncPlayUiState
 } from '../state';
-import {
-    type ClientSubtitleFormat,
-    resolveClientSubtitleSpec
-} from '../subtitles';
+import type { ClientSubtitleFormat } from '../subtitles';
 
 export interface ReduceResult {
     readonly effects: readonly ReceiverEffect[];
@@ -50,8 +39,19 @@ export interface PlaybackCommitPayload {
     readonly mediaSource: MediaSourceInfo;
 }
 
+export interface ReloadOptionOverrides {
+    readonly audioStreamIndex?: number;
+    readonly forceTranscode?: boolean;
+    readonly liveStreamId?: string;
+    readonly mediaSourceId?: string;
+    readonly startIndex?: number;
+    readonly startPositionTicks?: number;
+    readonly subtitleStreamIndex?: number;
+}
+
 export const BUFFERING_DEBOUNCE_MS = 300;
-export const ERROR_AUTO_RETURN_MS = 60_000;
+export const MS_PER_MINUTE = 60_000;
+export const ERROR_AUTO_RETURN_MS = MS_PER_MINUTE;
 export const ERROR_SKIP_NEXT_MS = 5_000;
 export const MAX_SUBTITLE_OFFSET_MS = 5_000;
 export const MIN_SUBTITLE_OFFSET_MS = -5_000;
@@ -63,16 +63,42 @@ export const OSD_STATUS_TOAST_DURATION_MS = 3_000;
 export const OSD_TOAST_DURATION_MS = 2_500;
 export const PHOTO_CAPTION_DURATION_MS = 4_000;
 export const SEGMENT_TOAST_DURATION_MS = 3_500;
+export const SLEEP_TIMER_MAX_MINUTES = 240;
+export const SLEEP_TIMER_MIN_MINUTES = 1;
 export const TRICKPLAY_VISIBLE_DURATION_MS = 3_000;
+
+export const EMPTY_SYNC_PLAY: SyncPlayUiState = Object.freeze({
+    groupId: null,
+    groupName: null,
+    groupState: 'idle',
+    participants: Object.freeze([]),
+    pendingSyncUntilMs: null
+});
 
 const MIN_PLAYBACK_RATE = 0.5;
 const MAX_PLAYBACK_RATE = 2.0;
 const PHOTO_IMAGE_OPTIONS = Object.freeze({ maxWidth: 1920, quality: 85 });
+
 const ERROR_TIMER_CANCEL_EFFECTS: readonly ReceiverEffect[] = Object.freeze([
     Object.freeze({ timerId: 'error_return', type: 'CancelOverlayTimer' }),
     Object.freeze({ timerId: 'network_retry', type: 'CancelOverlayTimer' }),
     Object.freeze({ timerId: 'skip_next', type: 'CancelOverlayTimer' })
 ]);
+
+const PLAYBACK_OVERLAY_TIMER_CANCEL_EFFECTS: readonly ReceiverEffect[] =
+    Object.freeze([
+        Object.freeze({ timerId: 'buffering', type: 'CancelOverlayTimer' }),
+        Object.freeze({ timerId: 'pause_dim', type: 'CancelOverlayTimer' }),
+        Object.freeze({ timerId: 'osd', type: 'CancelOverlayTimer' }),
+        Object.freeze({ timerId: 'photo_slide', type: 'CancelOverlayTimer' }),
+        Object.freeze({ timerId: 'photo_caption', type: 'CancelOverlayTimer' }),
+        Object.freeze({ timerId: 'segment_toast', type: 'CancelOverlayTimer' }),
+        Object.freeze({
+            timerId: 'syncplay_resync',
+            type: 'CancelOverlayTimer'
+        }),
+        Object.freeze({ timerId: 'trickplay', type: 'CancelOverlayTimer' })
+    ]);
 
 /**
  * Return CancelOverlayTimer effects for all error recovery timers so stale error actions never fire after transitions.
@@ -80,6 +106,36 @@ const ERROR_TIMER_CANCEL_EFFECTS: readonly ReceiverEffect[] = Object.freeze([
  */
 export function cancelErrorTimers(): readonly ReceiverEffect[] {
     return ERROR_TIMER_CANCEL_EFFECTS;
+}
+
+/**
+ * Return CancelOverlayTimer effects for all transient playback and HUD overlay timers on teardown.
+ * @returns Frozen array of CancelOverlayTimer effects for playback/overlay timers.
+ */
+export function cancelPlaybackTimers(): readonly ReceiverEffect[] {
+    return PLAYBACK_OVERLAY_TIMER_CANCEL_EFFECTS;
+}
+
+/**
+ * Determine whether the receiver is currently in an active playback phase (playing, paused, or buffering).
+ * @param phase - Current ReceiverState phase.
+ * @returns True when playback is active.
+ */
+export function isActivePlaybackPhase(phase: ReceiverState['phase']): boolean {
+    return phase === 'playing' || phase === 'paused' || phase === 'buffering';
+}
+
+/**
+ * Determine whether a Jellyfin item represents video playback (excluding Audio, AudioBook, and Photo items).
+ * @param item - Optional Jellyfin item.
+ * @returns True when the item should be treated as video playback.
+ */
+export function isVideoItem(item: JellyfinItem | null | undefined): boolean {
+    return (
+        !isAudiobookItem(item) &&
+        !isPhotoItem(item) &&
+        item?.MediaType?.toLowerCase() !== 'audio'
+    );
 }
 
 /**
@@ -133,7 +189,7 @@ export function createOsdToast(
 ): Readonly<{ effect: ReceiverEffect; toast: OsdToastState }> {
     const toast: OsdToastState = Object.freeze({
         accent,
-        ...(detail ? { detail } : {}),
+        ...(detail !== undefined && detail.length > 0 ? { detail } : {}),
         expiresAtMs: nowMs + durationMs,
         kind,
         label
@@ -159,13 +215,13 @@ export function resolvePhotoUrl(
     serverAddress: string,
     accessToken?: string
 ): string | null {
-    if (!item.Id) {
+    if (item.Id === undefined || item.Id.length === 0) {
         return null;
     }
 
     const primaryTag = item.ImageTags?.['Primary'];
 
-    if (primaryTag) {
+    if (primaryTag !== undefined && primaryTag.length > 0) {
         return buildImageUrl(
             serverAddress,
             item.Id,
@@ -176,7 +232,7 @@ export function resolvePhotoUrl(
         );
     }
 
-    if (accessToken) {
+    if (accessToken !== undefined && accessToken.length > 0) {
         const params = new URLSearchParams({ ApiKey: accessToken });
 
         return buildServerUrl(
@@ -211,15 +267,15 @@ export function resolveNextCinemaIntroFeatureTitle(
 
 /**
  * Build a CloseLiveStream effect when an active LiveStreamId is present.
- * @param liveStreamId - Active Jellyfin LiveStreamId, or null/undefined.
+ * @param liveStreamId - Active Jellyfin LiveStreamId, or null.
  * @param keepalive - True when closing during unload/shutdown.
  * @returns CloseLiveStream effect or null.
  */
 export function maybeCloseLiveStreamEffect(
-    liveStreamId: string | null | undefined,
-    keepalive?: boolean
+    liveStreamId: string | null,
+    keepalive = false
 ): ReceiverEffect | null {
-    if (!liveStreamId) {
+    if (liveStreamId === null || liveStreamId.length === 0) {
         return null;
     }
 
@@ -302,9 +358,10 @@ export function buildFontAttachmentEffect(
 ): ReceiverEffect {
     if (
         format === 'ass' &&
-        itemId &&
-        mediaSourceId &&
-        attachments &&
+        itemId !== null &&
+        mediaSourceId !== null &&
+        attachments !== null &&
+        attachments !== undefined &&
         attachments.length > 0
     ) {
         return {
@@ -496,7 +553,7 @@ export function pausePhoto(
         {
             broadcastType: 'playstatechange',
             params,
-            reportToServer: Boolean(nextState.session.itemId),
+            reportToServer: nextState.session.itemId !== null,
             senderData,
             type: 'ReportProgress'
         },
@@ -515,6 +572,51 @@ export function pausePhoto(
 }
 
 /**
+ * Resume a paused photo slideshow directly in the reducer, scheduling caption fade and slide advance timers.
+ * @param state - Current ReceiverState displaying a photo.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Frozen ReduceResult transitioning to playing.
+ */
+export function unpausePhoto(
+    state: ReceiverState,
+    nowMs: number
+): ReduceResult {
+    const nextState: ReceiverState = {
+        ...state,
+        bufferingSinceMs: null,
+        pausedSinceMs: null,
+        phase: 'playing',
+        photoCaptionVisibleUntilMs: nowMs + PHOTO_CAPTION_DURATION_MS
+    };
+    const { params, senderData } = buildProgressPair(nextState, 0);
+    const effects: ReceiverEffect[] = [
+        { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
+        {
+            delayMs: PHOTO_CAPTION_DURATION_MS,
+            timerId: 'photo_caption',
+            type: 'ScheduleOverlayTimer'
+        },
+        {
+            broadcastType: 'playstatechange',
+            params,
+            reportToServer: nextState.session.itemId !== null,
+            senderData,
+            type: 'ReportProgress'
+        }
+    ];
+
+    if (state.preferences.photoSlideshowSec > 0) {
+        effects.push({
+            delayMs: state.preferences.photoSlideshowSec * 1_000,
+            timerId: 'photo_slide',
+            type: 'ScheduleOverlayTimer'
+        });
+    }
+
+    return transition(nextState, effects);
+}
+
+/**
  * Build stream-reload PlayOptions preserving active session identifiers and stream indices.
  * @param session - Current PlaybackSession.
  * @param overrides - Fields overriding the active session defaults.
@@ -522,377 +624,22 @@ export function pausePhoto(
  */
 export function buildReloadOptions(
     session: ReceiverState['session'],
-    overrides: Partial<Omit<PlayOptions, 'items'>>
+    overrides: ReloadOptionOverrides
 ): PlayOptions {
     return {
-        audioStreamIndex: session.audioStreamIndex ?? undefined,
+        ...(session.audioStreamIndex !== null
+            ? { audioStreamIndex: session.audioStreamIndex }
+            : {}),
         items: [],
-        liveStreamId: session.liveStreamId ?? undefined,
-        mediaSourceId: session.mediaSourceId ?? undefined,
-        subtitleStreamIndex: session.subtitleStreamIndex ?? undefined,
+        ...(session.liveStreamId !== null
+            ? { liveStreamId: session.liveStreamId }
+            : {}),
+        ...(session.mediaSourceId !== null
+            ? { mediaSourceId: session.mediaSourceId }
+            : {}),
+        ...(session.subtitleStreamIndex !== null
+            ? { subtitleStreamIndex: session.subtitleStreamIndex }
+            : {}),
         ...overrides
     };
-}
-
-/**
- * Commit a resolved or prefetched MediaLoadSpec, stopping any superseded session/transcode before loading on CAF or photo view.
- * @param state - Current ReceiverState.
- * @param payload - Resolved item, mediaSource, MediaLoadSpec, generation, and stop timestamp.
- * @param nowMs - Current timestamp in milliseconds for HUD badge timers.
- * @param leadingEffects - Optional side effects to emit before session cleanup and load effects.
- * @returns Frozen ReduceResult transitioning into the loading phase.
- */
-export function commitPlaybackLoad(
-    state: ReceiverState,
-    payload: PlaybackCommitPayload,
-    nowMs: number,
-    leadingEffects: readonly ReceiverEffect[] = []
-): ReduceResult {
-    const effects: ReceiverEffect[] = [...leadingEffects];
-    const prev = state.session;
-    const wasChangingStream = prev.isChangingStream;
-
-    if (!wasChangingStream && prev.itemId && prev.playSessionId) {
-        const { params, senderData } = buildProgressPair(
-            state,
-            payload.currentMediaTimeSec
-        );
-
-        effects.push({ params, senderData, type: 'ReportStopped' });
-
-        if (prev.playMethod === 'Transcode') {
-            effects.push(
-                { type: 'StopTranscoderPing' },
-                {
-                    playSessionId: prev.playSessionId,
-                    type: 'StopActiveEncodings'
-                }
-            );
-        }
-    } else if (
-        wasChangingStream &&
-        prev.playMethod === 'Transcode' &&
-        prev.playSessionId
-    ) {
-        effects.push(
-            { type: 'StopTranscoderPing' },
-            {
-                playSessionId: prev.playSessionId,
-                type: 'StopActiveEncodings'
-            }
-        );
-    }
-
-    const closePrevLive =
-        prev.liveStreamId !== payload.loadSpec.customData.liveStreamId
-            ? maybeCloseLiveStreamEffect(prev.liveStreamId)
-            : null;
-
-    if (closePrevLive) {
-        effects.push(closePrevLive);
-    }
-
-    const isPhoto = isPhotoItem(payload.item);
-    const rawNextSession = createPlaybackSession(
-        payload.loadSpec.customData,
-        payload.item,
-        payload.mediaSource,
-        wasChangingStream,
-        prev.hasFallenBackToTranscode && wasChangingStream,
-        isPhoto ? 1 : state.playbackRate
-    );
-    const nextSession = isPhoto
-        ? patchPlaybackSession(rawNextSession, { hasReportedStart: true })
-        : rawNextSession;
-    const isSameItem = Boolean(
-        (wasChangingStream || state.phase !== 'resolving') &&
-        prev.itemId &&
-        nextSession.itemId &&
-        prev.itemId === nextSession.itemId
-    );
-
-    if (!isSameItem) {
-        effects.push(
-            { type: 'ClearTrickplayCache' },
-            { timerId: 'osd', type: 'CancelOverlayTimer' }
-        );
-    }
-
-    if (isPhoto) {
-        const nextState: ReceiverState = {
-            ...state,
-            bufferingSinceMs: null,
-            currentMediaTimeSec: 0,
-            errorBanner: null,
-            hasRenderedFirstFrame: false,
-            lyrics: Object.freeze([]),
-            mediaBadgesVisibleUntilMs: 0,
-            networkRetryAttempt: 0,
-            osdToast: null,
-            pausedSinceMs: null,
-            pendingItem: payload.item,
-            pendingPlayOptions: null,
-            phase: 'loading',
-            photoCaptionVisibleUntilMs: 0,
-            prefetchedNext: null,
-            recovery: createInitialRecoveryState(),
-            recoveryError: null,
-            recoveryReason: null,
-            segments: Object.freeze([]),
-            segmentToast: null,
-            session: nextSession,
-            skippedSegmentIds: Object.freeze([]),
-            subtitleOffsetMs: 0,
-            telemetry: null,
-            trickplayBlobUrl: null,
-            trickplayPreview: null,
-            trickplayVisibleUntilMs: 0,
-            upNextCountdownSec: null
-        };
-        const { params, senderData } = buildProgressPair(nextState, 0);
-        const photoUrl = resolvePhotoUrl(
-            payload.item,
-            state.auth?.serverAddress ?? '',
-            state.auth?.accessToken
-        );
-
-        effects.push(
-            { type: 'ClearClientSubtitle' },
-            { type: 'ClearFontAttachments' },
-            { timerId: 'photo_slide', type: 'CancelOverlayTimer' },
-            { params, senderData, type: 'ReportStart' },
-            {
-                currentIndex: state.queue.currentIndex,
-                items: state.queue.items,
-                type: 'SyncCastQueue'
-            }
-        );
-
-        if (photoUrl) {
-            effects.push({ type: 'PrefetchPhoto', url: photoUrl });
-        }
-
-        return transition(nextState, effects);
-    }
-
-    const nextRecovery = isSameItem
-        ? state.recovery
-        : createInitialRecoveryState();
-    const defaultSubtitleStream =
-        nextSession.subtitleStreamIndex != null &&
-        nextSession.subtitleStreamIndex >= 0
-            ? getStreamByIndex(
-                  payload.mediaSource.MediaStreams ?? [],
-                  'Subtitle',
-                  nextSession.subtitleStreamIndex
-              )
-            : undefined;
-    const clientSub = resolveClientSubtitleSpec(
-        defaultSubtitleStream,
-        state.auth?.serverAddress ?? '',
-        getClientSubtitleOptions(state.preferences, nextRecovery.overrides)
-    );
-    const committedSession = patchPlaybackSession(nextSession, {
-        hasActiveClientSubtitle: clientSub !== null
-    });
-
-    effects.push(
-        {
-            seconds: nextSession.playMethod === 'DirectPlay' ? 2 : 5,
-            type: 'SetAutoResumeDuration'
-        },
-        {
-            generation: payload.generation,
-            item: payload.item,
-            loadSpec: payload.loadSpec,
-            type: 'LoadMediaOnPlayer'
-        },
-        clientSub
-            ? {
-                  format: clientSub.format,
-                  type: 'LoadClientSubtitle',
-                  url: clientSub.url
-              }
-            : { type: 'ClearClientSubtitle' },
-        buildFontAttachmentEffect(
-            clientSub?.format ?? null,
-            nextSession.itemId,
-            nextSession.mediaSourceId,
-            payload.mediaSource.MediaAttachments
-        ),
-        {
-            currentIndex: state.queue.currentIndex,
-            items: state.queue.items,
-            type: 'SyncCastQueue'
-        }
-    );
-
-    if (state.playbackRate !== 1) {
-        effects.push({
-            playbackRate: state.playbackRate,
-            type: 'SetPlayerPlaybackRate'
-        });
-    }
-
-    const mediaType = payload.item.MediaType?.toLowerCase();
-    const isAudioBook =
-        payload.item.Type === 'AudioBook' || mediaType === 'book';
-
-    if (!isSameItem && nextSession.itemId && !isAudioBook) {
-        if (mediaType === 'audio') {
-            effects.push({
-                itemId: nextSession.itemId,
-                type: 'FetchLyrics'
-            });
-        } else if (mediaType === 'video') {
-            effects.push({
-                itemId: nextSession.itemId,
-                type: 'FetchMediaSegments'
-            });
-        }
-    }
-
-    return transition(
-        {
-            ...state,
-            bufferingSinceMs: null,
-            currentMediaTimeSec: ticksToSeconds(
-                payload.loadSpec.customData.startPositionTicks
-            ),
-            errorBanner: null,
-            hasRenderedFirstFrame: isSameItem
-                ? state.hasRenderedFirstFrame
-                : false,
-            lyrics: isSameItem ? state.lyrics : Object.freeze([]),
-            mediaBadgesVisibleUntilMs: resolveMediaBadgesVisibleUntilMs(
-                nowMs,
-                state.preferences
-            ),
-            networkRetryAttempt: 0,
-            osdToast: isSameItem ? state.osdToast : null,
-            pausedSinceMs: null,
-            pendingItem: payload.item,
-            pendingPlayOptions: null,
-            phase: 'loading',
-            photoCaptionVisibleUntilMs: 0,
-            prefetchedNext: null,
-            recovery: nextRecovery,
-            recoveryError: null,
-            recoveryReason: isSameItem ? state.recoveryReason : null,
-            segments: isSameItem ? state.segments : Object.freeze([]),
-            segmentToast: isSameItem ? state.segmentToast : null,
-            session: committedSession,
-            skippedSegmentIds: isSameItem
-                ? state.skippedSegmentIds
-                : Object.freeze([]),
-            subtitleOffsetMs: isSameItem ? state.subtitleOffsetMs : 0,
-            telemetry: null,
-            trickplayBlobUrl: isSameItem ? state.trickplayBlobUrl : null,
-            trickplayPreview: isSameItem ? state.trickplayPreview : null,
-            trickplayVisibleUntilMs: isSameItem
-                ? state.trickplayVisibleUntilMs
-                : 0,
-            upNextCountdownSec: null
-        },
-        effects
-    );
-}
-
-/**
- * Begin a stream reload for the currently active item (seek, audio/subtitle switch, or fallback).
- * @param state - Current ReceiverState.
- * @param options - Stream reload PlayOptions.
- * @param markFallback - True when triggering forced transcode fallback.
- * @param leadingEffects - Optional side effects to emit before resolving playback.
- * @returns ReduceResult scheduling playback resolution.
- */
-export function beginStreamReload(
-    state: ReceiverState,
-    options: PlayOptions,
-    markFallback = false,
-    leadingEffects: readonly ReceiverEffect[] = []
-): ReduceResult {
-    if (!state.session.item) {
-        return transition(state);
-    }
-
-    const generation = state.loadGeneration + 1;
-    const nextSession = patchPlaybackSession(state.session, {
-        hasFallenBackToTranscode:
-            markFallback || state.session.hasFallenBackToTranscode,
-        isChangingStream: true
-    });
-
-    return transition(
-        {
-            ...state,
-            bufferingSinceMs: null,
-            loadGeneration: generation,
-            pausedSinceMs: null,
-            pendingItem: state.session.item,
-            phase: 'resolving',
-            session: nextSession
-        },
-        [
-            ...leadingEffects,
-            { type: 'StopBackdropRotation' },
-            {
-                generation,
-                item: state.session.item,
-                options,
-                skipItemLookup: true,
-                type: 'ResolvePlayback'
-            }
-        ]
-    );
-}
-
-/**
- * Transition to resolving the next or previous queue item when a queue step yields an item.
- * @param state - Current ReceiverState.
- * @param step - Computed QueueStepResult.
- * @param leadingEffects - Optional side effects to emit before playback resolution.
- * @returns ReduceResult scheduling playback resolution or no-op.
- */
-export function beginQueueStep(
-    state: ReceiverState,
-    step: QueueStepResult,
-    leadingEffects: readonly ReceiverEffect[] = []
-): ReduceResult {
-    if (!step.item) {
-        return transition(state);
-    }
-
-    const generation = state.loadGeneration + 1;
-
-    return transition(
-        {
-            ...state,
-            ...createStartLoadingFields(),
-            cinemaIntroFeatureTitle: resolveNextCinemaIntroFeatureTitle(
-                state.cinemaIntroFeatureTitle,
-                step.queue
-            ),
-            loadGeneration: generation,
-            pendingItem: step.item,
-            phase: 'resolving',
-            prefetchedNext: null,
-            queue: step.queue
-        },
-        [
-            ...leadingEffects,
-            ...cancelErrorTimers(),
-            { timerId: 'buffering', type: 'CancelOverlayTimer' },
-            { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
-            { timerId: 'osd', type: 'CancelOverlayTimer' },
-            { type: 'StopBackdropRotation' },
-            {
-                generation,
-                item: step.item,
-                options: { items: [] },
-                skipItemLookup: false,
-                type: 'ResolvePlayback'
-            }
-        ]
-    );
 }

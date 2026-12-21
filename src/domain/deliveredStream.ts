@@ -1,7 +1,24 @@
-import type { MediaStream, PlayMethod } from '../jellyfin/types';
-import { t, type SupportedLocale } from './i18n';
+import type { MediaSourceInfo, MediaStream } from './jellyfinTypes';
 import { getStreamByIndex } from './mediaSource';
 import type { PlaybackSession } from './reporting';
+import {
+    canonicalizeVideoCodec,
+    EMPTY_STRINGS,
+    EMPTY_TRANSCODING_QUERY,
+    hasMatchingToken,
+    lookupAllowedRanges,
+    lookupAudioChannelCap,
+    parseTranscodingQuery,
+    type ParsedTranscodingQuery
+} from './transcodingQuery';
+
+export {
+    formatTranscodeReasonSummary,
+    parseTranscodeReasons,
+    parseTranscodingQuery,
+    type ParsedTranscodingQuery,
+    type TranscodeReasonSummaryInput
+} from './transcodingQuery';
 
 export interface PlaybackTelemetryInput {
     readonly decodedFrames: number | null;
@@ -11,29 +28,6 @@ export interface PlaybackTelemetryInput {
     readonly stallsDetected: number | null;
     readonly streamBandwidthBps: number | null;
     readonly width: number | null;
-}
-
-export interface ParsedTranscodingQuery {
-    readonly audioBitrate: number | null;
-    readonly audioCodecs: readonly string[];
-    readonly hasQuery: boolean;
-    readonly maxHeight: number | null;
-    readonly maxWidth: number | null;
-    readonly params: ReadonlyMap<string, string>;
-    readonly segmentContainer: string | null;
-    readonly transcodeReasons: readonly string[];
-    readonly transcodeReasonSet: ReadonlySet<string>;
-    readonly videoBitrate: number | null;
-    readonly videoCodecs: readonly string[];
-}
-
-export interface TranscodeReasonSummaryInput {
-    readonly deliveredAudioCodec?: string | null;
-    readonly playMethod:
-        PlayMethod | (string & Record<never, never>) | null | undefined;
-    readonly sourceAudioCodec?: string | null;
-    readonly transcodeReasons?: readonly string[];
-    readonly transcodingUrl?: string | null;
 }
 
 export interface DeliveredStreamInfo {
@@ -62,23 +56,19 @@ export interface DeliveredStreamInfo {
     readonly width: number | null;
 }
 
-const EMPTY_STRINGS: readonly string[] = Object.freeze([]);
-const EMPTY_PARAMS: ReadonlyMap<string, string> = new Map<string, string>();
-const EMPTY_REASONS: ReadonlySet<string> = new Set<string>();
-
-const EMPTY_TRANSCODING_QUERY: ParsedTranscodingQuery = Object.freeze({
-    audioBitrate: null,
-    audioCodecs: EMPTY_STRINGS,
-    hasQuery: false,
-    maxHeight: null,
-    maxWidth: null,
-    params: EMPTY_PARAMS,
-    segmentContainer: null,
-    transcodeReasons: EMPTY_STRINGS,
-    transcodeReasonSet: EMPTY_REASONS,
-    videoBitrate: null,
-    videoCodecs: EMPTY_STRINGS
-});
+interface SourceStreamSnapshot {
+    readonly audioStream: MediaStream | undefined;
+    readonly sourceAudioChannels: number | null;
+    readonly sourceAudioCodec: string | null;
+    readonly sourceBitrateBps: number | null;
+    readonly sourceContainer: string | null;
+    readonly sourceHdrLabel: string;
+    readonly sourceHeight: number | null;
+    readonly sourceVideoCodec: string | null;
+    readonly sourceWidth: number | null;
+    readonly subtitleStream: MediaStream | undefined;
+    readonly videoStream: MediaStream | undefined;
+}
 
 const VIDEO_TRANSCODE_REASONS: ReadonlySet<string> = new Set([
     'anamorphicvideonotsupported',
@@ -109,315 +99,6 @@ const AUDIO_TRANSCODE_REASONS: ReadonlySet<string> = new Set([
     'secondaryaudionotsupported'
 ]);
 
-const SUMMARY_HDR_REASONS: ReadonlySet<string> = new Set([
-    'videobitdepthnotsupported',
-    'videorangenotsupported',
-    'videorangetypenotsupported'
-]);
-
-const SUMMARY_SUBTITLE_REASONS: ReadonlySet<string> = new Set([
-    'subtitlecodecnotsupported'
-]);
-
-const SUMMARY_VIDEO_REASONS: ReadonlySet<string> = new Set([
-    'anamorphicvideonotsupported',
-    'interlacedvideonotsupported',
-    'refframesnotsupported',
-    'videocodecnotsupported',
-    'videoframeratenotsupported',
-    'videolevelnotsupported',
-    'videoprofilenotsupported',
-    'videoresolutionnotsupported'
-]);
-
-const SUMMARY_BITRATE_REASONS: ReadonlySet<string> = new Set([
-    'containerbitrateexceedslimit',
-    'videobitratenotsupported'
-]);
-
-const SUMMARY_AUDIO_REASONS: ReadonlySet<string> = new Set([
-    'audiobitdepthnotsupported',
-    'audiobitratenotsupported',
-    'audiochannelsnotsupported',
-    'audiocodecnotsupported',
-    'audioprofilenotsupported',
-    'audiosampleratenotsupported',
-    'secondaryaudionotsupported'
-]);
-
-const SUMMARY_CONTAINER_REASON = 'containernotsupported';
-const MAX_TRANSCODE_SUMMARY_PHRASES = 2;
-
-const AUDIO_CODEC_DISPLAY_LABELS: ReadonlyMap<string, string> = new Map([
-    ['aac', 'AAC'],
-    ['ac3', 'AC-3'],
-    ['dca', 'DTS'],
-    ['dts', 'DTS'],
-    ['eac3', 'E-AC-3'],
-    ['flac', 'FLAC'],
-    ['mp3', 'MP3'],
-    ['opus', 'Opus'],
-    ['truehd', 'TrueHD'],
-    ['vorbis', 'Vorbis']
-]);
-
-/**
- * Normalize common video codec aliases to canonical lowercase Jellyfin identifiers.
- * @param codec - Raw video codec identifier.
- * @returns Canonical lowercase video codec name.
- */
-function canonicalizeVideoCodec(codec: string): string {
-    const normalized = codec.trim().toLowerCase();
-
-    if (normalized === 'h265') {
-        return 'hevc';
-    }
-
-    if (normalized === 'avc') {
-        return 'h264';
-    }
-
-    return normalized;
-}
-
-/**
- * Parse a strictly positive integer query parameter value.
- * @param value - Raw query parameter string.
- * @returns Positive integer or null when absent or invalid.
- */
-function parsePositiveInt(value: string | undefined): number | null {
-    if (!value) {
-        return null;
-    }
-
-    const parsed = Number.parseInt(value, 10);
-
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-}
-
-/**
- * Split a comma- or pipe-delimited Jellyfin query parameter preserving original casing when requested.
- * @param value - Raw delimited parameter string.
- * @param lowercase - True to normalize tokens to lowercase.
- * @returns Frozen list of non-empty tokens.
- */
-function parseDelimitedTokens(
-    value: string | undefined,
-    lowercase = true
-): readonly string[] {
-    if (!value) {
-        return EMPTY_STRINGS;
-    }
-
-    const tokens = value
-        .split(/[,|]/)
-        .map((token) => (lowercase ? token.trim().toLowerCase() : token.trim()))
-        .filter((token) => token.length > 0);
-
-    return tokens.length > 0 ? Object.freeze(tokens) : EMPTY_STRINGS;
-}
-
-/**
- * Deduplicate string tokens case-insensitively while preserving first-seen order and casing.
- * @param tokens - Token list to deduplicate.
- * @returns Frozen deduplicated token array.
- */
-function deduplicateTokens(tokens: readonly string[]): readonly string[] {
-    if (tokens.length <= 1) {
-        return tokens;
-    }
-
-    const seen = new Set<string>();
-    const unique: string[] = [];
-
-    for (const token of tokens) {
-        const key = token.toLowerCase();
-
-        if (!seen.has(key)) {
-            seen.add(key);
-            unique.push(token);
-        }
-    }
-
-    return Object.freeze(unique);
-}
-
-/**
- * Format an audio codec identifier into a crisp living-room display label.
- * @param codec - Raw Jellyfin audio codec name.
- * @returns Friendly display label (e.g. 'TrueHD', 'AAC'), or null when blank.
- */
-function formatFriendlyAudioCodec(
-    codec: string | null | undefined
-): string | null {
-    const trimmed = codec?.trim();
-
-    if (!trimmed) {
-        return null;
-    }
-
-    return (
-        AUDIO_CODEC_DISPLAY_LABELS.get(trimmed.toLowerCase()) ??
-        trimmed.toUpperCase()
-    );
-}
-
-/**
- * Check whether two sets share at least one matching token.
- * @param actual - Set of active tokens.
- * @param candidates - Set of target tokens to test against.
- * @returns True when any candidate token is present.
- */
-function hasMatchingToken(
-    actual: ReadonlySet<string>,
-    candidates: ReadonlySet<string>
-): boolean {
-    for (const token of actual) {
-        if (candidates.has(token)) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-/**
- * Parse Jellyfin TranscodingUrl query parameters into a normalized immutable descriptor.
- * @param transcodingUrl - Relative or absolute Jellyfin TranscodingUrl.
- * @returns Frozen ParsedTranscodingQuery.
- */
-export function parseTranscodingQuery(
-    transcodingUrl?: string | null
-): ParsedTranscodingQuery {
-    const queryIndex = transcodingUrl ? transcodingUrl.indexOf('?') : -1;
-
-    if (queryIndex === -1 || !transcodingUrl) {
-        return EMPTY_TRANSCODING_QUERY;
-    }
-
-    const search = new URLSearchParams(transcodingUrl.slice(queryIndex + 1));
-    const params = new Map<string, string>();
-
-    for (const [key, value] of search.entries()) {
-        const normalizedKey = key.trim().toLowerCase();
-        const trimmedValue = value.trim();
-
-        if (normalizedKey.length > 0 && trimmedValue.length > 0) {
-            params.set(normalizedKey, trimmedValue);
-        }
-    }
-
-    const rawReasons = deduplicateTokens(
-        parseDelimitedTokens(params.get('transcodereasons'), false)
-    );
-
-    return Object.freeze({
-        audioBitrate: parsePositiveInt(params.get('audiobitrate')),
-        audioCodecs: parseDelimitedTokens(params.get('audiocodec')),
-        hasQuery: params.size > 0,
-        maxHeight: parsePositiveInt(
-            params.get('maxheight') ?? params.get('height')
-        ),
-        maxWidth: parsePositiveInt(
-            params.get('maxwidth') ?? params.get('width')
-        ),
-        params,
-        segmentContainer: params.get('segmentcontainer') ?? null,
-        transcodeReasons: rawReasons,
-        transcodeReasonSet: new Set(
-            rawReasons.map((reason) => reason.toLowerCase())
-        ),
-        videoBitrate: parsePositiveInt(params.get('videobitrate')),
-        videoCodecs: parseDelimitedTokens(params.get('videocodec'))
-    });
-}
-
-/**
- * Extract, trim, and deduplicate non-empty comma-separated entries from `TranscodeReasons=` in a TranscodingUrl.
- * @param transcodingUrl - Relative or absolute Jellyfin TranscodingUrl.
- * @returns Frozen ordered array of unique TranscodeReason tokens.
- */
-export function parseTranscodeReasons(
-    transcodingUrl: string | null | undefined
-): readonly string[] {
-    return parseTranscodingQuery(transcodingUrl).transcodeReasons;
-}
-
-/**
- * Format a plain-English, localized summary of why Jellyfin is transcoding or remuxing a stream.
- * @param input - PlayMethod, transcode reasons or TranscodingUrl, and optional source/delivered audio codecs.
- * @param locale - Target SupportedLocale (defaults to 'en').
- * @returns Up to two localized phrases joined by `' · '`, or null for DirectPlay / unrecognized reasons.
- */
-export function formatTranscodeReasonSummary(
-    input: TranscodeReasonSummaryInput,
-    locale: SupportedLocale = 'en'
-): string | null {
-    if (
-        input.playMethod !== 'Transcode' &&
-        input.playMethod !== 'DirectStream'
-    ) {
-        return null;
-    }
-
-    const reasons =
-        input.transcodeReasons && input.transcodeReasons.length > 0
-            ? input.transcodeReasons
-            : parseTranscodeReasons(input.transcodingUrl);
-
-    if (reasons.length === 0) {
-        return null;
-    }
-
-    const phrases: string[] = [];
-    let hasContainerNotSupported = false;
-
-    const addUniquePhrase = (phrase: string): void => {
-        if (!phrases.includes(phrase)) {
-            phrases.push(phrase);
-        }
-    };
-
-    for (const rawReason of reasons) {
-        const normalized = rawReason.trim().toLowerCase();
-
-        if (!normalized) {
-            continue;
-        }
-
-        if (SUMMARY_HDR_REASONS.has(normalized)) {
-            addUniquePhrase(t('transcodeReasonHdr', locale));
-        } else if (SUMMARY_SUBTITLE_REASONS.has(normalized)) {
-            addUniquePhrase(t('transcodeReasonSubtitles', locale));
-        } else if (SUMMARY_VIDEO_REASONS.has(normalized)) {
-            addUniquePhrase(t('transcodeReasonVideo', locale));
-        } else if (SUMMARY_BITRATE_REASONS.has(normalized)) {
-            addUniquePhrase(t('transcodeReasonBitrate', locale));
-        } else if (SUMMARY_AUDIO_REASONS.has(normalized)) {
-            const from = formatFriendlyAudioCodec(input.sourceAudioCodec);
-            const to = formatFriendlyAudioCodec(input.deliveredAudioCodec);
-
-            addUniquePhrase(
-                from && to && from !== to
-                    ? t('transcodeReasonAudioCodec', locale, { from, to })
-                    : t('transcodeReasonAudio', locale)
-            );
-        } else if (normalized === SUMMARY_CONTAINER_REASON) {
-            hasContainerNotSupported = true;
-        }
-    }
-
-    if (phrases.length === 0 && hasContainerNotSupported) {
-        phrases.push(t('transcodeReasonRemux', locale));
-    }
-
-    if (phrases.length === 0) {
-        return null;
-    }
-
-    return phrases.slice(0, MAX_TRANSCODE_SUMMARY_PHRASES).join(' · ');
-}
-
 /**
  * Classify a video MediaStream dynamic range into a concise TV display label.
  * @param videoStream - Active video MediaStream.
@@ -426,7 +107,7 @@ export function formatTranscodeReasonSummary(
 export function resolveHdrRangeLabel(videoStream: MediaStream): string {
     const rangeType = videoStream.VideoRangeType;
 
-    if (rangeType) {
+    if (rangeType !== null && rangeType !== undefined) {
         if (rangeType.startsWith('DOVI')) {
             return 'Dolby Vision';
         }
@@ -454,55 +135,6 @@ export function resolveHdrRangeLabel(videoStream: MediaStream): string {
 }
 
 /**
- * Look up the Jellyfin per-codec allowed VideoRangeType set from TranscodingUrl parameters.
- * @param query - Parsed TranscodingUrl query parameters.
- * @param videoCodec - Target or source video codec name.
- * @returns Lowercased allowed VideoRangeType set, or null when absent.
- */
-function lookupAllowedRanges(
-    query: ParsedTranscodingQuery,
-    videoCodec: string | null
-): ReadonlySet<string> | null {
-    if (!videoCodec) {
-        return null;
-    }
-
-    const canonical = canonicalizeVideoCodec(videoCodec);
-    const tokens = parseDelimitedTokens(
-        query.params.get(`${canonical}-rangetype`)
-    );
-
-    return tokens.length > 0 ? new Set(tokens) : null;
-}
-
-/**
- * Look up the audio channel cap for a codec from TranscodingUrl query parameters.
- * @param query - Parsed TranscodingUrl query parameters.
- * @param audioCodec - Target or source audio codec name.
- * @returns Maximum allowed channel count, or null when unrestricted.
- */
-function lookupAudioChannelCap(
-    query: ParsedTranscodingQuery,
-    audioCodec: string | null
-): number | null {
-    const perCodecCap = audioCodec
-        ? parsePositiveInt(
-              query.params.get(
-                  `${audioCodec.trim().toLowerCase()}-audiochannels`
-              )
-          )
-        : null;
-
-    return (
-        perCodecCap ??
-        parsePositiveInt(
-            query.params.get('audiochannels') ??
-                query.params.get('transcodingmaxaudiochannels')
-        )
-    );
-}
-
-/**
  * Check whether an explicit allowed VideoRangeType set permits the source stream's HDR range.
  * @param videoStream - Source video MediaStream.
  * @param allowedRanges - Lowercased allowed range tokens from Jellyfin TranscodingUrl.
@@ -512,9 +144,9 @@ function doesRangeAllowSource(
     videoStream: MediaStream,
     allowedRanges: ReadonlySet<string>
 ): boolean {
-    const sourceType = videoStream.VideoRangeType?.toLowerCase();
+    const sourceType = videoStream.VideoRangeType?.toLowerCase() ?? '';
 
-    if (sourceType) {
+    if (sourceType.length > 0) {
         return allowedRanges.has(sourceType);
     }
 
@@ -525,6 +157,35 @@ function doesRangeAllowSource(
     }
 
     return false;
+}
+
+/**
+ * Evaluate delivered HDR outcome when Jellyfin specifies an explicit per-codec range allowlist.
+ * @param videoStream - Source video MediaStream.
+ * @param sourceLabel - Source dynamic range label.
+ * @param allowedRanges - Lowercased allowed range tokens.
+ * @returns Effective HDR label and tone-mapping flag.
+ */
+function resolveAllowedRangeHdr(
+    videoStream: MediaStream,
+    sourceLabel: string,
+    allowedRanges: ReadonlySet<string>
+): Readonly<{ hdrLabel: string; isToneMapped: boolean }> {
+    if (doesRangeAllowSource(videoStream, allowedRanges)) {
+        return { hdrLabel: sourceLabel, isToneMapped: false };
+    }
+
+    const sourceType = videoStream.VideoRangeType?.toLowerCase();
+
+    if (sourceType === 'doviwithhdr10' && allowedRanges.has('hdr10')) {
+        return { hdrLabel: 'HDR10', isToneMapped: false };
+    }
+
+    if (sourceType === 'doviwithhlg' && allowedRanges.has('hlg')) {
+        return { hdrLabel: 'HLG', isToneMapped: false };
+    }
+
+    return { hdrLabel: 'SDR', isToneMapped: true };
 }
 
 /**
@@ -551,22 +212,8 @@ function resolveTranscodedHdr(
 
     const allowedRanges = lookupAllowedRanges(query, deliveredVideoCodec);
 
-    if (allowedRanges) {
-        const sourceType = videoStream.VideoRangeType?.toLowerCase();
-
-        if (doesRangeAllowSource(videoStream, allowedRanges)) {
-            return { hdrLabel: sourceLabel, isToneMapped: false };
-        }
-
-        if (sourceType === 'doviwithhdr10' && allowedRanges.has('hdr10')) {
-            return { hdrLabel: 'HDR10', isToneMapped: false };
-        }
-
-        if (sourceType === 'doviwithhlg' && allowedRanges.has('hlg')) {
-            return { hdrLabel: 'HLG', isToneMapped: false };
-        }
-
-        return { hdrLabel: 'SDR', isToneMapped: true };
+    if (allowedRanges !== null) {
+        return resolveAllowedRangeHdr(videoStream, sourceLabel, allowedRanges);
     }
 
     if (
@@ -577,9 +224,10 @@ function resolveTranscodedHdr(
     }
 
     if (isVideoTranscoded) {
-        const canonical = deliveredVideoCodec
-            ? canonicalizeVideoCodec(deliveredVideoCodec)
-            : '';
+        const canonical =
+            deliveredVideoCodec !== null && deliveredVideoCodec.length > 0
+                ? canonicalizeVideoCodec(deliveredVideoCodec)
+                : '';
 
         if (
             canonical === 'h264' ||
@@ -591,6 +239,56 @@ function resolveTranscodedHdr(
     }
 
     return { hdrLabel: sourceLabel, isToneMapped: false };
+}
+
+/**
+ * Scale source dimensions down proportionally when a transcode enforces maxWidth or maxHeight ceilings.
+ * @param srcWidth - Source video width in pixels.
+ * @param srcHeight - Source video height in pixels.
+ * @param query - Parsed TranscodingUrl query parameters.
+ * @returns Scaled or original dimensions.
+ */
+function scaleSourceDimensions(
+    srcWidth: number,
+    srcHeight: number,
+    query: ParsedTranscodingQuery
+): Readonly<{ height: number; width: number }> {
+    const widthRatio =
+        query.maxWidth !== null && srcWidth > query.maxWidth
+            ? query.maxWidth / srcWidth
+            : 1;
+    const heightRatio =
+        query.maxHeight !== null && srcHeight > query.maxHeight
+            ? query.maxHeight / srcHeight
+            : 1;
+    const scale = Math.min(widthRatio, heightRatio);
+
+    if (scale < 1) {
+        return {
+            height: Math.round(srcHeight * scale),
+            width: Math.round(srcWidth * scale)
+        };
+    }
+
+    return { height: srcHeight, width: srcWidth };
+}
+
+/**
+ * Check whether live CAF/Shaka telemetry reports valid positive decoded dimensions.
+ * @param telemetry - Optional telemetry sample.
+ * @returns Decoded dimensions or null.
+ */
+function readTelemetryDimensions(
+    telemetry: PlaybackTelemetryInput | null | undefined
+): Readonly<{ height: number; width: number }> | null {
+    const width = telemetry?.width ?? null;
+    const height = telemetry?.height ?? null;
+
+    if (width === null || height === null || width <= 0 || height <= 0) {
+        return null;
+    }
+
+    return { height, width };
 }
 
 /**
@@ -607,45 +305,509 @@ function resolveDeliveredDimensions(
     query: ParsedTranscodingQuery,
     telemetry?: PlaybackTelemetryInput | null
 ): Readonly<{ height: number | null; width: number | null }> {
-    if (!videoStream) {
+    if (videoStream === undefined) {
         return { height: null, width: null };
     }
 
-    if (telemetry?.width && telemetry.height) {
-        return { height: telemetry.height, width: telemetry.width };
+    const liveDims = readTelemetryDimensions(telemetry);
+
+    if (liveDims !== null) {
+        return liveDims;
     }
 
     const srcWidth = videoStream.Width ?? null;
     const srcHeight = videoStream.Height ?? null;
 
-    if (srcWidth && srcHeight) {
-        if (isVideoTranscoded) {
-            const widthRatio =
-                query.maxWidth && srcWidth > query.maxWidth
-                    ? query.maxWidth / srcWidth
-                    : 1;
-            const heightRatio =
-                query.maxHeight && srcHeight > query.maxHeight
-                    ? query.maxHeight / srcHeight
-                    : 1;
-            const scale = Math.min(widthRatio, heightRatio);
-
-            if (scale < 1) {
-                return {
-                    height: Math.round(srcHeight * scale),
-                    width: Math.round(srcWidth * scale)
-                };
-            }
-        }
-
-        return { height: srcHeight, width: srcWidth };
+    if (
+        srcWidth !== null &&
+        srcWidth > 0 &&
+        srcHeight !== null &&
+        srcHeight > 0
+    ) {
+        return isVideoTranscoded
+            ? scaleSourceDimensions(srcWidth, srcHeight, query)
+            : { height: srcHeight, width: srcWidth };
     }
 
-    if (isVideoTranscoded && query.maxWidth && query.maxHeight) {
+    if (
+        isVideoTranscoded &&
+        query.maxWidth !== null &&
+        query.maxHeight !== null
+    ) {
         return { height: query.maxHeight, width: query.maxWidth };
     }
 
     return { height: null, width: null };
+}
+
+/**
+ * Check whether source video width, height, or bitrate exceeds TranscodingUrl ceilings.
+ * @param videoStream - Source video MediaStream.
+ * @param query - Parsed TranscodingUrl query parameters.
+ * @returns True when any video limit is exceeded.
+ */
+function exceedsVideoTranscodeLimits(
+    videoStream: MediaStream,
+    query: ParsedTranscodingQuery
+): boolean {
+    const sourceWidth = videoStream.Width ?? null;
+    const sourceHeight = videoStream.Height ?? null;
+    const sourceBitRate = videoStream.BitRate ?? null;
+
+    return (
+        (query.maxWidth !== null &&
+            sourceWidth !== null &&
+            sourceWidth > query.maxWidth) ||
+        (query.maxHeight !== null &&
+            sourceHeight !== null &&
+            sourceHeight > query.maxHeight) ||
+        (query.videoBitrate !== null &&
+            sourceBitRate !== null &&
+            sourceBitRate > query.videoBitrate)
+    );
+}
+
+/**
+ * Determine whether FFmpeg is re-encoding the video stream for a transcode session.
+ * @param videoStream - Source video MediaStream, if present.
+ * @param subtitleStream - Active subtitle MediaStream, if present.
+ * @param query - Parsed TranscodingUrl query parameters.
+ * @param sourceHdrLabel - Source dynamic range label.
+ * @returns True when the video track is being transcoded.
+ */
+function isVideoTrackTranscoded(
+    videoStream: MediaStream | undefined,
+    subtitleStream: MediaStream | undefined,
+    query: ParsedTranscodingQuery,
+    sourceHdrLabel: string
+): boolean {
+    if (videoStream === undefined) {
+        return false;
+    }
+
+    if (
+        hasMatchingToken(query.transcodeReasonSet, VIDEO_TRANSCODE_REASONS) ||
+        subtitleStream?.DeliveryMethod === 'Encode' ||
+        exceedsVideoTranscodeLimits(videoStream, query)
+    ) {
+        return true;
+    }
+
+    const sourceVideoCodec = videoStream.Codec ?? null;
+    const srcVideoCanonical =
+        sourceVideoCodec !== null && sourceVideoCodec.length > 0
+            ? canonicalizeVideoCodec(sourceVideoCodec)
+            : null;
+    const allowedVideoCodecs = query.videoCodecs.map(canonicalizeVideoCodec);
+
+    if (
+        allowedVideoCodecs.length > 0 &&
+        (srcVideoCanonical === null ||
+            !allowedVideoCodecs.includes(srcVideoCanonical))
+    ) {
+        return true;
+    }
+
+    const sourceRangeAllowlist = lookupAllowedRanges(query, srcVideoCanonical);
+
+    return (
+        sourceHdrLabel !== 'SDR' &&
+        sourceRangeAllowlist !== null &&
+        !doesRangeAllowSource(videoStream, sourceRangeAllowlist)
+    );
+}
+
+/**
+ * Determine whether an audio-only session is changing container or audio codec.
+ * @param hasVideo - True when a video track is present.
+ * @param mediaSource - Selected MediaSourceInfo.
+ * @param query - Parsed TranscodingUrl query parameters.
+ * @returns True for audio-only container/codec transcodes.
+ */
+function isAudioOnlyContainerChange(
+    hasVideo: boolean,
+    mediaSource: MediaSourceInfo,
+    query: ParsedTranscodingQuery
+): boolean {
+    if (hasVideo) {
+        return false;
+    }
+
+    if (query.audioCodecs.length > 0) {
+        return true;
+    }
+
+    const sourceContainer = mediaSource.Container ?? '';
+    const txContainer = mediaSource.TranscodingContainer ?? '';
+
+    return (
+        txContainer.length > 0 &&
+        txContainer.toLowerCase() !== sourceContainer.toLowerCase()
+    );
+}
+
+/**
+ * Determine whether FFmpeg is re-encoding the audio stream for a transcode session.
+ * @param audioStream - Active source audio MediaStream, if present.
+ * @param hasVideo - True when the item has a video stream.
+ * @param mediaSource - Selected MediaSourceInfo.
+ * @param query - Parsed TranscodingUrl query parameters.
+ * @returns True when the audio track is being transcoded.
+ */
+function isAudioTrackTranscoded(
+    audioStream: MediaStream | undefined,
+    hasVideo: boolean,
+    mediaSource: MediaSourceInfo,
+    query: ParsedTranscodingQuery
+): boolean {
+    if (audioStream === undefined && query.audioCodecs.length === 0) {
+        return false;
+    }
+
+    if (
+        hasMatchingToken(query.transcodeReasonSet, AUDIO_TRANSCODE_REASONS) ||
+        isAudioOnlyContainerChange(hasVideo, mediaSource, query)
+    ) {
+        return true;
+    }
+
+    const srcAudioLower = audioStream?.Codec?.trim().toLowerCase() ?? null;
+
+    if (
+        query.audioCodecs.length > 0 &&
+        (srcAudioLower === null || !query.audioCodecs.includes(srcAudioLower))
+    ) {
+        return true;
+    }
+
+    const srcAudioChannelCap = lookupAudioChannelCap(query, srcAudioLower);
+    const sourceAudioChannels = audioStream?.Channels ?? null;
+
+    return (
+        srcAudioChannelCap !== null &&
+        sourceAudioChannels !== null &&
+        sourceAudioChannels > srcAudioChannelCap
+    );
+}
+
+/**
+ * Compute effective delivered total bitrate in bits per second for a transcode session.
+ * @param videoStream - Source video MediaStream, if present.
+ * @param isVideoTranscoded - True when video is re-encoded.
+ * @param query - Parsed TranscodingUrl query parameters.
+ * @param deliveredAudioBitrateBps - Delivered audio bitrate in bps, or null.
+ * @param sourceBitrateBps - Original container bitrate in bps, or null.
+ * @returns Effective total delivered bitrate in bps, or null when unavailable.
+ */
+function resolveDeliveredBitrateBps(
+    videoStream: MediaStream | undefined,
+    isVideoTranscoded: boolean,
+    query: ParsedTranscodingQuery,
+    deliveredAudioBitrateBps: number | null,
+    sourceBitrateBps: number | null
+): number | null {
+    if (videoStream === undefined) {
+        return deliveredAudioBitrateBps ?? sourceBitrateBps;
+    }
+
+    const srcVideoBps = videoStream.BitRate ?? null;
+
+    if (isVideoTranscoded && query.videoBitrate !== null) {
+        const targetVideoBps =
+            srcVideoBps !== null && srcVideoBps > 0
+                ? Math.min(srcVideoBps, query.videoBitrate)
+                : query.videoBitrate;
+
+        return targetVideoBps + (deliveredAudioBitrateBps ?? 0);
+    }
+
+    if (!isVideoTranscoded && srcVideoBps !== null && srcVideoBps > 0) {
+        return srcVideoBps + (deliveredAudioBitrateBps ?? 0);
+    }
+
+    return sourceBitrateBps;
+}
+
+/**
+ * Locate active video, audio, and subtitle MediaStream objects for a PlaybackSession.
+ * @param session - Active PlaybackSession.
+ * @param mediaSource - Non-null active MediaSourceInfo.
+ * @returns Selected MediaStream references.
+ */
+function selectActiveStreams(
+    session: PlaybackSession,
+    mediaSource: MediaSourceInfo
+): Readonly<{
+    audioStream: MediaStream | undefined;
+    subtitleStream: MediaStream | undefined;
+    videoStream: MediaStream | undefined;
+}> {
+    const streams = mediaSource.MediaStreams ?? [];
+    const videoStream = streams.find((stream) => stream.Type === 'Video');
+    const audioStream =
+        session.audioStreamIndex !== null
+            ? getStreamByIndex(streams, 'Audio', session.audioStreamIndex)
+            : streams.find((stream) => stream.Type === 'Audio');
+    const subtitleStream =
+        session.subtitleStreamIndex !== null && session.subtitleStreamIndex >= 0
+            ? getStreamByIndex(streams, 'Subtitle', session.subtitleStreamIndex)
+            : undefined;
+
+    return { audioStream, subtitleStream, videoStream };
+}
+
+/**
+ * Extract active video, audio, subtitle streams and source metadata fields from a PlaybackSession.
+ * @param session - Active PlaybackSession.
+ * @param mediaSource - Non-null active MediaSourceInfo.
+ * @returns Extracted SourceStreamSnapshot.
+ */
+function extractSourceSnapshot(
+    session: PlaybackSession,
+    mediaSource: MediaSourceInfo
+): SourceStreamSnapshot {
+    const { audioStream, subtitleStream, videoStream } = selectActiveStreams(
+        session,
+        mediaSource
+    );
+
+    return {
+        audioStream,
+        sourceAudioChannels: audioStream?.Channels ?? null,
+        sourceAudioCodec: audioStream?.Codec ?? null,
+        sourceBitrateBps: mediaSource.Bitrate ?? null,
+        sourceContainer: mediaSource.Container ?? null,
+        sourceHdrLabel:
+            videoStream !== undefined
+                ? resolveHdrRangeLabel(videoStream)
+                : 'N/A',
+        sourceHeight: videoStream?.Height ?? null,
+        sourceVideoCodec: videoStream?.Codec ?? null,
+        sourceWidth: videoStream?.Width ?? null,
+        subtitleStream,
+        videoStream
+    };
+}
+
+/**
+ * Resolve effective delivered audio channels when audio is transcoded under channel caps.
+ * @param sourceAudioChannels - Source audio channel count or null.
+ * @param isAudioTranscoded - True when FFmpeg is re-encoding audio.
+ * @param query - Parsed TranscodingUrl query parameters.
+ * @param deliveredAudioCodec - Delivered audio codec name.
+ * @param surroundOutputAllowed - Optional device surround support flag.
+ * @returns Effective delivered audio channel count or null.
+ */
+function resolveDeliveredAudioChannels(
+    sourceAudioChannels: number | null,
+    isAudioTranscoded: boolean,
+    query: ParsedTranscodingQuery,
+    deliveredAudioCodec: string | null,
+    surroundOutputAllowed: boolean | undefined
+): number | null {
+    if (!isAudioTranscoded) {
+        return sourceAudioChannels;
+    }
+
+    const deliveredChannelCap =
+        lookupAudioChannelCap(query, deliveredAudioCodec) ??
+        (surroundOutputAllowed === false ? 2 : null);
+
+    if (deliveredChannelCap === null) {
+        return sourceAudioChannels;
+    }
+
+    return sourceAudioChannels !== null && sourceAudioChannels > 0
+        ? Math.min(sourceAudioChannels, deliveredChannelCap)
+        : deliveredChannelCap;
+}
+
+/**
+ * Build DeliveredStreamInfo for a DirectPlay or DirectStream session.
+ * @param source - Extracted source stream snapshot.
+ * @param telemetry - Optional live telemetry sample.
+ * @returns Frozen DeliveredStreamInfo.
+ */
+function buildDirectDeliveredInfo(
+    source: SourceStreamSnapshot,
+    telemetry?: PlaybackTelemetryInput | null
+): DeliveredStreamInfo {
+    const dimensions = resolveDeliveredDimensions(
+        source.videoStream,
+        false,
+        EMPTY_TRANSCODING_QUERY,
+        telemetry
+    );
+
+    return Object.freeze({
+        audioBitrateBps: source.audioStream?.BitRate ?? null,
+        audioChannels: source.sourceAudioChannels,
+        audioCodec: source.sourceAudioCodec,
+        container: source.sourceContainer,
+        hasTranscodingQuery: false,
+        hdrLabel: source.sourceHdrLabel,
+        height: dimensions.height,
+        isAudioTranscoded: false,
+        isHdrDelivered:
+            source.sourceHdrLabel !== 'SDR' && source.sourceHdrLabel !== 'N/A',
+        isToneMapped: false,
+        isVideoTranscoded: false,
+        sourceAudioChannels: source.sourceAudioChannels,
+        sourceAudioCodec: source.sourceAudioCodec,
+        sourceBitrateBps: source.sourceBitrateBps,
+        sourceContainer: source.sourceContainer,
+        sourceHdrLabel: source.sourceHdrLabel,
+        sourceHeight: source.sourceHeight,
+        sourceVideoCodec: source.sourceVideoCodec,
+        sourceWidth: source.sourceWidth,
+        totalBitrateBps: source.sourceBitrateBps,
+        transcodeReasons: EMPTY_STRINGS,
+        videoCodec: source.sourceVideoCodec,
+        width: dimensions.width
+    });
+}
+
+/**
+ * Resolve delivered video codec and HDR outcome for a transcoded session.
+ * @param session - Active PlaybackSession.
+ * @param source - Extracted source stream snapshot.
+ * @param query - Parsed TranscodingUrl query parameters.
+ * @param isVideoTranscoded - True when video is re-encoded.
+ * @returns Delivered video codec and HDR label / tone-mapping status.
+ */
+function resolveTranscodedVideoTraits(
+    session: PlaybackSession,
+    source: SourceStreamSnapshot,
+    query: ParsedTranscodingQuery,
+    isVideoTranscoded: boolean
+): Readonly<{
+    deliveredVideoCodec: string | null;
+    hdrLabel: string;
+    isToneMapped: boolean;
+}> {
+    if (source.videoStream === undefined) {
+        return {
+            deliveredVideoCodec: null,
+            hdrLabel: 'N/A',
+            isToneMapped: false
+        };
+    }
+
+    const deliveredVideoCodec =
+        isVideoTranscoded && query.videoCodecs[0] !== undefined
+            ? query.videoCodecs[0]
+            : source.sourceVideoCodec;
+    const hdrOutputAllowed =
+        session.outputCapabilities !== undefined
+            ? session.outputCapabilities.hdrSupported ||
+              session.outputCapabilities.dvSupported
+            : undefined;
+    const hdrResult = resolveTranscodedHdr(
+        source.videoStream,
+        deliveredVideoCodec,
+        isVideoTranscoded,
+        query,
+        hdrOutputAllowed
+    );
+
+    return {
+        deliveredVideoCodec,
+        hdrLabel: hdrResult.hdrLabel,
+        isToneMapped: hdrResult.isToneMapped
+    };
+}
+
+/**
+ * Build DeliveredStreamInfo for an active Transcode session by inspecting TranscodingUrl and telemetry.
+ * @param session - Active PlaybackSession.
+ * @param mediaSource - Active MediaSourceInfo.
+ * @param source - Extracted source stream snapshot.
+ * @param telemetry - Optional live telemetry sample.
+ * @returns Frozen DeliveredStreamInfo.
+ */
+function buildTranscodedDeliveredInfo(
+    session: PlaybackSession,
+    mediaSource: MediaSourceInfo,
+    source: SourceStreamSnapshot,
+    telemetry?: PlaybackTelemetryInput | null
+): DeliveredStreamInfo {
+    const query = parseTranscodingQuery(mediaSource.TranscodingUrl);
+    const isVideoTranscoded = isVideoTrackTranscoded(
+        source.videoStream,
+        source.subtitleStream,
+        query,
+        source.sourceHdrLabel
+    );
+    const videoTraits = resolveTranscodedVideoTraits(
+        session,
+        source,
+        query,
+        isVideoTranscoded
+    );
+    const dimensions = resolveDeliveredDimensions(
+        source.videoStream,
+        isVideoTranscoded,
+        query,
+        telemetry
+    );
+    const isAudioTranscoded = isAudioTrackTranscoded(
+        source.audioStream,
+        source.videoStream !== undefined,
+        mediaSource,
+        query
+    );
+    const deliveredAudioCodec = isAudioTranscoded
+        ? (query.audioCodecs[0] ??
+          mediaSource.TranscodingContainer ??
+          source.sourceAudioCodec)
+        : source.sourceAudioCodec;
+    const deliveredAudioChannels = resolveDeliveredAudioChannels(
+        source.sourceAudioChannels,
+        isAudioTranscoded,
+        query,
+        deliveredAudioCodec,
+        session.outputCapabilities?.surroundSupported
+    );
+    const deliveredAudioBitrateBps =
+        isAudioTranscoded && query.audioBitrate !== null
+            ? query.audioBitrate
+            : (source.audioStream?.BitRate ?? null);
+
+    return Object.freeze({
+        audioBitrateBps: deliveredAudioBitrateBps,
+        audioChannels: deliveredAudioChannels,
+        audioCodec: deliveredAudioCodec,
+        container:
+            mediaSource.TranscodingContainer ??
+            query.segmentContainer ??
+            source.sourceContainer,
+        hasTranscodingQuery: query.hasQuery,
+        hdrLabel: videoTraits.hdrLabel,
+        height: dimensions.height,
+        isAudioTranscoded,
+        isHdrDelivered:
+            videoTraits.hdrLabel !== 'SDR' && videoTraits.hdrLabel !== 'N/A',
+        isToneMapped: videoTraits.isToneMapped,
+        isVideoTranscoded,
+        sourceAudioChannels: source.sourceAudioChannels,
+        sourceAudioCodec: source.sourceAudioCodec,
+        sourceBitrateBps: source.sourceBitrateBps,
+        sourceContainer: source.sourceContainer,
+        sourceHdrLabel: source.sourceHdrLabel,
+        sourceHeight: source.sourceHeight,
+        sourceVideoCodec: source.sourceVideoCodec,
+        sourceWidth: source.sourceWidth,
+        totalBitrateBps: resolveDeliveredBitrateBps(
+            source.videoStream,
+            isVideoTranscoded,
+            query,
+            deliveredAudioBitrateBps,
+            source.sourceBitrateBps
+        ),
+        transcodeReasons: query.transcodeReasons,
+        videoCodec: videoTraits.deliveredVideoCodec,
+        width: dimensions.width
+    });
 }
 
 /**
@@ -661,221 +823,24 @@ export function resolveDeliveredStream(
 ): DeliveredStreamInfo | null {
     const mediaSource = session.mediaSource;
 
-    if (!session.itemId || !mediaSource) {
+    if (
+        session.itemId === null ||
+        session.itemId.length === 0 ||
+        mediaSource === null
+    ) {
         return null;
     }
 
-    const streams = mediaSource.MediaStreams ?? [];
-    const videoStream = streams.find((stream) => stream.Type === 'Video');
-    const audioStream =
-        session.audioStreamIndex != null
-            ? getStreamByIndex(streams, 'Audio', session.audioStreamIndex)
-            : streams.find((stream) => stream.Type === 'Audio');
-    const subtitleStream =
-        session.subtitleStreamIndex != null && session.subtitleStreamIndex >= 0
-            ? getStreamByIndex(streams, 'Subtitle', session.subtitleStreamIndex)
-            : undefined;
-    const sourceHdrLabel = videoStream
-        ? resolveHdrRangeLabel(videoStream)
-        : 'N/A';
-    const sourceWidth = videoStream?.Width ?? null;
-    const sourceHeight = videoStream?.Height ?? null;
-    const sourceVideoCodec = videoStream?.Codec ?? null;
-    const sourceAudioCodec = audioStream?.Codec ?? null;
-    const sourceAudioChannels = audioStream?.Channels ?? null;
-    const sourceBitrateBps = mediaSource.Bitrate ?? null;
-    const sourceContainer = mediaSource.Container ?? null;
+    const source = extractSourceSnapshot(session, mediaSource);
 
     if (session.playMethod !== 'Transcode') {
-        const dimensions = resolveDeliveredDimensions(
-            videoStream,
-            false,
-            EMPTY_TRANSCODING_QUERY,
-            telemetry
-        );
-
-        return Object.freeze({
-            audioBitrateBps: audioStream?.BitRate ?? null,
-            audioChannels: sourceAudioChannels,
-            audioCodec: sourceAudioCodec,
-            container: sourceContainer,
-            hasTranscodingQuery: false,
-            hdrLabel: sourceHdrLabel,
-            height: dimensions.height,
-            isAudioTranscoded: false,
-            isHdrDelivered:
-                sourceHdrLabel !== 'SDR' && sourceHdrLabel !== 'N/A',
-            isToneMapped: false,
-            isVideoTranscoded: false,
-            sourceAudioChannels,
-            sourceAudioCodec,
-            sourceBitrateBps,
-            sourceContainer,
-            sourceHdrLabel,
-            sourceHeight,
-            sourceVideoCodec,
-            sourceWidth,
-            totalBitrateBps: sourceBitrateBps,
-            transcodeReasons: EMPTY_STRINGS,
-            videoCodec: sourceVideoCodec,
-            width: dimensions.width
-        });
+        return buildDirectDeliveredInfo(source, telemetry);
     }
 
-    const query = parseTranscodingQuery(mediaSource.TranscodingUrl);
-    const srcVideoCanonical = sourceVideoCodec
-        ? canonicalizeVideoCodec(sourceVideoCodec)
-        : null;
-    const allowedVideoCodecs = query.videoCodecs.map(canonicalizeVideoCodec);
-    const sourceRangeAllowlist = lookupAllowedRanges(query, srcVideoCanonical);
-    const sourceHdrUnsupported =
-        videoStream !== undefined &&
-        sourceHdrLabel !== 'SDR' &&
-        sourceRangeAllowlist !== null &&
-        !doesRangeAllowSource(videoStream, sourceRangeAllowlist);
-    const isVideoTranscoded =
-        videoStream !== undefined &&
-        (hasMatchingToken(query.transcodeReasonSet, VIDEO_TRANSCODE_REASONS) ||
-            (allowedVideoCodecs.length > 0 &&
-                (!srcVideoCanonical ||
-                    !allowedVideoCodecs.includes(srcVideoCanonical))) ||
-            subtitleStream?.DeliveryMethod === 'Encode' ||
-            Boolean(
-                query.maxWidth && sourceWidth && sourceWidth > query.maxWidth
-            ) ||
-            Boolean(
-                query.maxHeight &&
-                sourceHeight &&
-                sourceHeight > query.maxHeight
-            ) ||
-            sourceHdrUnsupported ||
-            Boolean(
-                query.videoBitrate &&
-                videoStream.BitRate &&
-                videoStream.BitRate > query.videoBitrate
-            ));
-
-    const deliveredVideoCodec = videoStream
-        ? isVideoTranscoded && query.videoCodecs[0]
-            ? query.videoCodecs[0]
-            : sourceVideoCodec
-        : null;
-    const hdrOutputAllowed = session.outputCapabilities
-        ? session.outputCapabilities.hdrSupported ||
-          session.outputCapabilities.dvSupported
-        : undefined;
-    const hdrResult = videoStream
-        ? resolveTranscodedHdr(
-              videoStream,
-              deliveredVideoCodec,
-              isVideoTranscoded,
-              query,
-              hdrOutputAllowed
-          )
-        : { hdrLabel: 'N/A', isToneMapped: false };
-    const dimensions = resolveDeliveredDimensions(
-        videoStream,
-        isVideoTranscoded,
-        query,
+    return buildTranscodedDeliveredInfo(
+        session,
+        mediaSource,
+        source,
         telemetry
     );
-
-    const srcAudioLower = sourceAudioCodec?.trim().toLowerCase() ?? null;
-    const srcAudioChannelCap = lookupAudioChannelCap(query, srcAudioLower);
-    const isAudioOnlyContainerTranscode =
-        !videoStream &&
-        (query.audioCodecs.length > 0 ||
-            Boolean(
-                mediaSource.TranscodingContainer &&
-                mediaSource.TranscodingContainer.toLowerCase() !==
-                    (sourceContainer ?? '').toLowerCase()
-            ));
-    const isAudioTranscoded =
-        (audioStream !== undefined || query.audioCodecs.length > 0) &&
-        (hasMatchingToken(query.transcodeReasonSet, AUDIO_TRANSCODE_REASONS) ||
-            (query.audioCodecs.length > 0 &&
-                (!srcAudioLower ||
-                    !query.audioCodecs.includes(srcAudioLower))) ||
-            Boolean(
-                srcAudioChannelCap != null &&
-                sourceAudioChannels &&
-                sourceAudioChannels > srcAudioChannelCap
-            ) ||
-            isAudioOnlyContainerTranscode);
-
-    const deliveredAudioCodec = isAudioTranscoded
-        ? (query.audioCodecs[0] ??
-          mediaSource.TranscodingContainer ??
-          sourceAudioCodec)
-        : sourceAudioCodec;
-    const surroundOutputAllowed = session.outputCapabilities?.surroundSupported;
-    const deliveredChannelCap = isAudioTranscoded
-        ? (lookupAudioChannelCap(query, deliveredAudioCodec) ??
-          (surroundOutputAllowed === false ? 2 : null))
-        : null;
-    const deliveredAudioChannels =
-        deliveredChannelCap != null
-            ? sourceAudioChannels && sourceAudioChannels > 0
-                ? Math.min(sourceAudioChannels, deliveredChannelCap)
-                : deliveredChannelCap
-            : sourceAudioChannels;
-
-    const deliveredAudioBitrateBps =
-        isAudioTranscoded && query.audioBitrate != null
-            ? query.audioBitrate
-            : (audioStream?.BitRate ?? null);
-
-    let totalBitrateBps: number | null;
-
-    if (videoStream) {
-        if (isVideoTranscoded && query.videoBitrate != null) {
-            const targetVideoBps =
-                videoStream.BitRate && videoStream.BitRate > 0
-                    ? Math.min(videoStream.BitRate, query.videoBitrate)
-                    : query.videoBitrate;
-
-            totalBitrateBps = targetVideoBps + (deliveredAudioBitrateBps ?? 0);
-        } else if (
-            !isVideoTranscoded &&
-            videoStream.BitRate &&
-            videoStream.BitRate > 0
-        ) {
-            totalBitrateBps =
-                videoStream.BitRate + (deliveredAudioBitrateBps ?? 0);
-        } else {
-            totalBitrateBps = sourceBitrateBps;
-        }
-    } else {
-        totalBitrateBps = deliveredAudioBitrateBps ?? sourceBitrateBps;
-    }
-
-    return Object.freeze({
-        audioBitrateBps: deliveredAudioBitrateBps,
-        audioChannels: deliveredAudioChannels,
-        audioCodec: deliveredAudioCodec,
-        container:
-            mediaSource.TranscodingContainer ??
-            query.segmentContainer ??
-            sourceContainer,
-        hasTranscodingQuery: query.hasQuery,
-        hdrLabel: hdrResult.hdrLabel,
-        height: dimensions.height,
-        isAudioTranscoded,
-        isHdrDelivered:
-            hdrResult.hdrLabel !== 'SDR' && hdrResult.hdrLabel !== 'N/A',
-        isToneMapped: hdrResult.isToneMapped,
-        isVideoTranscoded,
-        sourceAudioChannels,
-        sourceAudioCodec,
-        sourceBitrateBps,
-        sourceContainer,
-        sourceHdrLabel,
-        sourceHeight,
-        sourceVideoCodec,
-        sourceWidth,
-        totalBitrateBps,
-        transcodeReasons: query.transcodeReasons,
-        videoCodec: deliveredVideoCodec,
-        width: dimensions.width
-    });
 }

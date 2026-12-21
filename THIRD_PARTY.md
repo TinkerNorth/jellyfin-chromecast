@@ -5,7 +5,7 @@ This project is licensed under the GNU General Public License v2.0 or later ([`L
 ## Upstream Project
 
 - **Jellyfin Cast Web Receiver** ([`jellyfin/jellyfin-chromecast`](https://github.com/jellyfin/jellyfin-chromecast)) — Licensed under GPL-2.0-or-later. This repository is a fork maintained by TinkerNorth and preserves all upstream GPL-2.0 license terms and git commit history.
-- **Jellyfin Branding Assets** — Jellyfin branding vector SVGs are inlined in `src/index.html` and `src/settings.html`, alongside rating and spinner icons under `src/img/`, originating from the Jellyfin project.
+- **Jellyfin Branding Assets** — Jellyfin branding vector SVGs are inlined in `src/index.html` and `src/settings.html`, alongside rating and watched-status icons under `src/img/` (`check.svg`, `fresh.svg`, `rotten.svg`, `stars.svg`), originating from the Jellyfin project.
 
 ## Runtime Dependencies
 

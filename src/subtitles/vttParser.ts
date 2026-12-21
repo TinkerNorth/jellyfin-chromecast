@@ -1,3 +1,9 @@
+import {
+    createTimedCueIndex,
+    queryTimedCueIndex,
+    type TimedCueIndex
+} from './cueIndex';
+
 export type VttTextRun = Readonly<{
     bold: boolean;
     italic: boolean;
@@ -37,20 +43,34 @@ interface ParsedCueSettings {
     readonly linePct: number | null;
 }
 
+interface ParsedTimingHeader {
+    readonly endSec: number;
+    readonly settings: ParsedCueSettings;
+    readonly startSec: number;
+    readonly timingIndex: number;
+}
+
 const TIMESTAMP_PATTERN = /^(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{1,3})$/;
 const SKIP_BLOCK_PATTERN = /^(?:WEBVTT|NOTE|STYLE|REGION)(?:$|[ \t])/i;
 const LINE_PCT_PATTERN = /^(-?\d+(?:\.\d+)?)%(?:,.*)?$/;
-const INLINE_TAG_PATTERN = /^(\/?)\s*([a-zA-Z]+)/;
-const VTT_ENTITY_PATTERN = /&([a-zA-Z]+);/g;
+const VTT_OPEN_TAG_PATTERN = /^(b|i|u|c|v|lang|ruby|rt)(?:$|[.\s][^<]*)$/i;
+const VTT_CLOSE_TAG_PATTERN = /^\/(b|i|u|c|v|lang|ruby|rt)$/i;
+const VTT_ENTITY_PATTERN = /&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z]+));/g;
 
 const EMPTY_VTT_CUES: readonly VttCue[] = Object.freeze([]);
+const VTT_CUE_INDEX_CACHE = new WeakMap<
+    ParsedVttDocument,
+    TimedCueIndex<VttCue>
+>();
 
 const VTT_ENTITIES: ReadonlyMap<string, string> = new Map<string, string>([
     ['amp', '&'],
+    ['apos', "'"],
     ['gt', '>'],
     ['lrm', '\u200E'],
     ['lt', '<'],
     ['nbsp', '\u00A0'],
+    ['quot', '"'],
     ['rlm', '\u200F']
 ]);
 
@@ -64,15 +84,54 @@ const ALIGN_MAP: ReadonlyMap<string, VttAlign> = new Map<string, VttAlign>([
 ]);
 
 /**
- * Decode standard WebVTT HTML entities in a single pass without DOM parsing.
+ * Decode a decimal or hexadecimal Unicode character reference safely without producing lone surrogates.
+ * @param digits - Raw digit sequence inside the numeric HTML entity.
+ * @param radix - Numeric base (10 for decimal, 16 for hexadecimal).
+ * @param fallback - Original entity text returned when the code point is invalid.
+ * @returns Decoded character or fallback string.
+ */
+function decodeNumericCodePoint(
+    digits: string,
+    radix: number,
+    fallback: string
+): string {
+    const codePoint = parseInt(digits, radix);
+
+    if (
+        codePoint <= 0 ||
+        codePoint > 0x10ffff ||
+        (codePoint >= 0xd800 && codePoint <= 0xdfff)
+    ) {
+        return fallback;
+    }
+
+    return String.fromCodePoint(codePoint);
+}
+
+/**
+ * Decode standard WebVTT named and numeric HTML entities in a single pass without DOM parsing.
  * @param text - Raw cue text fragment.
- * @returns Text with standard VTT entities decoded.
+ * @returns Text with supported VTT/HTML entities decoded once.
  */
 function decodeVttEntities(text: string): string {
     return text.replace(
         VTT_ENTITY_PATTERN,
-        (fullMatch, entity: string): string =>
-            VTT_ENTITIES.get(entity.toLowerCase()) ?? fullMatch
+        (
+            fullMatch,
+            decDigits: string | undefined,
+            hexDigits: string | undefined,
+            named: string | undefined
+        ): string => {
+            if (decDigits !== undefined) {
+                return decodeNumericCodePoint(decDigits, 10, fullMatch);
+            }
+
+            if (hexDigits !== undefined) {
+                return decodeNumericCodePoint(hexDigits, 16, fullMatch);
+            }
+
+            return VTT_ENTITIES.get(String(named).toLowerCase()) ?? fullMatch;
+        }
     );
 }
 
@@ -85,7 +144,7 @@ function decodeVttEntities(text: string): string {
 export function parseVttTimestamp(token: string): number | null {
     const match = TIMESTAMP_PATTERN.exec(token.trim());
 
-    if (!match) {
+    if (match === null) {
         return null;
     }
 
@@ -130,7 +189,7 @@ function parseCueSettings(tokens: readonly string[]): ParsedCueSettings {
         } else if (key === 'line') {
             const pctMatch = LINE_PCT_PATTERN.exec(value);
 
-            if (pctMatch) {
+            if (pctMatch !== null) {
                 const rawPct = Number(pctMatch[1]);
 
                 linePct = Math.max(5, Math.min(95, rawPct));
@@ -172,21 +231,16 @@ function appendTextRun(
 }
 
 /**
- * Update inline formatting depth counters for an opening or closing WebVTT tag.
- * Strips all non-formatting tags (classes, voices, timestamps, or arbitrary markup) without DOM parsing.
- * @param tagContent - Inner tag string between angle brackets.
+ * Adjust inline bold, italic, or underline nesting depth for a recognized WebVTT formatting tag.
+ * @param tagName - Lowercase tag name.
+ * @param isClosing - Whether the tag is a closing tag.
  * @param state - Mutable inline formatting nesting state.
  */
-function applyInlineTag(tagContent: string, state: MutableInlineState): void {
-    const match = INLINE_TAG_PATTERN.exec(tagContent.trim());
-
-    if (!match) {
-        return;
-    }
-
-    const isClosing = match[1] === '/';
-    const tagName = String(match[2]).toLowerCase();
-
+function updateInlineStyleDepth(
+    tagName: string,
+    isClosing: boolean,
+    state: MutableInlineState
+): void {
     if (tagName === 'b') {
         state.boldDepth = isClosing
             ? Math.max(0, state.boldDepth - 1)
@@ -200,6 +254,47 @@ function applyInlineTag(tagContent: string, state: MutableInlineState): void {
             ? Math.max(0, state.underlineDepth - 1)
             : state.underlineDepth + 1;
     }
+}
+
+/**
+ * Attempt to interpret inner angle-bracket content as a recognized WebVTT tag or cue timestamp.
+ * Preserves non-tag angle brackets (such as math comparisons "a < b > c") by returning false.
+ * @param tagContent - Substring strictly between "<" and ">".
+ * @param state - Mutable inline formatting nesting state.
+ * @returns True when tagContent matched a recognized WebVTT tag/timestamp and should be consumed.
+ */
+function tryApplyVttTag(
+    tagContent: string,
+    state: MutableInlineState
+): boolean {
+    const openMatch = VTT_OPEN_TAG_PATTERN.exec(tagContent);
+
+    if (openMatch !== null) {
+        updateInlineStyleDepth(
+            String(openMatch[1]).toLowerCase(),
+            false,
+            state
+        );
+
+        return true;
+    }
+
+    const closeMatch = VTT_CLOSE_TAG_PATTERN.exec(tagContent);
+
+    if (closeMatch !== null) {
+        updateInlineStyleDepth(
+            String(closeMatch[1]).toLowerCase(),
+            true,
+            state
+        );
+
+        return true;
+    }
+
+    return (
+        TIMESTAMP_PATTERN.test(tagContent) &&
+        parseVttTimestamp(tagContent) !== null
+    );
 }
 
 /**
@@ -234,35 +329,29 @@ function parseCueLine(
             break;
         }
 
-        applyInlineTag(line.slice(ltIdx + 1, gtIdx), state);
-        cursor = gtIdx + 1;
+        if (tryApplyVttTag(line.slice(ltIdx + 1, gtIdx), state)) {
+            cursor = gtIdx + 1;
+        } else {
+            appendTextRun(runs, '<', state);
+            cursor = ltIdx + 1;
+        }
     }
 
     return Object.freeze(runs.map((run) => Object.freeze(run)));
 }
 
 /**
- * Parse a single non-header WebVTT/SRT cue block into a frozen VttCue.
- * @param block - Raw cue block separated by blank lines.
- * @returns Frozen VttCue or null when the block is not a valid cue.
+ * Locate and parse the timing line and optional cue settings inside a trimmed cue block.
+ * @param rawLines - Split lines of a cue block.
+ * @param start - First non-blank line index.
+ * @param end - Exclusive last non-blank line index.
+ * @returns ParsedTimingHeader or null when the block lacks a valid cue timing header.
  */
-function parseCueBlock(block: string): VttCue | null {
-    const rawLines = block.split('\n');
-    let start = 0;
-    let end = rawLines.length;
-
-    while (start < end && String(rawLines[start]).trim() === '') {
-        start += 1;
-    }
-
-    while (end > start && String(rawLines[end - 1]).trim() === '') {
-        end -= 1;
-    }
-
-    if (start >= end) {
-        return null;
-    }
-
+function parseCueTimingHeader(
+    rawLines: readonly string[],
+    start: number,
+    end: number
+): ParsedTimingHeader | null {
     const firstLine = String(rawLines[start]);
 
     if (SKIP_BLOCK_PATTERN.test(firstLine.trim())) {
@@ -299,7 +388,42 @@ function parseCueBlock(block: string): VttCue | null {
         return null;
     }
 
-    const settings = parseCueSettings(afterParts.slice(1));
+    return {
+        endSec,
+        settings: parseCueSettings(afterParts.slice(1)),
+        startSec,
+        timingIndex
+    };
+}
+
+/**
+ * Parse a single non-header WebVTT/SRT cue block into a frozen VttCue.
+ * @param block - Raw cue block separated by blank lines.
+ * @returns Frozen VttCue or null when the block is not a valid cue.
+ */
+function parseCueBlock(block: string): VttCue | null {
+    const rawLines = block.split('\n');
+    let start = 0;
+    let end = rawLines.length;
+
+    while (start < end && String(rawLines[start]).trim() === '') {
+        start += 1;
+    }
+
+    while (end > start && String(rawLines[end - 1]).trim() === '') {
+        end -= 1;
+    }
+
+    if (start >= end) {
+        return null;
+    }
+
+    const header = parseCueTimingHeader(rawLines, start, end);
+
+    if (header === null) {
+        return null;
+    }
+
     const state: MutableInlineState = {
         boldDepth: 0,
         italicDepth: 0,
@@ -307,9 +431,8 @@ function parseCueBlock(block: string): VttCue | null {
     };
     const parsedLines: (readonly VttTextRun[])[] = [];
 
-    for (let idx = timingIndex + 1; idx < end; idx += 1) {
-        const payloadLine = String(rawLines[idx]);
-        const runs = parseCueLine(payloadLine, state);
+    for (let idx = header.timingIndex + 1; idx < end; idx += 1) {
+        const runs = parseCueLine(String(rawLines[idx]), state);
 
         if (runs.length > 0) {
             parsedLines.push(runs);
@@ -321,12 +444,28 @@ function parseCueBlock(block: string): VttCue | null {
     }
 
     return Object.freeze({
-        align: settings.align,
-        endSec,
-        linePct: settings.linePct,
+        align: header.settings.align,
+        endSec: header.endSec,
+        linePct: header.settings.linePct,
         lines: Object.freeze(parsedLines),
-        startSec
+        startSec: header.startSec
     });
+}
+
+/**
+ * Retrieve or lazily construct the search index for a ParsedVttDocument.
+ * @param doc - Parsed or constructed WebVTT document.
+ * @returns TimedCueIndex for O(log N + k) active cue queries.
+ */
+function getVttCueIndex(doc: ParsedVttDocument): TimedCueIndex<VttCue> {
+    let index = VTT_CUE_INDEX_CACHE.get(doc);
+
+    if (index === undefined) {
+        index = createTimedCueIndex(doc.cues, EMPTY_VTT_CUES);
+        VTT_CUE_INDEX_CACHE.set(doc, index);
+    }
+
+    return index;
 }
 
 /**
@@ -348,7 +487,7 @@ export function parseVtt(content: string): ParsedVttDocument {
     for (const block of blocks) {
         const cue = parseCueBlock(block);
 
-        if (cue) {
+        if (cue !== null) {
             cues.push(cue);
         }
     }
@@ -362,7 +501,8 @@ export function parseVtt(content: string): ParsedVttDocument {
 
 /**
  * Find all cues active at timeSec (startSec <= timeSec && timeSec < endSec).
- * @param doc - Parsed VTT document whose cues are sorted by startSec.
+ * Uses a WeakMap-cached binary-search index with prefix-max-end pruning and validity-window memoization.
+ * @param doc - Parsed VTT document.
  * @param timeSec - Current playback time in seconds.
  * @returns Frozen array of active VttCue entries.
  */
@@ -374,17 +514,5 @@ export function findActiveVttCues(
         return EMPTY_VTT_CUES;
     }
 
-    const active: VttCue[] = [];
-
-    for (const cue of doc.cues) {
-        if (cue.startSec > timeSec) {
-            break;
-        }
-
-        if (timeSec < cue.endSec) {
-            active.push(cue);
-        }
-    }
-
-    return active.length === 0 ? EMPTY_VTT_CUES : Object.freeze(active);
+    return queryTimedCueIndex(getVttCueIndex(doc), timeSec, EMPTY_VTT_CUES);
 }

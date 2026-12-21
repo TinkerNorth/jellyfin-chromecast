@@ -169,12 +169,12 @@ describe('vttParser', () => {
         ]);
     });
 
-    test('parses inline formatting tags, strips arbitrary/XSS tags safely without DOM, and decodes VTT entities once', () => {
+    test('parses recognized VTT tags, preserves non-tag angle brackets, and decodes named and numeric HTML entities once', () => {
         const raw = [
             'WEBVTT',
             '',
             '00:00:01.000 --> 00:00:05.000',
-            '<v Speaker>Hello <c.yellow>world</c> <00:00:02.000><b.loud>bold</b> <i>italic</i> <u>under</u>',
+            '<v Speaker>Hello <c.yellow>world</c> <00:00:02.000><lang en><ruby>漢<rt>かん</rt></ruby></lang> <b.loud>bold</b> <i>italic</i> <u>under</u>',
             '<b><i><u>all</u></i></b></b></i></u> plain',
             '',
             '00:00:06.000 --> 00:00:08.000',
@@ -182,7 +182,7 @@ describe('vttParser', () => {
             'Line two</i>',
             '',
             '00:00:09.000 --> 00:00:11.000',
-            '<script>alert(1)</script><img src=x onerror=alert(2)><> &amp; &lt; &gt; &nbsp; &lrm; &rlm; &amp;lt; &copy; a < b'
+            'a < b > c &amp; &lt; &gt; &nbsp; &lrm; &rlm; &quot; &apos; &#39; &#x27; &#x41; &amp;lt; &copy; &#0; &#xD800; &#99999999; <00:99:00.000> <> a < b <i>ok</i>'
         ].join('\n');
 
         const doc = parseVtt(raw);
@@ -192,7 +192,7 @@ describe('vttParser', () => {
             {
                 bold: false,
                 italic: false,
-                text: 'Hello world ',
+                text: 'Hello world 漢かん ',
                 underline: false
             },
             { bold: true, italic: false, text: 'bold', underline: false },
@@ -215,7 +215,34 @@ describe('vttParser', () => {
             {
                 bold: false,
                 italic: false,
-                text: 'alert(1) & < > \u00A0 \u200E \u200F &lt; &copy; a < b',
+                text: "a < b > c & < > \u00A0 \u200E \u200F \" ' ' ' A &lt; &copy; &#0; &#xD800; &#99999999; <00:99:00.000> <> a < b ",
+                underline: false
+            },
+            {
+                bold: false,
+                italic: true,
+                text: 'ok',
+                underline: false
+            }
+        ]);
+    });
+
+    test('preserves trailing unclosed angle brackets and unrecognized HTML markup safely as literal canvas text', () => {
+        const raw = [
+            'WEBVTT',
+            '',
+            '00:00:01.000 --> 00:00:03.000',
+            '<script>alert(1)</script> x < y'
+        ].join('\n');
+
+        const doc = parseVtt(raw);
+
+        expect(doc.cues).toHaveLength(1);
+        expect(doc.cues[0]?.lines[0]).toStrictEqual([
+            {
+                bold: false,
+                italic: false,
+                text: '<script>alert(1)</script> x < y',
                 underline: false
             }
         ]);
@@ -243,7 +270,7 @@ describe('vttParser', () => {
         expect(doc.cues[0]?.lines[0]?.[0]?.text).toBe('Valid');
     });
 
-    test('finds active cues with half-open [startSec, endSec) bounds and handles empty/non-finite queries', () => {
+    test('finds active cues with WeakMap validity-window caching, half-open [startSec, endSec) bounds, and handles empty/non-finite queries', () => {
         const emptyDoc = parseVtt('WEBVTT');
 
         expect(findActiveVttCues(emptyDoc, 1)).toStrictEqual([]);
@@ -268,10 +295,13 @@ describe('vttParser', () => {
         expect(findActiveVttCues(doc, Number.POSITIVE_INFINITY)).toStrictEqual(
             []
         );
+        expect(findActiveVttCues(doc, 1.0)).toStrictEqual([]);
         expect(findActiveVttCues(doc, 1.999)).toStrictEqual([]);
 
         const atStart = findActiveVttCues(doc, 2.0);
+        const atStartCached = findActiveVttCues(doc, 3.5);
 
+        expect(atStartCached).toBe(atStart);
         expect(atStart.map((c) => c.lines[0]?.[0]?.text)).toStrictEqual([
             'First'
         ]);

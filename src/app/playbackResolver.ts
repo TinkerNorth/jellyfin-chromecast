@@ -3,6 +3,7 @@ import {
     applyCapabilityOverrides,
     buildDeviceProfile
 } from '../domain/deviceProfile';
+import { ignorePromiseErrors, readNonEmptyString } from '../domain/guards';
 import {
     buildStreamInfo,
     normalizeMediaSource,
@@ -19,9 +20,15 @@ import {
     JellyfinTimeoutError,
     type JellyfinClient
 } from '../jellyfin/client';
-import type { JellyfinItem, PlaybackInfoRequest } from '../jellyfin/types';
+import type {
+    DeviceProfile,
+    JellyfinItem,
+    MediaSourceInfo,
+    PlaybackInfoRequest
+} from '../jellyfin/types';
 
 export const BITRATE_CACHE_TTL_MS = 600_000;
+export const BITRATE_FAILURE_COOLDOWN_MS = 60_000;
 
 export interface BitrateResolveParams {
     readonly allowRefresh?: boolean;
@@ -36,6 +43,7 @@ export interface BitrateResolver {
 
 export interface PlaybackResolutionParams {
     readonly allowBitrateRefresh?: boolean;
+    readonly allowOpenLiveStream?: boolean;
     readonly bitrateResolver: BitrateResolver;
     readonly capabilities: DeviceCapabilitiesSnapshot;
     readonly capabilityOverrides?: CapabilityOverrides;
@@ -59,6 +67,22 @@ export interface FetchFailureClassification {
     readonly httpStatus?: number;
     readonly isConnectionError: boolean;
     readonly isTimeout?: boolean;
+}
+
+interface ResolvedInputs {
+    readonly capabilityOverrides: CapabilityOverrides;
+    readonly effectiveMaxBitrate: number;
+    readonly fullItem: JellyfinItem;
+}
+
+interface LiveStreamOpenContext {
+    readonly chosenSource: MediaSourceInfo;
+    readonly deviceProfile: DeviceProfile;
+    readonly effectiveMaxBitrate: number;
+    readonly isStale: () => boolean;
+    readonly params: PlaybackResolutionParams;
+    readonly playSessionId: string;
+    readonly resolvedItemId: string;
 }
 
 /**
@@ -137,7 +161,7 @@ export async function raceWithAbort<T>(
     promise: Promise<T>,
     signal?: AbortSignal
 ): Promise<T> {
-    if (!signal) {
+    if (signal === undefined) {
         return promise;
     }
 
@@ -165,106 +189,475 @@ export async function raceWithAbort<T>(
 }
 
 /**
- * Create a device-level adaptive bitrate resolver with 600s caching and probe deduplication.
- * Individual playback AbortSignals never abort the shared bitrate probe.
- * @param getMaxDefaultBitrate - Accessor returning the current hardware capability bitrate ceiling in bits per second.
- * @param nowMs - Clock function returning current epoch milliseconds.
- * @returns Immutable BitrateResolver handle.
+ * Device-level adaptive bitrate resolver with 600s positive caching, 60s negative cooldown on failed probes,
+ * server-scoped invalidation, and shared probe deduplication.
  */
-export function createBitrateResolver(
-    getMaxDefaultBitrate: () => number,
-    nowMs: () => number
-): BitrateResolver {
-    let cachedBitrate = 0;
-    let cachedBitrateAtMs = 0;
-    let cachedServerAddress = '';
-    let pendingProbe: Promise<number> | null = null;
-    let pendingServerAddress = '';
-    let probeGeneration = 0;
+export class AdaptiveBitrateResolver implements BitrateResolver {
+    private cachedBitrate = 0;
+    private cachedBitrateAtMs = 0;
+    private cachedServerAddress = '';
+    private failedProbeAtMs = 0;
+    private failedServerAddress = '';
+    private readonly getMaxDefaultBitrate: () => number;
+    private readonly nowMs: () => number;
+    private pendingProbe: Promise<number> | null = null;
+    private pendingServerAddress = '';
+    private probeGeneration = 0;
 
     /**
-     * Resolve effective streaming bitrate honoring sender override, idle-only refresh, server-scoped cache, and shared probe.
+     * Construct an AdaptiveBitrateResolver.
+     * @param getMaxDefaultBitrate - Accessor returning current hardware capability bitrate ceiling in bps.
+     * @param nowMs - Clock function returning current epoch milliseconds.
+     */
+    public constructor(
+        getMaxDefaultBitrate: () => number,
+        nowMs: () => number
+    ) {
+        this.getMaxDefaultBitrate = getMaxDefaultBitrate;
+        this.nowMs = nowMs;
+    }
+
+    /**
+     * Resolve effective streaming bitrate honoring sender override, idle-only refresh,
+     * server-scoped positive cache, failed-probe cooldown, and shared probe deduplication.
      * @param params - Client, optional override, refresh policy, and optional caller AbortSignal.
      * @returns Effective bitrate ceiling in bits per second.
      */
-    async function resolve(params: BitrateResolveParams): Promise<number> {
-        if (params.signal?.aborted) {
+    public readonly resolve = async (
+        params: BitrateResolveParams
+    ): Promise<number> => {
+        if (params.signal?.aborted === true) {
             throw createAbortError();
         }
 
         if (
-            params.maxBitrateOverride != null &&
+            params.maxBitrateOverride !== null &&
             params.maxBitrateOverride > 0
         ) {
             return params.maxBitrateOverride;
         }
 
-        const maxDefaultBitrate = getMaxDefaultBitrate();
+        const maxDefaultBitrate = this.getMaxDefaultBitrate();
         const { client } = params;
 
-        if (!client) {
+        if (client === null) {
             return maxDefaultBitrate;
         }
 
         const serverAddress = client.auth.serverAddress;
         const allowRefresh = params.allowRefresh ?? true;
+        const cached = this.tryReadCachedBitrate(
+            serverAddress,
+            allowRefresh,
+            maxDefaultBitrate
+        );
 
-        if (cachedBitrate > 0 && cachedServerAddress === serverAddress) {
-            const cacheFresh =
-                nowMs() - cachedBitrateAtMs < BITRATE_CACHE_TTL_MS;
-
-            if (!allowRefresh || cacheFresh) {
-                return Math.min(cachedBitrate, maxDefaultBitrate);
-            }
+        if (cached !== null) {
+            return cached;
         }
 
-        if (pendingProbe === null || pendingServerAddress !== serverAddress) {
-            const currentGeneration = probeGeneration + 1;
-
-            probeGeneration = currentGeneration;
-            pendingServerAddress = serverAddress;
-            pendingProbe = (async (): Promise<number> => {
-                try {
-                    const measured = await client.detectBitrate(
-                        undefined,
-                        maxDefaultBitrate
-                    );
-
-                    if (probeGeneration === currentGeneration) {
-                        cachedBitrate = measured;
-                        cachedBitrateAtMs = nowMs();
-                        cachedServerAddress = serverAddress;
-                    }
-
-                    return Math.min(measured, maxDefaultBitrate);
-                } catch {
-                    return maxDefaultBitrate;
-                } finally {
-                    if (probeGeneration === currentGeneration) {
-                        pendingProbe = null;
-                    }
-                }
-            })();
+        if (this.isInFailureCooldown(serverAddress)) {
+            return maxDefaultBitrate;
         }
 
-        return raceWithAbort(pendingProbe, params.signal);
+        const probePromise = this.ensureProbe(
+            client,
+            serverAddress,
+            maxDefaultBitrate
+        );
+
+        return raceWithAbort(probePromise, params.signal);
+    };
+
+    /**
+     * Check whether a fresh or active-stream cached bitrate can satisfy the request immediately.
+     * @param serverAddress - Active Jellyfin server URL.
+     * @param allowRefresh - True when idle refreshes after TTL expiry are permitted.
+     * @param maxDefaultBitrate - Current hardware capability ceiling.
+     * @returns Cached bitrate clamped to ceiling, or null when a probe is required.
+     */
+    private tryReadCachedBitrate(
+        serverAddress: string,
+        allowRefresh: boolean,
+        maxDefaultBitrate: number
+    ): number | null {
+        if (
+            this.cachedBitrate <= 0 ||
+            this.cachedServerAddress !== serverAddress
+        ) {
+            return null;
+        }
+
+        const cacheFresh =
+            this.nowMs() - this.cachedBitrateAtMs < BITRATE_CACHE_TTL_MS;
+
+        if (!allowRefresh || cacheFresh) {
+            return Math.min(this.cachedBitrate, maxDefaultBitrate);
+        }
+
+        return null;
     }
 
-    return Object.freeze({ resolve });
+    /**
+     * Check whether a recent failed BitrateTest probe for this server is still within negative-cache cooldown.
+     * @param serverAddress - Active Jellyfin server URL.
+     * @returns True when re-probing should be suppressed during cooldown.
+     */
+    private isInFailureCooldown(serverAddress: string): boolean {
+        return (
+            this.failedServerAddress === serverAddress &&
+            this.failedProbeAtMs > 0 &&
+            this.nowMs() - this.failedProbeAtMs < BITRATE_FAILURE_COOLDOWN_MS
+        );
+    }
+
+    /**
+     * Start or reuse the single shared in-flight BitrateTest probe for a server.
+     * @param client - Active JellyfinClient.
+     * @param serverAddress - Active Jellyfin server URL.
+     * @param maxDefaultBitrate - Hardware bitrate ceiling in bps.
+     * @returns Shared probe promise resolving to effective bitrate.
+     */
+    private ensureProbe(
+        client: JellyfinClient,
+        serverAddress: string,
+        maxDefaultBitrate: number
+    ): Promise<number> {
+        if (
+            this.pendingProbe !== null &&
+            this.pendingServerAddress === serverAddress
+        ) {
+            return this.pendingProbe;
+        }
+
+        const currentGeneration = this.probeGeneration + 1;
+
+        this.probeGeneration = currentGeneration;
+        this.pendingServerAddress = serverAddress;
+
+        const probeTask = this.runSharedProbe(
+            client,
+            serverAddress,
+            maxDefaultBitrate,
+            currentGeneration
+        );
+
+        this.pendingProbe = probeTask;
+
+        return probeTask;
+    }
+
+    /**
+     * Execute the shared BitrateTest request, updating positive cache on success or negative cooldown on failure.
+     * @param client - Active JellyfinClient.
+     * @param serverAddress - Target Jellyfin server URL.
+     * @param maxDefaultBitrate - Hardware bitrate ceiling in bps.
+     * @param currentGeneration - Monotonic probe generation guard.
+     * @returns Effective bitrate clamped to maxDefaultBitrate.
+     */
+    private async runSharedProbe(
+        client: JellyfinClient,
+        serverAddress: string,
+        maxDefaultBitrate: number,
+        currentGeneration: number
+    ): Promise<number> {
+        try {
+            const measured = await client.detectBitrate(
+                undefined,
+                maxDefaultBitrate
+            );
+
+            if (this.probeGeneration === currentGeneration) {
+                this.cachedBitrate = measured;
+                this.cachedBitrateAtMs = this.nowMs();
+                this.cachedServerAddress = serverAddress;
+                this.failedProbeAtMs = 0;
+                this.failedServerAddress = '';
+            }
+
+            return Math.min(measured, maxDefaultBitrate);
+        } catch {
+            if (this.probeGeneration === currentGeneration) {
+                this.failedProbeAtMs = this.nowMs();
+                this.failedServerAddress = serverAddress;
+            }
+
+            return maxDefaultBitrate;
+        } finally {
+            if (this.probeGeneration === currentGeneration) {
+                this.pendingProbe = null;
+            }
+        }
+    }
 }
 
 /**
- * Suppress unhandled promise rejections for background or concurrently started promises.
- * @param promise - Promise whose rejection should not surface as unhandled.
+ * Create a device-level adaptive bitrate resolver with 600s caching, 60s failure cooldown, and probe deduplication.
+ * Individual playback AbortSignals never abort the shared bitrate probe.
+ * @param getMaxDefaultBitrate - Accessor returning the current hardware capability bitrate ceiling in bits per second.
+ * @param nowMs - Clock function returning current epoch milliseconds.
+ * @returns Frozen BitrateResolver handle.
  */
-async function suppressUnhandledRejection(
-    promise: Promise<unknown>
-): Promise<void> {
-    try {
-        await promise;
-    } catch {
-        return;
+export function createBitrateResolver(
+    getMaxDefaultBitrate: () => number,
+    nowMs: () => number
+): BitrateResolver {
+    const controller = new AdaptiveBitrateResolver(getMaxDefaultBitrate, nowMs);
+
+    return Object.freeze({
+        resolve: controller.resolve
+    });
+}
+
+/**
+ * Build a BitrateResolveParams object respecting exactOptionalPropertyTypes.
+ * @param params - Playback resolution parameters.
+ * @returns BitrateResolveParams for BitrateResolver.resolve.
+ */
+function buildBitrateResolveParams(
+    params: PlaybackResolutionParams
+): BitrateResolveParams {
+    return {
+        ...(params.allowBitrateRefresh !== undefined
+            ? { allowRefresh: params.allowBitrateRefresh }
+            : {}),
+        client: params.client,
+        maxBitrateOverride: null,
+        signal: params.signal
+    };
+}
+
+/**
+ * Resolve item metadata, DisplayPreferences overrides, and effective streaming bitrate in parallel.
+ * @param params - Playback resolution parameters.
+ * @param itemId - Non-empty Jellyfin item identifier.
+ * @param isStale - Freshness predicate checking abort and generation match.
+ * @returns Resolved item, overrides, and effective bitrate, or null when aborted/stale.
+ */
+async function resolveItemAndBitrate(
+    params: PlaybackResolutionParams,
+    itemId: string,
+    isStale: () => boolean
+): Promise<ResolvedInputs | null> {
+    const hasInitialBitrateOverride =
+        params.maxBitrateOverride !== null && params.maxBitrateOverride > 0;
+    const itemPromise = params.skipItemLookup
+        ? Promise.resolve(params.item)
+        : params.client.getItem(itemId, params.signal);
+    const bitratePromise = hasInitialBitrateOverride
+        ? null
+        : params.bitrateResolver.resolve(buildBitrateResolveParams(params));
+    const prefsPromise =
+        params.waitForPreferences !== undefined
+            ? params.waitForPreferences(params.signal)
+            : Promise.resolve();
+
+    void ignorePromiseErrors(itemPromise);
+
+    if (bitratePromise !== null) {
+        void ignorePromiseErrors(bitratePromise);
     }
+
+    await prefsPromise;
+
+    if (isStale()) {
+        return null;
+    }
+
+    const capabilityOverrides =
+        params.getCapabilityOverrides !== undefined
+            ? params.getCapabilityOverrides()
+            : (params.capabilityOverrides ?? EMPTY_CAPABILITY_OVERRIDES);
+    const resolvedMaxBitrateOverride =
+        params.getMaxBitrateOverride !== undefined
+            ? params.getMaxBitrateOverride()
+            : params.maxBitrateOverride;
+
+    let effectiveMaxBitrate: number;
+    let fullItem: JellyfinItem;
+
+    if (resolvedMaxBitrateOverride !== null && resolvedMaxBitrateOverride > 0) {
+        fullItem = await itemPromise;
+        effectiveMaxBitrate = resolvedMaxBitrateOverride;
+    } else {
+        const activeBitratePromise =
+            bitratePromise ??
+            params.bitrateResolver.resolve(buildBitrateResolveParams(params));
+
+        [fullItem, effectiveMaxBitrate] = await Promise.all([
+            itemPromise,
+            activeBitratePromise
+        ]);
+    }
+
+    if (isStale()) {
+        return null;
+    }
+
+    return { capabilityOverrides, effectiveMaxBitrate, fullItem };
+}
+
+/**
+ * Build a Jellyfin PlaybackInfoRequest adhering strictly to exactOptionalPropertyTypes.
+ * @param options - Requested PlayOptions.
+ * @param deviceProfile - Negotiated DeviceProfile.
+ * @param effectiveMaxBitrate - Effective streaming bitrate ceiling in bps.
+ * @returns PlaybackInfoRequest payload.
+ */
+function buildPlaybackInfoRequest(
+    options: PlayOptions,
+    deviceProfile: DeviceProfile,
+    effectiveMaxBitrate: number
+): PlaybackInfoRequest {
+    const liveStreamId = readNonEmptyString(options.liveStreamId);
+    const mediaSourceId = readNonEmptyString(options.mediaSourceId);
+
+    return {
+        ...(options.audioStreamIndex !== undefined
+            ? { AudioStreamIndex: options.audioStreamIndex }
+            : {}),
+        DeviceProfile: deviceProfile,
+        ...(options.forceTranscode === true
+            ? { EnableDirectPlay: false, EnableDirectStream: false }
+            : {}),
+        ...(liveStreamId !== undefined ? { LiveStreamId: liveStreamId } : {}),
+        MaxStreamingBitrate: effectiveMaxBitrate,
+        ...(mediaSourceId !== undefined
+            ? { MediaSourceId: mediaSourceId }
+            : {}),
+        StartTimeTicks: options.startPositionTicks ?? 0,
+        ...(options.subtitleStreamIndex !== undefined
+            ? { SubtitleStreamIndex: options.subtitleStreamIndex }
+            : {})
+    };
+}
+
+/**
+ * Open a Jellyfin LiveStream when required, closing the newly opened handle immediately if the load became stale
+ * and refusing to allocate a server LiveStream during speculative prefetches.
+ * @param context - LiveStream opening context and cancellation guard.
+ * @returns Playable MediaSourceInfo, or null when aborted/stale or disallowed.
+ */
+async function openLiveStreamIfRequired(
+    context: LiveStreamOpenContext
+): Promise<MediaSourceInfo | null> {
+    const {
+        chosenSource,
+        deviceProfile,
+        effectiveMaxBitrate,
+        isStale,
+        params,
+        playSessionId,
+        resolvedItemId
+    } = context;
+
+    if (chosenSource.RequiresOpening !== true) {
+        return chosenSource;
+    }
+
+    if (params.allowOpenLiveStream === false) {
+        return null;
+    }
+
+    const liveRes = await params.client.openLiveStream(
+        {
+            AudioStreamIndex: params.options.audioStreamIndex ?? null,
+            DeviceProfile: deviceProfile,
+            ItemId: resolvedItemId,
+            MaxStreamingBitrate: effectiveMaxBitrate,
+            ...(chosenSource.OpenToken !== undefined
+                ? { OpenToken: chosenSource.OpenToken }
+                : {}),
+            PlaySessionId: playSessionId,
+            StartTimeTicks: params.options.startPositionTicks ?? 0,
+            SubtitleStreamIndex: params.options.subtitleStreamIndex ?? null
+        },
+        params.signal
+    );
+    const openedLiveStreamId = readNonEmptyString(
+        liveRes.MediaSource?.LiveStreamId
+    );
+
+    if (isStale()) {
+        if (openedLiveStreamId !== undefined) {
+            void ignorePromiseErrors(
+                params.client.closeLiveStream(openedLiveStreamId)
+            );
+        }
+
+        return null;
+    }
+
+    if (liveRes.MediaSource !== null && liveRes.MediaSource !== undefined) {
+        return normalizeMediaSource(liveRes.MediaSource);
+    }
+
+    return chosenSource;
+}
+
+/**
+ * Construct a frozen PlaybackResolutionFailed event for non-connection Jellyfin errors.
+ * @param generation - Load generation tag.
+ * @param errorCode - Jellyfin or domain error code string.
+ * @returns Frozen PlaybackResolutionFailed ReceiverEvent.
+ */
+function createResolutionFailureEvent(
+    generation: number,
+    errorCode: string
+): ReceiverEvent {
+    return Object.freeze({
+        errorCode,
+        generation,
+        isConnectionError: false,
+        type: 'PlaybackResolutionFailed'
+    });
+}
+
+/**
+ * Construct a frozen PlaybackReady event from resolved playback metadata and stream specifications.
+ * @param params - Playback resolution parameters.
+ * @param playSessionId - Active Jellyfin PlaySessionId.
+ * @param fullItem - Resolved full JellyfinItem.
+ * @param playableSource - Selected and opened MediaSourceInfo.
+ * @param effectiveCapabilities - Hardware capabilities with overrides applied.
+ * @returns Frozen PlaybackReady ReceiverEvent.
+ */
+function buildPlaybackReadyEvent(
+    params: PlaybackResolutionParams,
+    playSessionId: string,
+    fullItem: JellyfinItem,
+    playableSource: MediaSourceInfo,
+    effectiveCapabilities: DeviceCapabilitiesSnapshot
+): ReceiverEvent {
+    const streamInfo = buildStreamInfo(
+        fullItem,
+        playableSource,
+        params.options.startPositionTicks ?? null,
+        params.client.auth.serverAddress,
+        params.client.auth.accessToken
+    );
+    const loadSpec = buildMediaLoadSpec(
+        playSessionId,
+        fullItem,
+        streamInfo,
+        params.client.auth.serverAddress,
+        {
+            displaySupported: effectiveCapabilities.displaySupported,
+            dvSupported: effectiveCapabilities.dvSupported,
+            hdrSupported: effectiveCapabilities.hdrSupported,
+            surroundSupported: effectiveCapabilities.surroundSupported
+        },
+        params.playbackRate
+    );
+
+    return Object.freeze({
+        currentMediaTimeSec: params.getCurrentTimeSec(),
+        generation: params.generation,
+        item: fullItem,
+        loadSpec,
+        mediaSource: playableSource,
+        type: 'PlaybackReady'
+    });
 }
 
 /**
@@ -275,7 +668,9 @@ async function suppressUnhandledRejection(
 export async function resolvePlaybackForItem(
     params: PlaybackResolutionParams
 ): Promise<ReceiverEvent | null> {
-    if (!params.item.Id) {
+    const itemId = readNonEmptyString(params.item.Id);
+
+    if (itemId === undefined) {
         return null;
     }
 
@@ -283,101 +678,28 @@ export async function resolvePlaybackForItem(
         params.signal.aborted || !params.isCurrentGeneration();
 
     try {
-        const hasInitialBitrateOverride =
-            params.maxBitrateOverride != null && params.maxBitrateOverride > 0;
-        const itemPromise = params.skipItemLookup
-            ? Promise.resolve(params.item)
-            : params.client.getItem(params.item.Id, params.signal);
-        const bitratePromise = hasInitialBitrateOverride
-            ? null
-            : params.bitrateResolver.resolve({
-                  allowRefresh: params.allowBitrateRefresh,
-                  client: params.client,
-                  maxBitrateOverride: null,
-                  signal: params.signal
-              });
-        const prefsPromise = params.waitForPreferences
-            ? params.waitForPreferences(params.signal)
-            : Promise.resolve();
+        const inputs = await resolveItemAndBitrate(params, itemId, isStale);
 
-        void suppressUnhandledRejection(itemPromise);
-
-        if (bitratePromise !== null) {
-            void suppressUnhandledRejection(bitratePromise);
-        }
-
-        await prefsPromise;
-
-        if (isStale()) {
+        if (inputs === null) {
             return null;
         }
 
-        const resolvedOverrides = params.getCapabilityOverrides
-            ? params.getCapabilityOverrides()
-            : (params.capabilityOverrides ?? EMPTY_CAPABILITY_OVERRIDES);
-        const resolvedMaxBitrateOverride = params.getMaxBitrateOverride
-            ? params.getMaxBitrateOverride()
-            : params.maxBitrateOverride;
-        let effectiveMaxBitrate: number;
-        let fullItem: JellyfinItem;
-
-        if (
-            resolvedMaxBitrateOverride != null &&
-            resolvedMaxBitrateOverride > 0
-        ) {
-            fullItem = await itemPromise;
-            effectiveMaxBitrate = resolvedMaxBitrateOverride;
-        } else {
-            const activeBitratePromise =
-                bitratePromise ??
-                params.bitrateResolver.resolve({
-                    allowRefresh: params.allowBitrateRefresh,
-                    client: params.client,
-                    maxBitrateOverride: null,
-                    signal: params.signal
-                });
-
-            [fullItem, effectiveMaxBitrate] = await Promise.all([
-                itemPromise,
-                activeBitratePromise
-            ]);
-        }
-
-        if (isStale()) {
-            return null;
-        }
-
+        const { capabilityOverrides, effectiveMaxBitrate, fullItem } = inputs;
         const effectiveCapabilities = applyCapabilityOverrides(
             params.capabilities,
-            resolvedOverrides
+            capabilityOverrides
         );
         const deviceProfile = buildDeviceProfile(
             params.capabilities,
             effectiveMaxBitrate,
-            resolvedOverrides
+            capabilityOverrides
         );
-        const playbackRequest: PlaybackInfoRequest = {
-            ...(params.options.audioStreamIndex != null
-                ? { AudioStreamIndex: params.options.audioStreamIndex }
-                : {}),
-            DeviceProfile: deviceProfile,
-            ...(params.options.forceTranscode
-                ? { EnableDirectPlay: false, EnableDirectStream: false }
-                : {}),
-            ...(params.options.liveStreamId
-                ? { LiveStreamId: params.options.liveStreamId }
-                : {}),
-            MaxStreamingBitrate: effectiveMaxBitrate,
-            ...(params.options.mediaSourceId
-                ? { MediaSourceId: params.options.mediaSourceId }
-                : {}),
-            StartTimeTicks: params.options.startPositionTicks ?? 0,
-            ...(params.options.subtitleStreamIndex != null
-                ? { SubtitleStreamIndex: params.options.subtitleStreamIndex }
-                : {})
-        };
-
-        const resolvedItemId = fullItem.Id ?? params.item.Id;
+        const playbackRequest = buildPlaybackInfoRequest(
+            params.options,
+            deviceProfile,
+            effectiveMaxBitrate
+        );
+        const resolvedItemId = readNonEmptyString(fullItem.Id) ?? itemId;
         const playbackInfo = await params.client.getPlaybackInfo(
             resolvedItemId,
             playbackRequest,
@@ -388,85 +710,46 @@ export async function resolvePlaybackForItem(
             return null;
         }
 
-        if (playbackInfo.ErrorCode) {
-            return Object.freeze({
-                errorCode: playbackInfo.ErrorCode,
-                generation: params.generation,
-                isConnectionError: false,
-                type: 'PlaybackResolutionFailed'
-            });
+        const errorCode = readNonEmptyString(playbackInfo.ErrorCode);
+
+        if (errorCode !== undefined) {
+            return createResolutionFailureEvent(params.generation, errorCode);
         }
 
         const chosenSource = selectOptimalMediaSource(
             playbackInfo.MediaSources ?? [],
             params.options.mediaSourceId
         );
+        const playSessionId = readNonEmptyString(playbackInfo.PlaySessionId);
 
-        if (!chosenSource || !playbackInfo.PlaySessionId) {
-            return Object.freeze({
-                errorCode: 'NoCompatibleStream',
-                generation: params.generation,
-                isConnectionError: false,
-                type: 'PlaybackResolutionFailed'
-            });
-        }
-
-        let playableSource = chosenSource;
-
-        if (chosenSource.RequiresOpening) {
-            const liveRes = await params.client.openLiveStream(
-                {
-                    AudioStreamIndex: params.options.audioStreamIndex ?? null,
-                    DeviceProfile: deviceProfile,
-                    ItemId: resolvedItemId,
-                    MaxStreamingBitrate: effectiveMaxBitrate,
-                    OpenToken: chosenSource.OpenToken,
-                    PlaySessionId: playbackInfo.PlaySessionId,
-                    StartTimeTicks: params.options.startPositionTicks ?? 0,
-                    SubtitleStreamIndex:
-                        params.options.subtitleStreamIndex ?? null
-                },
-                params.signal
+        if (chosenSource === null || playSessionId === undefined) {
+            return createResolutionFailureEvent(
+                params.generation,
+                'NoCompatibleStream'
             );
-
-            if (isStale()) {
-                return null;
-            }
-
-            if (liveRes.MediaSource) {
-                playableSource = normalizeMediaSource(liveRes.MediaSource);
-            }
         }
 
-        const streamInfo = buildStreamInfo(
+        const playableSource = await openLiveStreamIfRequired({
+            chosenSource,
+            deviceProfile,
+            effectiveMaxBitrate,
+            isStale,
+            params,
+            playSessionId,
+            resolvedItemId
+        });
+
+        if (playableSource === null) {
+            return null;
+        }
+
+        return buildPlaybackReadyEvent(
+            params,
+            playSessionId,
             fullItem,
             playableSource,
-            params.options.startPositionTicks ?? null,
-            params.client.auth.serverAddress,
-            params.client.auth.accessToken
+            effectiveCapabilities
         );
-        const loadSpec = buildMediaLoadSpec(
-            playbackInfo.PlaySessionId,
-            fullItem,
-            streamInfo,
-            params.client.auth.serverAddress,
-            {
-                displaySupported: effectiveCapabilities.displaySupported,
-                dvSupported: effectiveCapabilities.dvSupported,
-                hdrSupported: effectiveCapabilities.hdrSupported,
-                surroundSupported: effectiveCapabilities.surroundSupported
-            },
-            params.playbackRate
-        );
-
-        return Object.freeze({
-            currentMediaTimeSec: params.getCurrentTimeSec(),
-            generation: params.generation,
-            item: fullItem,
-            loadSpec,
-            mediaSource: playableSource,
-            type: 'PlaybackReady'
-        });
     } catch (error) {
         if (isAbortError(error) || isStale()) {
             return null;

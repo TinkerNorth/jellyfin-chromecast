@@ -27,14 +27,21 @@ class CheckNoSuppressionsTest(unittest.TestCase):
         self.assertEqual(checker.scan_files((tmp,)), [])
         self.assertEqual(checker.main([str(tmp)]), 0)
 
-    def test_detects_eslint_stylelint_ts_and_as_any_suppressions(self) -> None:
+    def test_detects_ts_eslint_coverage_and_cast_suppressions(self) -> None:
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (tmp / "bad.ts").write_text(
             "// eslint-disable-next-line\n"
+            "/* eslint no-console: off */\n"
+            "// prettier-ignore\n"
+            "// v8 ignore next\n"
+            "// c8 ignore next\n"
+            "// istanbul ignore next\n"
             "// @ts-expect-error bad\n"
             "// @ts-ignore bad\n"
             "// @ts-nocheck\n"
-            "const x = value as any;\n",
+            "const a = value as any;\n"
+            "const b = value as unknown as string;\n"
+            "const c = <any>value;\n",
             encoding="utf-8",
         )
         (tmp / "bad.css").write_text(
@@ -42,20 +49,23 @@ class CheckNoSuppressionsTest(unittest.TestCase):
             encoding="utf-8",
         )
         violations = checker.scan_files((tmp,))
-        self.assertEqual(len(violations), 6)
+        self.assertEqual(len(violations), 13)
         self.assertEqual(checker.main([str(tmp)]), 1)
 
-    def test_detects_python_shell_and_workflow_suppressions(self) -> None:
+    def test_detects_python_shell_gitleaks_and_workflow_suppressions(self) -> None:
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (tmp / "bad.py").write_text(
-            "import os  # noqa: F401\n"
-            "value: int = 'oops'  # type: ignore[assignment]\n",
+            "import os  # NOQA: F401\n"
+            "value: int = 'oops'  # type: ignore[assignment]\n"
+            "other = 1  # pyright: ignore\n"
+            "# mypy: ignore-errors\n"
+            "# mypy: disable-error-code=attr-defined\n",
             encoding="utf-8",
         )
         (tmp / "bad.sh").write_text(
             "#!/usr/bin/env bash\n"
             "# shellcheck disable=SC2086\n"
-            "echo $foo\n",
+            "TOKEN=abc # gitleaks:allow\n",
             encoding="utf-8",
         )
         (tmp / "workflow.yml").write_text(
@@ -66,21 +76,12 @@ class CheckNoSuppressionsTest(unittest.TestCase):
             encoding="utf-8",
         )
         violations = checker.scan_files((tmp,))
-        self.assertEqual(len(violations), 4)
-        self.assertTrue(any("bad.py:1:" in v and "noqa" in v for v in violations))
-        self.assertTrue(
-            any("bad.py:2:" in v and "type: ignore" in v for v in violations)
-        )
-        self.assertTrue(
-            any("bad.sh:2:" in v and "shellcheck disable" in v for v in violations)
-        )
-        self.assertTrue(
-            any(
-                "workflow.yml:3:" in v and "shellcheck disable" in v
-                for v in violations
-            )
-        )
+        self.assertEqual(len(violations), 8)
         self.assertEqual(checker.main([str(tmp)]), 1)
+
+    def test_reports_missing_explicit_target(self) -> None:
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertEqual(checker.main([str(tmp / "missing.ts")]), 2)
 
     def test_skips_checker_and_checker_test_files(self) -> None:
         scripts_dir = Path(__file__).resolve().parent

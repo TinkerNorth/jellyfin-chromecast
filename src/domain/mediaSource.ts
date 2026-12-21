@@ -1,10 +1,11 @@
-import { buildImageUrl, buildServerUrl } from '../jellyfin/client';
+import { readOwnProperty } from './guards';
 import type {
     JellyfinItem,
     MediaSourceInfo,
     MediaStream,
     PlayMethod
-} from '../jellyfin/types';
+} from './jellyfinTypes';
+import { buildImageUrl, buildServerUrl } from './serverUrl';
 import { classifyClientSubtitleFormat } from './subtitles';
 
 export const TICKS_PER_SECOND = 10_000_000;
@@ -90,7 +91,11 @@ export function isDirectPlayEligible(mediaSource: MediaSourceInfo): boolean {
 
     const headers = mediaSource.RequiredHttpHeaders;
 
-    if (!headers || Object.keys(headers).length === 0) {
+    if (
+        headers === null ||
+        headers === undefined ||
+        Object.keys(headers).length === 0
+    ) {
         return true;
     }
 
@@ -104,7 +109,7 @@ export function isDirectPlayEligible(mediaSource: MediaSourceInfo): boolean {
  */
 export function normalizeMediaSource(source: MediaSourceInfo): MediaSourceInfo {
     const canDirectPlay =
-        Boolean(source.SupportsDirectPlay) && isDirectPlayEligible(source);
+        source.SupportsDirectPlay === true && isDirectPlayEligible(source);
 
     return Object.freeze({
         ...source,
@@ -124,24 +129,28 @@ export function selectOptimalMediaSource(
 ): MediaSourceInfo | null {
     const normalized = versions.map(normalizeMediaSource);
 
-    if (preferredMediaSourceId) {
+    if (
+        preferredMediaSourceId !== null &&
+        preferredMediaSourceId !== undefined &&
+        preferredMediaSourceId.length > 0
+    ) {
         const preferred = normalized.find(
             (s) =>
                 s.Id === preferredMediaSourceId &&
-                (Boolean(s.SupportsDirectPlay) ||
-                    Boolean(s.SupportsDirectStream) ||
-                    Boolean(s.SupportsTranscoding))
+                (s.SupportsDirectPlay === true ||
+                    s.SupportsDirectStream === true ||
+                    s.SupportsTranscoding === true)
         );
 
-        if (preferred) {
+        if (preferred !== undefined) {
             return preferred;
         }
     }
 
     return (
-        normalized.find((s) => s.SupportsDirectPlay) ??
-        normalized.find((s) => s.SupportsDirectStream) ??
-        normalized.find((s) => s.SupportsTranscoding) ??
+        normalized.find((s) => s.SupportsDirectPlay === true) ??
+        normalized.find((s) => s.SupportsDirectStream === true) ??
+        normalized.find((s) => s.SupportsTranscoding === true) ??
         null
     );
 }
@@ -182,16 +191,20 @@ export function resolveInitialActiveTrackIds(
     subtitleStreamIndex: number | null,
     tracks?: readonly ExternalSubtitleTrackSpec[]
 ): readonly number[] {
-    if (subtitleStreamIndex == null || subtitleStreamIndex < 0) {
+    if (subtitleStreamIndex === null || subtitleStreamIndex < 0) {
         return Object.freeze([]);
     }
 
-    if (tracks) {
+    if (tracks !== undefined) {
         const matched = tracks.find(
             (track) => track.trackId === subtitleStreamIndex
         );
 
-        if (!matched || matched.isClientRendered || matched.isHlsInband) {
+        if (
+            matched === undefined ||
+            matched.isClientRendered === true ||
+            matched.isHlsInband === true
+        ) {
             return Object.freeze([]);
         }
     }
@@ -211,7 +224,11 @@ export function buildAudioTrackSpecs(
     const tracks: AudioTrackSpec[] = [];
 
     for (const stream of streams) {
-        if (stream.Type !== 'Audio' || stream.Index == null) {
+        if (
+            stream.Type !== 'Audio' ||
+            stream.Index === null ||
+            stream.Index === undefined
+        ) {
             continue;
         }
 
@@ -225,6 +242,107 @@ export function buildAudioTrackSpecs(
     }
 
     return Object.freeze(tracks);
+}
+
+/**
+ * Build an HLS in-band subtitle track specification when codec is VTT/WebVTT or unspecified.
+ * @param stream - Subtitle MediaStream with DeliveryMethod === 'Hls'.
+ * @param trackId - Numeric MediaStream index.
+ * @returns Frozen ExternalSubtitleTrackSpec or null for non-VTT codecs.
+ */
+function buildHlsSubtitleTrack(
+    stream: MediaStream,
+    trackId: number
+): ExternalSubtitleTrackSpec | null {
+    const codec = stream.Codec?.trim().toLowerCase() ?? '';
+
+    if (codec.length > 0 && codec !== 'vtt' && codec !== 'webvtt') {
+        return null;
+    }
+
+    return Object.freeze({
+        contentId: '',
+        contentType: 'text/vtt',
+        isHlsInband: true,
+        language: stream.Language ?? 'und',
+        name: stream.DisplayTitle ?? `Subtitle ${trackId}`,
+        trackId
+    });
+}
+
+/**
+ * Build an external subtitle track specification for CAF track registration.
+ * @param stream - Subtitle MediaStream with DeliveryMethod === 'External'.
+ * @param trackId - Numeric MediaStream index.
+ * @param serverAddress - Jellyfin server base URL.
+ * @returns Frozen ExternalSubtitleTrackSpec or null when DeliveryUrl is absent.
+ */
+function buildExternalUrlSubtitleTrack(
+    stream: MediaStream,
+    trackId: number,
+    serverAddress: string
+): ExternalSubtitleTrackSpec | null {
+    const deliveryUrl = stream.DeliveryUrl;
+
+    if (
+        deliveryUrl === null ||
+        deliveryUrl === undefined ||
+        deliveryUrl.length === 0
+    ) {
+        return null;
+    }
+
+    const isTtml =
+        stream.Codec?.trim().toLowerCase() === 'ttml' ||
+        /\.ttml(?:$|\?)/i.test(deliveryUrl);
+    const isClientRendered =
+        !isTtml && classifyClientSubtitleFormat(stream.Codec) !== null;
+    const contentId =
+        stream.IsExternalUrl === true
+            ? deliveryUrl
+            : buildServerUrl(serverAddress, deliveryUrl);
+
+    return Object.freeze({
+        contentId,
+        contentType: isTtml ? 'application/ttml+xml' : 'text/vtt',
+        ...(isClientRendered ? { isClientRendered: true } : {}),
+        language: stream.Language ?? 'und',
+        name: stream.DisplayTitle ?? `Subtitle ${trackId}`,
+        trackId
+    });
+}
+
+/**
+ * Build a single ExternalSubtitleTrackSpec for a subtitle MediaStream, or null when skipped.
+ * @param stream - Candidate MediaStream entry.
+ * @param serverAddress - Jellyfin server base URL.
+ * @returns Frozen ExternalSubtitleTrackSpec or null.
+ */
+function buildSingleExternalSubtitleTrack(
+    stream: MediaStream,
+    serverAddress: string
+): ExternalSubtitleTrackSpec | null {
+    if (
+        stream.Type !== 'Subtitle' ||
+        stream.Index === null ||
+        stream.Index === undefined
+    ) {
+        return null;
+    }
+
+    if (stream.DeliveryMethod === 'Hls') {
+        return buildHlsSubtitleTrack(stream, stream.Index);
+    }
+
+    if (stream.DeliveryMethod === 'External') {
+        return buildExternalUrlSubtitleTrack(
+            stream,
+            stream.Index,
+            serverAddress
+        );
+    }
+
+    return null;
 }
 
 /**
@@ -244,53 +362,11 @@ export function buildExternalSubtitleTracks(
     const tracks: ExternalSubtitleTrackSpec[] = [];
 
     for (const stream of streams) {
-        if (stream.Type !== 'Subtitle' || stream.Index == null) {
-            continue;
+        const spec = buildSingleExternalSubtitleTrack(stream, serverAddress);
+
+        if (spec !== null) {
+            tracks.push(spec);
         }
-
-        if (stream.DeliveryMethod === 'Hls') {
-            const codec = stream.Codec?.trim().toLowerCase();
-
-            if (codec && codec !== 'vtt' && codec !== 'webvtt') {
-                continue;
-            }
-
-            tracks.push(
-                Object.freeze({
-                    contentId: '',
-                    contentType: 'text/vtt',
-                    isHlsInband: true,
-                    language: stream.Language ?? 'und',
-                    name: stream.DisplayTitle ?? `Subtitle ${stream.Index}`,
-                    trackId: stream.Index
-                })
-            );
-            continue;
-        }
-
-        if (stream.DeliveryMethod !== 'External' || !stream.DeliveryUrl) {
-            continue;
-        }
-
-        const isTtml =
-            stream.Codec?.trim().toLowerCase() === 'ttml' ||
-            /\.ttml(?:$|\?)/i.test(stream.DeliveryUrl);
-        const isClientRendered =
-            !isTtml && classifyClientSubtitleFormat(stream.Codec) !== null;
-        const contentId = stream.IsExternalUrl
-            ? stream.DeliveryUrl
-            : buildServerUrl(serverAddress, stream.DeliveryUrl);
-
-        tracks.push(
-            Object.freeze({
-                contentId,
-                contentType: isTtml ? 'application/ttml+xml' : 'text/vtt',
-                ...(isClientRendered ? { isClientRendered: true } : {}),
-                language: stream.Language ?? 'und',
-                name: stream.DisplayTitle ?? `Subtitle ${stream.Index}`,
-                trackId: stream.Index
-            })
-        );
     }
 
     return Object.freeze(tracks);
@@ -319,6 +395,16 @@ export function isAudiobookItem(
 }
 
 /**
+ * Determine whether a Jellyfin item should use audio stream endpoints and MIME types.
+ * Treats both MediaType='Audio' and audiobooks (including Type='AudioBook' with MediaType='Book') as audio.
+ * @param item - Jellyfin item.
+ * @returns True when item is an audio or audiobook stream.
+ */
+function isAudioStreamItem(item: JellyfinItem): boolean {
+    return item.MediaType?.toLowerCase() === 'audio' || isAudiobookItem(item);
+}
+
+/**
  * Determine whether a Jellyfin item or media source represents a Live TV channel or stream.
  * @param item - Candidate Jellyfin item.
  * @param mediaSource - Optional MediaSourceInfo to check IsInfiniteStream.
@@ -329,7 +415,7 @@ export function isLiveTvItem(
     mediaSource?: MediaSourceInfo | null
 ): boolean {
     return (
-        Boolean(mediaSource?.IsInfiniteStream) ||
+        mediaSource?.IsInfiniteStream === true ||
         item?.Type === 'TvChannel' ||
         item?.Type === 'LiveTvChannel'
     );
@@ -351,8 +437,7 @@ function resolveContentType(
         return 'application/x-mpegurl';
     }
 
-    const mediaType =
-        item.MediaType?.toLowerCase() === 'audio' ? 'audio' : 'video';
+    const mediaType = isAudioStreamItem(item) ? 'audio' : 'video';
     const normalized = container.toLowerCase();
 
     if (normalized === 'm4v') {
@@ -367,7 +452,159 @@ function resolveContentType(
         return 'audio/mpeg';
     }
 
-    return `${mediaType}/${normalized || 'mp4'}`;
+    return `${mediaType}/${normalized.length > 0 ? normalized : 'mp4'}`;
+}
+
+/**
+ * Build a StreamInfo descriptor for a static Jellyfin photo item.
+ * @param item - Jellyfin photo item.
+ * @param mediaSource - Selected MediaSourceInfo.
+ * @param serverAddress - Jellyfin server base URL.
+ * @param accessToken - Jellyfin API key used for Download fallback.
+ * @returns Frozen StreamInfo.
+ */
+function buildPhotoStreamInfo(
+    item: JellyfinItem,
+    mediaSource: MediaSourceInfo,
+    serverAddress: string,
+    accessToken: string
+): StreamInfo {
+    const itemId = item.Id ?? '';
+    const primaryTag =
+        item.ImageTags !== null && item.ImageTags !== undefined
+            ? readOwnProperty(item.ImageTags, 'Primary')
+            : undefined;
+    let photoUrl = '';
+
+    if (itemId.length > 0) {
+        if (primaryTag !== undefined && primaryTag.length > 0) {
+            photoUrl = buildImageUrl(
+                serverAddress,
+                itemId,
+                'Primary',
+                primaryTag
+            );
+        } else {
+            const downloadParams = new URLSearchParams({
+                ApiKey: accessToken
+            });
+
+            photoUrl = buildServerUrl(
+                serverAddress,
+                `Items/${encodeURIComponent(itemId)}/Download?${downloadParams.toString()}`
+            );
+        }
+    }
+
+    return Object.freeze({
+        audioStreamIndex: null,
+        audioTracks: Object.freeze([]),
+        canClientSeek: false,
+        contentType: 'image/jpeg',
+        hlsSegmentFormat: null,
+        isLive: false,
+        mediaSource,
+        playerStartPositionTicks: 0,
+        playMethod: 'DirectPlay',
+        startPositionTicks: 0,
+        subtitleStreamIndex: null,
+        tracks: Object.freeze([]),
+        url: photoUrl
+    });
+}
+
+interface SharedStreamContext {
+    readonly audioStreamIndex: number | null;
+    readonly audioTracks: readonly AudioTrackSpec[];
+    readonly isAudio: boolean;
+    readonly isLive: boolean;
+    readonly requestedStart: number;
+    readonly subtitleStreamIndex: number | null;
+    readonly tracks: readonly ExternalSubtitleTrackSpec[];
+}
+
+/**
+ * Build a StreamInfo descriptor for DirectPlay or DirectStream delivery.
+ * @param item - Jellyfin item being played.
+ * @param mediaSource - Selected normalized MediaSourceInfo.
+ * @param ctx - Precomputed track and timing context.
+ * @param serverAddress - Jellyfin server base URL.
+ * @param accessToken - Jellyfin API token for direct stream URLs.
+ * @returns Frozen StreamInfo.
+ */
+function buildDirectStreamInfo(
+    item: JellyfinItem,
+    mediaSource: MediaSourceInfo,
+    ctx: SharedStreamContext,
+    serverAddress: string,
+    accessToken: string
+): StreamInfo {
+    const playMethod: PlayMethod =
+        mediaSource.SupportsDirectPlay === true ? 'DirectPlay' : 'DirectStream';
+    const container = mediaSource.Container ?? (ctx.isAudio ? 'mp3' : 'mp4');
+    const endpointPrefix = ctx.isAudio ? 'Audio' : 'Videos';
+    const params = new URLSearchParams({
+        ApiKey: accessToken,
+        MediaSourceId: mediaSource.Id ?? '',
+        Static: 'true'
+    });
+
+    return Object.freeze({
+        audioStreamIndex: ctx.audioStreamIndex,
+        audioTracks: ctx.audioTracks,
+        canClientSeek: !ctx.isLive,
+        contentType: resolveContentType(item, container, false),
+        hlsSegmentFormat: null,
+        isLive: ctx.isLive,
+        mediaSource,
+        playerStartPositionTicks: ctx.isLive ? 0 : ctx.requestedStart,
+        playMethod,
+        startPositionTicks: ctx.requestedStart,
+        subtitleStreamIndex: ctx.subtitleStreamIndex,
+        tracks: ctx.tracks,
+        url: buildServerUrl(
+            serverAddress,
+            `${endpointPrefix}/${encodeURIComponent(item.Id ?? '')}/stream.${encodeURIComponent(container)}?${params.toString()}`
+        )
+    });
+}
+
+/**
+ * Build a StreamInfo descriptor for transcoded (HLS or HTTP progressive) delivery.
+ * @param item - Jellyfin item being played.
+ * @param mediaSource - Selected normalized MediaSourceInfo.
+ * @param ctx - Precomputed track and timing context.
+ * @param serverAddress - Jellyfin server base URL.
+ * @returns Frozen StreamInfo.
+ */
+function buildTranscodeStreamInfo(
+    item: JellyfinItem,
+    mediaSource: MediaSourceInfo,
+    ctx: SharedStreamContext,
+    serverAddress: string
+): StreamInfo {
+    const hls = isHlsMediaSource(mediaSource);
+    const transcodingUrl = mediaSource.TranscodingUrl ?? '';
+    const container = mediaSource.TranscodingContainer ?? 'mp4';
+
+    return Object.freeze({
+        audioStreamIndex: ctx.audioStreamIndex,
+        audioTracks: ctx.audioTracks,
+        canClientSeek: hls && !ctx.isLive,
+        contentType: resolveContentType(item, container, hls),
+        hlsSegmentFormat: resolveHlsSegmentFormat(mediaSource),
+        isLive: ctx.isLive,
+        mediaSource,
+        playerStartPositionTicks: hls && !ctx.isLive ? ctx.requestedStart : 0,
+        playMethod: 'Transcode',
+        startPositionTicks: ctx.requestedStart,
+        subtitleStreamIndex: ctx.subtitleStreamIndex,
+        tracks: ctx.tracks,
+        url:
+            transcodingUrl.length > 0
+                ? buildServerUrl(serverAddress, transcodingUrl)
+                : ''
+    });
 }
 
 /**
@@ -387,107 +624,39 @@ export function buildStreamInfo(
     accessToken: string
 ): StreamInfo {
     if (isPhotoItem(item)) {
-        const itemId = item.Id ?? '';
-        const primaryTag = item.ImageTags?.['Primary'];
-        let photoUrl = '';
-
-        if (itemId) {
-            if (primaryTag) {
-                photoUrl = buildImageUrl(
-                    serverAddress,
-                    itemId,
-                    'Primary',
-                    primaryTag
-                );
-            } else {
-                const downloadParams = new URLSearchParams({
-                    ApiKey: accessToken
-                });
-
-                photoUrl = buildServerUrl(
-                    serverAddress,
-                    `Items/${encodeURIComponent(itemId)}/Download?${downloadParams.toString()}`
-                );
-            }
-        }
-
-        return Object.freeze({
-            audioStreamIndex: null,
-            audioTracks: Object.freeze([]),
-            canClientSeek: false,
-            contentType: 'image/jpeg',
-            hlsSegmentFormat: null,
-            isLive: false,
+        return buildPhotoStreamInfo(
+            item,
             mediaSource,
-            playerStartPositionTicks: 0,
-            playMethod: 'DirectPlay',
-            startPositionTicks: 0,
-            subtitleStreamIndex: null,
-            tracks: Object.freeze([]),
-            url: photoUrl
-        });
+            serverAddress,
+            accessToken
+        );
     }
 
-    const requestedStart =
-        startPositionTicks != null && Number.isFinite(startPositionTicks)
-            ? Math.max(0, startPositionTicks)
-            : 0;
-    const isAudio = item.MediaType?.toLowerCase() === 'audio';
-    const isLive = Boolean(mediaSource.IsInfiniteStream);
-    const audioTracks = buildAudioTrackSpecs(mediaSource);
-    const tracks = buildExternalSubtitleTracks(mediaSource, serverAddress);
-    const subtitleStreamIndex = mediaSource.DefaultSubtitleStreamIndex ?? null;
-    const audioStreamIndex = mediaSource.DefaultAudioStreamIndex ?? null;
+    const ctx: SharedStreamContext = {
+        audioStreamIndex: mediaSource.DefaultAudioStreamIndex ?? null,
+        audioTracks: buildAudioTrackSpecs(mediaSource),
+        isAudio: isAudioStreamItem(item),
+        isLive: mediaSource.IsInfiniteStream === true,
+        requestedStart:
+            startPositionTicks !== null && Number.isFinite(startPositionTicks)
+                ? Math.max(0, startPositionTicks)
+                : 0,
+        subtitleStreamIndex: mediaSource.DefaultSubtitleStreamIndex ?? null,
+        tracks: buildExternalSubtitleTracks(mediaSource, serverAddress)
+    };
 
-    if (mediaSource.SupportsDirectPlay || mediaSource.SupportsDirectStream) {
-        const playMethod: PlayMethod = mediaSource.SupportsDirectPlay
-            ? 'DirectPlay'
-            : 'DirectStream';
-        const container = mediaSource.Container ?? (isAudio ? 'mp3' : 'mp4');
-        const endpointPrefix = isAudio ? 'Audio' : 'Videos';
-        const params = new URLSearchParams({
-            ApiKey: accessToken,
-            MediaSourceId: mediaSource.Id ?? '',
-            Static: 'true'
-        });
-
-        return Object.freeze({
-            audioStreamIndex,
-            audioTracks,
-            canClientSeek: !isLive,
-            contentType: resolveContentType(item, container, false),
-            hlsSegmentFormat: null,
-            isLive,
+    if (
+        mediaSource.SupportsDirectPlay === true ||
+        mediaSource.SupportsDirectStream === true
+    ) {
+        return buildDirectStreamInfo(
+            item,
             mediaSource,
-            playerStartPositionTicks: isLive ? 0 : requestedStart,
-            playMethod,
-            startPositionTicks: requestedStart,
-            subtitleStreamIndex,
-            tracks,
-            url: buildServerUrl(
-                serverAddress,
-                `${endpointPrefix}/${encodeURIComponent(item.Id ?? '')}/stream.${encodeURIComponent(container)}?${params.toString()}`
-            )
-        });
+            ctx,
+            serverAddress,
+            accessToken
+        );
     }
 
-    const hls = isHlsMediaSource(mediaSource);
-    const transcodingUrl = mediaSource.TranscodingUrl ?? '';
-    const container = mediaSource.TranscodingContainer ?? 'mp4';
-
-    return Object.freeze({
-        audioStreamIndex,
-        audioTracks,
-        canClientSeek: hls && !isLive,
-        contentType: resolveContentType(item, container, hls),
-        hlsSegmentFormat: resolveHlsSegmentFormat(mediaSource),
-        isLive,
-        mediaSource,
-        playerStartPositionTicks: hls && !isLive ? requestedStart : 0,
-        playMethod: 'Transcode',
-        startPositionTicks: requestedStart,
-        subtitleStreamIndex,
-        tracks,
-        url: transcodingUrl ? buildServerUrl(serverAddress, transcodingUrl) : ''
-    });
+    return buildTranscodeStreamInfo(item, mediaSource, ctx, serverAddress);
 }

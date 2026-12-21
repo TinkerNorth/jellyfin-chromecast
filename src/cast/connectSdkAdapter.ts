@@ -1,16 +1,21 @@
+import {
+    isRecord,
+    parseFiniteNumber,
+    readFiniteNumber
+} from '../domain/guards';
+import type { JellyfinItem, RepeatMode } from '../domain/jellyfinTypes';
 import { secondsToTicks } from '../domain/mediaSource';
 import { classifyServerAddress } from '../domain/networkDiagnostics';
 import {
     parseDeviceProfiles,
     type ReceiverPreferences
 } from '../domain/preferences';
-import type { PlayOptions, ReceiverEvent } from '../domain/state';
-import type { SubtitleAppearance } from '../domain/subtitles';
 import {
     resolveDeviceIdentity,
     type JellyfinAuthContext
-} from '../jellyfin/client';
-import type { JellyfinItem, RepeatMode } from '../jellyfin/types';
+} from '../domain/serverUrl';
+import type { PlayOptions, ReceiverEvent } from '../domain/state';
+import type { SubtitleAppearance } from '../domain/subtitles';
 
 export const LEGACY_CONNECTSDK_NAMESPACE = 'urn:x-cast:com.connectsdk';
 export const TINKERNORTH_CUSTOM_NAMESPACE =
@@ -31,6 +36,24 @@ export interface ParsedLegacyMessage {
     readonly subtitleAppearance?: SubtitleAppearance;
 }
 
+interface LegacyCommandContext {
+    readonly currentMediaTimeSec: number;
+    readonly options: Readonly<Record<string, unknown>>;
+}
+
+type LegacyCommandHandler = (ctx: LegacyCommandContext) => ReceiverEvent | null;
+
+interface TinkerNorthCommandContext {
+    readonly currentMediaTimeSec: number;
+    readonly params: Readonly<Record<string, unknown>>;
+    readonly rawOptions: unknown;
+    readonly record: Readonly<Record<string, unknown>>;
+}
+
+type TinkerNorthCommandHandler = (
+    ctx: TinkerNorthCommandContext
+) => LegacyTranslationResult;
+
 const SENDER_MANAGED_COMMANDS = new Set([
     'Mute',
     'SetVolume',
@@ -39,15 +62,6 @@ const SENDER_MANAGED_COMMANDS = new Set([
     'VolumeDown',
     'VolumeUp'
 ]);
-
-/**
- * Check whether an unknown value is a non-null plain object record.
- * @param value - Candidate value.
- * @returns Type guard for Record<string, unknown>.
- */
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 /**
  * Safely read a string field from an unknown record.
@@ -74,36 +88,7 @@ function readNumber(
     record: Readonly<Record<string, unknown>>,
     key: string
 ): number | undefined {
-    const value = record[key];
-
-    return typeof value === 'number' && Number.isFinite(value)
-        ? value
-        : undefined;
-}
-
-/**
- * Safely read a finite numeric field (number or trimmed numeric string) from an unknown record.
- * @param record - Object record.
- * @param key - Property name.
- * @returns Finite number or undefined.
- */
-function readFiniteNumeric(
-    record: Readonly<Record<string, unknown>>,
-    key: string
-): number | undefined {
-    const value = record[key];
-
-    if (typeof value === 'number') {
-        return Number.isFinite(value) ? value : undefined;
-    }
-
-    if (typeof value !== 'string' || value.trim() === '') {
-        return undefined;
-    }
-
-    const parsed = Number(value);
-
-    return Number.isFinite(parsed) ? parsed : undefined;
+    return readFiniteNumber(record[key]);
 }
 
 /**
@@ -118,12 +103,18 @@ function parseSubtitleAppearance(
         return undefined;
     }
 
+    const dropShadow = readString(value, 'dropShadow');
+    const fontSize = readString(value, 'fontSize');
+    const textBackground = readString(value, 'textBackground');
+    const textColor = readString(value, 'textColor');
+    const verticalPosition = readNumber(value, 'verticalPosition');
+
     return Object.freeze({
-        dropShadow: readString(value, 'dropShadow'),
-        fontSize: readString(value, 'fontSize'),
-        textBackground: readString(value, 'textBackground'),
-        textColor: readString(value, 'textColor'),
-        verticalPosition: readNumber(value, 'verticalPosition')
+        ...(dropShadow !== undefined ? { dropShadow } : {}),
+        ...(fontSize !== undefined ? { fontSize } : {}),
+        ...(textBackground !== undefined ? { textBackground } : {}),
+        ...(textColor !== undefined ? { textColor } : {}),
+        ...(verticalPosition !== undefined ? { verticalPosition } : {})
     });
 }
 
@@ -139,15 +130,21 @@ function parsePlayOptions(
     const items: JellyfinItem[] = rawItems.filter(
         (entry): entry is JellyfinItem => isRecord(entry)
     );
+    const audioStreamIndex = readNumber(options, 'audioStreamIndex');
+    const liveStreamId = readString(options, 'liveStreamId');
+    const mediaSourceId = readString(options, 'mediaSourceId');
+    const startIndex = readNumber(options, 'startIndex');
+    const startPositionTicks = readNumber(options, 'startPositionTicks');
+    const subtitleStreamIndex = readNumber(options, 'subtitleStreamIndex');
 
     return Object.freeze({
-        audioStreamIndex: readNumber(options, 'audioStreamIndex'),
+        ...(audioStreamIndex !== undefined ? { audioStreamIndex } : {}),
         items: Object.freeze(items),
-        liveStreamId: readString(options, 'liveStreamId'),
-        mediaSourceId: readString(options, 'mediaSourceId'),
-        startIndex: readNumber(options, 'startIndex'),
-        startPositionTicks: readNumber(options, 'startPositionTicks'),
-        subtitleStreamIndex: readNumber(options, 'subtitleStreamIndex')
+        ...(liveStreamId !== undefined ? { liveStreamId } : {}),
+        ...(mediaSourceId !== undefined ? { mediaSourceId } : {}),
+        ...(startIndex !== undefined ? { startIndex } : {}),
+        ...(startPositionTicks !== undefined ? { startPositionTicks } : {}),
+        ...(subtitleStreamIndex !== undefined ? { subtitleStreamIndex } : {})
     });
 }
 
@@ -186,6 +183,523 @@ function parseJsonObject(
 }
 
 /**
+ * Build a frozen error LegacyTranslationResult.
+ * @param error - Human-readable validation error message.
+ * @returns Frozen error result.
+ */
+function errorResult(error: string): LegacyTranslationResult {
+    return Object.freeze({ error, kind: 'error' });
+}
+
+/**
+ * Build a frozen single-event LegacyTranslationResult.
+ * @param event - Translated domain ReceiverEvent.
+ * @returns Frozen events result.
+ */
+function singleEventResult(event: ReceiverEvent): LegacyTranslationResult {
+    return Object.freeze({
+        events: Object.freeze([event]),
+        kind: 'events'
+    });
+}
+
+/**
+ * Sanitize an untrusted preference patch record through parseDeviceProfiles.
+ * @param raw - Untrusted preference key-value record.
+ * @returns Frozen validated partial preferences.
+ */
+function sanitizePreferencePatch(
+    raw: Readonly<Record<string, unknown>>
+): Partial<ReceiverPreferences> {
+    return parseDeviceProfiles({ patch: raw })['patch'] ?? Object.freeze({});
+}
+
+/**
+ * Convert a sanitized Partial<ReceiverPreferences> into a frozen plain record.
+ * @param patch - Validated partial preferences.
+ * @returns Frozen key-value record containing only valid preference keys.
+ */
+function toFrozenPreferenceRecord(
+    patch: Partial<ReceiverPreferences>
+): Readonly<Record<string, unknown>> {
+    return Object.freeze(Object.fromEntries(Object.entries(patch)));
+}
+
+/**
+ * Create a handler for PlayNow, PlayNext, or PlayLast commands.
+ * @param mode - Queue insertion mode.
+ * @returns LegacyCommandHandler emitting PlayRequested.
+ */
+function createPlayHandler(
+    mode: 'PlayLast' | 'PlayNext' | 'PlayNow'
+): LegacyCommandHandler {
+    return (ctx): ReceiverEvent =>
+        Object.freeze({
+            mode,
+            options: parsePlayOptions(ctx.options),
+            type: 'PlayRequested'
+        });
+}
+
+/**
+ * Create a handler for commands that emit a zero-payload ReceiverEvent.
+ * @param event - Frozen event to return.
+ * @returns LegacyCommandHandler returning the fixed event.
+ */
+function createStaticLegacyHandler(event: ReceiverEvent): LegacyCommandHandler {
+    return (): ReceiverEvent => event;
+}
+
+/**
+ * Create a handler for legacy commands carrying only currentMediaTimeSec.
+ * @param type - Event type discriminant.
+ * @returns LegacyCommandHandler emitting the timed event.
+ */
+function createTimedLegacyHandler(
+    type:
+        | 'IdentifyRequested'
+        | 'NextChapterRequested'
+        | 'PreviousChapterRequested'
+        | 'SkipActiveSegmentRequested'
+): LegacyCommandHandler {
+    return (ctx): ReceiverEvent =>
+        Object.freeze({ currentMediaTimeSec: ctx.currentMediaTimeSec, type });
+}
+
+/**
+ * Create a handler for legacy commands taking a numeric `index` option.
+ * @param type - Event type discriminant.
+ * @returns LegacyCommandHandler emitting the indexed event when valid.
+ */
+function createIndexedLegacyHandler(
+    type: 'JumpToQueueIndexRequested' | 'RemoveQueueItemRequested'
+): LegacyCommandHandler {
+    return (ctx): ReceiverEvent | null => {
+        const index = readNumber(ctx.options, 'index');
+
+        return index !== undefined ? Object.freeze({ index, type }) : null;
+    };
+}
+
+/**
+ * Create a handler for Shuffle or InstantMix legacy commands requiring a first item.
+ * @param type - Event type discriminant.
+ * @returns LegacyCommandHandler emitting the item-seeded event when present.
+ */
+function createFirstItemLegacyHandler(
+    type: 'InstantMixRequested' | 'ShuffleRequested'
+): LegacyCommandHandler {
+    return (ctx): ReceiverEvent | null => {
+        const options = parsePlayOptions(ctx.options);
+        const firstItem = options.items[0];
+
+        return firstItem !== undefined
+            ? Object.freeze({ item: firstItem, options, type })
+            : null;
+    };
+}
+
+/**
+ * Create a TinkerNorth handler for commands carrying only currentMediaTimeSec.
+ * @param type - Event type discriminant.
+ * @returns TinkerNorthCommandHandler emitting the timed event.
+ */
+function createTimedTinkerNorthHandler(
+    type:
+        | 'NextChapterRequested'
+        | 'PreviousChapterRequested'
+        | 'SkipActiveSegmentRequested'
+): TinkerNorthCommandHandler {
+    return (ctx): LegacyTranslationResult =>
+        singleEventResult(
+            Object.freeze({
+                currentMediaTimeSec: ctx.currentMediaTimeSec,
+                type
+            })
+        );
+}
+
+/**
+ * Create a TinkerNorth handler for commands taking a required numeric `index` parameter.
+ * @param commandName - Command name for validation error text.
+ * @param type - Event type discriminant.
+ * @returns TinkerNorthCommandHandler emitting the indexed event or an error.
+ */
+function createIndexedTinkerNorthHandler(
+    commandName: string,
+    type: 'JumpToQueueIndexRequested' | 'RemoveQueueItemRequested'
+): TinkerNorthCommandHandler {
+    return (ctx): LegacyTranslationResult => {
+        const index = readNumber(ctx.params, 'index');
+
+        return index !== undefined
+            ? singleEventResult(Object.freeze({ index, type }))
+            : errorResult(`${commandName} requires a numeric index`);
+    };
+}
+
+const LEGACY_COMMAND_HANDLERS: ReadonlyMap<string, LegacyCommandHandler> =
+    new Map<string, LegacyCommandHandler>([
+        [
+            'DisplayContent',
+            (ctx): ReceiverEvent | null => {
+                const itemId = readString(ctx.options, 'ItemId');
+
+                return itemId !== undefined && itemId.length > 0
+                    ? Object.freeze({ itemId, type: 'DisplayContentRequested' })
+                    : null;
+            }
+        ],
+        ['Identify', createTimedLegacyHandler('IdentifyRequested')],
+        ['InstantMix', createFirstItemLegacyHandler('InstantMixRequested')],
+        [
+            'JumpToQueueIndex',
+            createIndexedLegacyHandler('JumpToQueueIndexRequested')
+        ],
+        ['NextChapter', createTimedLegacyHandler('NextChapterRequested')],
+        [
+            'NextTrack',
+            createStaticLegacyHandler(
+                Object.freeze({ type: 'NextTrackRequested' })
+            )
+        ],
+        [
+            'Pause',
+            createStaticLegacyHandler(Object.freeze({ type: 'PauseRequested' }))
+        ],
+        ['PlayLast', createPlayHandler('PlayLast')],
+        ['PlayNext', createPlayHandler('PlayNext')],
+        ['PlayNow', createPlayHandler('PlayNow')],
+        [
+            'PlayPause',
+            createStaticLegacyHandler(
+                Object.freeze({ type: 'PlayPauseRequested' })
+            )
+        ],
+        [
+            'PreviousChapter',
+            createTimedLegacyHandler('PreviousChapterRequested')
+        ],
+        [
+            'PreviousTrack',
+            createStaticLegacyHandler(
+                Object.freeze({ type: 'PreviousTrackRequested' })
+            )
+        ],
+        [
+            'RemoveFromQueue',
+            createIndexedLegacyHandler('RemoveQueueItemRequested')
+        ],
+        [
+            'ReorderQueue',
+            (ctx): ReceiverEvent | null => {
+                const fromIndex = readNumber(ctx.options, 'fromIndex');
+                const toIndex = readNumber(ctx.options, 'toIndex');
+
+                return fromIndex !== undefined && toIndex !== undefined
+                    ? Object.freeze({
+                          fromIndex,
+                          toIndex,
+                          type: 'ReorderQueueItemRequested'
+                      })
+                    : null;
+            }
+        ],
+        [
+            'Seek',
+            (ctx): ReceiverEvent => {
+                const position = readNumber(ctx.options, 'position') ?? 0;
+
+                return Object.freeze({
+                    currentMediaTimeSec: ctx.currentMediaTimeSec,
+                    positionTicks: secondsToTicks(position),
+                    type: 'SeekRequested'
+                });
+            }
+        ],
+        [
+            'SetAudioStreamIndex',
+            (ctx): ReceiverEvent | null => {
+                const index = readNumber(ctx.options, 'index');
+
+                return index !== undefined
+                    ? Object.freeze({
+                          currentMediaTimeSec: ctx.currentMediaTimeSec,
+                          index,
+                          type: 'SetAudioStreamIndexRequested'
+                      })
+                    : null;
+            }
+        ],
+        [
+            'SetMediaSourceId',
+            (ctx): ReceiverEvent | null => {
+                const mediaSourceId = readString(ctx.options, 'mediaSourceId');
+
+                return mediaSourceId !== undefined && mediaSourceId.length > 0
+                    ? Object.freeze({
+                          currentMediaTimeSec: ctx.currentMediaTimeSec,
+                          mediaSourceId,
+                          type: 'SetMediaSourceIdRequested'
+                      })
+                    : null;
+            }
+        ],
+        [
+            'SetPlaybackRate',
+            (ctx): ReceiverEvent | null => {
+                const playbackRate =
+                    readNumber(ctx.options, 'rate') ??
+                    readNumber(ctx.options, 'playbackRate');
+
+                return playbackRate !== undefined && playbackRate > 0
+                    ? Object.freeze({
+                          playbackRate,
+                          type: 'SetPlaybackRateRequested'
+                      })
+                    : null;
+            }
+        ],
+        [
+            'SetRepeatMode',
+            (ctx): ReceiverEvent =>
+                Object.freeze({
+                    currentMediaTimeSec: ctx.currentMediaTimeSec,
+                    repeatMode: parseRepeatMode(ctx.options['RepeatMode']),
+                    type: 'SetRepeatModeRequested'
+                })
+        ],
+        [
+            'SetSubtitleStreamIndex',
+            (ctx): ReceiverEvent =>
+                Object.freeze({
+                    currentMediaTimeSec: ctx.currentMediaTimeSec,
+                    index: readNumber(ctx.options, 'index') ?? null,
+                    type: 'SetSubtitleStreamIndexRequested'
+                })
+        ],
+        ['Shuffle', createFirstItemLegacyHandler('ShuffleRequested')],
+        [
+            'ShuffleQueue',
+            createStaticLegacyHandler(
+                Object.freeze({ type: 'ShuffleQueueRequested' })
+            )
+        ],
+        ['SkipSegment', createTimedLegacyHandler('SkipActiveSegmentRequested')],
+        [
+            'Stop',
+            createStaticLegacyHandler(
+                Object.freeze({ fromNativeCaf: false, type: 'StopRequested' })
+            )
+        ],
+        [
+            'ToggleStats',
+            createStaticLegacyHandler(
+                Object.freeze({ type: 'ToggleStatsRequested' })
+            )
+        ],
+        [
+            'Unpause',
+            createStaticLegacyHandler(
+                Object.freeze({ type: 'UnpauseRequested' })
+            )
+        ]
+    ]);
+
+const TINKERNORTH_COMMAND_HANDLERS: ReadonlyMap<
+    string,
+    TinkerNorthCommandHandler
+> = new Map<string, TinkerNorthCommandHandler>([
+    [
+        'JumpToQueueIndex',
+        createIndexedTinkerNorthHandler(
+            'JumpToQueueIndex',
+            'JumpToQueueIndexRequested'
+        )
+    ],
+    ['NextChapter', createTimedTinkerNorthHandler('NextChapterRequested')],
+    [
+        'PreviewPreferences',
+        (ctx): LegacyTranslationResult => {
+            if (!isRecord(ctx.rawOptions)) {
+                return errorResult(
+                    'PreviewPreferences requires an options object'
+                );
+            }
+
+            return singleEventResult(
+                Object.freeze({
+                    patch: sanitizePreferencePatch(ctx.rawOptions),
+                    type: 'PreviewPreferencesRequested'
+                })
+            );
+        }
+    ],
+    [
+        'PreviousChapter',
+        createTimedTinkerNorthHandler('PreviousChapterRequested')
+    ],
+    [
+        'ReloadPreferences',
+        (): LegacyTranslationResult =>
+            singleEventResult(
+                Object.freeze({ type: 'ReloadPreferencesRequested' })
+            )
+    ],
+    [
+        'RemoveFromQueue',
+        createIndexedTinkerNorthHandler(
+            'RemoveFromQueue',
+            'RemoveQueueItemRequested'
+        )
+    ],
+    [
+        'ReorderQueue',
+        (ctx): LegacyTranslationResult => {
+            const fromIndex = readNumber(ctx.params, 'fromIndex');
+            const toIndex = readNumber(ctx.params, 'toIndex');
+
+            if (fromIndex === undefined || toIndex === undefined) {
+                return errorResult(
+                    'ReorderQueue requires numeric fromIndex and toIndex'
+                );
+            }
+
+            return singleEventResult(
+                Object.freeze({
+                    fromIndex,
+                    toIndex,
+                    type: 'ReorderQueueItemRequested'
+                })
+            );
+        }
+    ],
+    [
+        'SetMediaSourceId',
+        (ctx): LegacyTranslationResult => {
+            const mediaSourceId = readString(ctx.params, 'mediaSourceId');
+
+            if (mediaSourceId === undefined || mediaSourceId.length === 0) {
+                return errorResult(
+                    'SetMediaSourceId requires a mediaSourceId string'
+                );
+            }
+
+            return singleEventResult(
+                Object.freeze({
+                    currentMediaTimeSec: ctx.currentMediaTimeSec,
+                    mediaSourceId,
+                    type: 'SetMediaSourceIdRequested'
+                })
+            );
+        }
+    ],
+    [
+        'SetPlaybackRate',
+        (ctx): LegacyTranslationResult => {
+            const playbackRate =
+                readNumber(ctx.params, 'rate') ??
+                readNumber(ctx.params, 'playbackRate');
+
+            if (playbackRate === undefined || playbackRate <= 0) {
+                return errorResult(
+                    'SetPlaybackRate requires a positive numeric rate'
+                );
+            }
+
+            return singleEventResult(
+                Object.freeze({
+                    playbackRate,
+                    type: 'SetPlaybackRateRequested'
+                })
+            );
+        }
+    ],
+    [
+        'SetSleepTimer',
+        (ctx): LegacyTranslationResult => {
+            const rawMode = readString(ctx.params, 'mode');
+
+            if (
+                rawMode !== 'end_of_item' &&
+                rawMode !== 'minutes' &&
+                rawMode !== 'off'
+            ) {
+                return errorResult(
+                    'SetSleepTimer requires a valid mode (off, minutes, or end_of_item)'
+                );
+            }
+
+            const minutes = readNumber(ctx.params, 'minutes');
+
+            return singleEventResult(
+                Object.freeze({
+                    ...(minutes !== undefined ? { minutes } : {}),
+                    mode: rawMode,
+                    type: 'SleepTimerRequested'
+                })
+            );
+        }
+    ],
+    [
+        'SetSubtitleOffset',
+        (ctx): LegacyTranslationResult => {
+            const deltaMs = parseFiniteNumber(ctx.params['deltaMs']);
+            const offsetMs = parseFiniteNumber(ctx.params['offsetMs']);
+
+            if (deltaMs === undefined && offsetMs === undefined) {
+                return errorResult(
+                    'SetSubtitleOffset requires a finite numeric offsetMs or deltaMs'
+                );
+            }
+
+            return singleEventResult(
+                Object.freeze({
+                    ...(deltaMs !== undefined ? { deltaMs } : {}),
+                    ...(offsetMs !== undefined ? { offsetMs } : {}),
+                    type: 'SetSubtitleOffsetRequested'
+                })
+            );
+        }
+    ],
+    [
+        'ShuffleQueue',
+        (): LegacyTranslationResult =>
+            singleEventResult(Object.freeze({ type: 'ShuffleQueueRequested' }))
+    ],
+    [
+        'SkipSegment',
+        createTimedTinkerNorthHandler('SkipActiveSegmentRequested')
+    ],
+    [
+        'ToggleStats',
+        (): LegacyTranslationResult =>
+            singleEventResult(Object.freeze({ type: 'ToggleStatsRequested' }))
+    ],
+    [
+        'UpdatePreferences',
+        (ctx): LegacyTranslationResult => {
+            const preferences = ctx.record['preferences'];
+
+            if (!isRecord(preferences)) {
+                return errorResult(
+                    'UpdatePreferences requires a preferences object'
+                );
+            }
+
+            return singleEventResult(
+                Object.freeze({
+                    patch: toFrozenPreferenceRecord(
+                        sanitizePreferencePatch(preferences)
+                    ),
+                    type: 'UpdatePreferencesRequested'
+                })
+            );
+        }
+    ]
+]);
+
+/**
  * Parse and validate an incoming legacy ConnectSDK payload (object or JSON string).
  * @param rawData - Incoming CAF custom message data.
  * @returns Frozen ParsedLegacyMessage or null if invalid.
@@ -195,7 +709,7 @@ export function parseLegacyMessage(
 ): ParsedLegacyMessage | null {
     const candidate = parseJsonObject(rawData);
 
-    if (!candidate) {
+    if (candidate === null) {
         return null;
     }
 
@@ -208,18 +722,24 @@ export function parseLegacyMessage(
         typeof rawReceiverName === 'string' || rawReceiverName === null
             ? rawReceiverName
             : undefined;
+    const accessToken = readString(candidate, 'accessToken');
+    const command = readString(candidate, 'command');
+    const locale = readString(candidate, 'locale');
+    const maxBitrate = readNumber(candidate, 'maxBitrate');
+    const serverAddress = readString(candidate, 'serverAddress');
+    const subtitleAppearance = parseSubtitleAppearance(
+        candidate['subtitleAppearance']
+    );
 
     return Object.freeze({
-        accessToken: readString(candidate, 'accessToken'),
-        command: readString(candidate, 'command'),
-        locale: readString(candidate, 'locale'),
-        maxBitrate: readNumber(candidate, 'maxBitrate'),
+        ...(accessToken !== undefined ? { accessToken } : {}),
+        ...(command !== undefined ? { command } : {}),
+        ...(locale !== undefined ? { locale } : {}),
+        ...(maxBitrate !== undefined ? { maxBitrate } : {}),
         options,
-        receiverName,
-        serverAddress: readString(candidate, 'serverAddress'),
-        subtitleAppearance: parseSubtitleAppearance(
-            candidate['subtitleAppearance']
-        )
+        ...(receiverName !== undefined ? { receiverName } : {}),
+        ...(serverAddress !== undefined ? { serverAddress } : {}),
+        ...(subtitleAppearance !== undefined ? { subtitleAppearance } : {})
     });
 }
 
@@ -237,18 +757,21 @@ export function translateLegacyMessage(
     clientVersion: string,
     currentMediaTimeSec: number
 ): LegacyTranslationResult {
-    if (!parsed.command || !parsed.serverAddress || !parsed.accessToken) {
-        return Object.freeze({
-            error: 'Missing one or more required params - command,options,userId,accessToken,serverAddress',
-            kind: 'error'
-        });
+    if (
+        parsed.command === undefined ||
+        parsed.command.length === 0 ||
+        parsed.serverAddress === undefined ||
+        parsed.serverAddress.length === 0 ||
+        parsed.accessToken === undefined ||
+        parsed.accessToken.length === 0
+    ) {
+        return errorResult(
+            'Missing one or more required params - command,options,userId,accessToken,serverAddress'
+        );
     }
 
     if (!classifyServerAddress(parsed.serverAddress).isValid) {
-        return Object.freeze({
-            error: 'Invalid serverAddress protocol',
-            kind: 'error'
-        });
+        return errorResult('Invalid serverAddress protocol');
     }
 
     const identity = resolveDeviceIdentity(
@@ -262,13 +785,16 @@ export function translateLegacyMessage(
         deviceName: identity.deviceName,
         serverAddress: parsed.serverAddress
     });
-
     const events: ReceiverEvent[] = [
         Object.freeze({
             auth,
-            locale: parsed.locale,
-            maxBitrate: parsed.maxBitrate,
-            subtitleAppearance: parsed.subtitleAppearance,
+            ...(parsed.locale !== undefined ? { locale: parsed.locale } : {}),
+            ...(parsed.maxBitrate !== undefined
+                ? { maxBitrate: parsed.maxBitrate }
+                : {}),
+            ...(parsed.subtitleAppearance !== undefined
+                ? { subtitleAppearance: parsed.subtitleAppearance }
+                : {}),
             type: 'Authenticate'
         })
     ];
@@ -277,258 +803,24 @@ export function translateLegacyMessage(
         return Object.freeze({ events: Object.freeze(events), kind: 'events' });
     }
 
-    switch (parsed.command) {
-        case 'PlayNow':
-        case 'PlayNext':
-        case 'PlayLast':
-            events.push(
-                Object.freeze({
-                    mode: parsed.command,
-                    options: parsePlayOptions(parsed.options),
-                    type: 'PlayRequested'
-                })
-            );
-            break;
-        case 'Shuffle': {
-            const options = parsePlayOptions(parsed.options);
+    const handler = LEGACY_COMMAND_HANDLERS.get(parsed.command);
 
-            if (options.items[0]) {
-                events.push(
-                    Object.freeze({
-                        item: options.items[0],
-                        options,
-                        type: 'ShuffleRequested'
-                    })
-                );
-            }
+    if (handler !== undefined) {
+        const nextEvent = handler({
+            currentMediaTimeSec,
+            options: parsed.options
+        });
 
-            break;
+        if (nextEvent !== null) {
+            events.push(nextEvent);
         }
-        case 'InstantMix': {
-            const options = parsePlayOptions(parsed.options);
-
-            if (options.items[0]) {
-                events.push(
-                    Object.freeze({
-                        item: options.items[0],
-                        options,
-                        type: 'InstantMixRequested'
-                    })
-                );
-            }
-
-            break;
-        }
-        case 'DisplayContent': {
-            const itemId = readString(parsed.options, 'ItemId');
-
-            if (itemId) {
-                events.push(
-                    Object.freeze({
-                        itemId,
-                        type: 'DisplayContentRequested'
-                    })
-                );
-            }
-
-            break;
-        }
-        case 'NextTrack':
-            events.push(Object.freeze({ type: 'NextTrackRequested' }));
-            break;
-        case 'PreviousTrack':
-            events.push(Object.freeze({ type: 'PreviousTrackRequested' }));
-            break;
-        case 'NextChapter':
-            events.push(
-                Object.freeze({
-                    currentMediaTimeSec,
-                    type: 'NextChapterRequested'
-                })
-            );
-            break;
-        case 'PreviousChapter':
-            events.push(
-                Object.freeze({
-                    currentMediaTimeSec,
-                    type: 'PreviousChapterRequested'
-                })
-            );
-            break;
-        case 'RemoveFromQueue': {
-            const index = readNumber(parsed.options, 'index');
-
-            if (index !== undefined) {
-                events.push(
-                    Object.freeze({
-                        index,
-                        type: 'RemoveQueueItemRequested'
-                    })
-                );
-            }
-
-            break;
-        }
-        case 'ReorderQueue': {
-            const fromIndex = readNumber(parsed.options, 'fromIndex');
-            const toIndex = readNumber(parsed.options, 'toIndex');
-
-            if (fromIndex !== undefined && toIndex !== undefined) {
-                events.push(
-                    Object.freeze({
-                        fromIndex,
-                        toIndex,
-                        type: 'ReorderQueueItemRequested'
-                    })
-                );
-            }
-
-            break;
-        }
-        case 'JumpToQueueIndex': {
-            const index = readNumber(parsed.options, 'index');
-
-            if (index !== undefined) {
-                events.push(
-                    Object.freeze({
-                        index,
-                        type: 'JumpToQueueIndexRequested'
-                    })
-                );
-            }
-
-            break;
-        }
-        case 'ShuffleQueue':
-            events.push(Object.freeze({ type: 'ShuffleQueueRequested' }));
-            break;
-        case 'SetPlaybackRate': {
-            const playbackRate =
-                readNumber(parsed.options, 'rate') ??
-                readNumber(parsed.options, 'playbackRate');
-
-            if (playbackRate !== undefined && playbackRate > 0) {
-                events.push(
-                    Object.freeze({
-                        playbackRate,
-                        type: 'SetPlaybackRateRequested'
-                    })
-                );
-            }
-
-            break;
-        }
-        case 'SetMediaSourceId': {
-            const mediaSourceId = readString(parsed.options, 'mediaSourceId');
-
-            if (mediaSourceId) {
-                events.push(
-                    Object.freeze({
-                        currentMediaTimeSec,
-                        mediaSourceId,
-                        type: 'SetMediaSourceIdRequested'
-                    })
-                );
-            }
-
-            break;
-        }
-        case 'SetAudioStreamIndex': {
-            const index = readNumber(parsed.options, 'index');
-
-            if (index !== undefined) {
-                events.push(
-                    Object.freeze({
-                        currentMediaTimeSec,
-                        index,
-                        type: 'SetAudioStreamIndexRequested'
-                    })
-                );
-            }
-
-            break;
-        }
-        case 'SetSubtitleStreamIndex': {
-            const rawIndex = parsed.options['index'];
-            const index =
-                typeof rawIndex === 'number' && Number.isFinite(rawIndex)
-                    ? rawIndex
-                    : null;
-
-            events.push(
-                Object.freeze({
-                    currentMediaTimeSec,
-                    index,
-                    type: 'SetSubtitleStreamIndexRequested'
-                })
-            );
-            break;
-        }
-        case 'Seek': {
-            const position = readNumber(parsed.options, 'position') ?? 0;
-
-            events.push(
-                Object.freeze({
-                    currentMediaTimeSec,
-                    positionTicks: secondsToTicks(position),
-                    type: 'SeekRequested'
-                })
-            );
-            break;
-        }
-        case 'Stop':
-            events.push(
-                Object.freeze({
-                    fromNativeCaf: false,
-                    type: 'StopRequested'
-                })
-            );
-            break;
-        case 'PlayPause':
-            events.push(Object.freeze({ type: 'PlayPauseRequested' }));
-            break;
-        case 'Pause':
-            events.push(Object.freeze({ type: 'PauseRequested' }));
-            break;
-        case 'Unpause':
-            events.push(Object.freeze({ type: 'UnpauseRequested' }));
-            break;
-        case 'SetRepeatMode':
-            events.push(
-                Object.freeze({
-                    currentMediaTimeSec,
-                    repeatMode: parseRepeatMode(parsed.options['RepeatMode']),
-                    type: 'SetRepeatModeRequested'
-                })
-            );
-            break;
-        case 'Identify':
-            events.push(
-                Object.freeze({
-                    currentMediaTimeSec,
-                    type: 'IdentifyRequested'
-                })
-            );
-            break;
-        case 'SkipSegment':
-            events.push(
-                Object.freeze({
-                    currentMediaTimeSec,
-                    type: 'SkipActiveSegmentRequested'
-                })
-            );
-            break;
-        case 'ToggleStats':
-            events.push(Object.freeze({ type: 'ToggleStatsRequested' }));
-            break;
-        default:
-            events.push(
-                Object.freeze({
-                    command: parsed.command,
-                    type: 'UnsupportedCommand'
-                })
-            );
-            break;
+    } else {
+        events.push(
+            Object.freeze({
+                command: parsed.command,
+                type: 'UnsupportedCommand'
+            })
+        );
     }
 
     return Object.freeze({ events: Object.freeze(events), kind: 'events' });
@@ -546,271 +838,29 @@ export function translateTinkerNorthMessage(
 ): LegacyTranslationResult {
     const record = parseJsonObject(raw);
 
-    if (!record) {
-        return Object.freeze({
-            error: 'Invalid TinkerNorth message payload',
-            kind: 'error'
-        });
+    if (record === null) {
+        return errorResult('Invalid TinkerNorth message payload');
     }
 
     const command = readString(record, 'command');
+
+    if (command === undefined || command.length === 0) {
+        return errorResult('Missing TinkerNorth command');
+    }
+
+    const handler = TINKERNORTH_COMMAND_HANDLERS.get(command);
+
+    if (handler === undefined) {
+        return errorResult(`Unsupported TinkerNorth command: ${command}`);
+    }
+
     const rawOptions = record['options'];
     const params = isRecord(rawOptions) ? rawOptions : record;
 
-    switch (command) {
-        case 'UpdatePreferences': {
-            const preferences = record['preferences'];
-
-            if (!isRecord(preferences)) {
-                return Object.freeze({
-                    error: 'UpdatePreferences requires a preferences object',
-                    kind: 'error'
-                });
-            }
-
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        patch: Object.freeze({ ...preferences }),
-                        type: 'UpdatePreferencesRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        }
-        case 'SkipSegment':
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        currentMediaTimeSec,
-                        type: 'SkipActiveSegmentRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        case 'ToggleStats':
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({ type: 'ToggleStatsRequested' })
-                ]),
-                kind: 'events'
-            });
-        case 'SetPlaybackRate': {
-            const playbackRate =
-                readNumber(params, 'rate') ??
-                readNumber(params, 'playbackRate');
-
-            if (playbackRate === undefined || playbackRate <= 0) {
-                return Object.freeze({
-                    error: 'SetPlaybackRate requires a positive numeric rate',
-                    kind: 'error'
-                });
-            }
-
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        playbackRate,
-                        type: 'SetPlaybackRateRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        }
-        case 'NextChapter':
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        currentMediaTimeSec,
-                        type: 'NextChapterRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        case 'PreviousChapter':
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        currentMediaTimeSec,
-                        type: 'PreviousChapterRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        case 'SetMediaSourceId': {
-            const mediaSourceId = readString(params, 'mediaSourceId');
-
-            if (!mediaSourceId) {
-                return Object.freeze({
-                    error: 'SetMediaSourceId requires a mediaSourceId string',
-                    kind: 'error'
-                });
-            }
-
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        currentMediaTimeSec,
-                        mediaSourceId,
-                        type: 'SetMediaSourceIdRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        }
-        case 'RemoveFromQueue': {
-            const index = readNumber(params, 'index');
-
-            if (index === undefined) {
-                return Object.freeze({
-                    error: 'RemoveFromQueue requires a numeric index',
-                    kind: 'error'
-                });
-            }
-
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        index,
-                        type: 'RemoveQueueItemRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        }
-        case 'ReorderQueue': {
-            const fromIndex = readNumber(params, 'fromIndex');
-            const toIndex = readNumber(params, 'toIndex');
-
-            if (fromIndex === undefined || toIndex === undefined) {
-                return Object.freeze({
-                    error: 'ReorderQueue requires numeric fromIndex and toIndex',
-                    kind: 'error'
-                });
-            }
-
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        fromIndex,
-                        toIndex,
-                        type: 'ReorderQueueItemRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        }
-        case 'JumpToQueueIndex': {
-            const index = readNumber(params, 'index');
-
-            if (index === undefined) {
-                return Object.freeze({
-                    error: 'JumpToQueueIndex requires a numeric index',
-                    kind: 'error'
-                });
-            }
-
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        index,
-                        type: 'JumpToQueueIndexRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        }
-        case 'ShuffleQueue':
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({ type: 'ShuffleQueueRequested' })
-                ]),
-                kind: 'events'
-            });
-        case 'SetSleepTimer': {
-            const rawMode = readString(params, 'mode');
-
-            if (
-                rawMode !== 'end_of_item' &&
-                rawMode !== 'minutes' &&
-                rawMode !== 'off'
-            ) {
-                return Object.freeze({
-                    error: 'SetSleepTimer requires a valid mode (off, minutes, or end_of_item)',
-                    kind: 'error'
-                });
-            }
-
-            const minutes = readNumber(params, 'minutes');
-
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        ...(minutes !== undefined ? { minutes } : {}),
-                        mode: rawMode,
-                        type: 'SleepTimerRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        }
-        case 'SetSubtitleOffset': {
-            const deltaMs = readFiniteNumeric(params, 'deltaMs');
-            const offsetMs = readFiniteNumeric(params, 'offsetMs');
-
-            if (deltaMs === undefined && offsetMs === undefined) {
-                return Object.freeze({
-                    error: 'SetSubtitleOffset requires a finite numeric offsetMs or deltaMs',
-                    kind: 'error'
-                });
-            }
-
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        ...(deltaMs !== undefined ? { deltaMs } : {}),
-                        ...(offsetMs !== undefined ? { offsetMs } : {}),
-                        type: 'SetSubtitleOffsetRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        }
-        case 'ReloadPreferences':
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({ type: 'ReloadPreferencesRequested' })
-                ]),
-                kind: 'events'
-            });
-        case 'PreviewPreferences': {
-            if (!isRecord(rawOptions)) {
-                return Object.freeze({
-                    error: 'PreviewPreferences requires an options object',
-                    kind: 'error'
-                });
-            }
-
-            const patch: Partial<ReceiverPreferences> =
-                parseDeviceProfiles({ preview: rawOptions })['preview'] ??
-                Object.freeze({});
-
-            return Object.freeze({
-                events: Object.freeze([
-                    Object.freeze({
-                        patch,
-                        type: 'PreviewPreferencesRequested'
-                    })
-                ]),
-                kind: 'events'
-            });
-        }
-        default:
-            return Object.freeze({
-                error: command
-                    ? `Unsupported TinkerNorth command: ${command}`
-                    : 'Missing TinkerNorth command',
-                kind: 'error'
-            });
-    }
+    return handler({
+        currentMediaTimeSec,
+        params,
+        rawOptions,
+        record
+    });
 }

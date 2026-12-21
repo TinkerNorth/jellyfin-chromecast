@@ -45,9 +45,38 @@ const AUTH = Object.freeze({
 
 const CAPS = probeDeviceCapabilities(
     (mimeType, codecs) =>
-        mimeType === 'video/mp4' && (!codecs || codecs.startsWith('avc1')),
+        mimeType === 'video/mp4' &&
+        (codecs === undefined ||
+            codecs.length === 0 ||
+            codecs.startsWith('avc1')),
     { displaySupported: true, hdrSupported: true }
 );
+
+/**
+ * Minimal FontFace test double for verifying browser font registration and cleanup.
+ */
+class FakeFontFace {
+    public readonly family: string;
+    public readonly source: BufferSource;
+
+    /**
+     * Construct a FakeFontFace.
+     * @param family - CSS font family name.
+     * @param source - Raw font bytes.
+     */
+    public constructor(family: string, source: BufferSource) {
+        this.family = family;
+        this.source = source;
+    }
+
+    /**
+     * Resolve the loaded FontFace instance.
+     * @returns Promise resolving to this FakeFontFace.
+     */
+    public load(): Promise<FakeFontFace> {
+        return Promise.resolve(this);
+    }
+}
 
 const NEXT_EPISODE: JellyfinItem = {
     Id: 'ep-2',
@@ -1342,7 +1371,6 @@ describe('mediaEnricher', () => {
             },
             {
                 Codec: 'woff2',
-                FileName: undefined,
                 Index: 5
             },
             {
@@ -1472,32 +1500,6 @@ describe('mediaEnricher', () => {
         ]);
         expect(client.fetchBinary).toHaveBeenCalledTimes(1);
 
-        /**
-         * Minimal FontFace test double for verifying browser font registration and cleanup.
-         */
-        class FakeFontFace {
-            public readonly family: string;
-            public readonly source: BufferSource;
-
-            /**
-             * Construct a FakeFontFace.
-             * @param family - CSS font family name.
-             * @param source - Raw font bytes.
-             */
-            constructor(family: string, source: BufferSource) {
-                this.family = family;
-                this.source = source;
-            }
-
-            /**
-             * Resolve the loaded FontFace instance.
-             * @returns Promise resolving to this FakeFontFace.
-             */
-            public load(): Promise<FakeFontFace> {
-                return Promise.resolve(this);
-            }
-        }
-
         const addedFaces: FakeFontFace[] = [];
         const deletedFaces: FakeFontFace[] = [];
 
@@ -1536,6 +1538,10 @@ describe('mediaEnricher', () => {
                 }
             ]);
             expect(addedFaces).toHaveLength(4);
+            expect(
+                addedFaces[0]?.source instanceof Uint8Array &&
+                    addedFaces[0].source.buffer === fontBytes.buffer
+            ).toBe(true);
             expect(addedFaces.map((face) => face.family)).toStrictEqual([
                 '"AnimeFont"',
                 '"04b_03"',
@@ -1549,6 +1555,38 @@ describe('mediaEnricher', () => {
 
             enricher.clearFontAttachments();
             expect(deletedFaces).toStrictEqual(addedFaces);
+
+            // SharedArrayBuffer-backed bytes are safely copied into an ArrayBuffer view for FontFace
+            const sharedBytes = new Uint8Array(new SharedArrayBuffer(4));
+
+            sharedBytes.set([1, 2, 3, 4]);
+
+            const sharedClient = createMockClient({
+                fetchBinary: vi.fn(() => Promise.resolve(sharedBytes))
+            });
+            const sharedEnricher = createMediaEnricher({
+                bitrateResolver,
+                dispatch: vi.fn(),
+                getCapabilities: () => CAPS,
+                getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+                getClient: () => sharedClient,
+                getCurrentTimeSec: () => 0,
+                getMaxBitrateOverride: () => null,
+                isDisposed: () => false,
+                subtitleRenderer
+            });
+
+            await sharedEnricher.loadFontAttachments('item-1', 'ms-1', [
+                { FileName: 'SharedFont.ttf', Index: 1, MimeType: 'font/ttf' }
+            ]);
+
+            const lastFace = addedFaces[addedFaces.length - 1];
+
+            expect(
+                lastFace?.source instanceof Uint8Array &&
+                    lastFace.source.buffer instanceof ArrayBuffer
+            ).toBe(true);
+            sharedEnricher.dispose();
         } finally {
             vi.unstubAllGlobals();
         }
@@ -1731,5 +1769,52 @@ describe('mediaEnricher', () => {
                 type: 'PreferencesLoaded'
             }
         ]);
+    });
+
+    test('prefetchNextItem skips opening server LiveStreams when the next queued item requires opening', async () => {
+        const events: ReceiverEvent[] = [];
+        const subtitleRenderer = createMockSubtitleRenderer();
+        const bitrateResolver = createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        );
+        const openLiveStream = vi.fn(() => Promise.resolve({}));
+        const client = createMockClient({
+            getPlaybackInfo: vi.fn(() =>
+                Promise.resolve({
+                    MediaSources: [
+                        {
+                            Container: 'ts',
+                            Id: 'live-next',
+                            OpenToken: 'tok-next',
+                            RequiresOpening: true,
+                            SupportsTranscoding: true,
+                            TranscodingContainer: 'mp4',
+                            TranscodingSubProtocol: 'hls',
+                            TranscodingUrl: '/live-next.m3u8'
+                        }
+                    ],
+                    PlaySessionId: 'ps-live-next'
+                })
+            ),
+            openLiveStream
+        });
+        const enricher = createMediaEnricher({
+            bitrateResolver,
+            dispatch: (e) => {
+                events.push(e);
+            },
+            getCapabilities: () => CAPS,
+            getCapabilityOverrides: () => EMPTY_CAPABILITY_OVERRIDES,
+            getClient: () => client,
+            getCurrentTimeSec: () => 0,
+            getMaxBitrateOverride: () => null,
+            isDisposed: () => false,
+            subtitleRenderer
+        });
+
+        await enricher.prefetchNextItem(NEXT_EPISODE);
+        expect(openLiveStream).not.toHaveBeenCalled();
+        expect(events).toHaveLength(0);
     });
 });

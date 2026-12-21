@@ -1,10 +1,9 @@
 import type {
     DeviceCapabilitiesSnapshot,
     ProbedVideoCodec,
-    ProbedVideoProfile,
-    Resolution,
-    VideoCodec
-} from '../cast/capabilityProbe';
+    ProbedVideoProfile
+} from './capabilities';
+import { applyCapabilityOverrides } from './capabilityOverrides';
 import type {
     CodecProfile,
     DeviceProfile,
@@ -13,63 +12,35 @@ import type {
     ProfileConditionType,
     ProfileConditionValue,
     SubtitleProfile,
-    TranscodingProfile,
-    VideoRangeType
-} from '../jellyfin/types';
+    TranscodingProfile
+} from './jellyfinTypes';
 import {
     EMPTY_CAPABILITY_OVERRIDES,
-    type CapabilityOverrides as BaseCapabilityOverrides
+    type CapabilityOverrides
 } from './recovery';
 
-export type MaxResolutionCap = '1080p' | '4k' | 'auto';
+export type { MaxResolutionCap } from './capabilities';
+export { applyCapabilityOverrides } from './capabilityOverrides';
+export type { CapabilityOverrides } from './recovery';
 
-export interface CapabilityOverrides extends BaseCapabilityOverrides {
-    readonly disableAssSubtitles?: boolean;
-    readonly disablePgsSubtitles?: boolean;
-    readonly forceStereoDownmix?: boolean;
-    readonly maxResolutionCap?: MaxResolutionCap;
-}
-
-const SURROUND_AUDIO_CODECS = new Set(['ac3', 'dts', 'eac3', 'truehd']);
-
-const RESOLUTION_CAPS: Readonly<Record<'1080p' | '4k', Resolution>> =
-    Object.freeze({
-        '4k': Object.freeze({ height: 2160, width: 3840 }),
-        '1080p': Object.freeze({ height: 1080, width: 1920 })
-    });
-
-const SURROUND_MAX_AUDIO_CHANNELS: Readonly<Record<string, number>> =
-    Object.freeze({
-        aac: 6,
-        ac3: 6,
-        dts: 6,
-        eac3: 8,
-        flac: 8,
-        opus: 8
-    });
-
-const SDR_ONLY_RANGES: readonly VideoRangeType[] = Object.freeze(['SDR']);
-const DOVI_VIDEO_RANGES: ReadonlySet<VideoRangeType> = new Set<VideoRangeType>([
-    'DOVI',
-    'DOVIWithHDR10',
-    'DOVIWithHLG',
-    'DOVIWithSDR'
+const SURROUND_MAX_AUDIO_CHANNELS: ReadonlyMap<string, number> = new Map([
+    ['aac', 6],
+    ['ac3', 6],
+    ['dts', 6],
+    ['eac3', 8],
+    ['flac', 8],
+    ['opus', 8]
 ]);
-const TEN_BIT_VIDEO_PROFILES = new Set([
-    'high 10',
-    'main 10',
-    'profile 2',
-    'profile 3'
-]);
+
 const MUSIC_TRANSCODE_MAX_BITRATE = 320_000;
 
-const AUDIO_CONTAINERS: Readonly<Record<string, string>> = Object.freeze({
-    aac: 'm4a',
-    alac: 'm4a,mp4',
-    mp3: 'mp3,mp4',
-    opus: 'ogg,webm',
-    vorbis: 'ogg,webm'
-});
+const AUDIO_CONTAINERS: ReadonlyMap<string, string> = new Map([
+    ['aac', 'm4a'],
+    ['alac', 'm4a,mp4'],
+    ['mp3', 'mp3,mp4'],
+    ['opus', 'ogg,webm'],
+    ['vorbis', 'ogg,webm']
+]);
 
 const HLS_ONLY_SUBTITLE_PROFILES: readonly SubtitleProfile[] = Object.freeze([
     Object.freeze({ Format: 'vtt', Method: 'Hls' })
@@ -97,274 +68,6 @@ const ALL_SUBTITLE_PROFILES: readonly SubtitleProfile[] = Object.freeze([
 ]);
 
 /**
- * Filter surround codecs out of an audio codec list when surround output is disabled.
- * @param codecs - Source audio codec list.
- * @param disableSurround - Whether surround codecs are suppressed.
- * @returns Original or filtered frozen audio codec list.
- */
-function filterAudioCodecs(
-    codecs: readonly string[],
-    disableSurround: boolean
-): readonly string[] {
-    if (!disableSurround) {
-        return codecs;
-    }
-
-    return Object.freeze(
-        codecs.filter(
-            (codec) => !SURROUND_AUDIO_CODECS.has(codec.toLowerCase())
-        )
-    );
-}
-
-/**
- * Check whether a video codec remains permitted under active capability overrides.
- * @param codec - Video codec identifier.
- * @param overrides - Active capability overrides.
- * @returns True when the codec may be advertised.
- */
-function isVideoCodecAllowed(
-    codec: VideoCodec,
-    overrides: CapabilityOverrides
-): boolean {
-    if (overrides.disableHevc && codec === 'hevc') {
-        return false;
-    }
-
-    if (overrides.disableAv1 && codec === 'av1') {
-        return false;
-    }
-
-    return true;
-}
-
-/**
- * Filter a list of video codecs according to HEVC and AV1 override flags.
- * @param codecs - Source video codec list.
- * @param overrides - Active capability overrides.
- * @returns Filtered frozen video codec list.
- */
-function filterVideoCodecs(
-    codecs: readonly VideoCodec[],
-    overrides: CapabilityOverrides
-): readonly VideoCodec[] {
-    return Object.freeze(
-        codecs.filter((codec) => isVideoCodecAllowed(codec, overrides))
-    );
-}
-
-/**
- * Resolve an optional maxResolutionCap preference into a concrete pixel ceiling.
- * @param cap - Optional resolution cap ('1080p', '4k', or 'auto').
- * @returns Frozen pixel ceiling or null when uncapped ('auto' or omitted).
- */
-function resolveResolutionCap(
-    cap: MaxResolutionCap | undefined
-): Resolution | null {
-    if (cap === '1080p' || cap === '4k') {
-        return RESOLUTION_CAPS[cap];
-    }
-
-    return null;
-}
-
-/**
- * Clamp a probed video resolution against an optional pixel ceiling.
- * @param resolution - Base probed maximum resolution.
- * @param cap - Optional resolution cap.
- * @returns Original or clamped frozen Resolution.
- */
-function clampResolution(
-    resolution: Resolution,
-    cap: Resolution | null
-): Resolution {
-    if (!cap) {
-        return resolution;
-    }
-
-    return Object.freeze({
-        height: Math.min(resolution.height, cap.height),
-        width: Math.min(resolution.width, cap.width)
-    });
-}
-
-/**
- * Apply HEVC, AV1, Dolby Vision, resolution cap, and HDR/SDR 8-bit constraints to probed video codec entries.
- * On SDR-only outputs (no HDR or Dolby Vision), excludes 10-bit profiles (such as HEVC Main 10
- * and VP9 Profile 2/3) and caps advertised video bit depth to 8-bit so Jellyfin transcodes
- * 10-bit SDR encodes instead of stream-copying them into an 8-bit Cast display pipeline.
- * When Dolby Vision is disabled while HDR remains enabled, strips DOVI ranges while preserving HDR10/HLG.
- * @param videoCodecs - Probed video codecs and profiles.
- * @param overrides - Active capability overrides.
- * @param allowTenBit - True when HDR or Dolby Vision output is enabled on the display.
- * @param disableDolbyVision - True when Dolby Vision ranges must be excluded.
- * @param resolutionCap - Optional maximum width/height ceiling.
- * @returns Frozen effective ProbedVideoCodec list.
- */
-function filterProbedVideoCodecs(
-    videoCodecs: readonly ProbedVideoCodec[],
-    overrides: CapabilityOverrides,
-    allowTenBit: boolean,
-    disableDolbyVision: boolean,
-    resolutionCap: Resolution | null
-): readonly ProbedVideoCodec[] {
-    const allowedCodecs = videoCodecs.filter((entry) =>
-        isVideoCodecAllowed(entry.codec, overrides)
-    );
-
-    if (allowTenBit && !disableDolbyVision && !resolutionCap) {
-        return Object.freeze(allowedCodecs);
-    }
-
-    if (allowTenBit) {
-        return Object.freeze(
-            allowedCodecs.map((entry) =>
-                Object.freeze({
-                    codec: entry.codec,
-                    profiles: Object.freeze(
-                        entry.profiles.map((profile) => {
-                            let ranges = profile.ranges;
-
-                            if (disableDolbyVision) {
-                                const filteredRanges = profile.ranges.filter(
-                                    (range) => !DOVI_VIDEO_RANGES.has(range)
-                                );
-
-                                ranges =
-                                    filteredRanges.length > 0
-                                        ? Object.freeze(filteredRanges)
-                                        : SDR_ONLY_RANGES;
-                            }
-
-                            return Object.freeze({
-                                ...profile,
-                                maxResolution: clampResolution(
-                                    profile.maxResolution,
-                                    resolutionCap
-                                ),
-                                ranges
-                            });
-                        })
-                    )
-                })
-            )
-        );
-    }
-
-    const sdrCodecs: ProbedVideoCodec[] = [];
-
-    for (const entry of allowedCodecs) {
-        const eightBitProfiles = entry.profiles
-            .filter(
-                (profile) =>
-                    profile.minBitDepth <= 8 &&
-                    !TEN_BIT_VIDEO_PROFILES.has(profile.profile.toLowerCase())
-            )
-            .map((profile) =>
-                Object.freeze({
-                    ...profile,
-                    maxBitDepth: Math.min(profile.maxBitDepth, 8),
-                    maxResolution: clampResolution(
-                        profile.maxResolution,
-                        resolutionCap
-                    ),
-                    ranges: SDR_ONLY_RANGES
-                })
-            );
-
-        if (eightBitProfiles.length > 0) {
-            sdrCodecs.push(
-                Object.freeze({
-                    codec: entry.codec,
-                    profiles: Object.freeze(eightBitProfiles)
-                })
-            );
-        }
-    }
-
-    return Object.freeze(sdrCodecs);
-}
-
-/**
- * Purely derive an effective DeviceCapabilitiesSnapshot by applying capability overrides.
- * @param capabilities - Base probed Cast capabilities.
- * @param overrides - Active user/recovery capability overrides.
- * @returns Frozen effective DeviceCapabilitiesSnapshot.
- */
-export function applyCapabilityOverrides(
-    capabilities: DeviceCapabilitiesSnapshot,
-    overrides: CapabilityOverrides
-): DeviceCapabilitiesSnapshot {
-    const disableDolbyVision = Boolean(overrides.disableDolbyVision);
-    const { disableHdr } = overrides;
-    const disableSurround =
-        overrides.disableSurround || Boolean(overrides.forceStereoDownmix);
-    const effectiveDvSupported =
-        !disableHdr && !disableDolbyVision && capabilities.dvSupported;
-    const effectiveHdrSupported = !disableHdr && capabilities.hdrSupported;
-    const allowTenBit = effectiveHdrSupported || effectiveDvSupported;
-    const resolutionCap = resolveResolutionCap(overrides.maxResolutionCap);
-
-    return Object.freeze({
-        ac3Supported: !disableSurround && capabilities.ac3Supported,
-        audioCodecs: filterAudioCodecs(
-            capabilities.audioCodecs,
-            disableSurround
-        ),
-        castLiteOnly: capabilities.castLiteOnly,
-        displaySupported: capabilities.displaySupported,
-        dpadInputSupported: capabilities.dpadInputSupported,
-        dtsSupported: !disableSurround && capabilities.dtsSupported,
-        dvSupported: effectiveDvSupported,
-        eac3Supported: !disableSurround && capabilities.eac3Supported,
-        hdrSupported: effectiveHdrSupported,
-        hiResAudioSupported: capabilities.hiResAudioSupported,
-        hlsFmp4AudioCodecs: filterAudioCodecs(
-            capabilities.hlsFmp4AudioCodecs,
-            disableSurround
-        ),
-        hlsFmp4VideoCodecs: filterVideoCodecs(
-            capabilities.hlsFmp4VideoCodecs,
-            overrides
-        ),
-        hlsTsAudioCodecs: filterAudioCodecs(
-            capabilities.hlsTsAudioCodecs,
-            disableSurround
-        ),
-        hlsTsVideoCodecs: filterVideoCodecs(
-            capabilities.hlsTsVideoCodecs,
-            overrides
-        ),
-        isGroup: capabilities.isGroup,
-        maxDefaultBitrate: capabilities.maxDefaultBitrate,
-        maxFramerate: capabilities.maxFramerate,
-        mp4AudioCodecs: filterAudioCodecs(
-            capabilities.mp4AudioCodecs,
-            disableSurround
-        ),
-        mp4VideoCodecs: filterVideoCodecs(
-            capabilities.mp4VideoCodecs,
-            overrides
-        ),
-        sleepTimerOverlaySupported: capabilities.sleepTimerOverlaySupported,
-        surroundSupported: !disableSurround && capabilities.surroundSupported,
-        touchInputSupported: capabilities.touchInputSupported,
-        videoCodecs: filterProbedVideoCodecs(
-            capabilities.videoCodecs,
-            overrides,
-            allowTenBit,
-            disableDolbyVision,
-            resolutionCap
-        ),
-        webmAudioCodecs: capabilities.webmAudioCodecs,
-        webmVideoCodecs: filterVideoCodecs(
-            capabilities.webmVideoCodecs,
-            overrides
-        )
-    });
-}
-
-/**
  * Resolve the maximum advertised channel count for an audio codec.
  * @param audioCodec - Audio codec name.
  * @param surroundEnabled - Whether multichannel surround output is enabled.
@@ -378,7 +81,7 @@ function resolveMaxAudioChannels(
         return 2;
     }
 
-    return SURROUND_MAX_AUDIO_CHANNELS[audioCodec.toLowerCase()] ?? 2;
+    return SURROUND_MAX_AUDIO_CHANNELS.get(audioCodec.toLowerCase()) ?? 2;
 }
 
 /**
@@ -519,7 +222,7 @@ function buildDirectPlayProfiles(
 
     for (const audioCodec of capabilities.audioCodecs) {
         const container =
-            AUDIO_CONTAINERS[audioCodec.toLowerCase()] ?? audioCodec;
+            AUDIO_CONTAINERS.get(audioCodec.toLowerCase()) ?? audioCodec;
 
         profiles.push(
             Object.freeze({
@@ -534,35 +237,44 @@ function buildDirectPlayProfiles(
 }
 
 /**
- * Build CodecProfiles from probed Cast capabilities.
+ * Build audio and VideoAudio channel/quality CodecProfiles from probed Cast capabilities.
+ * Only emits FLAC sample-rate/bit-depth constraints when `'flac'` is supported in `capabilities.audioCodecs`.
  * @param capabilities - Frozen DeviceCapabilitiesSnapshot.
- * @returns Frozen CodecProfile list.
+ * @returns Mutable list of audio CodecProfile entries.
  */
-function buildCodecProfiles(
+function buildAudioCodecProfiles(
     capabilities: DeviceCapabilitiesSnapshot
-): readonly CodecProfile[] {
-    const flacMaxSampleRate = capabilities.hiResAudioSupported
-        ? '96000'
-        : '48000';
-    const flacMaxBitDepth = capabilities.hiResAudioSupported ? '24' : '16';
-    const profiles: CodecProfile[] = [
-        Object.freeze({
-            Codec: 'flac',
-            Conditions: Object.freeze([
-                createCondition(
-                    'AudioSampleRate',
-                    'LessThanEqual',
-                    flacMaxSampleRate
-                ),
-                createCondition(
-                    'AudioBitDepth',
-                    'LessThanEqual',
-                    flacMaxBitDepth
-                )
-            ]),
-            Type: 'Audio'
-        })
-    ];
+): CodecProfile[] {
+    const profiles: CodecProfile[] = [];
+    const hasFlac = capabilities.audioCodecs.some(
+        (codec) => codec.toLowerCase() === 'flac'
+    );
+
+    if (hasFlac) {
+        const flacMaxSampleRate = capabilities.hiResAudioSupported
+            ? '96000'
+            : '48000';
+        const flacMaxBitDepth = capabilities.hiResAudioSupported ? '24' : '16';
+
+        profiles.push(
+            Object.freeze({
+                Codec: 'flac',
+                Conditions: Object.freeze([
+                    createCondition(
+                        'AudioSampleRate',
+                        'LessThanEqual',
+                        flacMaxSampleRate
+                    ),
+                    createCondition(
+                        'AudioBitDepth',
+                        'LessThanEqual',
+                        flacMaxBitDepth
+                    )
+                ]),
+                Type: 'Audio'
+            })
+        );
+    }
 
     for (const audioCodec of capabilities.audioCodecs) {
         const maxChannels = resolveMaxAudioChannels(
@@ -596,79 +308,95 @@ function buildCodecProfiles(
         }
     }
 
+    return profiles;
+}
+
+/**
+ * Build video decoding CodecProfiles for a single ProbedVideoCodec entry.
+ * @param entry - Probed video codec and its supported profiles.
+ * @param maxFramerate - Device maximum framerate ceiling.
+ * @returns Array of Video CodecProfile entries.
+ */
+function buildSingleVideoCodecProfiles(
+    entry: ProbedVideoCodec,
+    maxFramerate: number
+): CodecProfile[] {
+    const [first] = entry.profiles;
+
+    if (first === undefined) {
+        return [];
+    }
+
+    const profileNames = entry.profiles.map((p) => p.profile).join('|');
+    const allUniform = entry.profiles.every((candidate) =>
+        hasSameConstraints(first, candidate)
+    );
+
+    if (allUniform) {
+        return [
+            Object.freeze({
+                Codec: entry.codec,
+                Conditions: Object.freeze([
+                    createCondition('IsAnamorphic', 'NotEquals', 'true'),
+                    createCondition('VideoProfile', 'EqualsAny', profileNames),
+                    ...buildConstraintConditions(first, maxFramerate)
+                ]),
+                Type: 'Video'
+            })
+        ];
+    }
+
+    const profiles: CodecProfile[] = [
+        Object.freeze({
+            Codec: entry.codec,
+            Conditions: Object.freeze([
+                createCondition('IsAnamorphic', 'NotEquals', 'true'),
+                createCondition('VideoProfile', 'EqualsAny', profileNames)
+            ]),
+            Type: 'Video'
+        })
+    ];
+
+    for (const videoProfile of entry.profiles) {
+        profiles.push(
+            Object.freeze({
+                ApplyConditions: Object.freeze([
+                    createCondition(
+                        'VideoProfile',
+                        'Equals',
+                        videoProfile.profile
+                    )
+                ]),
+                Codec: entry.codec,
+                Conditions: Object.freeze(
+                    buildConstraintConditions(videoProfile, maxFramerate)
+                ),
+                Type: 'Video'
+            })
+        );
+    }
+
+    return profiles;
+}
+
+/**
+ * Build CodecProfiles from probed Cast capabilities.
+ * @param capabilities - Frozen DeviceCapabilitiesSnapshot.
+ * @returns Frozen CodecProfile list.
+ */
+function buildCodecProfiles(
+    capabilities: DeviceCapabilitiesSnapshot
+): readonly CodecProfile[] {
+    const profiles = buildAudioCodecProfiles(capabilities);
+
     if (!capabilities.displaySupported) {
         return Object.freeze(profiles);
     }
 
     for (const entry of capabilities.videoCodecs) {
-        const [first] = entry.profiles;
-
-        if (!first) {
-            continue;
-        }
-
-        const profileNames = entry.profiles.map((p) => p.profile).join('|');
-        const allUniform = entry.profiles.every((candidate) =>
-            hasSameConstraints(first, candidate)
+        profiles.push(
+            ...buildSingleVideoCodecProfiles(entry, capabilities.maxFramerate)
         );
-
-        if (allUniform) {
-            profiles.push(
-                Object.freeze({
-                    Codec: entry.codec,
-                    Conditions: Object.freeze([
-                        createCondition('IsAnamorphic', 'NotEquals', 'true'),
-                        createCondition(
-                            'VideoProfile',
-                            'EqualsAny',
-                            profileNames
-                        ),
-                        ...buildConstraintConditions(
-                            first,
-                            capabilities.maxFramerate
-                        )
-                    ]),
-                    Type: 'Video'
-                })
-            );
-        } else {
-            profiles.push(
-                Object.freeze({
-                    Codec: entry.codec,
-                    Conditions: Object.freeze([
-                        createCondition('IsAnamorphic', 'NotEquals', 'true'),
-                        createCondition(
-                            'VideoProfile',
-                            'EqualsAny',
-                            profileNames
-                        )
-                    ]),
-                    Type: 'Video'
-                })
-            );
-
-            for (const videoProfile of entry.profiles) {
-                profiles.push(
-                    Object.freeze({
-                        ApplyConditions: Object.freeze([
-                            createCondition(
-                                'VideoProfile',
-                                'Equals',
-                                videoProfile.profile
-                            )
-                        ]),
-                        Codec: entry.codec,
-                        Conditions: Object.freeze(
-                            buildConstraintConditions(
-                                videoProfile,
-                                capabilities.maxFramerate
-                            )
-                        ),
-                        Type: 'Video'
-                    })
-                );
-            }
-        }
     }
 
     profiles.push(
@@ -684,44 +412,16 @@ function buildCodecProfiles(
 }
 
 /**
- * Build TranscodingProfiles with fMP4 HLS prioritized ahead of MPEG-TS HLS.
+ * Build video TranscodingProfiles prioritizing fMP4 HLS, then MPEG-TS HLS, then HTTP progressive fallbacks.
  * @param capabilities - Frozen DeviceCapabilitiesSnapshot.
- * @returns Frozen TranscodingProfile list.
+ * @param channelLimit - Optional stereo MaxAudioChannels spread object.
+ * @returns Video TranscodingProfile entries.
  */
-function buildTranscodingProfiles(
-    capabilities: DeviceCapabilitiesSnapshot
-): readonly TranscodingProfile[] {
-    const channelLimit = capabilities.surroundSupported
-        ? {}
-        : { MaxAudioChannels: '2' };
-    const profiles: TranscodingProfile[] = [
-        Object.freeze({
-            ...channelLimit,
-            AudioCodec: capabilities.hlsTsAudioCodecs.join(','),
-            BreakOnNonKeyFrames: false,
-            Container: 'ts',
-            Context: 'Streaming',
-            MinSegments: 1,
-            Protocol: 'hls',
-            Type: 'Audio'
-        }),
-        ...capabilities.audioCodecs.map((audioCodec) =>
-            Object.freeze({
-                ...channelLimit,
-                AudioCodec: audioCodec,
-                Container: audioCodec,
-                Context: 'Streaming' as const,
-                Protocol: 'http' as const,
-                Type: 'Audio' as const
-            })
-        )
-    ];
-
-    if (!capabilities.displaySupported) {
-        return Object.freeze(profiles);
-    }
-
-    let hasHlsVideo = false;
+function buildVideoTranscodingProfiles(
+    capabilities: DeviceCapabilitiesSnapshot,
+    channelLimit: Readonly<{ MaxAudioChannels?: string }>
+): TranscodingProfile[] {
+    const profiles: TranscodingProfile[] = [];
     // Keep VP9 DirectPlay-only even if a caller constructs a snapshot with vp9 in hlsFmp4VideoCodecs.
     const hlsFmp4VideoCodecs = capabilities.hlsFmp4VideoCodecs.filter(
         (codec) => codec !== 'vp9'
@@ -745,7 +445,6 @@ function buildTranscodingProfiles(
                 VideoCodec: hlsFmp4VideoCodecs.join(',')
             })
         );
-        hasHlsVideo = true;
     }
 
     if (
@@ -765,11 +464,10 @@ function buildTranscodingProfiles(
                 VideoCodec: capabilities.hlsTsVideoCodecs.join(',')
             })
         );
-        hasHlsVideo = true;
     }
 
-    if (hasHlsVideo) {
-        return Object.freeze(profiles);
+    if (profiles.length > 0) {
+        return profiles;
     }
 
     if (
@@ -807,6 +505,49 @@ function buildTranscodingProfiles(
         );
     }
 
+    return profiles;
+}
+
+/**
+ * Build TranscodingProfiles with fMP4 HLS prioritized ahead of MPEG-TS HLS.
+ * @param capabilities - Frozen DeviceCapabilitiesSnapshot.
+ * @returns Frozen TranscodingProfile list.
+ */
+function buildTranscodingProfiles(
+    capabilities: DeviceCapabilitiesSnapshot
+): readonly TranscodingProfile[] {
+    const channelLimit = capabilities.surroundSupported
+        ? {}
+        : { MaxAudioChannels: '2' };
+    const profiles: TranscodingProfile[] = [
+        Object.freeze({
+            ...channelLimit,
+            AudioCodec: capabilities.hlsTsAudioCodecs.join(','),
+            BreakOnNonKeyFrames: false,
+            Container: 'ts',
+            Context: 'Streaming',
+            MinSegments: 1,
+            Protocol: 'hls',
+            Type: 'Audio'
+        }),
+        ...capabilities.audioCodecs.map((audioCodec) =>
+            Object.freeze({
+                ...channelLimit,
+                AudioCodec: audioCodec,
+                Container: audioCodec,
+                Context: 'Streaming' as const,
+                Protocol: 'http' as const,
+                Type: 'Audio' as const
+            })
+        )
+    ];
+
+    if (capabilities.displaySupported) {
+        profiles.push(
+            ...buildVideoTranscodingProfiles(capabilities, channelLimit)
+        );
+    }
+
     return Object.freeze(profiles);
 }
 
@@ -828,8 +569,8 @@ function buildSubtitleProfiles(
         return HLS_ONLY_SUBTITLE_PROFILES;
     }
 
-    const includePgs = !overrides.disablePgsSubtitles;
-    const includeAss = !overrides.disableAssSubtitles;
+    const includePgs = overrides.disablePgsSubtitles !== true;
+    const includeAss = overrides.disableAssSubtitles !== true;
 
     if (!includePgs && !includeAss) {
         return NATIVE_SUBTITLE_PROFILES;

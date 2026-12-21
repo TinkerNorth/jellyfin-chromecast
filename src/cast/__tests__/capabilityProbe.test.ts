@@ -414,7 +414,7 @@ describe('probeDeviceCapabilities', () => {
             hdrSupported: true
         });
 
-        expect(legacyHdrCaller.dvSupported).toBe(false);
+        expect(legacyHdrCaller.dvSupported).toBe(true);
         expect(
             findCodec(legacyHdrCaller.videoCodecs, 'hevc')?.profiles.find(
                 (p) => p.profile === 'main 10'
@@ -448,6 +448,26 @@ describe('probeDeviceCapabilities', () => {
                 (p) => p.profile === 'high'
             )?.ranges
         ).toStrictEqual(['SDR', 'DOVIWithSDR']);
+
+        const legacyHdrNoDoviDecoders = probeDeviceCapabilities(
+            (mimeType, codec = '', width = 0, height = 0) =>
+                width <= 1920 &&
+                height <= 1080 &&
+                mimeType === 'video/mp4' &&
+                codec.startsWith('hev1.'),
+            {
+                displaySupported: true,
+                hdrSupported: true
+            }
+        );
+
+        expect(legacyHdrNoDoviDecoders.dvSupported).toBe(false);
+        expect(
+            findCodec(
+                legacyHdrNoDoviDecoders.videoCodecs,
+                'hevc'
+            )?.profiles.find((p) => p.profile === 'main 10')?.ranges
+        ).toStrictEqual(['SDR', 'HDR10', 'HDR10Plus', 'HLG']);
 
         const explicitDvOnly = probeDeviceCapabilities(doviCapablePredicate, {
             displaySupported: true,
@@ -637,7 +657,7 @@ describe('probeDeviceCapabilities', () => {
 
                     const match = /^av01\.(\d)\.(\d{2})M\.(\d{2})$/.exec(codec);
 
-                    if (!match) {
+                    if (match === null) {
                         return false;
                     }
 
@@ -665,7 +685,7 @@ describe('probeDeviceCapabilities', () => {
                         codec
                     );
 
-                    if (!match) {
+                    if (match === null) {
                         return false;
                     }
 
@@ -780,7 +800,7 @@ describe('probeDeviceCapabilities', () => {
 
             const match = /^vp09\.(\d{2})\.(\d{2})\.(\d{2})$/.exec(codec);
 
-            if (!match) {
+            if (match === null) {
                 return false;
             }
 
@@ -1037,8 +1057,38 @@ describe('probeDeviceCapabilities', () => {
         expect(
             findCodec(flakyBitDepthSnap.videoCodecs, 'vp9')?.profiles.find(
                 (p) => p.profile === 'Profile 3'
-            )?.maxBitDepth
-        ).toBe(0);
+            )
+        ).toBeUndefined();
+        expect(
+            findCodec(flakyBitDepthSnap.videoCodecs, 'vp9')?.profiles.map(
+                (p) => p.profile
+            )
+        ).toStrictEqual(['Profile 0']);
+
+        let vp8Calls = 0;
+        const flakySingleProfileCodec: CanDisplayTypeFn = (
+            mimeType,
+            codec = ''
+        ) => {
+            if (mimeType === 'video/webm' && codec === 'vp8') {
+                vp8Calls += 1;
+
+                // True for webmVideoCodecs check, base codec check, and profile check,
+                // then false on bit-depth probe so all profiles for vp8 are filtered out.
+                return vp8Calls <= 3;
+            }
+
+            return false;
+        };
+        const filteredCodecSnap = probeDeviceCapabilities(
+            flakySingleProfileCodec,
+            {
+                displaySupported: true,
+                hdrSupported: false
+            }
+        );
+
+        expect(findCodec(filteredCodecSnap.videoCodecs, 'vp8')).toBeUndefined();
 
         const throwingProbe: CanDisplayTypeFn = () => {
             throw new Error('CAF media probe unavailable');

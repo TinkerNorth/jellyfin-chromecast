@@ -1,24 +1,34 @@
 import type {
+    CanDisplayTypeFn,
+    CastDeviceUiCapabilities,
+    DeviceCapabilitiesSnapshot,
+    ProbedVideoCodec,
+    ProbedVideoProfile,
+    RawDeviceCapabilities,
+    Resolution,
+    VideoCodec
+} from '../domain/capabilities';
+import type {
     MediaLoadSpec,
     MediaMetadataSpec,
     SessionTransferState
 } from '../domain/metadata';
 import type { BusMessage, PlaybackTelemetry } from '../domain/state';
 import type { TextTrackStyleSpec } from '../domain/subtitles';
-import type {
-    CanDisplayTypeFn,
-    RawDeviceCapabilities
-} from './capabilityProbe';
 
-export type { PlaybackTelemetry };
+export type {
+    CanDisplayTypeFn,
+    CastDeviceUiCapabilities,
+    DeviceCapabilitiesSnapshot,
+    PlaybackTelemetry,
+    ProbedVideoCodec,
+    ProbedVideoProfile,
+    RawDeviceCapabilities,
+    Resolution,
+    VideoCodec
+};
 
 export type CastBufferProfile = 'balanced' | 'fast' | 'stable';
-
-export interface CastDeviceUiCapabilities {
-    readonly castLiteOnly: boolean;
-    readonly dpadInputSupported: boolean;
-    readonly touchInputSupported: boolean;
-}
 
 export interface CastQueueSyncItem {
     readonly contentId: string;

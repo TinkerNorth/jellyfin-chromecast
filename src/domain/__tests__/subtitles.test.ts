@@ -291,6 +291,8 @@ describe('domain/subtitles', () => {
         expect(resolveSubtitleFontScale('LARGE')).toBe(1.2);
         expect(resolveSubtitleFontScale('ExtraLarge')).toBe(1.4);
         expect(resolveSubtitleFontScale('medium')).toBe(1);
+        expect(resolveSubtitleFontScale('toString')).toBe(1);
+        expect(resolveSubtitleFontScale('constructor')).toBe(1);
         expect(resolveSubtitleFontScale('')).toBe(1);
         expect(resolveSubtitleFontScale(null)).toBe(1);
         expect(resolveSubtitleFontScale(undefined)).toBe(1);
@@ -311,6 +313,18 @@ describe('domain/subtitles', () => {
             foregroundColor: '#FAFAFAFF',
             windowColor: '#00000000',
             windowType: 'NONE'
+        });
+
+        expect(
+            resolveTextTrackStyle({
+                dropShadow: 'toString',
+                textBackground: 'crimson',
+                textColor: 'magenta'
+            })
+        ).toMatchObject({
+            backgroundColor: 'crimson',
+            edgeType: 'DROP_SHADOW',
+            foregroundColor: 'magenta'
         });
 
         expect(

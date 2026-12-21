@@ -1,6 +1,7 @@
-import { buildImageUrl, type JellyfinAuthContext } from '../jellyfin/client';
-import type { JellyfinItem, PlayMethod, RepeatMode } from '../jellyfin/types';
+import { resolvePrimaryImageUrl } from './imageUrls';
+import type { JellyfinItem, PlayMethod, RepeatMode } from './jellyfinTypes';
 import {
+    isAudiobookItem,
     resolveInitialActiveTrackIds,
     ticksToSeconds,
     type AudioTrackSpec,
@@ -9,8 +10,7 @@ import {
     type StreamInfo
 } from './mediaSource';
 import type { ReceiverPreferences } from './preferences';
-
-const POSTER_IMAGE_OPTIONS = Object.freeze({ maxWidth: 600, quality: 85 });
+import type { JellyfinAuthContext } from './serverUrl';
 
 export interface MediaMetadataSpec {
     readonly albumArtist?: string;
@@ -88,42 +88,116 @@ export function resolveMetadataPosterUrl(
     item: JellyfinItem,
     serverAddress: string
 ): string | null {
-    const primaryTag = item.ImageTags?.['Primary'];
+    return resolvePrimaryImageUrl(item, serverAddress);
+}
 
-    if (primaryTag && item.Id) {
-        return buildImageUrl(
-            serverAddress,
-            item.Id,
-            'Primary',
-            primaryTag,
-            0,
-            POSTER_IMAGE_OPTIONS
-        );
+/**
+ * Resolve the display artist string for an audiobook item.
+ * @param item - Jellyfin audiobook item.
+ * @returns Joined artist list, AlbumArtist fallback, or undefined.
+ */
+function resolveAudiobookArtist(item: JellyfinItem): string | undefined {
+    if (
+        item.Artists !== null &&
+        item.Artists !== undefined &&
+        item.Artists.length > 0
+    ) {
+        return item.Artists.join(', ');
     }
 
-    if (item.AlbumPrimaryImageTag && item.AlbumId) {
-        return buildImageUrl(
-            serverAddress,
-            item.AlbumId,
-            'Primary',
-            item.AlbumPrimaryImageTag,
-            0,
-            POSTER_IMAGE_OPTIONS
-        );
-    }
+    return item.AlbumArtist ?? undefined;
+}
 
-    if (item.SeriesPrimaryImageTag && item.SeriesId) {
-        return buildImageUrl(
-            serverAddress,
-            item.SeriesId,
-            'Primary',
-            item.SeriesPrimaryImageTag,
-            0,
-            POSTER_IMAGE_OPTIONS
-        );
-    }
+/**
+ * Build an audiobook MediaMetadataSpec omitting unset optional properties.
+ * @param item - Jellyfin audiobook item.
+ * @param posterUrl - Resolved poster URL or null.
+ * @param title - Display title.
+ * @param releaseDate - Optional premiere/release date string.
+ * @returns Frozen audiobook MediaMetadataSpec.
+ */
+function buildAudiobookMetadataSpec(
+    item: JellyfinItem,
+    posterUrl: string | null,
+    title: string,
+    releaseDate: string | undefined
+): MediaMetadataSpec {
+    const rawChapterTitle = item.Chapters?.[0]?.Name?.trim() ?? '';
+    const chapterTitle =
+        rawChapterTitle.length > 0 ? rawChapterTitle : undefined;
+    const artist = resolveAudiobookArtist(item);
+    const bookTitle = item.Album ?? item.Name ?? undefined;
+    const chapterNumber =
+        item.IndexNumber ?? (chapterTitle !== undefined ? 1 : undefined);
 
-    return null;
+    return Object.freeze({
+        ...(artist !== undefined ? { artist } : {}),
+        ...(bookTitle !== undefined ? { bookTitle } : {}),
+        ...(chapterNumber !== undefined ? { chapterNumber } : {}),
+        ...(chapterTitle !== undefined ? { chapterTitle } : {}),
+        kind: 'audiobook',
+        posterUrl,
+        ...(releaseDate !== undefined ? { releaseDate } : {}),
+        title
+    });
+}
+
+/**
+ * Build a TV episode MediaMetadataSpec omitting unset optional properties.
+ * @param item - Jellyfin Episode item.
+ * @param posterUrl - Resolved poster URL or null.
+ * @param title - Display title.
+ * @param releaseDate - Optional premiere/release date string.
+ * @returns Frozen tvShow MediaMetadataSpec.
+ */
+function buildEpisodeMetadataSpec(
+    item: JellyfinItem,
+    posterUrl: string | null,
+    title: string,
+    releaseDate: string | undefined
+): MediaMetadataSpec {
+    const episode = item.IndexNumber ?? undefined;
+    const season = item.ParentIndexNumber ?? undefined;
+    const seriesTitle = item.SeriesName ?? undefined;
+
+    return Object.freeze({
+        ...(episode !== undefined ? { episode } : {}),
+        kind: 'tvShow',
+        posterUrl,
+        ...(releaseDate !== undefined ? { releaseDate } : {}),
+        ...(season !== undefined ? { season } : {}),
+        ...(seriesTitle !== undefined ? { seriesTitle } : {}),
+        title
+    });
+}
+
+/**
+ * Build a music track MediaMetadataSpec omitting unset optional properties.
+ * @param item - Jellyfin Audio item.
+ * @param posterUrl - Resolved poster URL or null.
+ * @param title - Display title.
+ * @param releaseDate - Optional premiere/release date string.
+ * @returns Frozen music MediaMetadataSpec.
+ */
+function buildMusicMetadataSpec(
+    item: JellyfinItem,
+    posterUrl: string | null,
+    title: string,
+    releaseDate: string | undefined
+): MediaMetadataSpec {
+    const albumArtist = item.AlbumArtist ?? undefined;
+    const albumName = item.Album ?? undefined;
+    const artist = item.Artists?.join(', ') ?? undefined;
+
+    return Object.freeze({
+        ...(albumArtist !== undefined ? { albumArtist } : {}),
+        ...(albumName !== undefined ? { albumName } : {}),
+        ...(artist !== undefined ? { artist } : {}),
+        kind: 'music',
+        posterUrl,
+        ...(releaseDate !== undefined ? { releaseDate } : {}),
+        title
+    });
 }
 
 /**
@@ -140,70 +214,89 @@ export function buildMediaMetadataSpec(
     const title = item.Name ?? '';
     const releaseDate = item.PremiereDate ?? undefined;
 
-    if (item.Type === 'AudioBook' || item.MediaType?.toLowerCase() === 'book') {
-        const rawChapterTitle = item.Chapters?.[0]?.Name?.trim() ?? '';
-        const chapterTitle =
-            rawChapterTitle.length > 0 ? rawChapterTitle : undefined;
-        const artist =
-            item.Artists && item.Artists.length > 0
-                ? item.Artists.join(', ')
-                : (item.AlbumArtist ?? undefined);
-
-        return Object.freeze({
-            artist,
-            bookTitle: item.Album ?? item.Name ?? undefined,
-            chapterNumber: item.IndexNumber ?? (chapterTitle ? 1 : undefined),
-            chapterTitle,
-            kind: 'audiobook',
-            posterUrl,
-            releaseDate,
-            title
-        });
+    if (isAudiobookItem(item)) {
+        return buildAudiobookMetadataSpec(item, posterUrl, title, releaseDate);
     }
 
     switch (item.Type) {
         case 'Episode':
-            return Object.freeze({
-                episode: item.IndexNumber ?? undefined,
-                kind: 'tvShow',
+            return buildEpisodeMetadataSpec(
+                item,
                 posterUrl,
-                releaseDate,
-                season: item.ParentIndexNumber ?? undefined,
-                seriesTitle: item.SeriesName ?? undefined,
-                title
-            });
-        case 'Movie':
+                title,
+                releaseDate
+            );
+        case 'Movie': {
+            const subtitle = item.OfficialRating ?? undefined;
+
             return Object.freeze({
                 kind: 'movie',
                 posterUrl,
-                releaseDate,
-                subtitle: item.OfficialRating ?? undefined,
+                ...(releaseDate !== undefined ? { releaseDate } : {}),
+                ...(subtitle !== undefined ? { subtitle } : {}),
                 title
             });
+        }
         case 'Audio':
-            return Object.freeze({
-                albumArtist: item.AlbumArtist ?? undefined,
-                albumName: item.Album ?? undefined,
-                artist: item.Artists?.join(', ') ?? undefined,
-                kind: 'music',
-                posterUrl,
-                releaseDate,
-                title
-            });
+            return buildMusicMetadataSpec(item, posterUrl, title, releaseDate);
         case 'Photo':
             return Object.freeze({
                 kind: 'photo',
                 posterUrl,
                 title
             });
+        case null:
+        case undefined:
         default:
             return Object.freeze({
                 kind: 'generic',
                 posterUrl,
-                releaseDate,
+                ...(releaseDate !== undefined ? { releaseDate } : {}),
                 title
             });
     }
+}
+
+/**
+ * Build frozen MediaCustomData attached to a CAF media load request.
+ * @param playSessionId - Jellyfin PlaySessionId.
+ * @param item - Jellyfin item being loaded.
+ * @param streamInfo - Built StreamInfo.
+ * @param runtimeTicks - Effective runtime in Jellyfin ticks.
+ * @param outputCapabilities - Optional effective Cast/HDMI output capabilities.
+ * @returns Frozen MediaCustomData.
+ */
+function buildMediaCustomData(
+    playSessionId: string,
+    item: JellyfinItem,
+    streamInfo: StreamInfo,
+    runtimeTicks: number,
+    outputCapabilities?: EffectiveOutputCapabilities
+): MediaCustomData {
+    const rawBitrate = streamInfo.mediaSource.Bitrate;
+    const bitrate =
+        typeof rawBitrate === 'number' &&
+        Number.isFinite(rawBitrate) &&
+        rawBitrate > 0
+            ? rawBitrate
+            : undefined;
+
+    return Object.freeze({
+        audioStreamIndex: streamInfo.audioStreamIndex,
+        ...(bitrate !== undefined ? { bitrate } : {}),
+        canClientSeek: streamInfo.canClientSeek,
+        itemId: item.Id ?? '',
+        liveStreamId: streamInfo.mediaSource.LiveStreamId ?? null,
+        mediaSourceId: streamInfo.mediaSource.Id ?? '',
+        ...(outputCapabilities !== undefined
+            ? { outputCapabilities: Object.freeze({ ...outputCapabilities }) }
+            : {}),
+        playMethod: streamInfo.playMethod,
+        playSessionId,
+        runtimeTicks,
+        startPositionTicks: streamInfo.startPositionTicks,
+        subtitleStreamIndex: streamInfo.subtitleStreamIndex
+    });
 }
 
 /**
@@ -234,30 +327,6 @@ export function buildMediaLoadSpec(
         streamInfo.canClientSeek && streamInfo.playerStartPositionTicks > 0
             ? ticksToSeconds(streamInfo.playerStartPositionTicks)
             : undefined;
-    const rawBitrate = streamInfo.mediaSource.Bitrate;
-    const bitrate =
-        typeof rawBitrate === 'number' &&
-        Number.isFinite(rawBitrate) &&
-        rawBitrate > 0
-            ? rawBitrate
-            : undefined;
-
-    const customData: MediaCustomData = Object.freeze({
-        audioStreamIndex: streamInfo.audioStreamIndex,
-        ...(bitrate !== undefined ? { bitrate } : {}),
-        canClientSeek: streamInfo.canClientSeek,
-        itemId: item.Id ?? '',
-        liveStreamId: streamInfo.mediaSource.LiveStreamId ?? null,
-        mediaSourceId: streamInfo.mediaSource.Id ?? '',
-        ...(outputCapabilities
-            ? { outputCapabilities: Object.freeze({ ...outputCapabilities }) }
-            : {}),
-        playMethod: streamInfo.playMethod,
-        playSessionId,
-        runtimeTicks,
-        startPositionTicks: streamInfo.startPositionTicks,
-        subtitleStreamIndex: streamInfo.subtitleStreamIndex
-    });
 
     return Object.freeze({
         activeTrackIds: resolveInitialActiveTrackIds(
@@ -268,9 +337,15 @@ export function buildMediaLoadSpec(
         autoplay: true,
         contentId: streamInfo.url,
         contentType: streamInfo.contentType,
-        currentTime,
-        customData,
-        duration,
+        ...(currentTime !== undefined ? { currentTime } : {}),
+        customData: buildMediaCustomData(
+            playSessionId,
+            item,
+            streamInfo,
+            runtimeTicks,
+            outputCapabilities
+        ),
+        ...(duration !== undefined ? { duration } : {}),
         hlsSegmentFormat: streamInfo.hlsSegmentFormat,
         metadata: buildMediaMetadataSpec(item, serverAddress),
         ...(playbackRate !== undefined ? { playbackRate } : {}),

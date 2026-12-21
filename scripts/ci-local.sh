@@ -1,6 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 
+cd "$(git rev-parse --show-toplevel)"
+
 quick=0
 allow_missing=0
 
@@ -26,6 +28,16 @@ step() {
 
 step "GitHub Actions SHA-pin check"
 sh scripts/check-action-pins.sh
+
+step "Shell script lint (shellcheck)"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck scripts/*.sh .githooks/pre-commit
+elif [ "$allow_missing" -eq 1 ]; then
+  echo "WARNING: shellcheck is not installed; skipping shell lint (--allow-missing)."
+else
+  echo "ERROR: shellcheck is not installed. Install it or pass --allow-missing." >&2
+  exit 1
+fi
 
 step "Security allowlist expiry check"
 python3 scripts/security-allowlist.py check
@@ -79,6 +91,7 @@ fi
 step "Gitleaks secret scan"
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks git --config=.gitleaks.toml --redact --exit-code=1 .
+  gitleaks git --pre-commit --staged --config=.gitleaks.toml --redact --exit-code=1
 elif [ "$allow_missing" -eq 1 ]; then
   echo "WARNING: gitleaks is not installed; skipping secret scan (--allow-missing)."
 else

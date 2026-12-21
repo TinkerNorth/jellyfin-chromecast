@@ -1,9 +1,56 @@
+import { isAbortError, readNonEmptyString } from '../domain/guards';
 import type { JellyfinClient } from '../jellyfin/client';
 import type { ItemsQuery, JellyfinItem } from '../jellyfin/types';
 
 export interface ResolvedItemsResult {
     readonly cinemaIntroCount: number;
     readonly items: readonly JellyfinItem[];
+}
+
+/**
+ * Build an ItemsQuery when the first requested item is a container (Playlist, MusicArtist, MusicGenre, or folder).
+ * @param first - First requested Jellyfin item stub.
+ * @returns Container ItemsQuery, or null when the item is directly playable.
+ */
+function buildContainerItemsQuery(first: JellyfinItem): ItemsQuery | null {
+    const id = readNonEmptyString(first.Id);
+    const name = readNonEmptyString(first.Name);
+
+    if (first.Type === 'Playlist') {
+        return id !== undefined ? { parentId: id } : {};
+    }
+
+    if (first.Type === 'MusicArtist') {
+        return {
+            ...(id !== undefined ? { artistIds: [id] } : {}),
+            filters: ['IsNotFolder'],
+            mediaTypes: ['Audio'],
+            recursive: true,
+            sortBy: ['SortName']
+        };
+    }
+
+    if (first.Type === 'MusicGenre') {
+        return {
+            filters: ['IsNotFolder'],
+            ...(name !== undefined ? { genres: [name] } : {}),
+            mediaTypes: ['Audio'],
+            recursive: true,
+            sortBy: ['SortName']
+        };
+    }
+
+    if (first.IsFolder === true) {
+        return {
+            filters: ['IsNotFolder'],
+            mediaTypes: ['Audio', 'Photo', 'Video'],
+            ...(id !== undefined ? { parentId: id } : {}),
+            recursive: true,
+            sortBy: ['SortName']
+        };
+    }
+
+    return null;
 }
 
 /**
@@ -25,57 +72,14 @@ export async function resolveRequestedItemsWithMeta(
 ): Promise<ResolvedItemsResult> {
     const [first] = items;
 
-    if (!first) {
+    if (first === undefined) {
         return Object.freeze({ cinemaIntroCount: 0, items: [] });
     }
 
-    if (first.Type === 'Playlist') {
-        const res = await client.getItems({ parentId: first.Id }, signal);
+    const containerQuery = buildContainerItemsQuery(first);
 
-        return Object.freeze({ cinemaIntroCount: 0, items: res.Items ?? [] });
-    }
-
-    if (first.Type === 'MusicArtist') {
-        const res = await client.getItems(
-            {
-                artistIds: first.Id ? [first.Id] : undefined,
-                filters: ['IsNotFolder'],
-                mediaTypes: ['Audio'],
-                recursive: true,
-                sortBy: ['SortName']
-            },
-            signal
-        );
-
-        return Object.freeze({ cinemaIntroCount: 0, items: res.Items ?? [] });
-    }
-
-    if (first.Type === 'MusicGenre') {
-        const res = await client.getItems(
-            {
-                filters: ['IsNotFolder'],
-                genres: first.Name ? [first.Name] : undefined,
-                mediaTypes: ['Audio'],
-                recursive: true,
-                sortBy: ['SortName']
-            },
-            signal
-        );
-
-        return Object.freeze({ cinemaIntroCount: 0, items: res.Items ?? [] });
-    }
-
-    if (first.IsFolder) {
-        const res = await client.getItems(
-            {
-                filters: ['IsNotFolder'],
-                mediaTypes: ['Audio', 'Photo', 'Video'],
-                parentId: first.Id,
-                recursive: true,
-                sortBy: ['SortName']
-            },
-            signal
-        );
+    if (containerQuery !== null) {
+        const res = await client.getItems(containerQuery, signal);
 
         return Object.freeze({ cinemaIntroCount: 0, items: res.Items ?? [] });
     }
@@ -131,7 +135,8 @@ export async function resolveRequestedItems(
 }
 
 /**
- * Prepend optional Jellyfin Cinema Mode intro items before a single Movie item, falling back gracefully on empty responses or errors.
+ * Prepend optional Jellyfin Cinema Mode intro items before a single Movie item,
+ * propagating abort cancellations while falling back gracefully on empty responses or transient errors.
  * @param client - Active JellyfinClient.
  * @param items - Playable item list.
  * @param signal - Optional AbortSignal.
@@ -143,23 +148,33 @@ export async function resolveWithCinemaIntros(
     signal?: AbortSignal
 ): Promise<readonly JellyfinItem[]> {
     const [first] = items;
+    const movieId = readNonEmptyString(first?.Id);
 
-    if (items.length !== 1 || first?.Type !== 'Movie' || !first.Id) {
+    if (
+        items.length !== 1 ||
+        first?.Type !== 'Movie' ||
+        movieId === undefined
+    ) {
         return items;
     }
 
     try {
-        const result = await client.getIntros(first.Id, undefined, signal);
+        const result = await client.getIntros(movieId, undefined, signal);
         const intros = result.Items ?? [];
 
         return intros.length > 0 ? [...intros, ...items] : items;
-    } catch {
+    } catch (error) {
+        if (isAbortError(error) || signal?.aborted === true) {
+            throw error;
+        }
+
         return items;
     }
 }
 
 /**
  * Expand a single requested episode to the remaining episodes of its series when autoplay is on.
+ * Guards against missing episode IDs so Jellyfin is never queried without an Ids filter.
  * @param client - Active JellyfinClient.
  * @param first - Requested episode stub.
  * @param originalItems - Fallback original item list.
@@ -172,23 +187,27 @@ async function expandSmartEpisodeQueue(
     originalItems: readonly JellyfinItem[],
     signal?: AbortSignal
 ): Promise<readonly JellyfinItem[]> {
-    const user = await client.getCurrentUser(signal);
+    const episodeId = readNonEmptyString(first.Id);
 
-    if (!user.Configuration?.EnableNextEpisodeAutoPlay) {
+    if (episodeId === undefined) {
         return originalItems;
     }
 
-    const fetched = await client.getItems(
-        { ids: first.Id ? [first.Id] : undefined },
-        signal
-    );
-    const episode = fetched.Items?.[0];
+    const user = await client.getCurrentUser(signal);
 
-    if (!episode?.SeriesId) {
+    if (user.Configuration?.EnableNextEpisodeAutoPlay !== true) {
+        return originalItems;
+    }
+
+    const fetched = await client.getItems({ ids: [episodeId] }, signal);
+    const episode = fetched.Items?.[0];
+    const seriesId = readNonEmptyString(episode?.SeriesId);
+
+    if (episode === undefined || seriesId === undefined) {
         return fetched.Items ?? originalItems;
     }
 
-    const episodesResult = await client.getEpisodes(episode.SeriesId, signal);
+    const episodesResult = await client.getEpisodes(seriesId, signal);
     const allEpisodes = episodesResult.Items ?? [];
     const startIndex = allEpisodes.findIndex(
         (entry) => entry.Id === episode.Id
@@ -209,29 +228,32 @@ export async function resolveShuffleItems(
     item: JellyfinItem,
     signal?: AbortSignal
 ): Promise<readonly JellyfinItem[]> {
-    let query: ItemsQuery = {
+    const id = readNonEmptyString(item.Id);
+    const name = readNonEmptyString(item.Name);
+    const baseQuery: ItemsQuery = {
         filters: ['IsNotFolder'],
         limit: 50,
         recursive: true,
         sortBy: ['Random']
     };
+    let query: ItemsQuery;
 
     if (item.Type === 'MusicArtist') {
         query = {
-            ...query,
-            artistIds: item.Id ? [item.Id] : undefined,
+            ...baseQuery,
+            ...(id !== undefined ? { artistIds: [id] } : {}),
             mediaTypes: ['Audio']
         };
     } else if (item.Type === 'MusicGenre') {
         query = {
-            ...query,
-            genres: item.Name ? [item.Name] : undefined,
+            ...baseQuery,
+            ...(name !== undefined ? { genres: [name] } : {}),
             mediaTypes: ['Audio']
         };
     } else {
         query = {
-            ...query,
-            parentId: item.Id
+            ...baseQuery,
+            ...(id !== undefined ? { parentId: id } : {})
         };
     }
 

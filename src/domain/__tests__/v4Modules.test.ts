@@ -4,13 +4,14 @@ import type {
     LyricLineDto,
     MediaSegmentDto,
     TrickplayInfo
-} from '../../jellyfin/types';
+} from '../jellyfinTypes';
 import { normalizeLyrics, resolveActiveLyricsWindow } from '../lyrics';
 import {
     AMBIENT_FEED_SOURCES,
     AMBIENT_ROTATION_SECS,
     BUFFER_PROFILES,
     CODEC_BADGE_DURATION_SECS,
+    compareEntryKey,
     CURATED_ACCENT_PRESETS,
     DEFAULT_RECEIVER_PREFERENCES,
     DEVICE_PROFILES_PREF_KEY,
@@ -753,6 +754,16 @@ describe('recovery module', () => {
         expect(classifyPlaybackError('PGS_DECODER_FAILED')).toBe('subtitle');
         expect(classifyPlaybackError('ASS_RENDER_FAILED')).toBe('subtitle');
         expect(classifyPlaybackError('SSA_FONT_ERROR')).toBe('subtitle');
+        expect(classifyPlaybackError('PASSTHROUGH_ERROR')).toBe('video');
+        expect(classifyPlaybackError('CLASS_CAST_ERROR')).toBe('video');
+        expect(classifyPlaybackError('ASSERTION_FAILED')).toBe('video');
+        expect(classifyPlaybackError('MESSAGE_DECODE_ERROR')).toBe('video');
+        expect(classifyPlaybackError('BYPASS_FAILED')).toBe('video');
+
+        // compareEntryKey returns -1, 0, and 1 deterministically
+        expect(compareEntryKey(['a', 1], ['b', 2])).toBe(-1);
+        expect(compareEntryKey(['b', 1], ['a', 2])).toBe(1);
+        expect(compareEntryKey(['same', 1], ['same', 2])).toBe(0);
 
         const initial = createInitialRecoveryState();
 
@@ -1647,6 +1658,15 @@ describe('trickplay module', () => {
             url: 'https://jellyfin.example/Videos/vid%201/Trickplay/320/0.jpg?mediaSourceId=ms-main',
             width: 320
         });
+
+        const protoFallback = resolveTrickplayPreview(
+            ITEM,
+            'toString',
+            75,
+            SERVER
+        );
+
+        expect(protoFallback).toStrictEqual(tileZeroMid);
 
         const tileOne = resolveTrickplayPreview(ITEM, 'ms-main', 272, SERVER);
 

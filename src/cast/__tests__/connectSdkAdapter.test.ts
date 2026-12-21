@@ -72,14 +72,9 @@ describe('connectSdkAdapter', () => {
         });
 
         expect(fromObject).toStrictEqual({
-            accessToken: undefined,
             command: 'Identify',
-            locale: undefined,
-            maxBitrate: undefined,
             options: {},
-            receiverName: undefined,
-            serverAddress: 'https://jf.local',
-            subtitleAppearance: undefined
+            serverAddress: 'https://jf.local'
         });
 
         const withInvalidNested = parseLegacyMessage({
@@ -100,18 +95,10 @@ describe('connectSdkAdapter', () => {
         expect(withInvalidNested).toStrictEqual({
             accessToken: 'tok-2',
             command: 'Stop',
-            locale: undefined,
-            maxBitrate: undefined,
             options: {},
             receiverName: 'Bedroom TV',
             serverAddress: 'https://jf.local',
-            subtitleAppearance: {
-                dropShadow: undefined,
-                fontSize: undefined,
-                textBackground: undefined,
-                textColor: undefined,
-                verticalPosition: undefined
-            }
+            subtitleAppearance: {}
         });
     });
 
@@ -169,6 +156,10 @@ describe('connectSdkAdapter', () => {
             expect(Object.isFrozen(res)).toBe(true);
         }
 
+        const fromEmptyObj = parseLegacyMessage({});
+
+        expect(fromEmptyObj).toStrictEqual({ options: {} });
+
         const withFallback = translateLegacyMessage(
             {
                 accessToken: 'tok-1',
@@ -176,7 +167,11 @@ describe('connectSdkAdapter', () => {
                 locale: 'fr-FR',
                 options: {},
                 receiverName: null,
-                serverAddress: 'https://jf.local'
+                serverAddress: 'https://jf.local',
+                subtitleAppearance: {
+                    fontSize: 'large',
+                    textColor: '#FFFFFF'
+                }
             },
             'sender-fallback',
             '3.0.0',
@@ -195,8 +190,10 @@ describe('connectSdkAdapter', () => {
                     serverAddress: 'https://jf.local'
                 },
                 locale: 'fr-FR',
-                maxBitrate: undefined,
-                subtitleAppearance: undefined,
+                subtitleAppearance: {
+                    fontSize: 'large',
+                    textColor: '#FFFFFF'
+                },
                 type: 'Authenticate'
             });
             expect(withFallback.events[1]).toStrictEqual({
@@ -808,7 +805,12 @@ describe('connectSdkAdapter', () => {
         const updateFromJson = translateTinkerNorthMessage(
             JSON.stringify({
                 command: 'UpdatePreferences',
-                preferences: { enableHdr: false }
+                preferences: {
+                    enableHdr: false,
+                    invalidTheme: 'bad',
+                    tvTheme: 'OLED',
+                    unknownKey: 'stripped'
+                }
             }),
             5
         );
@@ -816,7 +818,28 @@ describe('connectSdkAdapter', () => {
         expect(updateFromJson).toStrictEqual({
             events: [
                 {
-                    patch: { enableHdr: false },
+                    patch: { enableHdr: false, tvTheme: 'oled' },
+                    type: 'UpdatePreferencesRequested'
+                }
+            ],
+            kind: 'events'
+        });
+
+        expect(
+            translateTinkerNorthMessage(
+                {
+                    command: 'UpdatePreferences',
+                    preferences: {
+                        constructor: 'polluted',
+                        unknownOnly: true
+                    }
+                },
+                5
+            )
+        ).toStrictEqual({
+            events: [
+                {
+                    patch: {},
                     type: 'UpdatePreferencesRequested'
                 }
             ],

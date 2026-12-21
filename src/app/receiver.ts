@@ -2,57 +2,25 @@ import {
     probeDeviceCapabilities,
     type DeviceCapabilitiesSnapshot
 } from '../cast/capabilityProbe';
-import {
-    LEGACY_CONNECTSDK_NAMESPACE,
-    TINKERNORTH_CUSTOM_NAMESPACE
-} from '../cast/connectSdkAdapter';
-import type {
-    CastDeviceUiCapabilities,
-    CastQueueSyncItem,
-    CastRuntimePort
-} from '../cast/types';
-import {
-    readPersistedBreadcrumbs,
-    writePersistedBreadcrumbs
-} from '../domain/breadcrumbs';
-import { resolveDeliveredStream } from '../domain/deliveredStream';
-import { buildDeviceProfile } from '../domain/deviceProfile';
-import {
-    getStreamByIndex,
-    isAudiobookItem,
-    secondsToTicks,
-    ticksToSeconds
-} from '../domain/mediaSource';
-import { buildMediaMetadataSpec } from '../domain/metadata';
-import {
-    parseDeviceProfiles,
-    type AmbientFeedSource,
-    type ReceiverPreferences
-} from '../domain/preferences';
+import type { CastDeviceUiCapabilities, CastRuntimePort } from '../cast/types';
+import type { BreadcrumbStorage } from '../domain/breadcrumbs';
+import { getStreamByIndex, ticksToSeconds } from '../domain/mediaSource';
+import type { AmbientFeedSource } from '../domain/preferences';
 import {
     mergeCapabilityOverrides,
     type CapabilityOverrides
 } from '../domain/recovery';
 import { reduceReceiver } from '../domain/reducer';
-import {
-    buildReportingParams,
-    computePositionTicks
-} from '../domain/reporting';
+import { computePositionTicks } from '../domain/reporting';
+import { areAuthContextsEqual } from '../domain/serverUrl';
 import {
     createInitialState,
-    type OverlayTimerId,
-    type PlaybackTelemetry,
-    type PlayOptions,
-    type ReceiverEffect,
     type ReceiverEvent,
-    type ReceiverState,
-    type SyncPlayGroupStatus
+    type ReceiverState
 } from '../domain/state';
 import {
     resolveEffectiveSubtitleAppearance,
-    resolveTextTrackStyle,
-    resolveVttRenderStyle,
-    type VttRenderStyle
+    resolveTextTrackStyle
 } from '../domain/subtitles';
 import { deriveViewModel } from '../domain/viewModel';
 import {
@@ -62,18 +30,10 @@ import {
     type FetchFn,
     type JellyfinClient
 } from '../jellyfin/client';
-import type {
-    GeneralCommandData,
-    JellyfinItem,
-    MediaStream,
-    PlayRequestData,
-    PlaystateRequestData,
-    RepeatMode,
-    SyncPlayCommandData,
-    SyncPlayGroupUpdateData
-} from '../jellyfin/types';
+import type { MediaStream } from '../jellyfin/types';
 import {
     createJellyfinWebSocket,
+    type JellyfinWebSocketClient,
     type WebSocketFactory
 } from '../jellyfin/websocket';
 import {
@@ -81,30 +41,45 @@ import {
     type CanvasSubtitleRenderer
 } from '../subtitles/canvasSubtitleRenderer';
 import type { DomRenderer } from '../ui/renderer';
+import {
+    loadPersistedBreadcrumbs,
+    resolveBreadcrumbStorage,
+    savePersistedBreadcrumbs,
+    type BreadcrumbStoragePair
+} from './breadcrumbStorage';
 import { bindCastRuntime } from './castBindings';
+import { ReceiverEffectExecutor } from './effectExecutor';
+import { createMediaEnricher, type MediaEnricher } from './mediaEnricher';
+import { createOverlayResolver, type OverlayResolver } from './overlayResolver';
 import {
-    resolveRequestedItemsWithMeta,
-    resolveShuffleItems
-} from './itemResolution';
-import { createMediaEnricher } from './mediaEnricher';
-import { createOverlayResolver } from './overlayResolver';
-import {
-    classifyFetchFailure,
     createBitrateResolver,
-    isAbortError,
-    resolvePlaybackForItem,
     type BitrateResolveParams,
     type BitrateResolver
 } from './playbackResolver';
+import {
+    areTelemetryEqual,
+    isAudioOrAudiobook,
+    resolveActiveVttStyle,
+    resolveSessionVideoAspectRatio,
+    serializeVttStyleSignature,
+    shouldSampleTelemetryForEvent
+} from './receiverHelpers';
+import {
+    INITIAL_TRANSCODE_STALL_WATCHDOG_MS,
+    ReceiverTimerManager,
+    STALL_WATCHDOG_MS
+} from './receiverTimers';
+import { WsCommandRouter } from './wsCommandRouter';
 
-export const INITIAL_TRANSCODE_STALL_WATCHDOG_MS = 30_000;
-export const STALL_WATCHDOG_MS = 15_000;
+export { INITIAL_TRANSCODE_STALL_WATCHDOG_MS, STALL_WATCHDOG_MS };
 
 export interface ReceiverDependencies {
+    readonly breadcrumbStorage?: BreadcrumbStorage | null;
     readonly cancelAnimationFrame?: (id: number) => void;
     readonly castRuntime: CastRuntimePort;
     readonly clientVersion: string;
     readonly createWebSocket?: WebSocketFactory;
+    readonly fallbackBreadcrumbStorage?: BreadcrumbStorage | null;
     readonly fetchFn?: FetchFn;
     readonly nowMs?: () => number;
     readonly reduce?: typeof reduceReceiver;
@@ -117,2032 +92,727 @@ export interface ReceiverDependencies {
     readonly subtitleRenderer?: CanvasSubtitleRenderer;
 }
 
-export interface ReceiverController {
-    readonly dispatch: (event: ReceiverEvent) => void;
-    readonly dispose: () => void;
-    readonly getState: () => ReceiverState;
-    readonly shutdown: () => void;
-    readonly start: () => void;
-}
-
-const ERROR_COUNTDOWN_TICK_MS = 1_000;
-const MAX_SEND_STRING_LENGTH = 32_768;
-const MAX_SYNC_PLAY_DELAY_MS = 10_000;
-const PAUSED_PROGRESS_HEARTBEAT_MS = 60_000;
-const SEEK_STEP_TICKS = secondsToTicks(30);
-const SYNC_PLAY_PENDING_THRESHOLD_MS = 250;
-const TRANSCODER_PING_MIN_GAP_MS = 5_000;
-
-const TELEMETRY_KEYS: readonly (keyof PlaybackTelemetry)[] = Object.freeze([
-    'decodedFrames',
-    'droppedFrames',
-    'estimatedBandwidthBps',
-    'height',
-    'stallsDetected',
-    'streamBandwidthBps',
-    'width'
-]);
-
 /**
- * Compare two optional PlaybackTelemetry snapshots by field value to skip redundant dispatches.
- * @param first - Existing telemetry sample or null.
- * @param second - Incoming telemetry sample or null.
- * @returns True when every telemetry field matches.
+ * Cast receiver coordinator orchestrating the pure FSM reducer, FIFO event dispatch queue,
+ * Jellyfin HTTP/WebSocket clients, timers, subtitle renderer, overlays, and DOM projection.
  */
-function areTelemetryEqual(
-    first: PlaybackTelemetry | null,
-    second: PlaybackTelemetry | null
-): boolean {
-    if (first === second) {
-        return true;
-    }
+export class ReceiverController {
+    private apiClient: JellyfinClient | null = null;
+    private readonly bitrateResolver: BitrateResolver;
+    private readonly breadcrumbStorage: BreadcrumbStoragePair;
+    private capabilities: DeviceCapabilitiesSnapshot;
+    private readonly deps: ReceiverDependencies;
+    private disposed = false;
+    private readonly effectExecutor: ReceiverEffectExecutor;
+    private readonly eventQueue: ReceiverEvent[] = [];
+    private isDispatching = false;
+    private readonly jellyfinWs: JellyfinWebSocketClient;
+    private lastCastAppStatusText: string | null = null;
+    private lastVttStyleSignature: string;
+    private readonly mediaEnricher: MediaEnricher;
+    private readonly nowMs: () => number;
+    private readonly overlayResolver: OverlayResolver;
+    private readonly reduce: typeof reduceReceiver;
+    private shutdownDispatched = false;
+    private state: ReceiverState;
+    private readonly subtitleRenderer: CanvasSubtitleRenderer;
+    private readonly timers: ReceiverTimerManager;
+    private unbindCast: (() => void) | null = null;
+    private readonly wsRouter: WsCommandRouter;
 
-    if (!first || !second) {
-        return false;
-    }
-
-    return TELEMETRY_KEYS.every((key) => first[key] === second[key]);
-}
-
-/**
- * Narrow an unknown value to a non-array plain object record.
- * @param value - Candidate value.
- * @returns True when value is a non-null plain object.
- */
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * Validate an untrusted numeric field, returning a finite number or undefined.
- * @param value - Candidate numeric value.
- * @returns Finite number or undefined.
- */
-function readFiniteNumber(value: unknown): number | undefined {
-    return typeof value === 'number' && Number.isFinite(value)
-        ? value
-        : undefined;
-}
-
-/**
- * Validate an untrusted string field, returning a non-empty string or undefined.
- * @param value - Candidate string value.
- * @returns Non-empty string or undefined.
- */
-function readNonEmptyString(value: unknown): string | undefined {
-    return typeof value === 'string' && value.trim().length > 0
-        ? value
-        : undefined;
-}
-
-/**
- * Parse a finite numeric argument (number or trimmed numeric string) from an untrusted Jellyfin GeneralCommand payload.
- * @param raw - Candidate numeric argument value.
- * @returns Finite number or undefined.
- */
-function parseFiniteNumberArg(raw: unknown): number | undefined {
-    if (typeof raw === 'number') {
-        return Number.isFinite(raw) ? raw : undefined;
-    }
-
-    if (typeof raw !== 'string' || raw.trim() === '') {
-        return undefined;
-    }
-
-    const parsed = Number(raw);
-
-    return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-/**
- * Parse an integer argument (integer number or numeric string) from an untrusted Jellyfin GeneralCommand payload.
- * @param raw - Candidate numeric argument value.
- * @returns Truncated finite integer or undefined.
- */
-function parseIntegerArg(raw: unknown): number | undefined {
-    if (typeof raw === 'number') {
-        return Number.isInteger(raw) ? raw : undefined;
-    }
-
-    if (typeof raw !== 'string' || raw.trim() === '') {
-        return undefined;
-    }
-
-    const parsed = Number(raw);
-
-    return Number.isFinite(parsed) ? Math.trunc(parsed) : undefined;
-}
-
-/**
- * Parse a preview preferences patch from either a plain object record or a JSON string.
- * @param rawPatch - Candidate patch payload from PreviewPreferences or SendString.
- * @returns Sanitized partial ReceiverPreferences patch, or null when malformed.
- */
-function parsePreviewPreferencesPatch(
-    rawPatch: unknown
-): Partial<ReceiverPreferences> | null {
-    let candidate: unknown = rawPatch;
-
-    if (typeof rawPatch === 'string') {
-        if (rawPatch.length > MAX_SEND_STRING_LENGTH) {
-            return null;
-        }
-
-        try {
-            candidate = JSON.parse(rawPatch);
-        } catch {
-            return null;
-        }
-    }
-
-    if (!isRecord(candidate)) {
-        return null;
-    }
-
-    return (
-        parseDeviceProfiles({ preview: candidate })['preview'] ??
-        Object.freeze({})
-    );
-}
-
-/**
- * Parse a Jellyfin SyncPlay group state string into a lowercase SyncPlayGroupStatus.
- * @param value - Untrusted State field from SyncPlayGroupUpdate.Data.
- * @returns Normalized SyncPlayGroupStatus or undefined when unrecognized.
- */
-function parseSyncPlayGroupStatus(
-    value: unknown
-): SyncPlayGroupStatus | undefined {
-    switch (value) {
-        case 'Idle':
-            return 'idle';
-        case 'Paused':
-            return 'paused';
-        case 'Playing':
-            return 'playing';
-        case 'Waiting':
-            return 'waiting';
-        default:
-            return undefined;
-    }
-}
-
-/**
- * Extract non-empty trimmed participant display names from an untrusted SyncPlay Participants array.
- * @param value - Untrusted Participants field from SyncPlayGroupUpdate.Data.
- * @returns Frozen array of participant names, or undefined when value is not an array.
- */
-function parseSyncPlayParticipants(
-    value: unknown
-): readonly string[] | undefined {
-    if (!Array.isArray(value)) {
-        return undefined;
-    }
-
-    return Object.freeze(
-        value
-            .filter((entry): entry is string => typeof entry === 'string')
-            .map((entry) => entry.trim())
-            .filter((entry) => entry.length > 0)
-    );
-}
-
-/**
- * Map a scheduled SyncPlayCommandType to a SyncPlayCommandPending action label.
- * @param command - Incoming SyncPlayCommandType.
- * @returns Pending action ('pause' | 'seek' | 'unpause'), or null when no resync capsule applies.
- */
-function resolveSyncPlayPendingAction(
-    command: SyncPlayCommandData['Command']
-): 'pause' | 'seek' | 'unpause' | null {
-    switch (command) {
-        case 'Pause':
-            return 'pause';
-        case 'Seek':
-            return 'seek';
-        case 'Unpause':
-            return 'unpause';
-        default:
-            return null;
-    }
-}
-
-/**
- * Determine whether a Jellyfin item renders on an audio-first screen (Music or Audiobook) that shows the ambient clock.
- * @param item - Candidate Jellyfin item.
- * @returns True when the item is an audiobook or audio track.
- */
-function isAudioOrAudiobook(item: JellyfinItem | null | undefined): boolean {
-    return isAudiobookItem(item) || item?.MediaType?.toLowerCase() === 'audio';
-}
-
-/**
- * Resolve the active video aspect ratio (width / height) for subtitle viewport anchoring, or null when idle or audio-only.
- * @param state - Current ReceiverState.
- * @returns Positive finite aspect ratio or null.
- */
-function resolveSessionVideoAspectRatio(state: ReceiverState): number | null {
-    if (
-        state.phase === 'idle' ||
-        state.session.item?.MediaType?.toLowerCase() === 'audio'
-    ) {
-        return null;
-    }
-
-    const videoStream = state.session.mediaSource?.MediaStreams?.find(
-        (stream) => stream.Type === 'Video'
-    );
-    const width = readFiniteNumber(videoStream?.Width);
-    const height = readFiniteNumber(videoStream?.Height);
-
-    return width !== undefined &&
-        height !== undefined &&
-        width > 0 &&
-        height > 0
-        ? width / height
-        : null;
-}
-
-/**
- * Resolve the active canvas WebVTT render style from sender appearance, receiver overrides, and delivered HDR range.
- * @param currentState - Current ReceiverState.
- * @returns Frozen VttRenderStyle for CanvasSubtitleRenderer.
- */
-function resolveActiveVttStyle(currentState: ReceiverState): VttRenderStyle {
-    const effectiveAppearance = resolveEffectiveSubtitleAppearance(
-        currentState.subtitleAppearance,
-        currentState.preferences
-    );
-    const isHdr =
-        resolveDeliveredStream(currentState.session, currentState.telemetry)
-            ?.isHdrDelivered ?? false;
-
-    return resolveVttRenderStyle(effectiveAppearance, {
-        hdrDimming: currentState.preferences.subtitleHdrDimming,
-        isHdr,
-        verticalOffsetPct: currentState.preferences.subtitleVerticalOffset
-    });
-}
-
-/**
- * Serialize a VttRenderStyle into a deterministic comparison signature to avoid redundant redraws.
- * @param style - Active VttRenderStyle.
- * @returns Deterministic comparison key string.
- */
-function serializeVttStyleSignature(style: VttRenderStyle): string {
-    return `${style.foregroundColor}|${style.backgroundColor}|${style.edgeColor}|${style.edgeType}|${style.fontFamily}|${style.fontScale}|${style.verticalOffsetPct}`;
-}
-
-/**
- * Execute an async side effect without propagating network errors to unhandled rejections.
- * @param task - Async operation to run safely.
- */
-async function ignoreErrors(task: Promise<void>): Promise<void> {
-    try {
-        await task;
-    } catch {
-        return;
-    }
-}
-
-/**
- * Create a dependency-injected Cast receiver coordinator backed by the pure FSM reducer.
- * @param deps - Injected Cast runtime, DOM renderer, optional subtitle renderer, WebSocket/rAF/font hooks, version, clock, and fetch.
- * @returns Frozen ReceiverController handle with deterministic shutdown() and dispose().
- */
-export function createReceiver(deps: ReceiverDependencies): ReceiverController {
-    const nowMs = deps.nowMs ?? ((): number => Date.now());
-    const reduce = deps.reduce ?? reduceReceiver;
-    let capabilities: DeviceCapabilitiesSnapshot = probeDeviceCapabilities(
-        deps.castRuntime.canDisplayType,
-        deps.castRuntime.getRawDeviceCapabilities()
-    );
-    const baseBitrateResolver = createBitrateResolver(
-        (): number => capabilities.maxDefaultBitrate,
-        nowMs
-    );
-    const subtitleRenderer =
-        deps.subtitleRenderer ??
-        createCanvasSubtitleRenderer(deps.renderer.getSubtitleCanvas(), {
-            cancelAnimationFrame: deps.cancelAnimationFrame,
-            requestAnimationFrame: deps.requestAnimationFrame
+    /**
+     * Construct a ReceiverController wired to all injected ports and subsystems.
+     * @param deps - Injected Cast runtime, DOM renderer, optional subtitle renderer, storage, clock, and fetch.
+     */
+    public constructor(deps: ReceiverDependencies) {
+        this.deps = deps;
+        this.nowMs = deps.nowMs ?? ((): number => Date.now());
+        this.reduce = deps.reduce ?? reduceReceiver;
+        this.breadcrumbStorage = resolveBreadcrumbStorage({
+            ...(deps.fallbackBreadcrumbStorage !== undefined
+                ? { fallback: deps.fallbackBreadcrumbStorage }
+                : {}),
+            ...(deps.breadcrumbStorage !== undefined
+                ? { primary: deps.breadcrumbStorage }
+                : {})
         });
-
-    const overlayTimers = new Map<
-        OverlayTimerId,
-        ReturnType<typeof setTimeout>
-    >();
-    let activeLoadAbort: AbortController | null = null;
-    let apiClient: JellyfinClient | null = null;
-    let disposed = false;
-    let errorCountdownTimer: ReturnType<typeof setInterval> | null = null;
-    let lastCastAppStatusText: string | null = null;
-    let lastTranscoderCheckInMs = 0;
-    let pausedProgressTimer: ReturnType<typeof setInterval> | null = null;
-    let photoPrefetchController: AbortController | null = null;
-    let shutdownDispatched = false;
-    let sleepTimerHandle: ReturnType<typeof setTimeout> | null = null;
-    let stallWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
-    let state: ReceiverState = Object.freeze({
-        ...createInitialState('starting'),
-        breadcrumbs: readPersistedBreadcrumbs()
-    });
-    let lastVttStyleSignature = serializeVttStyleSignature(
-        resolveActiveVttStyle(state)
-    );
-    let syncPlayTimer: ReturnType<typeof setTimeout> | null = null;
-    let transcoderPingTimer: ReturnType<typeof setInterval> | null = null;
-    let unbindCast: (() => void) | null = null;
-
-    const bitrateResolver: BitrateResolver = Object.freeze({
-        resolve: async (params: BitrateResolveParams): Promise<number> => {
-            const bitrate = await baseBitrateResolver.resolve(params);
-
-            if (!disposed) {
-                const activeCap = getEffectiveMaxBitrateOverride();
-                const hint =
-                    activeCap !== null ? Math.min(bitrate, activeCap) : bitrate;
-
-                deps.castRuntime.setStreamingBandwidthHint(hint);
-            }
-
-            return bitrate;
-        }
-    });
-
-    /**
-     * Compute the effective playback timestamp in seconds including server-side seek offsets.
-     * @returns Effective media playback position in seconds.
-     */
-    function getEffectiveTimeSec(): number {
-        return ticksToSeconds(
-            computePositionTicks(
-                state.session,
-                deps.castRuntime.getCurrentTimeSec()
-            )
-        );
-    }
-
-    /**
-     * Compute the effective client subtitle render timestamp in seconds with live subtitleOffsetMs applied.
-     * @returns Non-negative subtitle render timestamp in seconds.
-     */
-    function getSubtitleTimeSec(): number {
-        return Math.max(
-            0,
-            getEffectiveTimeSec() + state.subtitleOffsetMs / 1_000
-        );
-    }
-
-    /**
-     * Return the active MediaSource's MediaStreams list, or an empty array when unavailable.
-     * @returns Active MediaStream entries.
-     */
-    function getSessionMediaStreams(): readonly MediaStream[] {
-        return state.session.mediaSource?.MediaStreams ?? [];
-    }
-
-    /**
-     * Derive effective DeviceProfile capability overrides from active recovery downgrades and user preferences.
-     * @returns Frozen effective CapabilityOverrides.
-     */
-    function getEffectiveCapabilityOverrides(): CapabilityOverrides {
-        const prefs = state.preferences;
-
-        return mergeCapabilityOverrides(state.recovery.overrides, {
-            disableDolbyVision: prefs.disableDolbyVision,
-            disableHevc: prefs.disableHevc,
-            enableAssSubtitles:
-                prefs.enableClientSubtitles && prefs.enableAssSubtitles,
-            enableClientSubtitles: prefs.enableClientSubtitles,
-            enableHdr: prefs.enableHdr,
-            enablePgsSubtitles:
-                prefs.enableClientSubtitles && prefs.enablePgsSubtitles,
-            enableSurroundSound: prefs.enableSurroundSound,
-            forceStereoDownmix: prefs.forceStereoDownmix,
-            maxResolutionCap: prefs.maxResolutionCap
-        });
-    }
-
-    /**
-     * Resolve effective max bitrate override, prioritizing sender override over user DisplayPreferences cap.
-     * @returns Bitrate cap in bits per second, or null when uncapped.
-     */
-    function getEffectiveMaxBitrateOverride(): number | null {
-        return state.maxBitrateOverride ?? state.preferences.maxBitrateCap;
-    }
-
-    /**
-     * Forward Cast device UI input capabilities to the DOM renderer when supported.
-     * @param uiCaps - Device input/UI capabilities snapshot.
-     */
-    function applyDeviceUiCapabilities(uiCaps: CastDeviceUiCapabilities): void {
-        deps.renderer.setDeviceUiCapabilities?.(uiCaps);
-    }
-
-    /**
-     * Cancel and remove a single scheduled overlay timer by identifier.
-     * @param timerId - OverlayTimerId to cancel.
-     */
-    function cancelOverlayTimer(timerId: OverlayTimerId): void {
-        const existing = overlayTimers.get(timerId);
-
-        if (existing !== undefined) {
-            clearTimeout(existing);
-            overlayTimers.delete(timerId);
-        }
-    }
-
-    /**
-     * Cancel and remove every active overlay timer during disposal or shutdown.
-     */
-    function clearAllOverlayTimers(): void {
-        for (const timer of overlayTimers.values()) {
-            clearTimeout(timer);
-        }
-
-        overlayTimers.clear();
-    }
-
-    /**
-     * Schedule (or replace) a one-shot overlay timer dispatching its corresponding lifecycle event when it fires.
-     * @param timerId - OverlayTimerId identifying the timer slot.
-     * @param delayMs - Delay in milliseconds before firing.
-     */
-    function scheduleOverlayTimer(
-        timerId: OverlayTimerId,
-        delayMs: number
-    ): void {
-        cancelOverlayTimer(timerId);
-
-        const safeDelayMs = Math.max(0, delayMs);
-        const handle = setTimeout(() => {
-            overlayTimers.delete(timerId);
-
-            switch (timerId) {
-                case 'error_return':
-                    dispatch({ type: 'ErrorScreenExpired' });
-                    break;
-                case 'network_retry':
-                    dispatch({ type: 'NetworkRetryTriggered' });
-                    break;
-                case 'photo_slide':
-                    dispatch({ type: 'PhotoAdvanceRequested' });
-                    break;
-                default:
-                    dispatch({ type: 'OverlayTimerExpired' });
-                    break;
-            }
-        }, safeDelayMs);
-
-        overlayTimers.set(timerId, handle);
-    }
-
-    /**
-     * Clear any armed sleep timer timeout handle.
-     */
-    function clearSleepTimer(): void {
-        if (sleepTimerHandle !== null) {
-            clearTimeout(sleepTimerHandle);
-            sleepTimerHandle = null;
-        }
-    }
-
-    /**
-     * Schedule a one-shot sleep timer dispatching SleepTimerExpired when elapsed.
-     * @param delayMs - Delay in milliseconds before stopping playback.
-     */
-    function scheduleSleepTimer(delayMs: number): void {
-        clearSleepTimer();
-
-        const safeDelayMs = Math.max(0, delayMs);
-
-        sleepTimerHandle = setTimeout(() => {
-            sleepTimerHandle = null;
-            dispatch({ type: 'SleepTimerExpired' });
-        }, safeDelayMs);
-    }
-
-    /**
-     * Forward deduplicated Cast application status text updates to connected senders.
-     * @param statusText - Human-readable Cast application status text.
-     */
-    function updateCastApplicationState(statusText: string): void {
-        if (statusText === lastCastAppStatusText) {
-            return;
-        }
-
-        lastCastAppStatusText = statusText;
-        deps.castRuntime.setApplicationState?.(statusText);
-    }
-
-    /**
-     * Render the current ReceiverState using the latest wall-clock timestamp.
-     */
-    function renderCurrent(): void {
-        const viewModel = deriveViewModel(state, nowMs());
-
-        deps.renderer.render(viewModel);
-        updateCastApplicationState(viewModel.castAppStatusText);
-    }
-
-    /**
-     * Stop the 1-second live error-screen countdown ticker when active.
-     */
-    function clearErrorCountdownTimer(): void {
-        if (errorCountdownTimer !== null) {
-            clearInterval(errorCountdownTimer);
-            errorCountdownTimer = null;
-        }
-    }
-
-    /**
-     * Start an idempotent 1-second live countdown render ticker while a recovery error deadline is active.
-     */
-    function startErrorCountdownTimer(): void {
-        if (errorCountdownTimer !== null) {
-            return;
-        }
-
-        errorCountdownTimer = setInterval(() => {
-            renderCurrent();
-        }, ERROR_COUNTDOWN_TICK_MS);
-    }
-
-    /**
-     * Abort and clear any in-flight photo image preload.
-     */
-    function cancelPhotoPrefetch(): void {
-        photoPrefetchController?.abort();
-        photoPrefetchController = null;
-    }
-
-    /**
-     * Preload a photo URL with AbortSignal cancellation, dispatching PhotoLoaded on success or PlaybackResolutionFailed on load failure for the active loading photo.
-     * @param url - Photo image URL to preload.
-     * @param expectedItemId - Active loading photo item ID, or null for silent background next-slide prefetch.
-     */
-    function prefetchPhotoUrl(
-        url: string,
-        expectedItemId: string | null
-    ): void {
-        cancelPhotoPrefetch();
-
-        const controller = new AbortController();
-
-        photoPrefetchController = controller;
-
-        void (async (): Promise<void> => {
-            let loadedUrl: string | null;
-
-            try {
-                loadedUrl = await deps.renderer.preloadImage(
-                    url,
-                    controller.signal
-                );
-            } catch {
-                loadedUrl = null;
-            }
-
-            if (photoPrefetchController === controller) {
-                photoPrefetchController = null;
-            }
-
-            if (
-                disposed ||
-                controller.signal.aborted ||
-                expectedItemId === null
-            ) {
-                return;
-            }
-
-            if (
-                state.phase !== 'loading' ||
-                state.session.itemId !== expectedItemId
-            ) {
-                return;
-            }
-
-            if (loadedUrl !== null) {
-                dispatch({
-                    itemId: expectedItemId,
-                    type: 'PhotoLoaded'
-                });
-
-                return;
-            }
-
-            dispatch({
-                errorCode: 'PhotoLoadFailed',
-                generation: state.loadGeneration,
-                httpStatus: 404,
-                isConnectionError: false,
-                type: 'PlaybackResolutionFailed'
-            });
-        })();
-    }
-
-    /**
-     * Re-probe CAF device capabilities after EventType.READY once HDMI EDID has settled.
-     */
-    function refreshCapabilities(): void {
-        capabilities = probeDeviceCapabilities(
+        this.capabilities = probeDeviceCapabilities(
             deps.castRuntime.canDisplayType,
             deps.castRuntime.getRawDeviceCapabilities()
         );
-        deps.renderer.setDisplaySupported(capabilities.displaySupported);
-    }
-
-    const overlayResolver = createOverlayResolver({
-        dispatch: (event): void => {
-            dispatch(event);
-        },
-        getAmbientFeedSource: (): AmbientFeedSource =>
-            state.preferences.ambientFeedSource,
-        getAmbientRotationMs: (): number =>
-            state.preferences.ambientRotationSec * 1_000,
-        getClient: (): JellyfinClient | null => ensureApiClient(),
-        getClock24h: (): boolean => state.preferences.ambientClock24h,
-        getDisplaySupported: (): boolean => capabilities.displaySupported,
-        getLocale: (): string => state.locale,
-        isDisposed: (): boolean => disposed,
-        isIdle: (): boolean => state.phase === 'idle',
-        nowMs,
-        onDetailsFailed: (itemId: string): void => {
-            dispatch({ itemId, type: 'DetailsLoadFailed' });
-        },
-        preloadImage: deps.renderer.preloadImage,
-        shouldRotateFanart: (): boolean =>
-            state.preferences.showAmbientFanart &&
-            state.overlayIntent === 'waiting',
-        shouldUpdateClock: (): boolean =>
-            state.phase === 'idle' ||
-            state.phase === 'paused' ||
-            isAudioOrAudiobook(state.session.item)
-    });
-
-    const mediaEnricher = createMediaEnricher({
-        bitrateResolver,
-        dispatch: (event): void => {
-            dispatch(event);
-        },
-        getCapabilities: (): DeviceCapabilitiesSnapshot => capabilities,
-        getCapabilityOverrides: (): CapabilityOverrides =>
-            getEffectiveCapabilityOverrides(),
-        getClient: (): JellyfinClient | null => ensureApiClient(),
-        getCurrentTimeSec: (): number => deps.castRuntime.getCurrentTimeSec(),
-        getEffectiveTimeSec: getSubtitleTimeSec,
-        getMaxBitrateOverride: (): number | null =>
-            getEffectiveMaxBitrateOverride(),
-        isDisposed: (): boolean => disposed,
-        registerFontFace: deps.registerFontFace,
-        subtitleRenderer
-    });
-
-    /**
-     * Clear any pending scheduled SyncPlay command timer.
-     */
-    function clearSyncPlayTimer(): void {
-        if (syncPlayTimer !== null) {
-            clearTimeout(syncPlayTimer);
-            syncPlayTimer = null;
-        }
+        this.state = Object.freeze({
+            ...createInitialState('starting'),
+            breadcrumbs: loadPersistedBreadcrumbs(this.breadcrumbStorage)
+        });
+        this.lastVttStyleSignature = serializeVttStyleSignature(
+            resolveActiveVttStyle(this.state)
+        );
+        this.subtitleRenderer = this.createSubtitleRenderer(deps);
+        this.bitrateResolver = this.createHintingBitrateResolver();
+        this.timers = new ReceiverTimerManager({
+            dispatch: this.dispatch,
+            getClient: this.ensureApiClient,
+            getCurrentTimeSec: (): number =>
+                this.deps.castRuntime.getCurrentTimeSec(),
+            getState: this.getState,
+            nowMs: this.nowMs,
+            renderCurrent: this.renderCurrent
+        });
+        this.overlayResolver = this.createOverlayResolverInstance(deps);
+        this.mediaEnricher = this.createMediaEnricherInstance(deps);
+        this.wsRouter = new WsCommandRouter({
+            castRuntime: deps.castRuntime,
+            dispatch: this.dispatch,
+            getState: this.getState,
+            nowMs: this.nowMs
+        });
+        this.jellyfinWs = createJellyfinWebSocket({
+            ...(deps.createWebSocket !== undefined
+                ? { createWebSocket: deps.createWebSocket }
+                : {}),
+            handlers: this.wsRouter.buildHandlers()
+        });
+        this.effectExecutor = this.createEffectExecutorInstance(deps);
     }
 
     /**
-     * Dispatch a Jellyfin WebSocket Playstate remote-control command.
-     * @param data - Incoming PlaystateRequestData payload.
+     * Return the latest immutable ReceiverState snapshot.
+     * @returns Current ReceiverState.
      */
-    function handleWebSocketPlaystate(data: PlaystateRequestData): void {
-        switch (data.Command) {
-            case 'Stop':
-                dispatch({ fromNativeCaf: false, type: 'StopRequested' });
-                break;
-            case 'Pause':
-                dispatch({ type: 'PauseRequested' });
-                break;
-            case 'Unpause':
-                dispatch({ type: 'UnpauseRequested' });
-                break;
-            case 'PlayPause':
-                dispatch({ type: 'PlayPauseRequested' });
-                break;
-            case 'NextTrack':
-                dispatch({ type: 'NextTrackRequested' });
-                break;
-            case 'PreviousTrack':
-                dispatch({ type: 'PreviousTrackRequested' });
-                break;
-            case 'Seek':
-                if (
-                    typeof data.SeekPositionTicks === 'number' &&
-                    Number.isFinite(data.SeekPositionTicks)
-                ) {
-                    dispatch({
-                        currentMediaTimeSec:
-                            deps.castRuntime.getCurrentTimeSec(),
-                        positionTicks: Math.max(0, data.SeekPositionTicks),
-                        type: 'SeekRequested'
-                    });
-                }
-
-                break;
-            case 'Rewind': {
-                const currentMediaTimeSec =
-                    deps.castRuntime.getCurrentTimeSec();
-                const currentTicks = computePositionTicks(
-                    state.session,
-                    currentMediaTimeSec
-                );
-
-                dispatch({
-                    currentMediaTimeSec,
-                    positionTicks: Math.max(0, currentTicks - SEEK_STEP_TICKS),
-                    type: 'SeekRequested'
-                });
-                break;
-            }
-            case 'FastForward': {
-                const currentMediaTimeSec =
-                    deps.castRuntime.getCurrentTimeSec();
-                const currentTicks = computePositionTicks(
-                    state.session,
-                    currentMediaTimeSec
-                );
-
-                dispatch({
-                    currentMediaTimeSec,
-                    positionTicks: currentTicks + SEEK_STEP_TICKS,
-                    type: 'SeekRequested'
-                });
-                break;
-            }
-            default:
-                break;
-        }
-    }
+    public readonly getState = (): ReceiverState => this.state;
 
     /**
-     * Dispatch a Jellyfin WebSocket Play remote-control command.
-     * @param data - Incoming PlayRequestData payload.
+     * Enqueue and drain ReceiverEvents in strict FIFO order so synchronous re-entrant dispatches
+     * from side effects execute only after the active transition and effect pass finish cleanly.
+     * @param event - ReceiverEvent to apply.
      */
-    function handleWebSocketPlay(data: PlayRequestData): void {
-        const rawItemIds: unknown = data.ItemIds;
-        const items = Array.isArray(rawItemIds)
-            ? rawItemIds
-                  .filter(
-                      (entry): entry is string =>
-                          typeof entry === 'string' && entry.trim().length > 0
-                  )
-                  .map((Id) => Object.freeze({ Id }))
-            : [];
-        const [firstItem] = items;
-
-        if (!firstItem) {
+    public readonly dispatch = (event: ReceiverEvent): void => {
+        if (this.isDisposed()) {
             return;
         }
 
-        const audioStreamIndex = readFiniteNumber(data.AudioStreamIndex);
-        const mediaSourceId = readNonEmptyString(data.MediaSourceId);
-        const startIndex = readFiniteNumber(data.StartIndex);
-        const startPositionTicks = readFiniteNumber(data.StartPositionTicks);
-        const subtitleStreamIndex = readFiniteNumber(data.SubtitleStreamIndex);
+        this.eventQueue.push(event);
 
-        const options: PlayOptions = Object.freeze({
-            ...(audioStreamIndex !== undefined ? { audioStreamIndex } : {}),
-            items: Object.freeze(items),
-            ...(mediaSourceId !== undefined ? { mediaSourceId } : {}),
-            ...(startIndex !== undefined ? { startIndex } : {}),
-            ...(startPositionTicks !== undefined ? { startPositionTicks } : {}),
-            ...(subtitleStreamIndex !== undefined
-                ? { subtitleStreamIndex }
+        if (this.isDispatching) {
+            return;
+        }
+
+        this.isDispatching = true;
+
+        try {
+            while (!this.isDisposed()) {
+                const nextEvent = this.eventQueue.shift();
+
+                if (nextEvent === undefined) {
+                    break;
+                }
+
+                this.processSingleEvent(nextEvent);
+            }
+        } finally {
+            this.isDispatching = false;
+
+            if (this.isDisposed()) {
+                this.eventQueue.length = 0;
+            }
+        }
+    };
+
+    /**
+     * Bind all Cast listeners, interceptors, and message adapters, start ambient clock, then start CAF.
+     */
+    public readonly start = (): void => {
+        if (this.disposed || this.unbindCast !== null) {
+            return;
+        }
+
+        const initialUiCaps = this.deps.castRuntime.getDeviceUiCapabilities?.();
+
+        if (initialUiCaps !== undefined) {
+            this.applyDeviceUiCapabilities(initialUiCaps);
+        }
+
+        this.renderCurrent();
+        this.overlayResolver.startClock();
+        this.unbindCast = bindCastRuntime({
+            castRuntime: this.deps.castRuntime,
+            clientVersion: this.deps.clientVersion,
+            dispatch: this.dispatch,
+            getState: this.getState,
+            nowMs: this.nowMs,
+            onDeviceUiCapabilities: this.applyDeviceUiCapabilities,
+            onReady: (): void => {
+                this.refreshCapabilities();
+                this.overlayResolver.startClock();
+                this.renderCurrent();
+            },
+            onShutdown: (): void => {
+                this.shutdownDispatched = true;
+                this.disposeInternal(true);
+            }
+        });
+        this.deps.castRuntime.start();
+    };
+
+    /**
+     * Dispatch ShutdownRequested once so active transcodes flush with keepalive, then dispose while preserving the shutdown curtain.
+     */
+    public readonly shutdown = (): void => {
+        if (this.disposed || this.shutdownDispatched) {
+            return;
+        }
+
+        this.shutdownDispatched = true;
+        this.dispatch({
+            currentMediaTimeSec: this.deps.castRuntime.getCurrentTimeSec(),
+            type: 'ShutdownRequested'
+        });
+        this.disposeInternal(true);
+    };
+
+    /**
+     * Tear down every listener, interceptor, timer, WebSocket, subtitle renderer, and AbortController cleanly and idempotently.
+     */
+    public readonly dispose = (): void => {
+        this.disposeInternal(false);
+    };
+
+    /**
+     * Read disposal state through a method boundary so re-entrant shutdown transitions remain visible to control flow.
+     * @returns True once disposed.
+     */
+    private readonly isDisposed = (): boolean => this.disposed;
+
+    /**
+     * Create or return the injected CanvasSubtitleRenderer.
+     * @param deps - Receiver dependencies.
+     * @returns CanvasSubtitleRenderer instance.
+     */
+    private createSubtitleRenderer(
+        deps: ReceiverDependencies
+    ): CanvasSubtitleRenderer {
+        if (deps.subtitleRenderer !== undefined) {
+            return deps.subtitleRenderer;
+        }
+
+        return createCanvasSubtitleRenderer(deps.renderer.getSubtitleCanvas(), {
+            ...(deps.cancelAnimationFrame !== undefined
+                ? { cancelAnimationFrame: deps.cancelAnimationFrame }
+                : {}),
+            ...(deps.requestAnimationFrame !== undefined
+                ? { requestAnimationFrame: deps.requestAnimationFrame }
                 : {})
         });
-
-        switch (data.PlayCommand) {
-            case 'PlayNow':
-            case 'PlayNext':
-            case 'PlayLast':
-                dispatch({
-                    mode: data.PlayCommand,
-                    options,
-                    type: 'PlayRequested'
-                });
-                break;
-            case 'PlayShuffle':
-                dispatch({
-                    item: firstItem,
-                    options,
-                    type: 'ShuffleRequested'
-                });
-                break;
-            case 'PlayInstantMix':
-                dispatch({
-                    item: firstItem,
-                    options,
-                    type: 'InstantMixRequested'
-                });
-                break;
-            default:
-                break;
-        }
     }
 
     /**
-     * Validate and dispatch a sleep timer update from either direct GeneralCommand or SendString tunneling.
-     * @param rawMode - Candidate sleep timer mode ('off' | 'minutes' | 'end_of_item').
-     * @param rawMinutes - Optional numeric or numeric-string duration in minutes.
+     * Wrap createBitrateResolver so measured bitrates automatically update CAF's streaming bandwidth hint.
+     * @returns Frozen BitrateResolver.
      */
-    function dispatchSleepTimerCommand(
-        rawMode: unknown,
-        rawMinutes: unknown
-    ): void {
-        if (
-            rawMode === 'end_of_item' ||
-            rawMode === 'minutes' ||
-            rawMode === 'off'
-        ) {
-            const minutes = parseIntegerArg(rawMinutes);
-
-            dispatch({
-                ...(minutes !== undefined ? { minutes } : {}),
-                mode: rawMode,
-                type: 'SleepTimerRequested'
-            });
-        }
-    }
-
-    /**
-     * Validate and dispatch a subtitle timing offset update from either direct GeneralCommand or SendString tunneling.
-     * @param rawOffsetMs - Optional absolute subtitle offset in milliseconds (number or numeric string).
-     * @param rawDeltaMs - Optional relative subtitle offset delta in milliseconds (number or numeric string).
-     */
-    function dispatchSubtitleOffsetCommand(
-        rawOffsetMs: unknown,
-        rawDeltaMs: unknown
-    ): void {
-        const deltaMs = parseFiniteNumberArg(rawDeltaMs);
-        const offsetMs = parseFiniteNumberArg(rawOffsetMs);
-
-        if (deltaMs === undefined && offsetMs === undefined) {
-            return;
-        }
-
-        dispatch({
-            ...(deltaMs !== undefined ? { deltaMs } : {}),
-            ...(offsetMs !== undefined ? { offsetMs } : {}),
-            type: 'SetSubtitleOffsetRequested'
-        });
-    }
-
-    /**
-     * Validate and dispatch a preferences preview patch from either direct GeneralCommand or SendString tunneling.
-     * @param rawPatch - Candidate JSON string or plain object preferences patch.
-     */
-    function dispatchPreviewPreferencesCommand(rawPatch: unknown): void {
-        const patch = parsePreviewPreferencesPatch(rawPatch);
-
-        if (patch !== null) {
-            dispatch({
-                patch,
-                type: 'PreviewPreferencesRequested'
-            });
-        }
-    }
-
-    /**
-     * Dispatch a Jellyfin WebSocket GeneralCommand remote-control action.
-     * @param data - Incoming GeneralCommandData payload.
-     */
-    function handleWebSocketGeneralCommand(data: GeneralCommandData): void {
-        const rawArgs: unknown = data.Arguments;
-        const args = isRecord(rawArgs) ? rawArgs : undefined;
-
-        switch (data.Name) {
-            case 'SetAudioStreamIndex': {
-                const index = parseIntegerArg(args?.['Index']);
-
-                if (index !== undefined) {
-                    const audioStream = getStreamByIndex(
-                        getSessionMediaStreams(),
-                        'Audio',
-                        index
-                    );
-                    const inPlaceTrackId =
-                        state.session.playMethod !== 'Transcode'
-                            ? deps.castRuntime.findInPlaceAudioTrackId(
-                                  index,
-                                  audioStream?.Language
-                              )
-                            : undefined;
-
-                    dispatch({
-                        currentMediaTimeSec:
-                            deps.castRuntime.getCurrentTimeSec(),
-                        index,
-                        ...(inPlaceTrackId !== undefined
-                            ? { inPlaceTrackId }
-                            : {}),
-                        type: 'SetAudioStreamIndexRequested'
-                    });
-                }
-
-                break;
-            }
-            case 'SetSubtitleStreamIndex': {
-                const index = parseIntegerArg(args?.['Index']);
-
-                if (index !== undefined) {
-                    dispatch({
-                        currentMediaTimeSec:
-                            deps.castRuntime.getCurrentTimeSec(),
-                        index,
-                        type: 'SetSubtitleStreamIndexRequested'
-                    });
-                }
-
-                break;
-            }
-            case 'SetRepeatMode': {
-                const rawMode = args?.['RepeatMode'];
-                const repeatMode: RepeatMode =
-                    rawMode === 'RepeatAll' || rawMode === 'RepeatOne'
-                        ? rawMode
-                        : 'RepeatNone';
-
-                dispatch({
-                    currentMediaTimeSec: deps.castRuntime.getCurrentTimeSec(),
-                    repeatMode,
-                    type: 'SetRepeatModeRequested'
-                });
-                break;
-            }
-            case 'SetShuffleQueue':
-                dispatch({ type: 'ShuffleQueueRequested' });
-                break;
-            case 'ReloadPreferences':
-                dispatch({ type: 'ReloadPreferencesRequested' });
-                break;
-            case 'ToggleStats':
-                dispatch({ type: 'ToggleStatsRequested' });
-                break;
-            case 'SetSleepTimer':
-                dispatchSleepTimerCommand(args?.['mode'], args?.['minutes']);
-                break;
-            case 'SetSubtitleOffset':
-                dispatchSubtitleOffsetCommand(
-                    args?.['offsetMs'],
-                    args?.['deltaMs']
-                );
-                break;
-            case 'PreviewPreferences':
-                dispatchPreviewPreferencesCommand(args?.['patch']);
-                break;
-            case 'SendString': {
-                const rawString = args?.['String'];
-
-                if (
-                    typeof rawString !== 'string' ||
-                    rawString.length === 0 ||
-                    rawString.length > MAX_SEND_STRING_LENGTH
-                ) {
-                    break;
-                }
-
-                let parsed: unknown;
-
-                try {
-                    parsed = JSON.parse(rawString);
-                } catch {
-                    break;
-                }
-
-                if (!isRecord(parsed)) {
-                    break;
-                }
-
-                const tinkerNorthCommand = parsed['tinkernorth'];
-
-                if (typeof tinkerNorthCommand !== 'string') {
-                    break;
-                }
-
-                switch (tinkerNorthCommand) {
-                    case 'ReloadPreferences':
-                        dispatch({ type: 'ReloadPreferencesRequested' });
-                        break;
-                    case 'PreviewPreferences':
-                        dispatchPreviewPreferencesCommand(parsed['patch']);
-                        break;
-                    case 'SetSleepTimer':
-                        dispatchSleepTimerCommand(
-                            parsed['mode'],
-                            parsed['minutes']
-                        );
-                        break;
-                    case 'SetSubtitleOffset':
-                        dispatchSubtitleOffsetCommand(
-                            parsed['offsetMs'],
-                            parsed['deltaMs']
-                        );
-                        break;
-                    default:
-                        break;
-                }
-
-                break;
-            }
-            default:
-                break;
-        }
-    }
-
-    /**
-     * Execute a parsed SyncPlay command immediately against the receiver FSM.
-     * @param data - Incoming SyncPlayCommandData payload.
-     */
-    function executeSyncPlayCommand(data: SyncPlayCommandData): void {
-        const rawPositionTicks = readFiniteNumber(data.PositionTicks);
-        const positionTicks =
-            rawPositionTicks !== undefined
-                ? Math.max(0, rawPositionTicks)
-                : null;
-
-        switch (data.Command) {
-            case 'Pause':
-                dispatch({ type: 'PauseRequested' });
-                break;
-            case 'Unpause':
-                if (positionTicks !== null) {
-                    dispatch({
-                        currentMediaTimeSec:
-                            deps.castRuntime.getCurrentTimeSec(),
-                        positionTicks,
-                        type: 'SeekRequested'
-                    });
-                }
-
-                dispatch({ type: 'UnpauseRequested' });
-                break;
-            case 'Stop':
-                dispatch({ fromNativeCaf: false, type: 'StopRequested' });
-                break;
-            case 'Seek':
-                if (positionTicks !== null) {
-                    dispatch({
-                        currentMediaTimeSec:
-                            deps.castRuntime.getCurrentTimeSec(),
-                        positionTicks,
-                        type: 'SeekRequested'
-                    });
-                }
-
-                break;
-            default:
-                break;
-        }
-    }
-
-    /**
-     * Schedule or immediately execute a SyncPlay playback directive honoring its When timestamp.
-     * @param data - Incoming SyncPlayCommandData payload.
-     */
-    function handleWebSocketSyncPlayCommand(data: SyncPlayCommandData): void {
-        clearSyncPlayTimer();
-
-        const rawWhen: unknown = data.When;
-        const whenMs =
-            typeof rawWhen === 'string' ? Date.parse(rawWhen) : Number.NaN;
-        const currentNowMs = nowMs();
-        const rawDelayMs = Number.isFinite(whenMs) ? whenMs - currentNowMs : 0;
-
-        if (rawDelayMs > 0) {
-            const delayMs = Math.min(MAX_SYNC_PLAY_DELAY_MS, rawDelayMs);
-
-            if (delayMs > SYNC_PLAY_PENDING_THRESHOLD_MS) {
-                const pendingAction = resolveSyncPlayPendingAction(
-                    data.Command
-                );
-
-                if (pendingAction !== null) {
-                    dispatch({
-                        action: pendingAction,
-                        type: 'SyncPlayCommandPending',
-                        untilMs: currentNowMs + delayMs
-                    });
-                }
-            }
-
-            syncPlayTimer = setTimeout(() => {
-                syncPlayTimer = null;
-                executeSyncPlayCommand(data);
-            }, delayMs);
-
-            return;
-        }
-
-        executeSyncPlayCommand(data);
-    }
-
-    /**
-     * Track SyncPlay group membership and state updates broadcast over the Jellyfin WebSocket.
-     * @param data - Incoming SyncPlayGroupUpdateData payload.
-     */
-    function handleWebSocketSyncPlayGroupUpdate(
-        data: SyncPlayGroupUpdateData
-    ): void {
-        if (data.Type === 'GroupLeft' || data.Type === 'NotInGroup') {
-            dispatch({
-                groupId: null,
-                type: 'SyncPlayStateChanged'
-            });
-
-            return;
-        }
-
-        const rawGroupId: unknown = data.GroupId;
-        const incomingGroupId =
-            typeof rawGroupId === 'string' && rawGroupId.length > 0
-                ? rawGroupId
-                : null;
-        const payload = isRecord(data.Data) ? data.Data : undefined;
-        const groupName = readNonEmptyString(payload?.['GroupName']);
-        const groupState = parseSyncPlayGroupStatus(payload?.['State']);
-        const participants = parseSyncPlayParticipants(
-            payload?.['Participants']
+    private createHintingBitrateResolver(): BitrateResolver {
+        const baseBitrateResolver = createBitrateResolver(
+            (): number => this.capabilities.maxDefaultBitrate,
+            this.nowMs
         );
-        const targetGroupId =
-            data.Type === 'GroupJoined'
-                ? incomingGroupId
-                : data.Type === 'StateUpdate'
-                  ? (incomingGroupId ?? state.syncPlayGroupId)
-                  : null;
 
-        if (targetGroupId === null) {
-            return;
-        }
+        return Object.freeze({
+            resolve: async (params: BitrateResolveParams): Promise<number> => {
+                const bitrate = await baseBitrateResolver.resolve(params);
 
-        dispatch({
-            groupId: targetGroupId,
-            ...(groupName !== undefined ? { groupName } : {}),
-            ...(groupState !== undefined ? { groupState } : {}),
-            ...(participants !== undefined ? { participants } : {}),
-            type: 'SyncPlayStateChanged'
+                if (!this.disposed) {
+                    const activeCap = this.getEffectiveMaxBitrateOverride();
+                    const hint =
+                        activeCap !== null
+                            ? Math.min(bitrate, activeCap)
+                            : bitrate;
+
+                    this.deps.castRuntime.setStreamingBandwidthHint(hint);
+                }
+
+                return bitrate;
+            }
         });
     }
 
-    const jellyfinWs = createJellyfinWebSocket({
-        createWebSocket: deps.createWebSocket,
-        handlers: {
-            onGeneralCommand: handleWebSocketGeneralCommand,
-            onPlay: handleWebSocketPlay,
-            onPlaystate: handleWebSocketPlaystate,
-            onStatusChange: (status, attempt): void => {
-                dispatch({
-                    attempt,
-                    status,
-                    type: 'WebSocketStatusChanged'
-                });
+    /**
+     * Construct the OverlayResolver bound to receiver state and renderer preloader.
+     * @param deps - Receiver dependencies.
+     * @returns OverlayResolver instance.
+     */
+    private createOverlayResolverInstance(
+        deps: ReceiverDependencies
+    ): OverlayResolver {
+        return createOverlayResolver({
+            dispatch: this.dispatch,
+            getAmbientFeedSource: (): AmbientFeedSource =>
+                this.state.preferences.ambientFeedSource,
+            getAmbientRotationMs: (): number =>
+                this.state.preferences.ambientRotationSec * 1_000,
+            getClient: this.ensureApiClient,
+            getClock24h: (): boolean => this.state.preferences.ambientClock24h,
+            getDisplaySupported: (): boolean =>
+                this.capabilities.displaySupported,
+            getLocale: (): string => this.state.locale,
+            isDisposed: this.isDisposed,
+            isIdle: (): boolean => this.state.phase === 'idle',
+            nowMs: this.nowMs,
+            onDetailsFailed: (itemId: string): void => {
+                this.dispatch({ itemId, type: 'DetailsLoadFailed' });
             },
-            onSyncPlayCommand: handleWebSocketSyncPlayCommand,
-            onSyncPlayGroupUpdate: handleWebSocketSyncPlayGroupUpdate
-        }
-    });
-
-    /**
-     * Cancel and replace the active media-load AbortController.
-     * @returns Fresh AbortSignal for the new load generation.
-     */
-    function resetLoadAbort(): AbortSignal {
-        activeLoadAbort?.abort();
-        activeLoadAbort = new AbortController();
-
-        return activeLoadAbort.signal;
+            preloadImage: deps.renderer.preloadImage,
+            shouldRotateFanart: (): boolean =>
+                this.state.preferences.showAmbientFanart &&
+                this.state.overlayIntent === 'waiting',
+            shouldUpdateClock: (): boolean =>
+                this.state.phase === 'idle' ||
+                this.state.phase === 'paused' ||
+                isAudioOrAudiobook(this.state.session.item)
+        });
     }
 
     /**
-     * Clear any armed buffering stall watchdog timeout.
+     * Construct the MediaEnricher bound to receiver state and subtitle renderer.
+     * @param deps - Receiver dependencies.
+     * @returns MediaEnricher instance.
      */
-    function clearStallWatchdog(): void {
-        if (stallWatchdogTimer !== null) {
-            clearTimeout(stallWatchdogTimer);
-            stallWatchdogTimer = null;
-        }
+    private createMediaEnricherInstance(
+        deps: ReceiverDependencies
+    ): MediaEnricher {
+        return createMediaEnricher({
+            bitrateResolver: this.bitrateResolver,
+            dispatch: this.dispatch,
+            getCapabilities: (): DeviceCapabilitiesSnapshot =>
+                this.capabilities,
+            getCapabilityOverrides: this.getEffectiveCapabilityOverrides,
+            getClient: this.ensureApiClient,
+            getCurrentTimeSec: (): number =>
+                this.deps.castRuntime.getCurrentTimeSec(),
+            getEffectiveTimeSec: this.getSubtitleTimeSec,
+            getMaxBitrateOverride: this.getEffectiveMaxBitrateOverride,
+            isDisposed: this.isDisposed,
+            ...(deps.registerFontFace !== undefined
+                ? { registerFontFace: deps.registerFontFace }
+                : {}),
+            subtitleRenderer: this.subtitleRenderer
+        });
     }
 
     /**
-     * Arm a one-shot buffering stall watchdog timeout when none is currently pending, using a 30s grace period for initial cold-start or stream-reload transcodes and 15s for DirectPlay or steady-state mid-playback rebuffers.
+     * Construct the ReceiverEffectExecutor wired to all receiver subsystems.
+     * @param deps - Receiver dependencies.
+     * @returns ReceiverEffectExecutor instance.
      */
-    function armStallWatchdog(): void {
-        if (stallWatchdogTimer !== null) {
-            return;
-        }
-
-        const timeoutMs =
-            (!state.hasRenderedFirstFrame || state.session.isChangingStream) &&
-            state.session.playMethod === 'Transcode'
-                ? INITIAL_TRANSCODE_STALL_WATCHDOG_MS
-                : STALL_WATCHDOG_MS;
-
-        stallWatchdogTimer = setTimeout(() => {
-            stallWatchdogTimer = null;
-            dispatch({
-                currentMediaTimeSec: deps.castRuntime.getCurrentTimeSec(),
-                type: 'PlaybackStalled'
-            });
-        }, timeoutMs);
+    private createEffectExecutorInstance(
+        deps: ReceiverDependencies
+    ): ReceiverEffectExecutor {
+        return new ReceiverEffectExecutor({
+            bitrateResolver: this.bitrateResolver,
+            castRuntime: deps.castRuntime,
+            clearSyncPlayTimer: this.wsRouter.clearSyncPlayTimer,
+            dispatch: this.dispatch,
+            ensureApiClient: this.ensureApiClient,
+            getCapabilities: (): DeviceCapabilitiesSnapshot =>
+                this.capabilities,
+            getEffectiveCapabilityOverrides:
+                this.getEffectiveCapabilityOverrides,
+            getEffectiveMaxBitrateOverride: this.getEffectiveMaxBitrateOverride,
+            getState: this.getState,
+            getSubtitleTimeSec: this.getSubtitleTimeSec,
+            isDisposed: this.isDisposed,
+            jellyfinWs: this.jellyfinWs,
+            mediaEnricher: this.mediaEnricher,
+            overlayResolver: this.overlayResolver,
+            renderer: deps.renderer,
+            resolveActiveVttStyle,
+            subtitleRenderer: this.subtitleRenderer,
+            timers: this.timers,
+            updateCastApplicationState: this.updateCastApplicationState
+        });
     }
 
     /**
-     * Stop the periodic paused-session progress heartbeat timer.
-     */
-    function stopPausedProgressTimer(): void {
-        if (pausedProgressTimer !== null) {
-            clearInterval(pausedProgressTimer);
-            pausedProgressTimer = null;
-        }
-    }
-
-    /**
-     * Start a 60-second paused progress heartbeat so Jellyfin SessionManager keeps paused sessions active past its 5-minute sweep.
-     */
-    function startPausedProgressTimer(): void {
-        if (pausedProgressTimer !== null) {
-            return;
-        }
-
-        pausedProgressTimer = setInterval(() => {
-            withApiClient((client) => {
-                const params = buildReportingParams(
-                    state.session,
-                    state.currentMediaTimeSec,
-                    true,
-                    state.volume,
-                    state.repeatMode
-                );
-
-                lastTranscoderCheckInMs = nowMs();
-                void ignoreErrors(client.reportPlaybackProgress(params));
-            });
-        }, PAUSED_PROGRESS_HEARTBEAT_MS);
-    }
-
-    /**
-     * Stop the transcoder keepalive ping interval timer.
-     */
-    function stopTranscoderPingTimer(): void {
-        if (transcoderPingTimer !== null) {
-            clearInterval(transcoderPingTimer);
-            transcoderPingTimer = null;
-        }
-    }
-
-    /**
-     * Ensure an authenticated JellyfinClient matching state.auth is active.
-     * Enforces strict origin and base-path matching for Cast auth header injection.
+     * Ensure an authenticated JellyfinClient matching state.auth by value is active,
+     * preserving existing clients and backdrop pools across structurally identical auth payloads.
      * @returns Active JellyfinClient or null when unauthenticated.
      */
-    function ensureApiClient(): JellyfinClient | null {
-        if (!state.auth) {
+    private readonly ensureApiClient = (): JellyfinClient | null => {
+        if (this.state.auth === null) {
             return null;
         }
 
-        if (apiClient?.auth === state.auth) {
-            return apiClient;
+        if (
+            this.apiClient !== null &&
+            areAuthContextsEqual(this.apiClient.auth, this.state.auth)
+        ) {
+            return this.apiClient;
         }
 
-        const currentAuth = state.auth;
+        const currentAuth = this.state.auth;
         const header = buildAuthorizationHeader(currentAuth);
 
-        apiClient = createJellyfinClient(currentAuth, deps.fetchFn, nowMs);
-        deps.castRuntime.setAuthHeaderProvider({
+        this.apiClient = createJellyfinClient(
+            currentAuth,
+            this.deps.fetchFn,
+            this.nowMs
+        );
+        this.deps.castRuntime.setAuthHeaderProvider({
             getAuthorizationHeader: (requestUrl: string): string | null =>
                 isSameServerOrigin(currentAuth.serverAddress, requestUrl)
                     ? header
                     : null
         });
 
-        return apiClient;
+        return this.apiClient;
+    };
+
+    /**
+     * Compute the effective client subtitle render timestamp in seconds with live subtitleOffsetMs applied.
+     * @returns Non-negative subtitle render timestamp in seconds.
+     */
+    private readonly getSubtitleTimeSec = (): number => {
+        const effectiveTimeSec = ticksToSeconds(
+            computePositionTicks(
+                this.state.session,
+                this.deps.castRuntime.getCurrentTimeSec()
+            )
+        );
+
+        return Math.max(
+            0,
+            effectiveTimeSec + this.state.subtitleOffsetMs / 1_000
+        );
+    };
+
+    /**
+     * Return the active MediaSource's MediaStreams list, or an empty array when unavailable.
+     * @returns Active MediaStream entries.
+     */
+    private getSessionMediaStreams(): readonly MediaStream[] {
+        return this.state.session.mediaSource?.MediaStreams ?? [];
     }
 
     /**
-     * Start periodic transcoder keepalive pings for active/paused transcodes.
-     * @param playSessionId - Active Jellyfin PlaySessionId.
+     * Derive effective DeviceProfile capability overrides from active recovery downgrades and user preferences.
+     * @returns Frozen effective CapabilityOverrides.
      */
-    function startTranscoderPing(playSessionId: string): void {
-        stopTranscoderPingTimer();
-        lastTranscoderCheckInMs = nowMs();
+    private readonly getEffectiveCapabilityOverrides =
+        (): CapabilityOverrides => {
+            const prefs = this.state.preferences;
 
-        transcoderPingTimer = setInterval(() => {
-            const client = ensureApiClient();
-
-            if (
-                !client ||
-                nowMs() - lastTranscoderCheckInMs < TRANSCODER_PING_MIN_GAP_MS
-            ) {
-                return;
-            }
-
-            lastTranscoderCheckInMs = nowMs();
-            void ignoreErrors(client.pingPlaybackSession(playSessionId));
-        }, TRANSCODER_PING_MIN_GAP_MS);
-    }
+            return mergeCapabilityOverrides(this.state.recovery.overrides, {
+                disableDolbyVision: prefs.disableDolbyVision,
+                disableHevc: prefs.disableHevc,
+                enableAssSubtitles:
+                    prefs.enableClientSubtitles && prefs.enableAssSubtitles,
+                enableClientSubtitles: prefs.enableClientSubtitles,
+                enableHdr: prefs.enableHdr,
+                enablePgsSubtitles:
+                    prefs.enableClientSubtitles && prefs.enablePgsSubtitles,
+                enableSurroundSound: prefs.enableSurroundSound,
+                forceStereoDownmix: prefs.forceStereoDownmix,
+                maxResolutionCap: prefs.maxResolutionCap
+            });
+        };
 
     /**
-     * Invoke a callback with the active JellyfinClient when authenticated.
-     * @param run - Side-effect callback requiring an authenticated client.
+     * Resolve effective max bitrate override, prioritizing sender override over user DisplayPreferences cap.
+     * @returns Bitrate cap in bits per second, or null when uncapped.
      */
-    function withApiClient(run: (client: JellyfinClient) => void): void {
-        const client = ensureApiClient();
-
-        if (client) {
-            run(client);
-        }
-    }
+    private readonly getEffectiveMaxBitrateOverride = (): number | null =>
+        this.state.maxBitrateOverride ?? this.state.preferences.maxBitrateCap;
 
     /**
-     * Execute a single side effect produced by the pure FSM reducer.
-     * @param effect - ReceiverEffect to execute.
+     * Forward Cast device UI input capabilities to the DOM renderer when supported.
+     * @param uiCaps - Device input/UI capabilities snapshot.
      */
-    function executeEffect(effect: ReceiverEffect): void {
-        switch (effect.type) {
-            case 'ApplyBufferProfile':
-                deps.castRuntime.setBufferProfile?.(effect.profile);
-                break;
-            case 'CancelSleepTimer':
-                clearSleepTimer();
-                break;
-            case 'FetchBrowseItems':
-                void overlayResolver.fetchBrowseItems(effect.feedSource);
-                break;
-            case 'FetchPreferences':
-                void mediaEnricher.fetchPreferences();
-                break;
-            case 'FetchTrickplayTile':
-                void mediaEnricher.fetchTrickplayTile(effect.url);
-                break;
-            case 'FetchMediaSegments':
-                void mediaEnricher.fetchMediaSegments(effect.itemId);
-                break;
-            case 'FetchLyrics':
-                void mediaEnricher.fetchLyrics(effect.itemId);
-                break;
-            case 'PrefetchNextItem':
-                void mediaEnricher.prefetchNextItem(effect.item);
-                break;
-            case 'PrefetchPhoto':
-                prefetchPhotoUrl(
-                    effect.url,
-                    state.phase === 'loading' ? state.session.itemId : null
-                );
-                break;
-            case 'ScheduleOverlayTimer':
-                scheduleOverlayTimer(effect.timerId, effect.delayMs);
-                break;
-            case 'CancelOverlayTimer':
-                cancelOverlayTimer(effect.timerId);
-                break;
-            case 'ScheduleSleepTimer':
-                scheduleSleepTimer(effect.delayMs);
-                break;
-            case 'SetApplicationState':
-                updateCastApplicationState(effect.statusText);
-                break;
-            case 'LoadClientSubtitle':
-                if (state.phase === 'playing') {
-                    subtitleRenderer.startAnimationLoop?.(getSubtitleTimeSec);
-                }
-
-                void mediaEnricher.loadClientSubtitle(
-                    effect.format,
-                    effect.url,
-                    resolveActiveVttStyle(state)
-                );
-                break;
-            case 'ClearClientSubtitle':
-                mediaEnricher.clearClientSubtitle();
-                break;
-            case 'LoadFontAttachments':
-                void mediaEnricher.loadFontAttachments(
-                    effect.itemId,
-                    effect.mediaSourceId,
-                    effect.attachments
-                );
-                break;
-            case 'ClearFontAttachments':
-                mediaEnricher.clearFontAttachments();
-                break;
-            case 'ClearTrickplayCache':
-                mediaEnricher.clearTrickplayCache();
-                break;
-            case 'ConnectWebSocket':
-                jellyfinWs.connect(effect.auth);
-                break;
-            case 'DisconnectWebSocket':
-                clearSyncPlayTimer();
-                jellyfinWs.disconnect();
-                break;
-            case 'SetAutoResumeDuration':
-                deps.castRuntime.setAutoResumeDuration(effect.seconds);
-                break;
-            case 'SetPlayerPlaybackRate':
-                deps.castRuntime.setPlaybackRate(effect.playbackRate);
-                break;
-            case 'ApplyAudioTrack':
-                deps.castRuntime.applyAudioTrack(
-                    effect.trackId,
-                    effect.language
-                );
-                break;
-            case 'SyncCastQueue': {
-                const serverAddress = state.auth?.serverAddress ?? '';
-                const syncItems: readonly CastQueueSyncItem[] =
-                    effect.items.map((item, index) =>
-                        Object.freeze({
-                            contentId: item.Id ?? `queue-${index + 1}`,
-                            contentType:
-                                item.MediaType?.toLowerCase() === 'audio'
-                                    ? 'audio/mp4'
-                                    : 'video/mp4',
-                            itemId: index + 1,
-                            metadata: buildMediaMetadataSpec(
-                                item,
-                                serverAddress
-                            )
-                        })
-                    );
-
-                deps.castRuntime.syncQueue(syncItems, effect.currentIndex);
-                break;
-            }
-            case 'ReportCapabilities': {
-                withApiClient((client) => {
-                    if (state.bootStage !== 'ready') {
-                        dispatch({
-                            stage: 'contacting_jellyfin',
-                            type: 'BootStageChanged'
-                        });
-                    }
-
-                    void (async (): Promise<void> => {
-                        try {
-                            const bitrate = await bitrateResolver.resolve({
-                                allowRefresh: state.session.itemId === null,
-                                client,
-                                maxBitrateOverride:
-                                    getEffectiveMaxBitrateOverride()
-                            });
-
-                            if (disposed) {
-                                return;
-                            }
-
-                            const deviceProfile = buildDeviceProfile(
-                                capabilities,
-                                bitrate,
-                                getEffectiveCapabilityOverrides()
-                            );
-
-                            await client.postFullCapabilities({
-                                DeviceProfile: deviceProfile,
-                                PlayableMediaTypes: ['Audio', 'Photo', 'Video'],
-                                SupportedCommands: [
-                                    'SendString',
-                                    'ToggleStats',
-                                    'SetAudioStreamIndex',
-                                    'SetSubtitleStreamIndex',
-                                    'SetRepeatMode',
-                                    'SetShuffleQueue'
-                                ],
-                                SupportsMediaControl: true,
-                                SupportsPersistentIdentifier: false
-                            });
-                        } catch {
-                            return;
-                        } finally {
-                            if (!disposed && state.bootStage !== 'ready') {
-                                dispatch({
-                                    stage: 'ready',
-                                    type: 'BootStageChanged'
-                                });
-                            }
-                        }
-                    })();
-                });
-                break;
-            }
-            case 'ResolvePlayItems': {
-                withApiClient((client) => {
-                    const playNow = effect.mode === 'PlayNow';
-                    const signal = playNow ? resetLoadAbort() : undefined;
-
-                    void (async (): Promise<void> => {
-                        try {
-                            const { cinemaIntroCount, items } =
-                                await resolveRequestedItemsWithMeta(
-                                    client,
-                                    effect.options.items,
-                                    playNow,
-                                    signal,
-                                    state.preferences.enableCinemaIntros
-                                );
-
-                            if (signal?.aborted || disposed) {
-                                return;
-                            }
-
-                            if (playNow) {
-                                dispatch({
-                                    cinemaIntroCount,
-                                    generation: effect.generation,
-                                    items,
-                                    options: effect.options,
-                                    type: 'PlayItemsResolved'
-                                });
-                            } else if (effect.mode === 'PlayNext') {
-                                dispatch({
-                                    items,
-                                    type: 'QueueItemsInsertedNext'
-                                });
-                            } else {
-                                dispatch({
-                                    items,
-                                    type: 'QueueItemsAppended'
-                                });
-                            }
-                        } catch (error) {
-                            if (isAbortError(error) || disposed) {
-                                return;
-                            }
-
-                            if (playNow) {
-                                dispatch({
-                                    ...classifyFetchFailure(
-                                        error,
-                                        'ItemResolutionFailed',
-                                        false
-                                    ),
-                                    generation: effect.generation,
-                                    type: 'PlaybackResolutionFailed'
-                                });
-                            }
-                        }
-                    })();
-                });
-                break;
-            }
-            case 'ResolveShuffle': {
-                withApiClient((client) => {
-                    const signal = resetLoadAbort();
-
-                    void (async (): Promise<void> => {
-                        try {
-                            const seedItem =
-                                !effect.item.Type && effect.item.Id
-                                    ? await client.getItem(
-                                          effect.item.Id,
-                                          signal
-                                      )
-                                    : effect.item;
-                            const items = await resolveShuffleItems(
-                                client,
-                                seedItem,
-                                signal
-                            );
-
-                            if (signal.aborted || disposed) {
-                                return;
-                            }
-
-                            dispatch({
-                                generation: effect.generation,
-                                items,
-                                options: effect.options,
-                                type: 'PlayItemsResolved'
-                            });
-                        } catch (error) {
-                            if (!isAbortError(error) && !disposed) {
-                                dispatch({
-                                    ...classifyFetchFailure(
-                                        error,
-                                        'ShuffleFailed',
-                                        false
-                                    ),
-                                    generation: effect.generation,
-                                    type: 'PlaybackResolutionFailed'
-                                });
-                            }
-                        }
-                    })();
-                });
-                break;
-            }
-            case 'ResolveInstantMix': {
-                withApiClient((client) => {
-                    const signal = resetLoadAbort();
-
-                    void (async (): Promise<void> => {
-                        try {
-                            const seedItem =
-                                !effect.item.Type && effect.item.Id
-                                    ? await client.getItem(
-                                          effect.item.Id,
-                                          signal
-                                      )
-                                    : effect.item;
-                            const result = await client.getInstantMix(
-                                seedItem,
-                                signal
-                            );
-
-                            if (signal.aborted || disposed) {
-                                return;
-                            }
-
-                            dispatch({
-                                generation: effect.generation,
-                                items: result.Items ?? [],
-                                options: effect.options,
-                                type: 'PlayItemsResolved'
-                            });
-                        } catch (error) {
-                            if (!isAbortError(error) && !disposed) {
-                                dispatch({
-                                    ...classifyFetchFailure(
-                                        error,
-                                        'InstantMixFailed',
-                                        false
-                                    ),
-                                    generation: effect.generation,
-                                    type: 'PlaybackResolutionFailed'
-                                });
-                            }
-                        }
-                    })();
-                });
-                break;
-            }
-            case 'ResolvePlayback': {
-                if (!state.session.isChangingStream) {
-                    mediaEnricher.cancelPlaybackEnrichments();
-                }
-
-                withApiClient((client) => {
-                    const signal = resetLoadAbort();
-
-                    void (async (): Promise<void> => {
-                        const resolvedEvent = await resolvePlaybackForItem({
-                            allowBitrateRefresh: state.session.itemId === null,
-                            bitrateResolver,
-                            capabilities,
-                            client,
-                            generation: effect.generation,
-                            getCapabilityOverrides:
-                                getEffectiveCapabilityOverrides,
-                            getCurrentTimeSec: (): number =>
-                                deps.castRuntime.getCurrentTimeSec(),
-                            getMaxBitrateOverride:
-                                getEffectiveMaxBitrateOverride,
-                            isCurrentGeneration: (): boolean =>
-                                !disposed &&
-                                state.loadGeneration === effect.generation,
-                            item: effect.item,
-                            maxBitrateOverride:
-                                getEffectiveMaxBitrateOverride(),
-                            options: effect.options,
-                            playbackRate: state.playbackRate,
-                            signal,
-                            skipItemLookup: effect.skipItemLookup,
-                            waitForPreferences: (sig): Promise<void> =>
-                                mediaEnricher.waitForPreferences(sig)
-                        });
-
-                        if (resolvedEvent && !disposed) {
-                            dispatch(resolvedEvent);
-                        }
-                    })();
-                });
-                break;
-            }
-            case 'ResolveDetails': {
-                void overlayResolver.resolveDetails(effect.itemId);
-                break;
-            }
-            case 'LoadMediaOnPlayer': {
-                void (async (): Promise<void> => {
-                    try {
-                        await deps.castRuntime.loadMedia(effect.loadSpec);
-                    } catch {
-                        if (
-                            !disposed &&
-                            state.loadGeneration === effect.generation
-                        ) {
-                            dispatch({
-                                currentMediaTimeSec: 0,
-                                detailedErrorCode: 'LOAD_FAILED',
-                                recoverable: false,
-                                type: 'PlayerError'
-                            });
-                        }
-                    }
-                })();
-                break;
-            }
-            case 'PlayerPlay':
-                deps.castRuntime.play();
-                break;
-            case 'PlayerPause':
-                deps.castRuntime.pause();
-                break;
-            case 'PlayerStop':
-                activeLoadAbort?.abort();
-                activeLoadAbort = null;
-                mediaEnricher.cancelPlaybackEnrichments();
-                deps.castRuntime.stop();
-                break;
-            case 'PlayerSeek':
-                deps.castRuntime.seek(effect.positionSec);
-                break;
-            case 'ApplyTextTrack': {
-                const targetStream =
-                    effect.trackIndex != null
-                        ? getStreamByIndex(
-                              getSessionMediaStreams(),
-                              'Subtitle',
-                              effect.trackIndex
-                          )
-                        : undefined;
-
-                deps.castRuntime.applyTextTrack(
-                    effect.trackIndex,
-                    resolveTextTrackStyle(
-                        resolveEffectiveSubtitleAppearance(
-                            effect.appearance,
-                            state.preferences
-                        )
-                    ),
-                    targetStream?.Language
-                );
-                break;
-            }
-            case 'ReportStart':
-                deps.castRuntime.sendCustomMessage(
-                    LEGACY_CONNECTSDK_NAMESPACE,
-                    { data: effect.senderData, type: 'playbackstart' }
-                );
-                lastTranscoderCheckInMs = nowMs();
-                withApiClient((client) => {
-                    void ignoreErrors(
-                        client.reportPlaybackStart(effect.params)
-                    );
-                });
-                break;
-            case 'ReportProgress':
-                deps.castRuntime.sendCustomMessage(
-                    LEGACY_CONNECTSDK_NAMESPACE,
-                    { data: effect.senderData, type: effect.broadcastType }
-                );
-
-                if (effect.reportToServer) {
-                    withApiClient((client) => {
-                        lastTranscoderCheckInMs = nowMs();
-                        void ignoreErrors(
-                            client.reportPlaybackProgress(effect.params)
-                        );
-                    });
-                }
-
-                break;
-            case 'ReportStopped':
-                deps.castRuntime.sendCustomMessage(
-                    LEGACY_CONNECTSDK_NAMESPACE,
-                    { data: effect.senderData, type: 'playbackstop' }
-                );
-                withApiClient((client) => {
-                    void ignoreErrors(
-                        client.reportPlaybackStopped(
-                            effect.params,
-                            undefined,
-                            effect.keepalive
-                        )
-                    );
-                });
-                break;
-            case 'StopActiveEncodings':
-                withApiClient((client) => {
-                    void ignoreErrors(
-                        client.stopActiveEncodings(
-                            effect.playSessionId,
-                            undefined,
-                            effect.keepalive
-                        )
-                    );
-                });
-                break;
-            case 'CloseLiveStream':
-                withApiClient((client) => {
-                    void ignoreErrors(
-                        client.closeLiveStream(
-                            effect.liveStreamId,
-                            undefined,
-                            effect.keepalive
-                        )
-                    );
-                });
-                break;
-            case 'BroadcastBus':
-                deps.castRuntime.sendCustomMessage(
-                    effect.message.type === 'preferenceschange'
-                        ? TINKERNORTH_CUSTOM_NAMESPACE
-                        : LEGACY_CONNECTSDK_NAMESPACE,
-                    effect.message
-                );
-                break;
-            case 'StartBackdropRotation':
-                overlayResolver.startWaitingBackdropRotation();
-                break;
-            case 'StopBackdropRotation':
-                overlayResolver.stopBackdropRotation();
-                break;
-            case 'StartTranscoderPing':
-                startTranscoderPing(effect.playSessionId);
-                break;
-            case 'StopTranscoderPing':
-                stopTranscoderPingTimer();
-                break;
-        }
-    }
+    private readonly applyDeviceUiCapabilities = (
+        uiCaps: CastDeviceUiCapabilities
+    ): void => {
+        this.deps.renderer.setDeviceUiCapabilities?.(uiCaps);
+    };
 
     /**
-     * Dispatch an event through the pure FSM reducer, sync timers, project UI, and run effects.
-     * @param event - ReceiverEvent to apply.
+     * Forward deduplicated Cast application status text updates to connected senders.
+     * @param statusText - Human-readable Cast application status text.
      */
-    function dispatch(event: ReceiverEvent): void {
-        if (disposed) {
+    private readonly updateCastApplicationState = (
+        statusText: string
+    ): void => {
+        if (statusText === this.lastCastAppStatusText) {
             return;
         }
 
-        const prevState = state;
-        const currentNowMs = nowMs();
-        const result = reduce(state, event, currentNowMs);
+        this.lastCastAppStatusText = statusText;
+        this.deps.castRuntime.setApplicationState?.(statusText);
+    };
 
-        state = result.state;
+    /**
+     * Render the current ReceiverState using the latest wall-clock timestamp.
+     */
+    private readonly renderCurrent = (): void => {
+        const viewModel = deriveViewModel(this.state, this.nowMs());
 
-        if (event.type === 'StopRequested') {
-            clearSyncPlayTimer();
-            cancelPhotoPrefetch();
-        } else if (event.type === 'PlayRequested') {
-            cancelPhotoPrefetch();
-        }
+        this.deps.renderer.render(viewModel);
+        this.updateCastApplicationState(viewModel.castAppStatusText);
+    };
 
-        if (state.phase !== 'buffering') {
-            clearStallWatchdog();
-        } else if (
-            event.type === 'PlayerTimeUpdate' &&
-            event.currentMediaTimeSec > prevState.currentMediaTimeSec
-        ) {
-            clearStallWatchdog();
-        } else if (
-            event.type === 'PlayerBuffering' ||
-            event.type === 'PlaybackStalled'
-        ) {
-            armStallWatchdog();
-        }
+    /**
+     * Re-probe CAF device capabilities after EventType.READY once HDMI EDID has settled.
+     */
+    private refreshCapabilities(): void {
+        this.capabilities = probeDeviceCapabilities(
+            this.deps.castRuntime.canDisplayType,
+            this.deps.castRuntime.getRawDeviceCapabilities()
+        );
+        this.deps.renderer.setDisplaySupported(
+            this.capabilities.displaySupported
+        );
+    }
 
-        const shouldSampleTelemetry =
-            (event.type === 'PlayerTimeUpdate' && state.statsVisible) ||
-            (state.session.itemId !== null &&
-                ((event.type === 'ToggleStatsRequested' &&
-                    state.statsVisible) ||
-                    event.type === 'PlayerPlaying' ||
-                    event.type === 'PlayerPaused'));
+    /**
+     * Process a single ReceiverEvent through reduce -> render -> side-effect execution -> post-effect hooks.
+     * @param event - ReceiverEvent dequeued from the FIFO dispatch queue.
+     */
+    private processSingleEvent(event: ReceiverEvent): void {
+        const prevState = this.state;
+        const currentNowMs = this.nowMs();
+        const result = this.reduce(prevState, event, currentNowMs);
 
-        if (shouldSampleTelemetry) {
-            const telemetry = deps.castRuntime.getPlaybackTelemetry();
+        this.state = result.state;
+        this.syncPreRenderTimers(prevState, event);
+        this.samplePlaybackTelemetry(event, currentNowMs);
 
-            if (!areTelemetryEqual(state.telemetry, telemetry)) {
-                state = reduce(
-                    state,
-                    {
-                        telemetry,
-                        type: 'TelemetryUpdated'
-                    },
-                    currentNowMs
-                ).state;
-            }
-        }
-
-        const nextState = state;
+        const nextState = this.state;
 
         if (nextState.breadcrumbs !== prevState.breadcrumbs) {
-            writePersistedBreadcrumbs(nextState.breadcrumbs);
+            savePersistedBreadcrumbs(
+                nextState.breadcrumbs,
+                this.breadcrumbStorage
+            );
         }
 
         const viewModel = deriveViewModel(nextState, currentNowMs);
 
-        deps.renderer.render(viewModel);
-        updateCastApplicationState(viewModel.castAppStatusText);
+        this.deps.renderer.render(viewModel);
+        this.updateCastApplicationState(viewModel.castAppStatusText);
 
         if (viewModel.errorCountdownSec !== null) {
-            startErrorCountdownTimer();
+            this.timers.startErrorCountdownTimer();
         } else {
-            clearErrorCountdownTimer();
+            this.timers.clearErrorCountdownTimer();
         }
 
+        this.syncSubtitlePresentation(prevState, nextState);
+        this.syncSessionLifecycle(prevState, nextState);
+
+        for (const effect of result.effects) {
+            this.effectExecutor.execute(effect);
+        }
+
+        this.syncPostEffectState(prevState, nextState, event);
+    }
+
+    /**
+     * Synchronize SyncPlay/photo cancellation and stall watchdog timers before rendering.
+     * @param prevState - Pre-transition ReceiverState.
+     * @param event - Incoming ReceiverEvent.
+     */
+    private syncPreRenderTimers(
+        prevState: ReceiverState,
+        event: ReceiverEvent
+    ): void {
+        if (event.type === 'StopRequested') {
+            this.wsRouter.clearSyncPlayTimer();
+            this.effectExecutor.cancelPhotoPrefetch();
+        } else if (event.type === 'PlayRequested') {
+            this.effectExecutor.cancelPhotoPrefetch();
+        }
+
+        if (this.state.phase !== 'buffering') {
+            this.timers.clearStallWatchdog();
+        } else if (
+            event.type === 'PlayerTimeUpdate' &&
+            event.currentMediaTimeSec > prevState.currentMediaTimeSec
+        ) {
+            this.timers.clearStallWatchdog();
+        } else if (
+            event.type === 'PlayerBuffering' ||
+            event.type === 'PlaybackStalled'
+        ) {
+            this.timers.armStallWatchdog();
+        }
+    }
+
+    /**
+     * Sample live playback telemetry when relevant and fold changed samples into state.
+     * @param event - Incoming ReceiverEvent.
+     * @param currentNowMs - Active transition timestamp in milliseconds.
+     */
+    private samplePlaybackTelemetry(
+        event: ReceiverEvent,
+        currentNowMs: number
+    ): void {
+        if (!shouldSampleTelemetryForEvent(event, this.state)) {
+            return;
+        }
+
+        const telemetry = this.deps.castRuntime.getPlaybackTelemetry();
+
+        if (!areTelemetryEqual(this.state.telemetry, telemetry)) {
+            this.state = this.reduce(
+                this.state,
+                {
+                    telemetry,
+                    type: 'TelemetryUpdated'
+                },
+                currentNowMs
+            ).state;
+        }
+    }
+
+    /**
+     * Synchronize client subtitle styling, live CAF text-track appearance, aspect ratio, and rAF loop.
+     * @param prevState - Pre-transition ReceiverState.
+     * @param nextState - Post-transition ReceiverState.
+     */
+    private syncSubtitlePresentation(
+        prevState: ReceiverState,
+        nextState: ReceiverState
+    ): void {
         const prevVerticalPosition =
             prevState.subtitleAppearance?.verticalPosition ?? null;
         const nextVerticalPosition =
             nextState.subtitleAppearance?.verticalPosition ?? null;
 
         if (prevVerticalPosition !== nextVerticalPosition) {
-            subtitleRenderer.setVerticalPosition?.(nextVerticalPosition);
+            this.subtitleRenderer.setVerticalPosition?.(nextVerticalPosition);
         }
 
         const nextVttStyle = resolveActiveVttStyle(nextState);
         const nextVttStyleSignature = serializeVttStyleSignature(nextVttStyle);
 
-        if (nextVttStyleSignature !== lastVttStyleSignature) {
-            lastVttStyleSignature = nextVttStyleSignature;
-            subtitleRenderer.setVttStyle?.(nextVttStyle);
-
-            const activeSubIdx = nextState.session.subtitleStreamIndex;
-
-            if (
-                activeSubIdx !== null &&
-                activeSubIdx >= 0 &&
-                !nextState.session.hasActiveClientSubtitle
-            ) {
-                const activeSubStream = getStreamByIndex(
-                    getSessionMediaStreams(),
-                    'Subtitle',
-                    activeSubIdx
-                );
-
-                if (activeSubStream?.DeliveryMethod !== 'Encode') {
-                    const effectiveAppearance =
-                        resolveEffectiveSubtitleAppearance(
-                            nextState.subtitleAppearance,
-                            nextState.preferences
-                        );
-
-                    deps.castRuntime.applyTextTrack(
-                        activeSubIdx,
-                        resolveTextTrackStyle(effectiveAppearance),
-                        activeSubStream?.Language
-                    );
-                }
-            }
+        if (nextVttStyleSignature !== this.lastVttStyleSignature) {
+            this.lastVttStyleSignature = nextVttStyleSignature;
+            this.subtitleRenderer.setVttStyle?.(nextVttStyle);
+            this.reapplyLiveCafTextTrackStyle(nextState);
         }
 
         const prevVideoAspectRatio = resolveSessionVideoAspectRatio(prevState);
         const nextVideoAspectRatio = resolveSessionVideoAspectRatio(nextState);
 
         if (prevVideoAspectRatio !== nextVideoAspectRatio) {
-            subtitleRenderer.setVideoAspectRatio?.(nextVideoAspectRatio);
+            this.subtitleRenderer.setVideoAspectRatio?.(nextVideoAspectRatio);
         }
 
+        this.syncSubtitleAnimationLoop(prevState, nextState);
+    }
+
+    /**
+     * Start or stop the client subtitle rAF loop when entering or leaving playing phase.
+     * @param prevState - Pre-transition ReceiverState.
+     * @param nextState - Post-transition ReceiverState.
+     */
+    private syncSubtitleAnimationLoop(
+        prevState: ReceiverState,
+        nextState: ReceiverState
+    ): void {
         if (prevState.phase !== 'playing' && nextState.phase === 'playing') {
-            subtitleRenderer.startAnimationLoop?.(getSubtitleTimeSec);
+            this.subtitleRenderer.startAnimationLoop?.(this.getSubtitleTimeSec);
         } else if (
             prevState.phase === 'playing' &&
             nextState.phase !== 'playing'
         ) {
-            subtitleRenderer.stopAnimationLoop?.();
+            this.subtitleRenderer.stopAnimationLoop?.();
+        }
+    }
+
+    /**
+     * Re-apply active CAF TextTrackStyle immediately when subtitle appearance or preferences change mid-playback.
+     * @param nextState - Updated ReceiverState.
+     */
+    private reapplyLiveCafTextTrackStyle(nextState: ReceiverState): void {
+        const activeSubIdx = nextState.session.subtitleStreamIndex;
+
+        if (
+            activeSubIdx === null ||
+            activeSubIdx < 0 ||
+            nextState.session.hasActiveClientSubtitle
+        ) {
+            return;
         }
 
+        const activeSubStream = getStreamByIndex(
+            this.getSessionMediaStreams(),
+            'Subtitle',
+            activeSubIdx
+        );
+
+        if (activeSubStream?.DeliveryMethod === 'Encode') {
+            return;
+        }
+
+        const effectiveAppearance = resolveEffectiveSubtitleAppearance(
+            nextState.subtitleAppearance,
+            nextState.preferences
+        );
+
+        this.deps.castRuntime.applyTextTrack(
+            activeSubIdx,
+            resolveTextTrackStyle(effectiveAppearance),
+            activeSubStream?.Language
+        );
+    }
+
+    /**
+     * Synchronize paused progress heartbeat and cancel playback enrichments on item change.
+     * @param prevState - Pre-transition ReceiverState.
+     * @param nextState - Post-transition ReceiverState.
+     */
+    private syncSessionLifecycle(
+        prevState: ReceiverState,
+        nextState: ReceiverState
+    ): void {
         if (
             nextState.phase === 'paused' &&
             nextState.session.itemId !== null &&
             !nextState.session.isChangingStream
         ) {
-            startPausedProgressTimer();
+            this.timers.startPausedProgressTimer();
         } else {
-            stopPausedProgressTimer();
+            this.timers.stopPausedProgressTimer();
         }
 
         if (
             prevState.session.itemId !== null &&
             prevState.session.itemId !== nextState.session.itemId
         ) {
-            mediaEnricher.cancelPlaybackEnrichments();
+            this.mediaEnricher.cancelPlaybackEnrichments();
         }
+    }
 
-        for (const effect of result.effects) {
-            executeEffect(effect);
-        }
-
+    /**
+     * Run post-effect subtitle redraws, idle cleanup, clock refreshes, and ambient preference updates.
+     * @param prevState - Pre-transition ReceiverState.
+     * @param nextState - Post-transition ReceiverState.
+     * @param event - Processed ReceiverEvent.
+     */
+    private syncPostEffectState(
+        prevState: ReceiverState,
+        nextState: ReceiverState,
+        event: ReceiverEvent
+    ): void {
         if (
             event.type === 'PlayerTimeUpdate' ||
             nextState.subtitleOffsetMs !== prevState.subtitleOffsetMs
         ) {
-            subtitleRenderer.renderAtTime(getSubtitleTimeSec());
+            this.subtitleRenderer.renderAtTime(this.getSubtitleTimeSec());
         }
 
         if (prevState.phase !== 'idle' && nextState.phase === 'idle') {
-            activeLoadAbort?.abort();
-            activeLoadAbort = null;
-            mediaEnricher.cancelPlaybackEnrichments();
-            overlayResolver.refreshClock();
+            this.effectExecutor.cancelActiveLoad();
+            this.effectExecutor.cancelQueueResolutions();
+            this.mediaEnricher.cancelPlaybackEnrichments();
+            this.overlayResolver.refreshClock();
         }
 
         if (
@@ -2153,7 +823,7 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
                 isAudioOrAudiobook(nextState.session.item)) ||
             prevState.locale !== nextState.locale
         ) {
-            overlayResolver.refreshClock();
+            this.overlayResolver.refreshClock();
         }
 
         if (
@@ -2161,137 +831,87 @@ export function createReceiver(deps: ReceiverDependencies): ReceiverController {
             event.type === 'UpdatePreferencesRequested' ||
             event.type === 'PreviewPreferencesRequested'
         ) {
+            this.syncAmbientPreferences(prevState, nextState);
+        }
+    }
+
+    /**
+     * Refresh ambient clock and waiting-backdrop rotation when display preferences change live.
+     * @param prevState - Pre-transition ReceiverState.
+     * @param nextState - Post-transition ReceiverState.
+     */
+    private syncAmbientPreferences(
+        prevState: ReceiverState,
+        nextState: ReceiverState
+    ): void {
+        if (
+            prevState.preferences.ambientClock24h !==
+            nextState.preferences.ambientClock24h
+        ) {
+            this.overlayResolver.refreshClock();
+        }
+
+        const fanartToggled =
+            prevState.preferences.showAmbientFanart !==
+            nextState.preferences.showAmbientFanart;
+        const ambientFeedChanged =
+            prevState.preferences.ambientFeedSource !==
+            nextState.preferences.ambientFeedSource;
+        const ambientRotationChanged =
+            prevState.preferences.ambientRotationSec !==
+            nextState.preferences.ambientRotationSec;
+
+        if (!fanartToggled && !ambientFeedChanged && !ambientRotationChanged) {
+            return;
+        }
+
+        if (nextState.preferences.showAmbientFanart) {
             if (
-                prevState.preferences.ambientClock24h !==
-                nextState.preferences.ambientClock24h
+                nextState.phase === 'idle' &&
+                nextState.overlayIntent === 'waiting'
             ) {
-                overlayResolver.refreshClock();
+                this.overlayResolver.startWaitingBackdropRotation();
             }
-
-            const fanartToggled =
-                prevState.preferences.showAmbientFanart !==
-                nextState.preferences.showAmbientFanart;
-            const ambientFeedChanged =
-                prevState.preferences.ambientFeedSource !==
-                nextState.preferences.ambientFeedSource;
-            const ambientRotationChanged =
-                prevState.preferences.ambientRotationSec !==
-                nextState.preferences.ambientRotationSec;
-
-            if (fanartToggled || ambientFeedChanged || ambientRotationChanged) {
-                if (nextState.preferences.showAmbientFanart) {
-                    if (
-                        nextState.phase === 'idle' &&
-                        nextState.overlayIntent === 'waiting'
-                    ) {
-                        overlayResolver.startWaitingBackdropRotation();
-                    }
-                } else {
-                    overlayResolver.stopBackdropRotation();
-                }
-            }
+        } else {
+            this.overlayResolver.stopBackdropRotation();
         }
-    }
-
-    /**
-     * Bind all Cast listeners, interceptors, and message adapters, start ambient clock, then start CAF.
-     */
-    function start(): void {
-        if (disposed || unbindCast !== null) {
-            return;
-        }
-
-        const initialUiCaps = deps.castRuntime.getDeviceUiCapabilities?.();
-
-        if (initialUiCaps) {
-            applyDeviceUiCapabilities(initialUiCaps);
-        }
-
-        renderCurrent();
-        overlayResolver.startClock();
-        unbindCast = bindCastRuntime({
-            castRuntime: deps.castRuntime,
-            clientVersion: deps.clientVersion,
-            dispatch,
-            getState: (): ReceiverState => state,
-            nowMs,
-            onDeviceUiCapabilities: applyDeviceUiCapabilities,
-            onReady: (): void => {
-                refreshCapabilities();
-                overlayResolver.startClock();
-                renderCurrent();
-            },
-            onShutdown: (): void => {
-                shutdownDispatched = true;
-                disposeInternal(true);
-            }
-        });
-        deps.castRuntime.start();
-    }
-
-    /**
-     * Dispatch ShutdownRequested once so active transcodes flush with keepalive, then dispose while preserving the shutdown curtain.
-     */
-    function shutdown(): void {
-        if (disposed || shutdownDispatched) {
-            return;
-        }
-
-        shutdownDispatched = true;
-        dispatch({
-            currentMediaTimeSec: deps.castRuntime.getCurrentTimeSec(),
-            type: 'ShutdownRequested'
-        });
-        disposeInternal(true);
     }
 
     /**
      * Tear down every listener, interceptor, timer, WebSocket, subtitle renderer, and AbortController cleanly and idempotently.
      * @param preserveShutdownCurtain - True during shutdown to preserve the body.is-shutting-down fade-to-black curtain.
      */
-    function disposeInternal(preserveShutdownCurtain: boolean): void {
-        if (disposed) {
+    private disposeInternal(preserveShutdownCurtain: boolean): void {
+        if (this.disposed) {
             return;
         }
 
-        disposed = true;
-        activeLoadAbort?.abort();
-        activeLoadAbort = null;
-        cancelPhotoPrefetch();
-        clearAllOverlayTimers();
-        clearErrorCountdownTimer();
-        clearSleepTimer();
-        clearStallWatchdog();
-        clearSyncPlayTimer();
-        jellyfinWs.dispose();
-        subtitleRenderer.stopAnimationLoop?.();
-        subtitleRenderer.setVideoAspectRatio?.(null);
-        mediaEnricher.dispose();
-        overlayResolver.stopAll();
-        stopPausedProgressTimer();
-        stopTranscoderPingTimer();
-        deps.castRuntime.setAuthHeaderProvider(null);
+        this.disposed = true;
+        this.eventQueue.length = 0;
+        this.effectExecutor.dispose();
+        this.timers.dispose();
+        this.wsRouter.clearSyncPlayTimer();
+        this.jellyfinWs.dispose();
+        this.subtitleRenderer.stopAnimationLoop?.();
+        this.subtitleRenderer.setVideoAspectRatio?.(null);
+        this.mediaEnricher.dispose();
+        this.overlayResolver.stopAll();
+        this.deps.castRuntime.setAuthHeaderProvider(null);
 
-        if (unbindCast !== null) {
-            unbindCast();
-            unbindCast = null;
+        if (this.unbindCast !== null) {
+            this.unbindCast();
+            this.unbindCast = null;
         }
 
-        deps.renderer.dispose(preserveShutdownCurtain);
+        this.deps.renderer.dispose(preserveShutdownCurtain);
     }
+}
 
-    /**
-     * Tear down every listener, interceptor, timer, WebSocket, subtitle renderer, and AbortController cleanly and idempotently.
-     */
-    function dispose(): void {
-        disposeInternal(false);
-    }
-
-    return Object.freeze({
-        dispatch,
-        dispose,
-        getState: (): ReceiverState => state,
-        shutdown,
-        start
-    });
+/**
+ * Create a dependency-injected Cast receiver coordinator backed by the pure FSM reducer.
+ * @param deps - Injected Cast runtime, DOM renderer, optional subtitle renderer, WebSocket/rAF/font/storage hooks, version, clock, and fetch.
+ * @returns ReceiverController instance with deterministic shutdown() and dispose().
+ */
+export function createReceiver(deps: ReceiverDependencies): ReceiverController {
+    return new ReceiverController(deps);
 }

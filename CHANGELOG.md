@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **TinkerNorth Strict Tooling & Layer Isolation Gates (`eslint.config.mjs`, `tsconfig.base.json`, `tsconfig.app.json`, `tsconfig.test.json`, `tsconfig.node.json`, `.stylelintrc.json`, `scripts/check_no_suppressions.py`, `.github/workflows/ci.yml`, `scripts/ci-local.sh`, `.githooks/pre-commit`)**:
+    - Split TypeScript checking into strict ES2021 projects (`tsconfig.app.json` excluding `@types/node` from browser code, `tsconfig.test.json`, and `tsconfig.node.json`) enabling `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `noPropertyAccessFromIndexSignature`, `verbatimModuleSyntax`, and `erasableSyntaxOnly`.
+    - Enforced ESLint `noInlineConfig: true`, zero `as` casts (`@typescript-eslint/consistent-type-assertions: never`), `strict-boolean-expressions` (all `allow*` disabled), one-way `LAYER_ZONES`, `PURE_DOMAIN_BANNED_GLOBALS` & `RUNTIME_BANNED_GLOBALS`, banned `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`srcdoc`/`document.write`, zero `ClassExpression` / inner `ClassDeclaration` / anonymous `FunctionExpression`, and runtime complexity/size caps (`complexity <= 15`, `max-depth <= 4`, `max-lines <= 700`, `max-lines-per-function <= 100`, `max-params <= 6`).
+    - Hardened Stylelint (`media-feature-range-notation: prefix`, `no-duplicate-selectors`, banning `backdrop-filter` / `-webkit-backdrop-filter`), expanded `scripts/check_no_suppressions.py` (blocking `v8`/`c8`/`istanbul` ignores, inline `eslint` off directives, `as any`, `as unknown as`, `<any>`, `prettier-ignore`, `gitleaks:allow`, and `pyright`/`mypy` ignores), added `shellcheck` linting to CI, local CI, and pre-commit hooks, and enabled `npm ci --ignore-scripts` in CI.
+- **Architecture Contract, Adversarial Parser/FSM Fuzz & Boot Test Suites (`src/__tests__/architecture.test.ts`, `src/subtitles/__tests__/parsers.fuzz.test.ts`, `src/domain/__tests__/domain.fuzz.test.ts`, `src/app/__tests__/receiverBoot.test.ts`, `src/app/__tests__/inputBindings.test.ts`, `src/domain/__tests__/guardsAndServerUrl.test.ts`)**:
+    - Added AST-verified code-shape rules, dead-asset & 4-locale i18n parity checks, HTML↔`_headers` CSP lockstep verification, CastOS CSS performance rules, `package.json`↔`THIRD_PARTY.md` parity, pure type-only transpilation checks, and ConnectSDK/TinkerNorth message translator fuzzing.
+    - Added deterministic seeded PRNG & adversarial fuzz suites for ASS/PGS/VTT subtitle parsers (prototype pollution, 255-object & 4 MiB ODS OOM bombs, non-monotonic PTS resyncs, extreme ASS overrides) and domain modules (preferences, device profiles, breadcrumbs, playback error classification, and 500-step randomized `reduceReceiver` + `deriveViewModel` sequences).
+
+### Changed
+
+- **One-Way Architectural Decomposition Across All Runtime Layers (`src/domain/`, `src/app/`, `src/cast/`, `src/jellyfin/`, `src/subtitles/`, `src/ui/renderer/`, `src/ui/settings/`)**:
+    - Made `src/domain/` 100% pure with zero browser globals or outer-layer imports, adding domain-owned pure type modules (`capabilities.ts`, `jellyfinTypes.ts`, `stateTypes.ts`), runtime guards (`guards.ts`), origin validation (`serverUrl.ts`), and 13 cohesive sub-reducers under `src/domain/reducer/` (replacing monolithic `playerEvents.ts`) while injecting browser storage via `src/app/breadcrumbStorage.ts`.
+    - Decomposed large runtime modules across `src/app/` (boot, timers, effect executors, WebSocket router, input bindings), `src/cast/` (interceptors, metadata, player events, queue sync, ITU codec level caps), `src/jellyfin/` (transport, decoders, query helpers, session/WS parsers), `src/subtitles/` (ASS/PGS/VTT parsers & renderers plus WeakMap binary-search `cueIndex.ts`), `src/ui/renderer/` (14 view modules), and `src/ui/settings/` (9 controller modules), sustaining 100.00% V8 coverage across all 113 covered runtime modules.
+- **Atomic Production Deploy & Provenance-Verified Rollback (`.github/workflows/release.yml`, `.github/workflows/rollback.yml`, `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/ARCHITECTURE.md`, `THIRD_PARTY.md`)**:
+    - Updated S3/CloudFront deploy and rollback workflows to sync new hashed `/assets/*` non-destructively before invalidating HTML entrypoints and pruning old assets afterward, added `gh attestation verify` SLSA provenance verification to `rollback.yml`, and reconciled all repository documentation to reflect AWS S3 + CloudFront + GitHub OIDC (`Rollback Production`) and deleted dead asset `src/img/spinner.svg`.
+
+### Fixed
+
+- **Word-Boundary Subtitle Error Classification (`src/domain/recovery.ts`)**: Anchored `pgs`/`ass`/`ssa` matching on word boundaries after underscore normalization so error codes containing `PASSTHROUGH`, `ASSET`, `CLASS`, or `ASSERTION` are never misclassified as `'subtitle'`.
+- **PGS OOM Ceilings & Monotonic PTS Normalization (`src/subtitles/pgsParser.ts`, `src/subtitles/pgsRle.ts`)**: Enforced `MAX_PGS_OBJECT_PIXELS`, `MAX_PGS_CUE_PIXELS`, and `MAX_PGS_ODS_BYTES` (4 MiB) caps and sorted cues monotonically by `startSec` with clamped overlap bounds after non-monotonic PTS resyncs.
+- **CastOS CSS Animation & Media-Query Hardening (`src/css/receiver.css`, `src/css/settings.css`)**: Eliminated animated `filter: drop-shadow(...)` and layout-thrashing `left:` mutations from `receiver.css` `@keyframes` (`tn-relay-beam` now translates on GPU), removed dead `.paused` selectors, added idle-stage `display: none` / `animation: none` guards and `lyric-roll-up-alt` alternating keyframes, converted CSS Level 4 range media queries (`width <=`) in `settings.css` to Chrome-90-safe `max-width`, and removed unused `src/img/spinner.svg`.
+
 ## [4.5.6] - 2026-12-20
 
 ### Added

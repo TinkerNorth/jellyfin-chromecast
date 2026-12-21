@@ -9,6 +9,7 @@ import {
 import { extname, join, resolve as resolvePath } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { expect, type Page, test } from '@playwright/test';
+import { ModuleKind, ScriptTarget, transpileModule } from 'typescript';
 
 interface CspViolationEntry {
     readonly blockedURI: string;
@@ -67,85 +68,6 @@ interface TestServerHandle {
     readonly wsReceivedMessages: unknown[];
 }
 
-interface E2eQueueItem {
-    readonly autoplay?: boolean;
-    readonly itemId?: number;
-    readonly media?: {
-        readonly contentId?: string;
-        readonly contentType?: string;
-        readonly customData?: {
-            readonly itemId?: string;
-            readonly jellyfinQueuePlaceholder?: boolean;
-        };
-        readonly metadata?: {
-            readonly title?: string;
-        };
-    };
-}
-
-interface E2eInsertedQueueItem {
-    readonly autoplay?: boolean;
-    readonly contentId?: string;
-    readonly customData?: {
-        readonly jellyfinQueuePlaceholder?: boolean;
-    } | null;
-    readonly hasOwnItemId: boolean;
-    readonly itemId?: number;
-}
-
-interface E2eInsertedQueueBatch {
-    readonly insertBefore?: number;
-    readonly items: readonly E2eInsertedQueueItem[];
-}
-
-interface E2eLoadCall {
-    readonly activeTrackIds?: number[];
-    readonly currentTime?: number;
-    readonly media?: {
-        readonly customData?: { readonly itemId?: string };
-        readonly streamType?: string;
-        readonly tracks?: readonly {
-            readonly language?: string;
-            readonly name?: string;
-            readonly trackContentId?: string;
-            readonly trackContentType?: string;
-            readonly trackId?: number;
-            readonly type?: string;
-        }[];
-    };
-    readonly playbackRate?: number;
-}
-
-interface E2eShakaStreamingConfig {
-    readonly bufferBehind?: number;
-    readonly bufferingGoal?: number;
-    readonly rebufferingGoal?: number;
-}
-
-interface E2eStartOptionsInfo {
-    readonly isVideoElement: boolean;
-    readonly mediaElementId: string | null;
-    readonly shakaStreaming: E2eShakaStreamingConfig | null;
-    readonly skipMplLoad: boolean | null;
-    readonly useShakaForHls: boolean | null;
-}
-
-interface E2eTransferSnapshot {
-    readonly auth?: {
-        readonly accessToken?: string;
-        readonly clientVersion?: string;
-        readonly deviceId?: string;
-        readonly deviceName?: string;
-        readonly serverAddress?: string;
-    };
-    readonly currentIndex?: number;
-    readonly playbackRate?: number;
-    readonly preferences?: Readonly<Record<string, unknown>>;
-    readonly queueItems?: readonly { readonly Id?: string }[];
-    readonly repeatMode?: string;
-    readonly startPositionTicks?: number;
-}
-
 interface TestServerOptions {
     readonly customPrefs?: Readonly<Record<string, string>>;
     readonly delayMovieAMs?: number;
@@ -163,58 +85,20 @@ interface ParsedStatsCard {
     readonly visible: boolean;
 }
 
-interface E2eBridge {
-    readonly emitBuffering: () => void;
-    readonly emitBufferingEnded: () => void;
-    readonly emitBufferingWhilePaused: () => void;
-    readonly emitError: (detailedErrorCode: string) => void;
-    readonly emitMediaFinished: (endedReason: string) => void;
-    readonly emitPause: () => void;
-    readonly emitPlaying: () => void;
-    readonly emitShutdown: () => void;
-    readonly emitTimeUpdate: (sec: number) => void;
-    readonly getActiveTrackIds: () => number[];
-    readonly getApplicationStates: () => string[];
-    readonly getInsertedQueueBatches: () => E2eInsertedQueueBatch[];
-    readonly getLastResolvedShakaStreaming: () => E2eShakaStreamingConfig | null;
-    readonly getLoadCalls: () => E2eLoadCall[];
-    readonly getPlaybackRate: () => number;
-    readonly getPlayerState: () => string;
-    readonly getQueueItems: () => E2eQueueItem[];
-    readonly getRemovedQueueIdBatches: () => (readonly number[])[];
-    readonly getSeekCalls: () => number[];
-    readonly getStartOptionsInfo: () => E2eStartOptionsInfo;
-    readonly invokeLoadInterceptor: (request: unknown) => unknown;
-    readonly invokeResumeSession: (state: unknown) => unknown;
-    readonly invokeStoreSession: () => E2eTransferSnapshot | null;
-    readonly probeManifestAuth: (url: string) => string | null;
-    readonly releaseReady: () => void;
-    readonly sendLegacy: (payload: Record<string, unknown>) => void;
-    readonly sendTinkerNorth: (payload: Record<string, unknown>) => void;
-    readonly setHoldIdleOnLoad: (hold: boolean) => void;
-    readonly setHoldPlaying: (hold: boolean) => void;
-}
-
 declare global {
     interface Window {
-        __canDisplayTypeOverride?: (
-            mime: string,
-            codec?: string,
-            width?: number,
-            height?: number,
-            framerate?: number
-        ) => boolean;
         __cspViolations?: CspViolationEntry[];
-        __deviceCapsOverride?: Readonly<Record<string, boolean>>;
-        __enableHevcCapability?: boolean;
-        __holdCafReady?: boolean;
-        __systemVolumeOverride?: {
-            readonly level: number;
-            readonly muted: boolean;
-        } | null;
-        __testCast?: E2eBridge;
         __xss?: boolean;
     }
+}
+
+/**
+ * Narrow an unknown value to a plain object record.
+ * @param value - Candidate value to test.
+ * @returns True when value is a non-null, non-array object.
+ */
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 const APP_VERSION: string = ((): string => {
@@ -222,14 +106,8 @@ const APP_VERSION: string = ((): string => {
         readFileSync(resolvePath(process.cwd(), 'package.json'), 'utf8')
     );
 
-    if (
-        typeof parsed === 'object' &&
-        parsed !== null &&
-        !Array.isArray(parsed) &&
-        typeof (parsed as Readonly<Record<string, unknown>>)['version'] ===
-            'string'
-    ) {
-        return (parsed as Readonly<Record<string, string>>)['version'] ?? '';
+    if (isRecord(parsed) && typeof parsed['version'] === 'string') {
+        return parsed['version'];
     }
 
     return '0.0.0';
@@ -274,666 +152,25 @@ const SAMPLE_VTT_SUBTITLE = [
     'Lazy WebVTT subtitle rendered on canvas'
 ].join('\n');
 
-const CAF_BROWSER_STUB = `
-(() => {
-    const applicationStates = [];
-    const playerListeners = new Map();
-    const systemListeners = new Map();
-    const customListeners = new Map();
-    const interceptors = new Map();
-    const sentMessages = [];
-    const loadCalls = [];
-    const seekCalls = [];
-    const insertedQueueBatches = [];
-    const removedQueueIdBatches = [];
-    let queueItems = [];
-    let currentQueueItemId = null;
-    let nextQueueItemId = 1;
-    let currentPlaybackRate = 1;
-    let currentTimeSec = 0;
-    let lastResolvedPlaybackConfig = null;
-    let mediaInfo = null;
-    let mediaPlaybackInfoHandler = null;
-    let playerState = 'IDLE';
-    let loadedAudioTracks = [];
-    let loadedTracks = [];
-    let activeAudioTrackId = null;
-    let activeTrackIds = [];
-    let holdIdleOnLoad = false;
-    let holdPlaying = false;
-    let startOptions = null;
-
-    class SimpleBox {}
-    class SetPlaybackRateRequestData {}
-    class StoreSessionResponseData {
-        constructor(sessionState = {}) {
-            this.sessionState = sessionState;
+const CAF_BROWSER_STUB: string = ((): string => {
+    const source = readFileSync(
+        resolvePath(process.cwd(), 'e2e', 'cafBrowserStub.ts'),
+        'utf8'
+    );
+    const transpiled = transpileModule(source, {
+        compilerOptions: {
+            module: ModuleKind.ESNext,
+            removeComments: true,
+            target: ScriptTarget.ES2021
         }
-    }
-    class Track {
-        constructor(trackId, type) {
-            this.trackId = trackId;
-            this.type = type;
-        }
-    }
-    class CastImage {
-        constructor(url) {
-            this.url = url;
-        }
-    }
-    class QueueItem {
-        constructor(itemId) {
-            this.itemId = itemId;
-            this.media = null;
-        }
-    }
+    });
+    const body = transpiled.outputText.replace(
+        /^\s*export\s*\{\s*\};\s*$/gm,
+        ''
+    );
 
-    const emitPlayer = (type, payload = {}) => {
-        const event = { type, ...payload };
-        for (const fn of [...(playerListeners.get(type) ?? [])]) {
-            fn(event);
-        }
-    };
-
-    const audioTracksManager = {
-        getActiveId: () => activeAudioTrackId,
-        getTrackById: (id) =>
-            loadedAudioTracks.find((t) => t.trackId === id) ?? null,
-        getTracks: () => [...loadedAudioTracks],
-        getTracksByLanguage: (lang) =>
-            loadedAudioTracks.filter((t) => t.language === lang),
-        setActiveById: (id) => {
-            activeAudioTrackId = id;
-        },
-        setActiveByLanguage: (lang) => {
-            const match = loadedAudioTracks.find((t) => t.language === lang);
-            if (match) {
-                activeAudioTrackId = match.trackId;
-            }
-        }
-    };
-
-    const textTracksManager = {
-        getActiveIds: () => [...activeTrackIds],
-        getTrackById: (id) => loadedTracks.find((t) => t.trackId === id),
-        getTracks: () => [...loadedTracks],
-        setActiveByIds: (ids) => {
-            activeTrackIds = ids ? [...ids] : [];
-        },
-        setTextTrackStyle: () => {}
-    };
-
-    const queueManager = {
-        getCurrentItem: () => {
-            if (
-                playerState === 'IDLE' ||
-                !mediaInfo ||
-                typeof currentQueueItemId !== 'number'
-            ) {
-                return null;
-            }
-            return (
-                queueItems.find(
-                    (entry) => entry.itemId === currentQueueItemId
-                ) ?? null
-            );
-        },
-        getItems: () => [...queueItems],
-        insertItems: (items, insertBefore) => {
-            if (!Array.isArray(items) || items.length === 0) {
-                return;
-            }
-            const incomingSnapshot = items.map((entry) => ({
-                autoplay: entry?.autoplay,
-                contentId: entry?.media?.contentId,
-                customData: entry?.media?.customData ?? null,
-                hasOwnItemId: entry ? entry.itemId !== undefined : false,
-                itemId: entry?.itemId
-            }));
-            insertedQueueBatches.push({
-                insertBefore,
-                items: incomingSnapshot
-            });
-            const invalidIdx = items.findIndex(
-                (entry) => entry && entry.itemId !== undefined
-            );
-            if (invalidIdx >= 0) {
-                console.error(
-                    'INVALID_PARAMS: Item contains an itemId at index: ' +
-                        invalidIdx
-                );
-                return;
-            }
-            const assigned = items.map((entry) => {
-                const assignedId = nextQueueItemId;
-                nextQueueItemId += 1;
-                return {
-                    autoplay: entry.autoplay,
-                    itemId: assignedId,
-                    media: entry.media ?? null
-                };
-            });
-            if (typeof insertBefore === 'number') {
-                const idx = queueItems.findIndex(
-                    (entry) => entry.itemId === insertBefore
-                );
-                if (idx >= 0) {
-                    queueItems.splice(idx, 0, ...assigned);
-                    return;
-                }
-            }
-            queueItems.push(...assigned);
-        },
-        removeItems: (itemIds) => {
-            const ids = Array.isArray(itemIds) ? [...itemIds] : [];
-            if (ids.length > 0) {
-                removedQueueIdBatches.push(ids);
-            }
-            const toRemove = new Set(ids);
-            queueItems = queueItems.filter((item) => !toRemove.has(item.itemId));
-            if (
-                typeof currentQueueItemId === 'number' &&
-                toRemove.has(currentQueueItemId)
-            ) {
-                currentQueueItemId = null;
-            }
-        }
-    };
-
-    const syncMockVideoState = (readyState, paused) => {
-        const el = startOptions?.mediaElement;
-        if (!el) return;
-        Object.defineProperty(el, 'readyState', {
-            configurable: true,
-            value: readyState,
-            writable: true
-        });
-        Object.defineProperty(el, 'paused', {
-            configurable: true,
-            value: paused,
-            writable: true
-        });
-    };
-
-    const playerManager = {
-        addEventListener: (type, fn) => {
-            const types = Array.isArray(type) ? type : [type];
-            for (const t of types) {
-                if (!playerListeners.has(t)) playerListeners.set(t, new Set());
-                playerListeners.get(t).add(fn);
-            }
-        },
-        getAudioTracksManager: () => audioTracksManager,
-        getCurrentTimeSec: () => currentTimeSec,
-        getMediaInformation: () => mediaInfo,
-        getPlaybackRate: () => currentPlaybackRate,
-        getPlayerState: () => playerState,
-        getQueueManager: () => queueManager,
-        getStats: () => ({
-            decodedFrames: 600,
-            droppedFrames: 1,
-            estimatedBandwidth: 35_000_000,
-            height: 2160,
-            stallsDetected: 0,
-            streamBandwidth: 20_000_000,
-            width: 3840
-        }),
-        getTextTracksManager: () => textTracksManager,
-        load: async (req) => {
-            const hadMedia = mediaInfo !== null && playerState !== 'IDLE';
-            const prevTime = currentTimeSec;
-            if (mediaPlaybackInfoHandler && startOptions?.playbackConfig) {
-                lastResolvedPlaybackConfig = mediaPlaybackInfoHandler(
-                    req,
-                    startOptions.playbackConfig
-                );
-            }
-            loadCalls.push(req);
-            if (hadMedia) {
-                emitPlayer('MEDIA_FINISHED', {
-                    currentMediaTime: prevTime,
-                    endedReason: 'INTERRUPTED'
-                });
-            }
-            mediaInfo = req.media ?? null;
-            currentTimeSec = req.currentTime ?? 0;
-            currentPlaybackRate =
-                typeof req.playbackRate === 'number' &&
-                Number.isFinite(req.playbackRate) &&
-                req.playbackRate > 0
-                    ? req.playbackRate
-                    : 1;
-            const allTracks = req.media?.tracks ?? [];
-            loadedTracks = allTracks.filter((t) => t.type === 'TEXT');
-            loadedAudioTracks = allTracks.filter((t) => t.type === 'AUDIO');
-            activeAudioTrackId = loadedAudioTracks[0]?.trackId ?? null;
-            activeTrackIds = req.activeTrackIds ? [...req.activeTrackIds] : [];
-            if (holdIdleOnLoad) {
-                playerState = 'IDLE';
-                currentQueueItemId = null;
-                queueItems = [];
-                return;
-            }
-            syncMockVideoState(0, true);
-            playerState = 'BUFFERING';
-            currentQueueItemId = nextQueueItemId;
-            nextQueueItemId += 1;
-            queueItems = mediaInfo
-                ? [
-                      {
-                          autoplay: req.autoplay !== false,
-                          itemId: currentQueueItemId,
-                          media: mediaInfo
-                      }
-                  ]
-                : [];
-            emitPlayer('PLAYER_LOADING', { media: mediaInfo });
-            emitPlayer('BUFFERING', { isBuffering: true });
-            emitPlayer('PLAYER_LOAD_COMPLETE', { media: mediaInfo });
-            if (req.autoplay !== false && !holdPlaying) {
-                syncMockVideoState(4, false);
-                playerState = 'PLAYING';
-                emitPlayer('PLAYING', { currentMediaTime: currentTimeSec });
-            }
-        },
-        pause: () => {
-            playerState = 'PAUSED';
-            emitPlayer('PAUSE', { currentMediaTime: currentTimeSec });
-        },
-        play: () => {
-            const el = startOptions?.mediaElement;
-            if (el && el.readyState < 2) {
-                syncMockVideoState(4, false);
-            }
-            playerState = 'PLAYING';
-            emitPlayer('PLAYING', { currentMediaTime: currentTimeSec });
-        },
-        removeEventListener: (type, fn) => {
-            const types = Array.isArray(type) ? type : [type];
-            for (const t of types) {
-                playerListeners.get(t)?.delete(fn);
-            }
-        },
-        seek: (time) => {
-            seekCalls.push(time);
-            currentTimeSec = time;
-        },
-        sendLocalMediaRequest: (req) => {
-            if (
-                req instanceof SetPlaybackRateRequestData &&
-                typeof req.playbackRate === 'number' &&
-                Number.isFinite(req.playbackRate) &&
-                req.playbackRate > 0
-            ) {
-                currentPlaybackRate = req.playbackRate;
-                emitPlayer('RATE_CHANGE', {
-                    currentMediaTime: currentTimeSec,
-                    playbackRate: currentPlaybackRate
-                });
-            }
-        },
-        setMediaPlaybackInfoHandler: (fn) => {
-            mediaPlaybackInfoHandler = fn;
-        },
-        setMessageInterceptor: (type, fn) => {
-            if (fn === null) interceptors.delete(type);
-            else interceptors.set(type, fn);
-        },
-        stop: () => {
-            const t = currentTimeSec;
-            syncMockVideoState(0, true);
-            playerState = 'IDLE';
-            currentQueueItemId = null;
-            emitPlayer('MEDIA_FINISHED', {
-                currentMediaTime: t,
-                endedReason: 'STOPPED'
-            });
-        }
-    };
-
-    const context = {
-        addCustomMessageListener: (ns, fn) => {
-            if (!customListeners.has(ns)) customListeners.set(ns, new Set());
-            customListeners.get(ns).add(fn);
-        },
-        addEventListener: (type, fn) => {
-            const types = Array.isArray(type) ? type : [type];
-            for (const t of types) {
-                if (!systemListeners.has(t)) systemListeners.set(t, new Set());
-                systemListeners.get(t).add(fn);
-            }
-        },
-        canDisplayType: (mime, codec, width, height, framerate) => {
-            if (typeof window.__canDisplayTypeOverride === 'function') {
-                return Boolean(
-                    window.__canDisplayTypeOverride(
-                        mime,
-                        codec,
-                        width,
-                        height,
-                        framerate
-                    )
-                );
-            }
-            return (
-                (mime === 'video/mp4' &&
-                    (!codec ||
-                        codec.startsWith('avc1') ||
-                        (Boolean(window.__enableHevcCapability) &&
-                            codec.startsWith('hev1')))) ||
-                (mime === 'audio/mp4' && (codec === 'ec-3' || codec === 'ac-3'))
-            );
-        },
-        getDeviceCapabilities: () => ({
-            cast_lite_only: false,
-            display_supported: true,
-            dpad_input_supported: false,
-            hi_res_audio_supported: true,
-            is_dolby_atmos_supported: true,
-            is_dv_supported: true,
-            is_group: false,
-            is_hdr_supported: false,
-            sleep_timer_overlay_supported: false,
-            touch_input_supported: false,
-            ...(window.__deviceCapsOverride ?? {})
-        }),
-        getPlayerManager: () => playerManager,
-        getSenders: () => [{ id: 'phone-sender', userAgent: 'JellyfinAndroid' }],
-        getSystemVolume: () =>
-            window.__systemVolumeOverride !== undefined
-                ? window.__systemVolumeOverride
-                : { level: 1, muted: false },
-        removeCustomMessageListener: (ns, fn) => {
-            customListeners.get(ns)?.delete(fn);
-        },
-        removeEventListener: (type, fn) => {
-            systemListeners.get(type)?.delete(fn);
-        },
-        sendCustomMessage: (namespace, senderId, message) => {
-            sentMessages.push({ message, namespace, senderId });
-        },
-        setApplicationState: (status) => {
-            applicationStates.push(String(status));
-        },
-        start: (options) => {
-            startOptions = options ?? null;
-            if (!window.__holdCafReady) {
-                for (const fn of [...(systemListeners.get('ready') ?? [])]) {
-                    fn({ type: 'ready' });
-                }
-            }
-            return context;
-        }
-    };
-
-    const controls = {
-        assignButton: () => {},
-        clearDefaultSlotAssignments: () => {}
-    };
-
-    window.cast = {
-        framework: {
-            CastReceiverContext: { getInstance: () => context },
-            CastReceiverOptions: SimpleBox,
-            PlaybackConfig: SimpleBox,
-            events: {
-                ErrorSeverity: { CRITICAL: 2, RECOVERABLE: 1 },
-                EventType: {
-                    BUFFERING: 'BUFFERING',
-                    ERROR: 'ERROR',
-                    LOADED_DATA: 'LOADED_DATA',
-                    MEDIA_FINISHED: 'MEDIA_FINISHED',
-                    PAUSE: 'PAUSE',
-                    PLAYER_LOAD_COMPLETE: 'PLAYER_LOAD_COMPLETE',
-                    PLAYER_LOADING: 'PLAYER_LOADING',
-                    PLAYING: 'PLAYING',
-                    RATE_CHANGE: 'RATE_CHANGE',
-                    TIME_UPDATE: 'TIME_UPDATE'
-                }
-            },
-            messages: {
-                AudiobookChapterMediaMetadata: SimpleBox,
-                Command: {
-                    ALL_BASIC_MEDIA: 12303,
-                    EDIT_TRACKS: 4096,
-                    PLAYBACK_RATE: 8192,
-                    QUEUE_NEXT: 64,
-                    QUEUE_PREV: 128,
-                    STREAM_TRANSFER: 262144
-                },
-                GenericMediaMetadata: SimpleBox,
-                HlsSegmentFormat: { FMP4: 'FMP4', TS: 'TS' },
-                HlsVideoSegmentFormat: { FMP4: 'FMP4', MPEG2_TS: 'MPEG2_TS' },
-                Image: CastImage,
-                LoadRequestData: SimpleBox,
-                MediaInformation: SimpleBox,
-                MessageType: {
-                    EDIT_AUDIO_TRACKS: 'EDIT_AUDIO_TRACKS',
-                    EDIT_TRACKS_INFO: 'EDIT_TRACKS_INFO',
-                    LOAD: 'LOAD',
-                    QUEUE_UPDATE: 'QUEUE_UPDATE',
-                    RESUME_SESSION: 'RESUME_SESSION',
-                    SEEK: 'SEEK',
-                    SESSION_STATE: 'SESSION_STATE',
-                    SET_PLAYBACK_RATE: 'SET_PLAYBACK_RATE',
-                    STOP: 'STOP'
-                },
-                MovieMediaMetadata: SimpleBox,
-                MusicTrackMediaMetadata: SimpleBox,
-                PhotoMediaMetadata: SimpleBox,
-                PlayerState: {
-                    BUFFERING: 'BUFFERING',
-                    IDLE: 'IDLE',
-                    PAUSED: 'PAUSED',
-                    PLAYING: 'PLAYING'
-                },
-                QueueItem,
-                SetPlaybackRateRequestData,
-                StoreSessionResponseData,
-                StreamType: { BUFFERED: 'BUFFERED', LIVE: 'LIVE' },
-                TextTrackEdgeType: {
-                    DEPRESSED: 'DEPRESSED',
-                    DROP_SHADOW: 'DROP_SHADOW',
-                    NONE: 'NONE',
-                    OUTLINE: 'OUTLINE',
-                    RAISED: 'RAISED'
-                },
-                TextTrackStyle: SimpleBox,
-                TextTrackType: { SUBTITLES: 'SUBTITLES' },
-                TextTrackWindowType: { NONE: 'NONE' },
-                Track,
-                TrackType: { AUDIO: 'AUDIO', TEXT: 'TEXT' },
-                TvShowMediaMetadata: SimpleBox
-            },
-            system: {
-                DeviceCapabilities: {
-                    CAST_LITE_ONLY: 'cast_lite_only',
-                    DISPLAY_SUPPORTED: 'display_supported',
-                    DPAD_INPUT_SUPPORTED: 'dpad_input_supported',
-                    HI_RES_AUDIO_SUPPORTED: 'hi_res_audio_supported',
-                    IS_DOLBY_ATMOS_SUPPORTED: 'is_dolby_atmos_supported',
-                    IS_DV_SUPPORTED: 'is_dv_supported',
-                    IS_GROUP: 'is_group',
-                    IS_HDR_SUPPORTED: 'is_hdr_supported',
-                    SLEEP_TIMER_OVERLAY_SUPPORTED: 'sleep_timer_overlay_supported',
-                    TOUCH_INPUT_SUPPORTED: 'touch_input_supported'
-                },
-                EventType: {
-                    READY: 'ready',
-                    SENDER_CONNECTED: 'senderconnected',
-                    SENDER_DISCONNECTED: 'senderdisconnected',
-                    SHUTDOWN: 'shutdown',
-                    SYSTEM_VOLUME_CHANGED: 'systemvolumechanged'
-                }
-            },
-            ui: {
-                Controls: { getInstance: () => controls },
-                ControlsButton: {
-                    CAPTIONS: 'captions',
-                    QUEUE_NEXT: 'QUEUE_NEXT',
-                    QUEUE_PREV: 'QUEUE_PREV',
-                    SEEK_BACKWARD_30: 'SEEK_BACKWARD_30',
-                    SEEK_FORWARD_30: 'SEEK_FORWARD_30'
-                },
-                ControlsSlot: {
-                    SLOT_PRIMARY_1: 'slot-primary-1',
-                    SLOT_PRIMARY_2: 'slot-primary-2',
-                    SLOT_SECONDARY_1: 'slot-secondary-1',
-                    SLOT_SECONDARY_2: 'slot-secondary-2'
-                }
-            }
-        }
-    };
-
-    window.__testCast = {
-        emitBuffering: () => {
-            playerState = 'BUFFERING';
-            emitPlayer('BUFFERING', { isBuffering: true });
-        },
-        emitBufferingEnded: () => {
-            emitPlayer('BUFFERING', { isBuffering: false });
-        },
-        emitBufferingWhilePaused: () => {
-            emitPlayer('BUFFERING', { isBuffering: true });
-        },
-        emitError: (detailedErrorCode) => {
-            emitPlayer('ERROR', {
-                currentMediaTime: currentTimeSec,
-                detailedErrorCode,
-                severity: 2
-            });
-        },
-        emitMediaFinished: (endedReason) => {
-            syncMockVideoState(0, true);
-            playerState = 'IDLE';
-            emitPlayer('MEDIA_FINISHED', {
-                currentMediaTime: currentTimeSec,
-                endedReason
-            });
-        },
-        emitPause: () => {
-            playerState = 'PAUSED';
-            emitPlayer('PAUSE', { currentMediaTime: currentTimeSec });
-        },
-        emitPlaying: () => {
-            const el = startOptions?.mediaElement;
-            if (el && el.readyState < 2) {
-                syncMockVideoState(4, false);
-            }
-            playerState = 'PLAYING';
-            emitPlayer('PLAYING', { currentMediaTime: currentTimeSec });
-        },
-        emitShutdown: () => {
-            for (const fn of [...(systemListeners.get('shutdown') ?? [])]) {
-                fn({ type: 'shutdown' });
-            }
-        },
-        emitTimeUpdate: (sec) => {
-            currentTimeSec = sec;
-            emitPlayer('TIME_UPDATE', { currentMediaTime: currentTimeSec });
-        },
-        getActiveTrackIds: () => [...activeTrackIds],
-        getApplicationStates: () => [...applicationStates],
-        getInsertedQueueBatches: () => [...insertedQueueBatches],
-        getLastResolvedShakaStreaming: () => {
-            const streaming =
-                lastResolvedPlaybackConfig?.shakaConfig?.streaming;
-            return streaming
-                ? {
-                      bufferBehind: streaming.bufferBehind,
-                      bufferingGoal: streaming.bufferingGoal,
-                      rebufferingGoal: streaming.rebufferingGoal
-                  }
-                : null;
-        },
-        getLoadCalls: () => loadCalls,
-        getPlaybackRate: () => currentPlaybackRate,
-        getPlayerState: () => playerState,
-        getQueueItems: () => [...queueItems],
-        getRemovedQueueIdBatches: () =>
-            removedQueueIdBatches.map((batch) => [...batch]),
-        getSeekCalls: () => [...seekCalls],
-        getStartOptionsInfo: () => {
-            const streaming =
-                startOptions?.playbackConfig?.shakaConfig?.streaming;
-            return {
-                isVideoElement:
-                    startOptions?.mediaElement instanceof HTMLVideoElement,
-                mediaElementId: startOptions?.mediaElement?.id ?? null,
-                shakaStreaming: streaming
-                    ? {
-                          bufferBehind: streaming.bufferBehind,
-                          bufferingGoal: streaming.bufferingGoal,
-                          rebufferingGoal: streaming.rebufferingGoal
-                      }
-                    : null,
-                skipMplLoad: startOptions?.skipMplLoad ?? null,
-                useShakaForHls: startOptions?.useShakaForHls ?? null
-            };
-        },
-        invokeLoadInterceptor: (request) => {
-            const interceptor = interceptors.get('LOAD');
-            return interceptor ? interceptor(request) : request;
-        },
-        invokeResumeSession: (state) => {
-            const interceptor = interceptors.get('RESUME_SESSION');
-            const sessionState =
-                state && typeof state === 'object' && 'customData' in state
-                    ? state
-                    : { customData: { jellyfinTransfer: state } };
-            const request = { sessionState };
-            return interceptor ? interceptor(request) : request;
-        },
-        invokeStoreSession: () => {
-            const interceptor = interceptors.get('SESSION_STATE');
-            const response = new StoreSessionResponseData({ customData: {} });
-            const result = interceptor ? interceptor(response) : response;
-            return result?.sessionState?.customData?.jellyfinTransfer ?? null;
-        },
-        probeManifestAuth: (url) => {
-            const req = { headers: {}, url };
-            startOptions?.playbackConfig?.manifestRequestHandler?.(req);
-            return req.headers.Authorization ?? null;
-        },
-        releaseReady: () => {
-            for (const fn of [...(systemListeners.get('ready') ?? [])]) {
-                fn({ type: 'ready' });
-            }
-        },
-        sendLegacy: (payload) => {
-            const listeners = [
-                ...(customListeners.get('urn:x-cast:com.connectsdk') ?? [])
-            ];
-            for (const fn of listeners) {
-                fn({ data: payload, senderId: 'phone-sender', type: 'message' });
-            }
-        },
-        sendTinkerNorth: (payload) => {
-            const listeners = [
-                ...(customListeners.get('urn:x-cast:com.tinkernorth.jellyfin') ?? [])
-            ];
-            for (const fn of listeners) {
-                fn({ data: payload, senderId: 'phone-sender', type: 'message' });
-            }
-        },
-        setHoldIdleOnLoad: (hold) => {
-            holdIdleOnLoad = Boolean(hold);
-        },
-        setHoldPlaying: (hold) => {
-            holdPlaying = Boolean(hold);
-        }
-    };
+    return `(() => {\n'use strict';\n${body}\n})();\n`;
 })();
-`;
-
-/**
- * Narrow an unknown value to a plain object record.
- * @param value - Candidate value to test.
- * @returns True when value is a non-null, non-array object.
- */
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 /**
  * Extract an array of plain records from a named property on a parent record.
@@ -1066,7 +303,7 @@ async function expectComputedVisible(
             page.evaluate((sel: string) => {
                 const el = document.querySelector(sel);
 
-                if (!el) {
+                if (el === null) {
                     return null;
                 }
 
@@ -1099,7 +336,7 @@ async function maybeCaptureShot(
 ): Promise<void> {
     const shotsDir = process.env['E2E_SHOTS_DIR']?.trim();
 
-    if (!shotsDir) {
+    if (shotsDir === undefined || shotsDir.length === 0) {
         return;
     }
 
@@ -1145,7 +382,7 @@ function inspectSubtitleCanvasPixels(
 
         const ctx = canvas.getContext('2d');
 
-        if (!ctx) {
+        if (ctx === null) {
             return {
                 bboxHeight: 0,
                 darkBoxPixelCount: 0,
@@ -1270,7 +507,7 @@ async function expectSteadyStatePlaybackGpuAudit(page: Page): Promise<void> {
         for (const selector of inactiveSelectors) {
             const el = document.querySelector(selector);
 
-            if (!el) {
+            if (el === null) {
                 nonHiddenInactive[selector] = 'MISSING';
                 continue;
             }
@@ -1393,7 +630,7 @@ function readStatsCard(page: Page): Promise<ParsedStatsCard> {
             const label = labels[i]?.textContent.trim() ?? '';
             const value = values[i]?.textContent.trim() ?? '';
 
-            if (label) {
+            if (label.length > 0) {
                 rows[label] = value;
             }
         }
@@ -1759,11 +996,12 @@ async function startTestServer(
     let quickConnectPolls = 0;
     let releaseDisplayPreferencesGate: (() => void) | null = null;
     let resumeItemsReversed = false;
-    const displayPreferencesGate = options.holdDisplayPreferences
-        ? new Promise<void>((resolve) => {
-              releaseDisplayPreferencesGate = resolve;
-          })
-        : Promise.resolve();
+    const displayPreferencesGate =
+        options.holdDisplayPreferences === true
+            ? new Promise<void>((resolve) => {
+                  releaseDisplayPreferencesGate = resolve;
+              })
+            : Promise.resolve();
     const server: Server = createServer((req, res) => {
         void (async (): Promise<void> => {
             const url = req.url ?? '/';
@@ -1871,7 +1109,7 @@ async function startTestServer(
             const rawBody = await readBody(req);
             let parsedBody: unknown = null;
 
-            if (rawBody) {
+            if (rawBody.length > 0) {
                 try {
                     parsedBody = JSON.parse(rawBody);
                 } catch {
@@ -1900,11 +1138,20 @@ async function startTestServer(
             }
 
             if (method === 'GET' && pathname === '/api/Playback/BitrateTest') {
+                const parsedUrl = new URL(url, 'http://127.0.0.1');
+                const requestedSize = Number(
+                    parsedUrl.searchParams.get('size') ?? '500000'
+                );
+                const payloadSize =
+                    Number.isFinite(requestedSize) && requestedSize > 0
+                        ? Math.min(Math.trunc(requestedSize), 10_000_000)
+                        : 500_000;
+
                 res.writeHead(200, {
                     'Access-Control-Allow-Origin': '*',
                     'Content-Type': 'application/octet-stream'
                 });
-                res.end(Buffer.alloc(1024));
+                res.end(Buffer.alloc(payloadSize));
 
                 return;
             }
@@ -2150,7 +1397,10 @@ async function startTestServer(
                         UserName: 'alice'
                     };
 
-                    if (controllableByUserId) {
+                    if (
+                        controllableByUserId !== null &&
+                        controllableByUserId.length > 0
+                    ) {
                         sendJson(
                             res,
                             currentSessionsMode === 'mixed-fallback'
@@ -2284,8 +1534,10 @@ async function startTestServer(
 
             if (
                 method === 'POST' &&
-                playstateCmdMatch?.[1] &&
-                playstateCmdMatch[2]
+                playstateCmdMatch?.[1] !== undefined &&
+                playstateCmdMatch[1].length > 0 &&
+                playstateCmdMatch[2] !== undefined &&
+                playstateCmdMatch[2].length > 0
             ) {
                 const parsedUrl = new URL(url, 'http://127.0.0.1');
                 const rawTicks =
@@ -2311,7 +1563,11 @@ async function startTestServer(
                 pathname
             );
 
-            if (method === 'POST' && sessionCmdMatch?.[1]) {
+            if (
+                method === 'POST' &&
+                sessionCmdMatch?.[1] !== undefined &&
+                sessionCmdMatch[1].length > 0
+            ) {
                 sessionCommands.push({
                     body: parsedBody,
                     sessionId: decodeURIComponent(sessionCmdMatch[1])
@@ -2638,9 +1894,10 @@ async function startTestServer(
                     isRecord(parsedBody['DeviceProfile'])
                         ? parsedBody['DeviceProfile']
                         : null;
-                const reqCodecProfiles = reqProfile
-                    ? readRecordArray(reqProfile, 'CodecProfiles')
-                    : [];
+                const reqCodecProfiles =
+                    reqProfile !== null
+                        ? readRecordArray(reqProfile, 'CodecProfiles')
+                        : [];
                 const allowsHevc = reqCodecProfiles.some(
                     (cp) => cp['Type'] === 'Video' && cp['Codec'] === 'hevc'
                 );
@@ -3612,7 +2869,7 @@ async function startTestServer(
 
     const address = server.address();
 
-    if (!address || typeof address === 'string') {
+    if (address === null || typeof address === 'string') {
         throw new Error('Failed to bind E2E HTTP server');
     }
 
@@ -3639,7 +2896,7 @@ async function startTestServer(
         releaseDisplayPreferences: (
             overridePrefs?: Readonly<Record<string, string | null>>
         ): void => {
-            if (overridePrefs) {
+            if (overridePrefs !== undefined) {
                 currentCustomPrefs = overridePrefs;
             }
 
@@ -3713,9 +2970,8 @@ test('compiled dist/ bundle keeps player visible across movie switch, uses auth 
             const brandedCenter = document.getElementById(
                 'waiting-branded-center'
             );
-            const brandedStyle = brandedCenter
-                ? getComputedStyle(brandedCenter)
-                : null;
+            const brandedStyle =
+                brandedCenter !== null ? getComputedStyle(brandedCenter) : null;
 
             return {
                 bodyClass: document.body.className,
@@ -4038,15 +3294,17 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
             ? ep1PlaybackReq.body
             : null;
         const deviceProfile =
-            playbackBody && isRecord(playbackBody['DeviceProfile'])
+            playbackBody !== null && isRecord(playbackBody['DeviceProfile'])
                 ? playbackBody['DeviceProfile']
                 : null;
-        const transcodingProfiles = deviceProfile
-            ? readRecordArray(deviceProfile, 'TranscodingProfiles')
-            : [];
-        const subtitleProfiles = deviceProfile
-            ? readRecordArray(deviceProfile, 'SubtitleProfiles')
-            : [];
+        const transcodingProfiles =
+            deviceProfile !== null
+                ? readRecordArray(deviceProfile, 'TranscodingProfiles')
+                : [];
+        const subtitleProfiles =
+            deviceProfile !== null
+                ? readRecordArray(deviceProfile, 'SubtitleProfiles')
+                : [];
         const hlsFmp4Profile = transcodingProfiles.find(
             (profile) =>
                 profile['Type'] === 'Video' &&
@@ -4194,7 +3452,7 @@ test('v4.0.0 video intelligence: surround/subtitle capabilities, codec badges, i
 
                     const ctx = canvas.getContext('2d');
 
-                    if (!ctx) {
+                    if (ctx === null) {
                         return false;
                     }
 
@@ -4404,12 +3662,12 @@ test('v4.0.0 music now playing: FLAC badge, synchronized LRC lyrics, and TinkerN
                 duration:
                     document.getElementById('music-duration')?.textContent ??
                     '',
-                overlayDisplay: overlay
-                    ? getComputedStyle(overlay).display
-                    : '',
-                overlayPointerEvents: overlay
-                    ? getComputedStyle(overlay).pointerEvents
-                    : '',
+                overlayDisplay:
+                    overlay !== null ? getComputedStyle(overlay).display : '',
+                overlayPointerEvents:
+                    overlay !== null
+                        ? getComputedStyle(overlay).pointerEvents
+                        : '',
                 title: document.getElementById('music-title')?.textContent ?? ''
             };
         });
@@ -4454,7 +3712,7 @@ test('v4.0.0 music now playing: FLAC badge, synchronized LRC lyrics, and TinkerN
         await page.waitForFunction(() => {
             const statsEl = document.getElementById('stats-overlay');
 
-            if (!statsEl || statsEl.classList.contains('d-none')) {
+            if (statsEl === null || statsEl.classList.contains('d-none')) {
                 return false;
             }
 
@@ -4551,9 +3809,10 @@ test('v4.0.0 hosted settings companion page authenticates, loads preferences, pe
         const savedConfig = isRecord(server.savedServerConfigs[0])
             ? server.savedServerConfigs[0]
             : null;
-        const savedCastApps = savedConfig
-            ? readRecordArray(savedConfig, 'CastReceiverApplications')
-            : [];
+        const savedCastApps =
+            savedConfig !== null
+                ? readRecordArray(savedConfig, 'CastReceiverApplications')
+                : [];
 
         expect(savedCastApps).toStrictEqual([
             { Id: 'B6A716E6', Name: 'TinkerNorth' },
@@ -4586,7 +3845,7 @@ test('v4.0.0 hosted settings companion page authenticates, loads preferences, pe
         );
         const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
         const savedCustomPrefs =
-            saveBody && isRecord(saveBody['CustomPrefs'])
+            saveBody !== null && isRecord(saveBody['CustomPrefs'])
                 ? saveBody['CustomPrefs']
                 : null;
         const logoutReq = server.requests.find(
@@ -4897,7 +4156,7 @@ test('hosted settings companion page runs Cast reachability pre-check, completes
         );
         const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
         const savedCustomPrefs =
-            saveBody && isRecord(saveBody['CustomPrefs'])
+            saveBody !== null && isRecord(saveBody['CustomPrefs'])
                 ? saveBody['CustomPrefs']
                 : null;
         const logoutReq = server.requests.find(
@@ -5357,9 +4616,11 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
 
     const server = await startTestServer({ delayMovieStage4Ms: 120 });
     const diagnostics = await attachBrowserDiagnostics(page);
-    let releaseCafScript: (() => void) | null = null;
+    const cafScriptControl: { release: (() => void) | null } = {
+        release: null
+    };
     const cafScriptGate = new Promise<void>((resolve) => {
-        releaseCafScript = resolve;
+        cafScriptControl.release = resolve;
     });
 
     await page.addInitScript(() => {
@@ -5382,9 +4643,10 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
 
             return {
                 bodyHasBoot: document.body.classList.contains('boot'),
-                bootOpacity: bootStage
-                    ? getComputedStyle(bootStage).opacity
-                    : '',
+                bootOpacity:
+                    bootStage !== null
+                        ? getComputedStyle(bootStage).opacity
+                        : '',
                 bootStatus: bootStatus?.textContent.trim() ?? '',
                 bootStatusTop: bootStatus?.getBoundingClientRect().top ?? -1,
                 hasCastStub: typeof window.__testCast !== 'undefined',
@@ -5402,9 +4664,7 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
         expect(preSdkFirstPaint.bootOpacity).toBe('1');
         expect(preSdkFirstPaint.lockupCount).toBe(1);
 
-        const unblockCafScript = releaseCafScript as (() => void) | null;
-
-        unblockCafScript?.();
+        cafScriptControl.release?.();
         await page.waitForFunction(
             () =>
                 typeof window.__testCast !== 'undefined' &&
@@ -5417,9 +4677,10 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                 '#boot-stage .tn-lockup-centered'
             );
             const lockupRect = bootLockup?.getBoundingClientRect();
-            const lockupAuraBg = bootLockup
-                ? getComputedStyle(bootLockup, '::before').backgroundImage
-                : '';
+            const lockupAuraBg =
+                bootLockup !== null
+                    ? getComputedStyle(bootLockup, '::before').backgroundImage
+                    : '';
 
             let backdropBlurCount = 0;
             let blurCount = 0;
@@ -5453,9 +4714,10 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                 backdropBlurCount,
                 blurCount,
                 bodyHasBoot: document.body.classList.contains('boot'),
-                bootOpacity: bootStage
-                    ? getComputedStyle(bootStage).opacity
-                    : '',
+                bootOpacity:
+                    bootStage !== null
+                        ? getComputedStyle(bootStage).opacity
+                        : '',
                 bootStatus:
                     document
                         .getElementById('boot-status')
@@ -5518,12 +4780,14 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
 
             return {
                 bodyClasses: document.body.className,
-                bootStageOpacity: bootStage
-                    ? getComputedStyle(bootStage).opacity
-                    : '',
-                cornerDisplay: cornerLockup
-                    ? getComputedStyle(cornerLockup).display
-                    : '',
+                bootStageOpacity:
+                    bootStage !== null
+                        ? getComputedStyle(bootStage).opacity
+                        : '',
+                cornerDisplay:
+                    cornerLockup !== null
+                        ? getComputedStyle(cornerLockup).display
+                        : '',
                 lockupCount: lockups.length,
                 lockupLeft: lockupRect?.left ?? -1,
                 lockupTop: lockupRect?.top ?? -1,
@@ -5585,9 +4849,10 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                     document
                         .getElementById('waiting-clock')
                         ?.textContent.trim() ?? '',
-                cornerDisplay: cornerLockup
-                    ? getComputedStyle(cornerLockup).display
-                    : '',
+                cornerDisplay:
+                    cornerLockup !== null
+                        ? getComputedStyle(cornerLockup).display
+                        : '',
                 description:
                     document
                         .getElementById('waiting-description')
@@ -5717,27 +4982,31 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
             const loadingPosterImg =
                 document.getElementById('loading-poster-img');
             const cornerLockup = document.getElementById('corner-lockup');
-            const loadingStyle = loadingOverlay
-                ? getComputedStyle(loadingOverlay)
-                : null;
+            const loadingStyle =
+                loadingOverlay !== null
+                    ? getComputedStyle(loadingOverlay)
+                    : null;
 
             return {
                 backdropBg: loadingBackdrop?.style.backgroundImage ?? '',
-                backdropTransitionDuration: loadingBackdrop
-                    ? getComputedStyle(loadingBackdrop).transitionDuration
-                    : '',
+                backdropTransitionDuration:
+                    loadingBackdrop !== null
+                        ? getComputedStyle(loadingBackdrop).transitionDuration
+                        : '',
                 badges: Array.from(
                     document.querySelectorAll(
                         '#loading-badges .loadingBadgePill'
                     )
                 ).map((el) => el.textContent.trim()),
                 bodyHasLoading: document.body.classList.contains('loading'),
-                canvasBgImage: loadingCanvasBg
-                    ? getComputedStyle(loadingCanvasBg).backgroundImage
-                    : '',
-                cornerLockupBg: cornerLockup
-                    ? getComputedStyle(cornerLockup).backgroundImage
-                    : '',
+                canvasBgImage:
+                    loadingCanvasBg !== null
+                        ? getComputedStyle(loadingCanvasBg).backgroundImage
+                        : '',
+                cornerLockupBg:
+                    cornerLockup !== null
+                        ? getComputedStyle(cornerLockup).backgroundImage
+                        : '',
                 loadingAnimationName: loadingStyle?.animationName ?? '',
                 loadingTransform: loadingStyle?.transform ?? '',
                 loadingTransitionDuration:
@@ -5746,12 +5015,15 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                 posterCardHasPoster:
                     loadingPosterCard?.classList.contains('has-poster') ??
                     false,
-                posterImgTransitionDuration: loadingPosterImg
-                    ? getComputedStyle(loadingPosterImg).transitionDuration
-                    : '',
-                posterSkeletonTransitionDuration: loadingPosterSkeleton
-                    ? getComputedStyle(loadingPosterSkeleton).transitionDuration
-                    : '',
+                posterImgTransitionDuration:
+                    loadingPosterImg !== null
+                        ? getComputedStyle(loadingPosterImg).transitionDuration
+                        : '',
+                posterSkeletonTransitionDuration:
+                    loadingPosterSkeleton !== null
+                        ? getComputedStyle(loadingPosterSkeleton)
+                              .transitionDuration
+                        : '',
                 posterSrc: loadingPosterImg?.getAttribute('src') ?? null,
                 statusLabel:
                     document
@@ -5805,9 +5077,10 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
             const loadingClearLogo =
                 document.getElementById('loading-clearlogo');
             const cornerLockup = document.getElementById('corner-lockup');
-            const loadingStyle = loadingOverlay
-                ? getComputedStyle(loadingOverlay)
-                : null;
+            const loadingStyle =
+                loadingOverlay !== null
+                    ? getComputedStyle(loadingOverlay)
+                    : null;
 
             let backdropBlurCount = 0;
             let blurCount = 0;
@@ -5845,9 +5118,10 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                 clearLogoHidden:
                     loadingClearLogo?.classList.contains('d-none') ?? false,
                 clearLogoSrc: loadingClearLogo?.getAttribute('src') ?? null,
-                cornerDisplay: cornerLockup
-                    ? getComputedStyle(cornerLockup).display
-                    : '',
+                cornerDisplay:
+                    cornerLockup !== null
+                        ? getComputedStyle(cornerLockup).display
+                        : '',
                 fixedHidden,
                 isDissolving:
                     loadingOverlay?.classList.contains('is-dissolving') ??
@@ -6022,7 +5296,7 @@ test('branded pause HUD, subtitle lift, mid-playback rebuffer, recovery capsule,
 
                     const ctx = canvas.getContext('2d');
 
-                    if (!ctx) {
+                    if (ctx === null) {
                         return false;
                     }
 
@@ -6068,14 +5342,16 @@ test('branded pause HUD, subtitle lift, mid-playback rebuffer, recovery capsule,
                     document
                         .getElementById('pause-chapter')
                         ?.textContent.trim() ?? '',
-                cornerDisplay: cornerLockup
-                    ? getComputedStyle(cornerLockup).display
-                    : '',
+                cornerDisplay:
+                    cornerLockup !== null
+                        ? getComputedStyle(cornerLockup).display
+                        : '',
                 pauseVisible:
                     pauseHud !== null && !pauseHud.classList.contains('d-none'),
-                subtitleTransform: subCanvas
-                    ? getComputedStyle(subCanvas).transform
-                    : '',
+                subtitleTransform:
+                    subCanvas !== null
+                        ? getComputedStyle(subCanvas).transform
+                        : '',
                 title:
                     document
                         .getElementById('pause-title')
@@ -6110,9 +5386,10 @@ test('branded pause HUD, subtitle lift, mid-playback rebuffer, recovery capsule,
                 bodyHudBottomActive:
                     document.body.classList.contains('hud-bottom-active'),
                 bodyIsPaused: document.body.classList.contains('is-paused'),
-                cornerDisplay: cornerLockup
-                    ? getComputedStyle(cornerLockup).display
-                    : '',
+                cornerDisplay:
+                    cornerLockup !== null
+                        ? getComputedStyle(cornerLockup).display
+                        : '',
                 pauseHidden: pauseHud?.classList.contains('d-none') ?? false
             };
         });
@@ -6143,7 +5420,8 @@ test('branded pause HUD, subtitle lift, mid-playback rebuffer, recovery capsule,
                         ?.textContent.trim() ?? '',
                 scrimVisible:
                     scrim !== null && !scrim.classList.contains('d-none'),
-                shimmerDisplay: shimmer ? getComputedStyle(shimmer).display : ''
+                shimmerDisplay:
+                    shimmer !== null ? getComputedStyle(shimmer).display : ''
             };
         });
 
@@ -6393,12 +5671,14 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
             ).map((el) => el.textContent.trim());
 
             return {
-                lyricsDisplay: lyrics ? getComputedStyle(lyrics).display : '',
+                lyricsDisplay:
+                    lyrics !== null ? getComputedStyle(lyrics).display : '',
                 lyricsHidden: lyrics?.classList.contains('d-none') ?? false,
                 queueTitles,
-                vignetteBg: vignette
-                    ? getComputedStyle(vignette).backgroundImage
-                    : ''
+                vignetteBg:
+                    vignette !== null
+                        ? getComputedStyle(vignette).backgroundImage
+                        : ''
             };
         });
 
@@ -6480,9 +5760,10 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
                     document
                         .getElementById('audiobook-title')
                         ?.textContent.trim() ?? '',
-                vignetteBg: vignette
-                    ? getComputedStyle(vignette).backgroundImage
-                    : ''
+                vignetteBg:
+                    vignette !== null
+                        ? getComputedStyle(vignette).backgroundImage
+                        : ''
             };
         });
 
@@ -6633,10 +5914,12 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
                         '#syncplay-participants .syncPlayParticipant'
                     )
                 ).map((el) => el.textContent.trim()),
-                scrimBg: scrim ? getComputedStyle(scrim).backgroundImage : '',
-                shimmerDisplay: shimmer
-                    ? getComputedStyle(shimmer).display
-                    : '',
+                scrimBg:
+                    scrim !== null
+                        ? getComputedStyle(scrim).backgroundImage
+                        : '',
+                shimmerDisplay:
+                    shimmer !== null ? getComputedStyle(shimmer).display : '',
                 status:
                     document
                         .getElementById('syncplay-status')
@@ -6814,7 +6097,7 @@ test('Nord companion settings: theme toggle, live 6-loader picker, preference pe
         );
         const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
         const savedCustomPrefs =
-            saveBody && isRecord(saveBody['CustomPrefs'])
+            saveBody !== null && isRecord(saveBody['CustomPrefs'])
                 ? saveBody['CustomPrefs']
                 : null;
 
@@ -6851,8 +6134,10 @@ test('Nord companion settings: theme toggle, live 6-loader picker, preference pe
 
             return {
                 loader: document.body.dataset['loader'] ?? '',
-                pulseDisplay: pulse ? getComputedStyle(pulse).display : '',
-                shimmerDisplay: shimmer ? getComputedStyle(shimmer).display : ''
+                pulseDisplay:
+                    pulse !== null ? getComputedStyle(pulse).display : '',
+                shimmerDisplay:
+                    shimmer !== null ? getComputedStyle(shimmer).display : ''
             };
         });
 
@@ -7104,7 +6389,8 @@ test('v4.4.0 lazy external WebVTT rendering on #subtitle-canvas, zero eager fetc
             const canvas = document.getElementById('subtitle-canvas');
 
             return {
-                canvasDisplay: canvas ? getComputedStyle(canvas).display : '',
+                canvasDisplay:
+                    canvas !== null ? getComputedStyle(canvas).display : '',
                 hasClientSubtitle: document.body.classList.contains(
                     'has-client-subtitle'
                 )
@@ -7234,7 +6520,7 @@ test('v4.4.0 lazy external WebVTT rendering on #subtitle-canvas, zero eager fetc
         const disabledCanvasDisplay = await page.evaluate(() => {
             const canvas = document.getElementById('subtitle-canvas');
 
-            return canvas ? getComputedStyle(canvas).display : '';
+            return canvas !== null ? getComputedStyle(canvas).display : '';
         });
 
         expect(disabledCanvasDisplay).toBe('none');
@@ -7305,7 +6591,8 @@ test('v4.4.0 enriched Pause HUD, all 4 TV themes & 3 UI scales with zero overflo
                     .map((el) => el.getAttribute('title') ?? ''),
                 castMediaPlayerCount:
                     document.querySelectorAll('cast-media-player').length,
-                emblemDisplay: emblem ? getComputedStyle(emblem).display : '',
+                emblemDisplay:
+                    emblem !== null ? getComputedStyle(emblem).display : '',
                 emblemIconHref: emblemUse?.getAttribute('href') ?? '',
                 endsAt:
                     document
@@ -7317,9 +6604,10 @@ test('v4.4.0 enriched Pause HUD, all 4 TV themes & 3 UI scales with zero overflo
                         .getElementById('pause-remaining')
                         ?.textContent.trim() ?? '',
                 tickCount: ticks.length,
-                touchDisplay: touchControls
-                    ? getComputedStyle(touchControls).display
-                    : ''
+                touchDisplay:
+                    touchControls !== null
+                        ? getComputedStyle(touchControls).display
+                        : ''
             };
         });
 
@@ -7346,11 +6634,11 @@ test('v4.4.0 enriched Pause HUD, all 4 TV themes & 3 UI scales with zero overflo
             const subtitle = document.getElementById('pause-subtitle');
 
             return {
-                emblemDisplay: emblem ? getComputedStyle(emblem).display : '',
+                emblemDisplay:
+                    emblem !== null ? getComputedStyle(emblem).display : '',
                 isMinimal: pauseHud?.classList.contains('is-minimal') ?? false,
-                subtitleDisplay: subtitle
-                    ? getComputedStyle(subtitle).display
-                    : ''
+                subtitleDisplay:
+                    subtitle !== null ? getComputedStyle(subtitle).display : ''
             };
         });
 
@@ -7369,7 +6657,8 @@ test('v4.4.0 enriched Pause HUD, all 4 TV themes & 3 UI scales with zero overflo
             const emblem = document.getElementById('pause-emblem');
 
             return {
-                emblemDisplay: emblem ? getComputedStyle(emblem).display : '',
+                emblemDisplay:
+                    emblem !== null ? getComputedStyle(emblem).display : '',
                 isMinimal:
                     document
                         .getElementById('pause-hud')
@@ -7465,11 +6754,12 @@ test('v4.4.0 enriched Pause HUD, all 4 TV themes & 3 UI scales with zero overflo
                         dataScale: document.body.dataset['scale'] ?? '',
                         innerWidth: window.innerWidth,
                         scrollWidth: document.documentElement.scrollWidth,
-                        titleFontPx: titleEl
-                            ? Number.parseFloat(
-                                  getComputedStyle(titleEl).fontSize
-                              )
-                            : 0,
+                        titleFontPx:
+                            titleEl !== null
+                                ? Number.parseFloat(
+                                      getComputedStyle(titleEl).fontSize
+                                  )
+                                : 0,
                         uiScaleNum: Number.parseFloat(
                             bodyStyle.getPropertyValue('--tn-ui-scale').trim()
                         )
@@ -7550,7 +6840,7 @@ test('v4.4.0 D-pad and keyboard remote navigation on non-touch TV (Space, Enter,
         const nonTouchDisplay = await page.evaluate(() => {
             const touch = document.getElementById('touch-controls');
 
-            return touch ? getComputedStyle(touch).display : '';
+            return touch !== null ? getComputedStyle(touch).display : '';
         });
 
         expect(nonTouchDisplay).toBe('none');
@@ -7663,7 +6953,7 @@ test('v4.4.0 touch smart display transport controls on body.is-touch', async ({
         const playingTouchDisplay = await page.evaluate(() => {
             const touch = document.getElementById('touch-controls');
 
-            return touch ? getComputedStyle(touch).display : '';
+            return touch !== null ? getComputedStyle(touch).display : '';
         });
 
         expect(playingTouchDisplay).toBe('none');
@@ -7718,10 +7008,10 @@ test('v4.4.0 touch smart display transport controls on body.is-touch', async ({
             const touch = document.getElementById('touch-controls');
 
             return {
-                pauseDisplay: pauseHud
-                    ? getComputedStyle(pauseHud).display
-                    : '',
-                touchDisplay: touch ? getComputedStyle(touch).display : ''
+                pauseDisplay:
+                    pauseHud !== null ? getComputedStyle(pauseHud).display : '',
+                touchDisplay:
+                    touch !== null ? getComputedStyle(touch).display : ''
             };
         });
 
@@ -7875,10 +7165,13 @@ test('v4.4.0 sleep timer (minutes + end_of_item), music 7-bar EQ visualizer & la
                 barPlayStates: bars.map(
                     (bar) => getComputedStyle(bar).animationPlayState
                 ),
-                lyricFontPx: activeLyric
-                    ? Number.parseFloat(getComputedStyle(activeLyric).fontSize)
-                    : 0,
-                vizDisplay: viz ? getComputedStyle(viz).display : ''
+                lyricFontPx:
+                    activeLyric !== null
+                        ? Number.parseFloat(
+                              getComputedStyle(activeLyric).fontSize
+                          )
+                        : 0,
+                vizDisplay: viz !== null ? getComputedStyle(viz).display : ''
             };
         });
 
@@ -7949,9 +7242,12 @@ test('v4.4.0 sleep timer (minutes + end_of_item), music 7-bar EQ visualizer & la
             return {
                 hasLargeClass:
                     lyrics?.classList.contains('is-large-lyrics') ?? false,
-                lyricFontPx: activeLyric
-                    ? Number.parseFloat(getComputedStyle(activeLyric).fontSize)
-                    : 0
+                lyricFontPx:
+                    activeLyric !== null
+                        ? Number.parseFloat(
+                              getComputedStyle(activeLyric).fontSize
+                          )
+                        : 0
             };
         });
 
@@ -8197,7 +7493,7 @@ test('v4.4.0 companion /settings.html: per-device profile save + auto-logout wit
             ? firstSaveReq.body
             : null;
         const savedCustomPrefs =
-            firstSaveBody && isRecord(firstSaveBody['CustomPrefs'])
+            firstSaveBody !== null && isRecord(firstSaveBody['CustomPrefs'])
                 ? firstSaveBody['CustomPrefs']
                 : null;
 
@@ -8252,10 +7548,12 @@ test('v4.4.0 companion /settings.html: per-device profile save + auto-logout wit
 
         const remoteOptions = await page.evaluate(() =>
             Array.from(
-                document.querySelectorAll('#remote-session-select option')
+                document.querySelectorAll<HTMLOptionElement>(
+                    '#remote-session-select option'
+                )
             ).map((opt) => ({
                 text: opt.textContent.trim(),
-                value: (opt as HTMLOptionElement).value
+                value: opt.value
             }))
         );
 
@@ -8273,7 +7571,7 @@ test('v4.4.0 companion /settings.html: per-device profile save + auto-logout wit
         const previewCmd = server.sessionCommands[0];
         const previewBody = isRecord(previewCmd?.body) ? previewCmd.body : null;
         const previewArgs =
-            previewBody && isRecord(previewBody['Arguments'])
+            previewBody !== null && isRecord(previewBody['Arguments'])
                 ? previewBody['Arguments']
                 : null;
         const previewEnvelope: unknown =
@@ -8309,7 +7607,7 @@ test('v4.4.0 companion /settings.html: per-device profile save + auto-logout wit
         const sleep30Cmd = server.sessionCommands[2];
         const sleep30Body = isRecord(sleep30Cmd?.body) ? sleep30Cmd.body : null;
         const sleep30Args =
-            sleep30Body && isRecord(sleep30Body['Arguments'])
+            sleep30Body !== null && isRecord(sleep30Body['Arguments'])
                 ? sleep30Body['Arguments']
                 : null;
         const sleep30Envelope: unknown =
@@ -8335,7 +7633,7 @@ test('v4.4.0 companion /settings.html: per-device profile save + auto-logout wit
             ? sleepEndCmd.body
             : null;
         const sleepEndArgs =
-            sleepEndBody && isRecord(sleepEndBody['Arguments'])
+            sleepEndBody !== null && isRecord(sleepEndBody['Arguments'])
                 ? sleepEndBody['Arguments']
                 : null;
         const sleepEndEnvelope: unknown =
@@ -8357,7 +7655,7 @@ test('v4.4.0 companion /settings.html: per-device profile save + auto-logout wit
         const reloadCmd = server.sessionCommands[4];
         const reloadBody = isRecord(reloadCmd?.body) ? reloadCmd.body : null;
         const reloadArgs =
-            reloadBody && isRecord(reloadBody['Arguments'])
+            reloadBody !== null && isRecord(reloadBody['Arguments'])
                 ? reloadBody['Arguments']
                 : null;
         const reloadEnvelope: unknown =
@@ -8439,7 +7737,8 @@ test('v4.4.0 live Chromecast Ultra permanent-buffering regression: mid-playback 
                     document
                         .getElementById('rebuffer-label')
                         ?.textContent.trim() ?? '',
-                scrimDisplay: scrim ? getComputedStyle(scrim).display : '',
+                scrimDisplay:
+                    scrim !== null ? getComputedStyle(scrim).display : '',
                 scrimVisible:
                     scrim !== null && !scrim.classList.contains('d-none')
             };
@@ -8457,7 +7756,8 @@ test('v4.4.0 live Chromecast Ultra permanent-buffering regression: mid-playback 
             const scrim = document.getElementById('rebuffer-scrim');
 
             return {
-                scrimDisplay: scrim ? getComputedStyle(scrim).display : '',
+                scrimDisplay:
+                    scrim !== null ? getComputedStyle(scrim).display : '',
                 scrimHidden: scrim?.classList.contains('d-none') ?? false
             };
         });
@@ -8480,7 +7780,8 @@ test('v4.4.0 live Chromecast Ultra permanent-buffering regression: mid-playback 
             return {
                 pauseVisible:
                     pauseHud !== null && !pauseHud.classList.contains('d-none'),
-                scrimDisplay: scrim ? getComputedStyle(scrim).display : '',
+                scrimDisplay:
+                    scrim !== null ? getComputedStyle(scrim).display : '',
                 scrimHidden: scrim?.classList.contains('d-none') ?? false
             };
         });
@@ -8804,9 +8105,10 @@ test('v4.5.0 plain-English transcode reason chip (Stage 4 + Rich/Minimal Pause +
             const waitingDate = document.getElementById('waiting-date');
 
             return {
-                dateDisplay: waitingDate
-                    ? getComputedStyle(waitingDate).display
-                    : '',
+                dateDisplay:
+                    waitingDate !== null
+                        ? getComputedStyle(waitingDate).display
+                        : '',
                 dateHidden: waitingDate?.classList.contains('d-none') ?? true,
                 dateText: waitingDate?.textContent.trim() ?? '',
                 inlineAccent: document.body.style
@@ -8868,7 +8170,7 @@ test('v4.5.0 plain-English transcode reason chip (Stage 4 + Rich/Minimal Pause +
 
             return {
                 bodyLoading: document.body.classList.contains('loading'),
-                display: chip ? getComputedStyle(chip).display : '',
+                display: chip !== null ? getComputedStyle(chip).display : '',
                 hidden: chip?.classList.contains('d-none') ?? true,
                 text: chip?.textContent.trim() ?? ''
             };
@@ -8897,15 +8199,17 @@ test('v4.5.0 plain-English transcode reason chip (Stage 4 + Rich/Minimal Pause +
                 isDissolving:
                     loadingOverlay?.classList.contains('is-dissolving') ??
                     false,
-                loadingDisplay: loadingOverlay
-                    ? getComputedStyle(loadingOverlay).display
-                    : '',
+                loadingDisplay:
+                    loadingOverlay !== null
+                        ? getComputedStyle(loadingOverlay).display
+                        : '',
                 transcodeReasonHidden:
                     chip?.classList.contains('d-none') ?? false,
                 transcodeReasonText: chip?.textContent.trim() ?? '',
-                waitingDateDisplay: waitingDate
-                    ? getComputedStyle(waitingDate).display
-                    : ''
+                waitingDateDisplay:
+                    waitingDate !== null
+                        ? getComputedStyle(waitingDate).display
+                        : ''
             };
         });
 
@@ -8932,7 +8236,7 @@ test('v4.5.0 plain-English transcode reason chip (Stage 4 + Rich/Minimal Pause +
             const chip = document.getElementById('pause-transcode-reason');
 
             return {
-                display: chip ? getComputedStyle(chip).display : '',
+                display: chip !== null ? getComputedStyle(chip).display : '',
                 hidden: chip?.classList.contains('d-none') ?? true,
                 text: chip?.textContent.trim() ?? ''
             };
@@ -8953,7 +8257,7 @@ test('v4.5.0 plain-English transcode reason chip (Stage 4 + Rich/Minimal Pause +
         const minimalPauseReasonDisplay = await page.evaluate(() => {
             const chip = document.getElementById('pause-transcode-reason');
 
-            return chip ? getComputedStyle(chip).display : '';
+            return chip !== null ? getComputedStyle(chip).display : '';
         });
 
         expect(minimalPauseReasonDisplay).toBe('none');
@@ -9007,7 +8311,7 @@ test('v4.5.0 plain-English transcode reason chip (Stage 4 + Rich/Minimal Pause +
             const chip = document.getElementById('pause-transcode-reason');
 
             return {
-                display: chip ? getComputedStyle(chip).display : '',
+                display: chip !== null ? getComputedStyle(chip).display : '',
                 hidden: chip?.classList.contains('d-none') ?? false,
                 text: chip?.textContent.trim() ?? ''
             };
@@ -9082,7 +8386,7 @@ test('v4.5.0 plain-English transcode reason chip (Stage 4 + Rich/Minimal Pause +
 
         expect(trackBox).not.toBeNull();
 
-        if (trackBox) {
+        if (trackBox !== null) {
             await page.mouse.click(
                 trackBox.x + trackBox.width * 0.5,
                 trackBox.y + trackBox.height / 2
@@ -9337,7 +8641,7 @@ test('v4.5.0 companion /settings.html: controllableByUserId scoping, Live TV Rem
         const subFwdCmd = server.sessionCommands[3];
         const subFwdBody = isRecord(subFwdCmd?.body) ? subFwdCmd.body : null;
         const subFwdArgs =
-            subFwdBody && isRecord(subFwdBody['Arguments'])
+            subFwdBody !== null && isRecord(subFwdBody['Arguments'])
                 ? subFwdBody['Arguments']
                 : null;
         const subFwdEnvelope: unknown =
@@ -9361,7 +8665,7 @@ test('v4.5.0 companion /settings.html: controllableByUserId scoping, Live TV Rem
             ? subResetCmd.body
             : null;
         const subResetArgs =
-            subResetBody && isRecord(subResetBody['Arguments'])
+            subResetBody !== null && isRecord(subResetBody['Arguments'])
                 ? subResetBody['Arguments']
                 : null;
         const subResetEnvelope: unknown =
@@ -9393,7 +8697,7 @@ test('v4.5.0 companion /settings.html: controllableByUserId scoping, Live TV Rem
         const previewCmd = server.sessionCommands[5];
         const previewBody = isRecord(previewCmd?.body) ? previewCmd.body : null;
         const previewArgs =
-            previewBody && isRecord(previewBody['Arguments'])
+            previewBody !== null && isRecord(previewBody['Arguments'])
                 ? previewBody['Arguments']
                 : null;
         const previewEnvelope: unknown =
@@ -9426,7 +8730,7 @@ test('v4.5.0 companion /settings.html: controllableByUserId scoping, Live TV Rem
         const revertCmd = server.sessionCommands[6];
         const revertBody = isRecord(revertCmd?.body) ? revertCmd.body : null;
         const revertArgs =
-            revertBody && isRecord(revertBody['Arguments'])
+            revertBody !== null && isRecord(revertBody['Arguments'])
                 ? revertBody['Arguments']
                 : null;
         const revertEnvelope: unknown =
@@ -9458,7 +8762,7 @@ test('v4.5.0 companion /settings.html: controllableByUserId scoping, Live TV Rem
         );
         const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
         const savedCustomPrefs =
-            saveBody && isRecord(saveBody['CustomPrefs'])
+            saveBody !== null && isRecord(saveBody['CustomPrefs'])
                 ? saveBody['CustomPrefs']
                 : null;
 
@@ -9698,7 +9002,7 @@ test('v4.5.1 companion /settings.html read-only Chromecast session fallback unde
         );
         const saveBody = isRecord(saveReq?.body) ? saveReq.body : null;
         const savedCustomPrefs =
-            saveBody && isRecord(saveBody['CustomPrefs'])
+            saveBody !== null && isRecord(saveBody['CustomPrefs'])
                 ? saveBody['CustomPrefs']
                 : null;
 
@@ -9820,7 +9124,10 @@ test('v4.5.5 native <video id="video-player"> first-frame reveal instantaneously
         const preRevealLoading = await page.evaluate(() => {
             const loadingOverlay = document.getElementById('loading-overlay');
             const loadingBackdrop = document.getElementById('loading-backdrop');
-            const cs = loadingOverlay ? getComputedStyle(loadingOverlay) : null;
+            const cs =
+                loadingOverlay !== null
+                    ? getComputedStyle(loadingOverlay)
+                    : null;
 
             return {
                 animationName: cs?.animationName ?? '',
@@ -9863,10 +9170,10 @@ test('v4.5.5 native <video id="video-player"> first-frame reveal instantaneously
 
             if (
                 !(video instanceof HTMLVideoElement) ||
-                !loadingOverlay ||
-                !loadingBackdrop ||
-                !loadingPosterImg ||
-                !loadingClearLogo
+                loadingOverlay === null ||
+                loadingBackdrop === null ||
+                loadingPosterImg === null ||
+                loadingClearLogo === null
             ) {
                 throw new Error('Missing video or loading overlay elements');
             }
@@ -10119,18 +9426,21 @@ test('v4.5.3 parallel cold-start overlaps DisplayPreferences with getItem and Bi
             ? firstPlaybackReq.body
             : null;
         const firstProfile =
-            firstBody && isRecord(firstBody['DeviceProfile'])
+            firstBody !== null && isRecord(firstBody['DeviceProfile'])
                 ? firstBody['DeviceProfile']
                 : null;
-        const firstCodecProfiles = firstProfile
-            ? readRecordArray(firstProfile, 'CodecProfiles')
-            : [];
-        const firstDirectPlayProfiles = firstProfile
-            ? readRecordArray(firstProfile, 'DirectPlayProfiles')
-            : [];
-        const firstTranscodingProfiles = firstProfile
-            ? readRecordArray(firstProfile, 'TranscodingProfiles')
-            : [];
+        const firstCodecProfiles =
+            firstProfile !== null
+                ? readRecordArray(firstProfile, 'CodecProfiles')
+                : [];
+        const firstDirectPlayProfiles =
+            firstProfile !== null
+                ? readRecordArray(firstProfile, 'DirectPlayProfiles')
+                : [];
+        const firstTranscodingProfiles =
+            firstProfile !== null
+                ? readRecordArray(firstProfile, 'TranscodingProfiles')
+                : [];
 
         expect(firstBody?.['MaxStreamingBitrate']).toBe(12_000_000);
         expect(
@@ -10189,12 +9499,13 @@ test('v4.5.3 parallel cold-start overlaps DisplayPreferences with getItem and Bi
             ? secondPlaybackReq.body
             : null;
         const secondProfile =
-            secondBody && isRecord(secondBody['DeviceProfile'])
+            secondBody !== null && isRecord(secondBody['DeviceProfile'])
                 ? secondBody['DeviceProfile']
                 : null;
-        const secondCodecProfiles = secondProfile
-            ? readRecordArray(secondProfile, 'CodecProfiles')
-            : [];
+        const secondCodecProfiles =
+            secondProfile !== null
+                ? readRecordArray(secondProfile, 'CodecProfiles')
+                : [];
 
         expect(
             secondCodecProfiles.some(
@@ -10526,7 +9837,10 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
 
         const afterPrematureBuffering = await page.evaluate(() => {
             const loadingOverlay = document.getElementById('loading-overlay');
-            const cs = loadingOverlay ? getComputedStyle(loadingOverlay) : null;
+            const cs =
+                loadingOverlay !== null
+                    ? getComputedStyle(loadingOverlay)
+                    : null;
 
             return {
                 animationName: cs?.animationName ?? '',
@@ -10618,10 +9932,10 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
 
             if (
                 !(video instanceof HTMLVideoElement) ||
-                !loadingOverlay ||
-                !loadingBackdrop ||
-                !loadingPosterImg ||
-                !loadingClearLogo
+                loadingOverlay === null ||
+                loadingBackdrop === null ||
+                loadingPosterImg === null ||
+                loadingClearLogo === null
             ) {
                 throw new Error('Missing video or loading overlay elements');
             }
@@ -10765,7 +10079,8 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
 
             return {
                 bodyHasPlayback: document.body.classList.contains('playback'),
-                canvasDisplay: canvas ? getComputedStyle(canvas).display : '',
+                canvasDisplay:
+                    canvas !== null ? getComputedStyle(canvas).display : '',
                 hasClientSubtitle: document.body.classList.contains(
                     'has-client-subtitle'
                 )
@@ -10877,8 +10192,8 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
 
             if (
                 !(video instanceof HTMLVideoElement) ||
-                !loadingOverlay ||
-                !loadingBackdrop
+                loadingOverlay === null ||
+                loadingBackdrop === null
             ) {
                 throw new Error('Missing #video-player or Stage 4 elements');
             }
@@ -10921,7 +10236,8 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
 
             return {
                 bodyHasPlayback: document.body.classList.contains('playback'),
-                canvasDisplay: canvas ? getComputedStyle(canvas).display : '',
+                canvasDisplay:
+                    canvas !== null ? getComputedStyle(canvas).display : '',
                 hasClientSubtitle: document.body.classList.contains(
                     'has-client-subtitle'
                 )
@@ -10952,7 +10268,7 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
             await page.evaluate(() => {
                 const canvas = document.getElementById('subtitle-canvas');
 
-                return canvas ? getComputedStyle(canvas).display : '';
+                return canvas !== null ? getComputedStyle(canvas).display : '';
             })
         ).toBe('none');
 
@@ -11030,9 +10346,8 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
                 const canvas = document.getElementById('subtitle-canvas');
 
                 return {
-                    canvasDisplay: canvas
-                        ? getComputedStyle(canvas).display
-                        : '',
+                    canvasDisplay:
+                        canvas !== null ? getComputedStyle(canvas).display : '',
                     hasClientSubtitle: document.body.classList.contains(
                         'has-client-subtitle'
                     )
@@ -11060,7 +10375,7 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
             await page.evaluate(() => {
                 const canvas = document.getElementById('subtitle-canvas');
 
-                return canvas ? getComputedStyle(canvas).display : '';
+                return canvas !== null ? getComputedStyle(canvas).display : '';
             })
         ).toBe('block');
 
@@ -11181,7 +10496,7 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
                     return false;
                 }
 
-                if (!codec) {
+                if (codec === undefined || codec.length === 0) {
                     return true;
                 }
 
@@ -11189,7 +10504,7 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
                     codec
                 );
 
-                if (avcMatch?.[1]) {
+                if (avcMatch?.[1] !== undefined && avcMatch[1].length > 0) {
                     const level = Number.parseInt(avcMatch[1], 16);
 
                     if (level > 42) {
@@ -11205,7 +10520,7 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
 
                 const hevcMatch = /^hev1\.\d+\.\d+\.L(\d+)\.B0$/i.exec(codec);
 
-                if (hevcMatch?.[1]) {
+                if (hevcMatch?.[1] !== undefined && hevcMatch[1].length > 0) {
                     const level = Number.parseInt(hevcMatch[1], 10);
 
                     if (level > 153) {
@@ -11230,13 +10545,16 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
             const ctx = window.__canDisplayTypeOverride;
 
             return {
-                h264L42False4k: ctx
-                    ? ctx('video/mp4', 'avc1.64002a', 3840, 2160)
-                    : false,
-                h264L51Supported: ctx ? ctx('video/mp4', 'avc1.640033') : true,
-                hevcL514kSupported: ctx
-                    ? ctx('video/mp4', 'hev1.1.6.L153.B0', 3840, 2160)
-                    : false,
+                h264L42False4k:
+                    ctx !== undefined
+                        ? ctx('video/mp4', 'avc1.64002a', 3840, 2160)
+                        : false,
+                h264L51Supported:
+                    ctx !== undefined ? ctx('video/mp4', 'avc1.640033') : true,
+                hevcL514kSupported:
+                    ctx !== undefined
+                        ? ctx('video/mp4', 'hev1.1.6.L153.B0', 3840, 2160)
+                        : false,
                 osdHidden: osdToast?.classList.contains('d-none') ?? false,
                 osdText: osdToast?.textContent.trim() ?? ''
             };
@@ -11317,12 +10635,13 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
             ? initialPlaybackReqs[0].body
             : null;
         const firstDeviceProfile =
-            firstPbBody && isRecord(firstPbBody['DeviceProfile'])
+            firstPbBody !== null && isRecord(firstPbBody['DeviceProfile'])
                 ? firstPbBody['DeviceProfile']
                 : null;
-        const firstCodecProfiles = firstDeviceProfile
-            ? readRecordArray(firstDeviceProfile, 'CodecProfiles')
-            : [];
+        const firstCodecProfiles =
+            firstDeviceProfile !== null
+                ? readRecordArray(firstDeviceProfile, 'CodecProfiles')
+                : [];
         const initialHevcBounds = extractVideoResolutionBounds(
             firstCodecProfiles,
             'hevc'
@@ -11439,7 +10758,10 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
                 window.__testCast?.getRemovedQueueIdBatches() ?? [];
 
             return {
-                lastRemovedBatch: removedBatches.at(-1) ?? [],
+                lastRemovedBatch:
+                    removedBatches.length > 0
+                        ? (removedBatches[removedBatches.length - 1] ?? [])
+                        : [],
                 placeholderIds,
                 queueImmediatelyAfter
             };
@@ -11471,18 +10793,21 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
             ? retryPlaybackReqs[1].body
             : null;
         const retryDeviceProfile =
-            retryPbBody && isRecord(retryPbBody['DeviceProfile'])
+            retryPbBody !== null && isRecord(retryPbBody['DeviceProfile'])
                 ? retryPbBody['DeviceProfile']
                 : null;
-        const retryCodecProfiles = retryDeviceProfile
-            ? readRecordArray(retryDeviceProfile, 'CodecProfiles')
-            : [];
-        const retryDirectPlayProfiles = retryDeviceProfile
-            ? readRecordArray(retryDeviceProfile, 'DirectPlayProfiles')
-            : [];
-        const retryTranscodingProfiles = retryDeviceProfile
-            ? readRecordArray(retryDeviceProfile, 'TranscodingProfiles')
-            : [];
+        const retryCodecProfiles =
+            retryDeviceProfile !== null
+                ? readRecordArray(retryDeviceProfile, 'CodecProfiles')
+                : [];
+        const retryDirectPlayProfiles =
+            retryDeviceProfile !== null
+                ? readRecordArray(retryDeviceProfile, 'DirectPlayProfiles')
+                : [];
+        const retryTranscodingProfiles =
+            retryDeviceProfile !== null
+                ? readRecordArray(retryDeviceProfile, 'TranscodingProfiles')
+                : [];
         const retryH264Bounds = extractVideoResolutionBounds(
             retryCodecProfiles,
             'h264'

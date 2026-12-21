@@ -23,14 +23,14 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
 ## Coding Standards
 
 - **Immutability by default**: Keep domain state (`ReceiverState`, `PlaybackSession`, `PlaybackQueue`, view models, stream info) immutable and frozen (`Object.freeze`). Never mutate incoming Jellyfin DTOs.
-- **Strict one-way layering & zero circular imports**: Keep pure logic in `src/domain/`, HTTP transport in `src/jellyfin/`, CAF adapters in `src/cast/`, DOM projection in `src/ui/`, and DI orchestration in `src/app/`. Circular imports are rejected by `import-x/no-cycle`.
-- **Zero globals, zero static singletons, zero suppressions**: Inject dependencies through constructors/factories instead of reading `window.*` globals. Do not add `eslint-disable`, `stylelint-disable`, `shellcheck disable`, `@ts-expect-error`, `@ts-ignore`, `@ts-nocheck`, `as any`, `noqa`, or `type: ignore` — enforced across source, tests, scripts, and workflows by `scripts/check_no_suppressions.py`.
-- **Tests instead of comments**: Express invariants and edge cases through clear unit, integration, and E2E tests rather than inline commentary. Keep JSDoc annotations accurate on declared functions as enforced by ESLint.
+- **Strict one-way layering & zero circular imports**: Keep 100% pure, zero-browser-global logic in `src/domain/` (`PURE_DOMAIN_BANNED_GLOBALS`), HTTP/WebSocket transport in `src/jellyfin/`, CAF adapters in `src/cast/`, subtitle parsers & canvas rendering in `src/subtitles/`, DOM projection in `src/ui/`, and DI orchestration in `src/app/`. One-way layer boundaries (`LAYER_ZONES`) and acyclic imports (`import-x/no-cycle`) are enforced by ESLint.
+- **Zero globals, zero static singletons, zero suppressions**: Inject dependencies through constructors/factories instead of reading `window.*` globals. Do not add `eslint-disable`, `stylelint-disable`, `shellcheck disable`, `@ts-expect-error`, `@ts-ignore`, `@ts-nocheck`, `as any`, `as unknown as`, `v8 ignore`, `noqa`, or `type: ignore` — enforced across source, tests, scripts, and workflows by `scripts/check_no_suppressions.py`.
+- **Tests instead of comments**: Express invariants and edge cases through clear unit, integration, architecture contract (`src/__tests__/architecture.test.ts`), adversarial parser/FSM fuzz (`src/subtitles/__tests__/parsers.fuzz.test.ts`, `src/domain/__tests__/domain.fuzz.test.ts`), and E2E tests rather than inline commentary. Keep JSDoc annotations accurate on declared functions as enforced by ESLint.
 - **Strict static checks**:
     - Formatting is enforced via Prettier (`npm run format` / `npm run format:check`).
-    - ESLint runs `strictTypeChecked` with `--max-warnings=0`.
-    - TypeScript compiles cleanly with `strict: true` and `ES2022` target (`npm run lint:ts`).
-    - CSS is validated with Stylelint 18 (`npm run lint:css`).
+    - ESLint runs `strictTypeChecked` + `stylisticTypeChecked` with `--max-warnings=0`, `noInlineConfig: true`, zero `as` type assertions (`consistent-type-assertions: never`), `strict-boolean-expressions`, banned `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`srcdoc`/`document.write`, zero inner/anonymous classes, and runtime complexity/size caps (`complexity <= 15`, `max-depth <= 4`, `max-lines <= 700`, `max-lines-per-function <= 100`, `max-params <= 6`).
+    - TypeScript compiles cleanly across split ES2021 projects (`tsconfig.app.json`, `tsconfig.test.json`, `tsconfig.node.json`) with `strict: true`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `noPropertyAccessFromIndexSignature`, `verbatimModuleSyntax`, and `erasableSyntaxOnly` (`npm run lint:ts`).
+    - CSS is validated with Stylelint 18 (`npm run lint:css`) banning `backdrop-filter`, duplicate selectors, and CSS Level 4 range media queries, and shell scripts are linted with `shellcheck`.
 - **Coverage thresholds**: All pull requests must satisfy the Vitest V8 coverage thresholds in `vitest.config.ts` (**100% statements, branches, functions, and lines** across all covered runtime modules).
 
 ## Verification Commands
@@ -60,10 +60,10 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
 3. Add your Cast Receiver Application ID to your Jellyfin server's `CastReceiverApplications` list and select it under **User Settings → Playback → Google Cast version**.
 4. Open `chrome://inspect/#devices` in Chrome on the same network while casting to inspect live console logs, network requests, and DOM state on the Chromecast. **Note:** `chrome://inspect/#devices` only works on developer-registered test Cast Application IDs; Google Cast disables remote DevTools inspection on published production App IDs such as `B6A716E6`.
 
-## Self-Hosting and Cloudflare Pages Deployment
+## Production Hosting & Self-Hosting
 
-- **GitHub Pages (default)**: `npm run build` outputs the static site to `dist/` (including `CNAME`).
-- **Cloudflare Pages**: `src/public/_headers` is copied automatically to `dist/_headers` during `vite build`. It configures HTTP security headers (HSTS, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, and strict HTTP `Content-Security-Policy` with `frame-ancestors 'none'`) alongside split caching (`Cache-Control: no-cache` on HTML entrypoints and `public, max-age=31536000, immutable` on hashed `/assets/*`). GitHub Pages ignores `_headers` harmlessly, while Cloudflare Pages enforces it automatically when deploying `dist/`.
+- **AWS S3 + CloudFront (production)**: `https://jellyfin-cast.tinkernorth.com/` is hosted on private AWS S3 + CloudFront + ACM + Route53 and deployed keylessly via GitHub Actions OIDC (see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)). CloudFront Response Headers Policies enforce exact parity with `src/public/_headers` (HSTS, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, and per-route HTTP `Content-Security-Policy` with `frame-ancestors 'none'`), while S3 sync applies split `Cache-Control` (`no-cache` on HTML entrypoints and `public, max-age=31536000, immutable` on hashed `/assets/*`, uploading new assets non-destructively before invalidating HTML and pruning old assets afterward).
+- **Cloudflare Pages (self-hosting)**: `src/public/_headers` is copied automatically to `dist/_headers` during `vite build` (and excluded from AWS S3 sync), so self-hosters deploying `dist/` to Cloudflare Pages receive the same HTTP security headers and split caching automatically.
 
 ## Pull Requests
 
@@ -81,14 +81,14 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
     git tag -a vX.Y.Z -m "Release vX.Y.Z"
     git push origin vX.Y.Z
     ```
-4. GitHub Actions (`.github/workflows/release.yml`) automatically verifies security gates, stamps `package.json` and `package-lock.json`, runs all checks and Playwright E2E tests, builds a reproducible release archive (`SOURCE_DATE_EPOCH` + deterministic `zip -X`), generates runtime and full build-toolchain CycloneDX SBOMs plus `SHA256SUMS.txt`, signs SLSA build provenance attestations (`actions/attest-build-provenance`), deploys `dist/` to GitHub Pages for stable tags, and publishes the GitHub Release.
-5. **Prereleases**: Pushing a prerelease tag containing `-` (e.g., `v4.2.0-rc.1`) publishes a GitHub Pre-release with all verified assets and provenance attestations while **skipping** live GitHub Pages deployment so production App ID `B6A716E6` is never exposed to prerelease builds.
+4. GitHub Actions (`.github/workflows/release.yml`) automatically verifies security gates, stamps `package.json` and `package-lock.json`, runs all checks and Playwright E2E tests, builds a reproducible release archive (`SOURCE_DATE_EPOCH` + deterministic `zip -X`), generates runtime and full build-toolchain CycloneDX SBOMs plus `SHA256SUMS.txt`, signs SLSA build provenance attestations (`actions/attest-build-provenance`), deploys `dist/` to **AWS S3 + CloudFront via GitHub OIDC** (atomic non-deleting-first asset sync + CloudFront HTML invalidation) for stable tags, and publishes the GitHub Release.
+5. **Prereleases**: Pushing a prerelease tag containing `-` (e.g., `v4.2.0-rc.1`) publishes a GitHub Pre-release with all verified assets and provenance attestations while **skipping** live production deployment so production App ID `B6A716E6` is never exposed to prerelease builds.
 
 ## Emergency Rollback (Maintainers)
 
-If a production release introduces a critical regression on GitHub Pages, trigger `.github/workflows/rollback.yml` manually from the **Actions → Rollback Pages** tab with:
+If a production release introduces a critical regression, trigger `.github/workflows/rollback.yml` manually from the **Actions → Rollback Production** tab with:
 
-- `tag`: a prior stable SemVer tag (e.g., `v4.1.0`; prerelease tags are rejected)
+- `tag`: a prior stable SemVer tag (e.g., `v4.5.6`; prerelease tags are rejected)
 - `reason`: a brief explanation logged to the workflow summary
 
-The rollback workflow downloads the immutable `jellyfin-chromecast-<version>.zip` and `SHA256SUMS.txt` directly from the existing GitHub Release (read-only; historical releases are never modified), verifies the SHA-256 checksum, extracts `dist/`, and redeploys directly to GitHub Pages without running `npm ci` or security scanners that could delay recovery.
+The rollback workflow downloads the immutable `jellyfin-chromecast-<version>.zip` and `SHA256SUMS.txt` directly from the existing GitHub Release (read-only; historical releases are never modified), verifies both the SHA-256 checksum and the signed SLSA build provenance (`gh attestation verify`), extracts `dist/`, and redeploys straight to **AWS S3 + CloudFront via GitHub OIDC** using atomic non-deleting-first asset sync + CloudFront HTML invalidation without running `npm ci` or security scanners that could delay recovery.

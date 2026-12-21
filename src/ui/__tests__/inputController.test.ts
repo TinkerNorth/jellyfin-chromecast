@@ -85,12 +85,7 @@ function createMockHandlers(): MockHandlers {
     };
 }
 
-/**
- * Mount the pure `<video>`, touch controls, pause scrub bar, and browse shelf fixture DOM.
- */
-function mountTestDom(): void {
-    document.body.className = 'playback';
-    document.body.innerHTML = `
+const TEST_DOM_HTML = `<!doctype html><html><body>
         <video id="video-player"></video>
         <div id="pause-progress-track">
             <div id="pause-progress-fill"></div>
@@ -117,7 +112,19 @@ function mountTestDom(): void {
             <button id="card-empty" data-browse-item-id="" type="button">Empty</button>
         </div>
         <div id="unrelated">Unrelated</div>
-    `;
+    </body></html>`;
+
+/**
+ * Mount the pure `<video>`, touch controls, pause scrub bar, and browse shelf fixture DOM.
+ */
+function mountTestDom(): void {
+    const parsed = new DOMParser().parseFromString(TEST_DOM_HTML, 'text/html');
+    const nodes = Array.from(parsed.body.childNodes, (node) =>
+        document.importNode(node, true)
+    );
+
+    document.body.className = 'playback';
+    document.body.replaceChildren(...nodes);
 }
 
 /**
@@ -147,7 +154,7 @@ describe('createInputController', () => {
     afterEach(() => {
         controller?.dispose();
         controller = null;
-        document.body.innerHTML = '';
+        document.body.replaceChildren();
         document.body.className = '';
         vi.restoreAllMocks();
     });
@@ -322,8 +329,8 @@ describe('createInputController', () => {
         // Visible shelf with zero visible cards degrades safely on ArrowUp and ArrowLeft
         shelf?.classList.remove('d-none');
 
-        if (shelf) {
-            shelf.innerHTML = '';
+        if (shelf !== null) {
+            shelf.replaceChildren();
             shelf.focus();
         }
 
@@ -495,7 +502,7 @@ describe('createInputController', () => {
         expect(track).not.toBeNull();
         expect(fill).not.toBeNull();
 
-        if (track && fill) {
+        if (track !== null && fill !== null) {
             const rectSpy = vi
                 .spyOn(track, 'getBoundingClientRect')
                 .mockReturnValue(new DOMRect(100, 0, 200, 12));
@@ -596,7 +603,7 @@ describe('createInputController', () => {
 
         const track = document.getElementById('pause-progress-track');
 
-        if (track) {
+        if (track !== null) {
             vi.spyOn(track, 'getBoundingClientRect').mockReturnValue(
                 new DOMRect(0, 0, 400, 10)
             );

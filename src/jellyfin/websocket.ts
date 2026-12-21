@@ -1,19 +1,33 @@
-import type { JellyfinAuthContext } from './client';
+import { isRecord } from '../domain/guards';
 import type {
     GeneralCommandData,
     PlayRequestData,
     PlaystateRequestData,
     SyncPlayCommandData,
     SyncPlayGroupUpdateData
-} from './types';
+} from '../domain/jellyfinTypes';
+import {
+    stripTrailingSlashes,
+    type JellyfinAuthContext
+} from '../domain/serverUrl';
+import {
+    parseGeneralCommandData,
+    parsePlayRequestData,
+    parsePlaystateRequestData,
+    parseSyncPlayCommandData,
+    parseSyncPlayGroupUpdateData
+} from './wsParsers';
 
 const WS_CONNECTING = 0;
 const WS_OPEN = 1;
 const DEFAULT_BASE_RECONNECT_MS = 2_000;
 const DEFAULT_MAX_RECONNECT_MS = 30_000;
+const DEFAULT_MAX_RECONNECT_ATTEMPTS = 12;
 const DEFAULT_KEEPALIVE_TIMEOUT_SEC = 60;
 const MIN_KEEPALIVE_INTERVAL_MS = 1_000;
 const MAX_KEEPALIVE_INTERVAL_MS = 300_000;
+const JITTER_FLOOR_FACTOR = 0.75;
+const JITTER_SPAN_FACTOR = 0.25;
 const KEEPALIVE_PAYLOAD = JSON.stringify({ MessageType: 'KeepAlive' });
 
 export type WebSocketEventType = 'close' | 'error' | 'message' | 'open';
@@ -55,7 +69,9 @@ export interface JellyfinWebSocketDeps {
     readonly baseReconnectMs?: number;
     readonly createWebSocket?: WebSocketFactory;
     readonly handlers: JellyfinWebSocketHandlers;
+    readonly maxReconnectAttempts?: number;
     readonly maxReconnectMs?: number;
+    readonly random?: () => number;
 }
 
 export interface JellyfinWebSocketClient {
@@ -71,19 +87,9 @@ export interface WebSocketIdentityParams {
     readonly version?: string;
 }
 
-/**
- * Strip all trailing forward slashes from a pathname in linear time.
- * @param value - Input URL pathname string.
- * @returns Pathname without trailing '/' characters.
- */
-function stripTrailingSlashes(value: string): string {
-    let end = value.length;
-
-    while (end > 0 && value[end - 1] === '/') {
-        end -= 1;
-    }
-
-    return value.slice(0, end);
+interface ActiveSocket {
+    readonly detach: () => void;
+    readonly ws: WebSocketLike;
 }
 
 /**
@@ -97,6 +103,47 @@ function encodeRfc3986(value: string): string {
         /[!'()*]/g,
         (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
     );
+}
+
+/**
+ * Map an HTTP(S) URL protocol string to its WebSocket protocol counterpart.
+ * @param protocol - Parsed URL protocol including trailing colon.
+ * @returns 'wss:', 'ws:', or null for unsupported protocols.
+ */
+function resolveWebSocketProtocol(protocol: string): 'ws:' | 'wss:' | null {
+    if (protocol === 'https:') {
+        return 'wss:';
+    }
+
+    if (protocol === 'http:') {
+        return 'ws:';
+    }
+
+    return null;
+}
+
+/**
+ * Append optional trimmed RFC 3986 identity query parameters when present.
+ * @param queryParts - Destination query parameter list.
+ * @param identity - Optional client/device/version identity parameters.
+ */
+function appendIdentityParams(
+    queryParts: string[],
+    identity?: WebSocketIdentityParams
+): void {
+    const optionalFields: readonly (readonly [string, string | undefined])[] = [
+        ['client', identity?.client],
+        ['device', identity?.device],
+        ['version', identity?.version]
+    ];
+
+    for (const [key, rawValue] of optionalFields) {
+        const trimmed = rawValue?.trim();
+
+        if (trimmed !== undefined && trimmed.length > 0) {
+            queryParts.push(`${key}=${encodeRfc3986(trimmed)}`);
+        }
+    }
 }
 
 /**
@@ -119,7 +166,11 @@ export function buildWebSocketUrl(
     const trimmedToken = accessToken.trim();
     const trimmedDeviceId = deviceId.trim();
 
-    if (!trimmedServer || !trimmedToken || !trimmedDeviceId) {
+    if (
+        trimmedServer.length === 0 ||
+        trimmedToken.length === 0 ||
+        trimmedDeviceId.length === 0
+    ) {
         return '';
     }
 
@@ -131,13 +182,9 @@ export function buildWebSocketUrl(
         return '';
     }
 
-    let wsProtocol: string;
+    const wsProtocol = resolveWebSocketProtocol(parsed.protocol);
 
-    if (parsed.protocol === 'https:') {
-        wsProtocol = 'wss:';
-    } else if (parsed.protocol === 'http:') {
-        wsProtocol = 'ws:';
-    } else {
+    if (wsProtocol === null) {
         return '';
     }
 
@@ -146,32 +193,10 @@ export function buildWebSocketUrl(
         `ApiKey=${encodeRfc3986(trimmedToken)}`,
         `deviceId=${encodeRfc3986(trimmedDeviceId)}`
     ];
-    const trimmedClient = identity?.client?.trim();
-    const trimmedDevice = identity?.device?.trim();
-    const trimmedVersion = identity?.version?.trim();
 
-    if (trimmedClient) {
-        queryParts.push(`client=${encodeRfc3986(trimmedClient)}`);
-    }
-
-    if (trimmedDevice) {
-        queryParts.push(`device=${encodeRfc3986(trimmedDevice)}`);
-    }
-
-    if (trimmedVersion) {
-        queryParts.push(`version=${encodeRfc3986(trimmedVersion)}`);
-    }
+    appendIdentityParams(queryParts, identity);
 
     return `${wsProtocol}//${parsed.host}${basePath}/socket?${queryParts.join('&')}`;
-}
-
-/**
- * Check whether an unknown value is a non-null plain record object.
- * @param value - Unknown value to inspect.
- * @returns True when value is a non-null, non-array object.
- */
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -198,75 +223,166 @@ function buildAuthKey(auth: JellyfinAuthContext): string {
     return `${auth.serverAddress.trim()}|${auth.accessToken.trim()}|${auth.deviceId.trim()}|${auth.deviceName.trim()}|${auth.clientVersion.trim()}`;
 }
 
-interface ActiveSocket {
-    readonly detach: () => void;
-    readonly ws: WebSocketLike;
+/**
+ * Compute a jittered exponential backoff delay bounded within [0.75 * cap, cap].
+ * @param baseMs - Initial backoff duration in milliseconds.
+ * @param maxMs - Upper backoff ceiling in milliseconds.
+ * @param attempt - Zero-based retry attempt index.
+ * @param randomValue - Random scalar in [0, 1].
+ * @returns Jittered delay in milliseconds.
+ */
+function computeJitteredBackoffMs(
+    baseMs: number,
+    maxMs: number,
+    attempt: number,
+    randomValue: number
+): number {
+    const capped = Math.min(maxMs, baseMs * 2 ** attempt);
+    const clampedRandom = Number.isFinite(randomValue)
+        ? Math.min(1, Math.max(0, randomValue))
+        : 1;
+
+    return Math.round(
+        capped * (JITTER_FLOOR_FACTOR + JITTER_SPAN_FACTOR * clampedRandom)
+    );
 }
 
 /**
- * Create a resilient Jellyfin WebSocket client supporting KeepAlive heartbeats,
- * exponential-backoff reconnection, and typed remote-control and SyncPlay dispatch.
- * @param deps - WebSocket factory, message handlers, and backoff timing configuration.
- * @returns Frozen JellyfinWebSocketClient lifecycle handle.
+ * Stateful Jellyfin WebSocket lifecycle controller with KeepAlive heartbeats,
+ * jittered capped exponential backoff, bounded retry exhaustion, and validated command dispatch.
  */
-export function createJellyfinWebSocket(
-    deps: JellyfinWebSocketDeps
-): JellyfinWebSocketClient {
-    const createSocket: WebSocketFactory =
-        deps.createWebSocket ??
-        ((url: string): WebSocketLike => new WebSocket(url));
-    const baseReconnectMs = deps.baseReconnectMs ?? DEFAULT_BASE_RECONNECT_MS;
-    const maxReconnectMs = deps.maxReconnectMs ?? DEFAULT_MAX_RECONNECT_MS;
+export class JellyfinWebSocketController implements JellyfinWebSocketClient {
+    private active: ActiveSocket | null = null;
+    private activeAuthKey: string | null = null;
+    private readonly baseReconnectMs: number;
+    private readonly createSocket: WebSocketFactory;
+    private disposed = false;
+    private readonly handlers: JellyfinWebSocketHandlers;
+    private keepAliveTimer: ReturnType<typeof setInterval> | undefined;
+    private readonly maxReconnectAttempts: number;
+    private readonly maxReconnectMs: number;
+    private readonly random: () => number;
+    private reconnectAttempt = 0;
+    private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
-    let active: ActiveSocket | null = null;
-    let activeAuthKey: string | null = null;
-    let disposed = false;
-    let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
-    let reconnectAttempt = 0;
-    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    /**
+     * Construct a JellyfinWebSocketController from dependencies and timing options.
+     * @param deps - WebSocket factory, message handlers, and reconnect configuration.
+     */
+    public constructor(deps: JellyfinWebSocketDeps) {
+        this.createSocket =
+            deps.createWebSocket ??
+            ((url: string): WebSocketLike => new WebSocket(url));
+        this.baseReconnectMs =
+            deps.baseReconnectMs ?? DEFAULT_BASE_RECONNECT_MS;
+        this.maxReconnectMs = deps.maxReconnectMs ?? DEFAULT_MAX_RECONNECT_MS;
+        this.maxReconnectAttempts =
+            deps.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS;
+        this.random = deps.random ?? ((): number => Math.random());
+        this.handlers = deps.handlers;
+    }
+
+    /**
+     * Connect or reconnect the WebSocket using the given Jellyfin authentication context.
+     * No-ops when already connecting or open with identical credentials.
+     * @param auth - Active Jellyfin authentication context.
+     */
+    public readonly connect = (auth: JellyfinAuthContext): void => {
+        if (this.disposed) {
+            return;
+        }
+
+        const nextKey = buildAuthKey(auth);
+
+        if (
+            this.activeAuthKey === nextKey &&
+            this.active !== null &&
+            (this.active.ws.readyState === WS_CONNECTING ||
+                this.active.ws.readyState === WS_OPEN)
+        ) {
+            return;
+        }
+
+        this.clearReconnect();
+        this.teardownSocket(true);
+        this.reconnectAttempt = 0;
+        this.activeAuthKey = nextKey;
+        this.openSocket(auth);
+    };
+
+    /**
+     * Close the active connection, cancel all timers, and suppress automatic reconnection.
+     */
+    public readonly disconnect = (): void => {
+        const wasActive = this.active !== null || this.activeAuthKey !== null;
+
+        this.activeAuthKey = null;
+        this.reconnectAttempt = 0;
+        this.clearReconnect();
+        this.teardownSocket(true);
+
+        if (wasActive) {
+            this.handlers.onStatusChange?.('disconnected', 0);
+        }
+    };
+
+    /**
+     * Permanently shut down the WebSocket client and release all timers and listeners.
+     */
+    public readonly dispose = (): void => {
+        this.disposed = true;
+        this.disconnect();
+    };
+
+    /**
+     * Check whether the underlying WebSocket is currently in the OPEN state.
+     * @returns True when the socket is open.
+     */
+    public readonly isConnected = (): boolean =>
+        this.active?.ws.readyState === WS_OPEN;
 
     /**
      * Cancel any active keepalive interval timer.
      */
-    function clearKeepAlive(): void {
-        if (keepAliveTimer !== undefined) {
-            clearInterval(keepAliveTimer);
-            keepAliveTimer = undefined;
+    private clearKeepAlive(): void {
+        if (this.keepAliveTimer !== undefined) {
+            clearInterval(this.keepAliveTimer);
+            this.keepAliveTimer = undefined;
         }
     }
 
     /**
      * Cancel any pending reconnect backoff timer.
      */
-    function clearReconnect(): void {
-        if (reconnectTimer !== undefined) {
-            clearTimeout(reconnectTimer);
-            reconnectTimer = undefined;
+    private clearReconnect(): void {
+        if (this.reconnectTimer !== undefined) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = undefined;
         }
     }
 
     /**
      * Send a Jellyfin KeepAlive frame when the active socket is open.
      */
-    function sendKeepAlive(): void {
-        if (active?.ws.readyState !== WS_OPEN) {
+    private readonly sendKeepAlive = (): void => {
+        if (this.active?.ws.readyState !== WS_OPEN) {
             return;
         }
 
         try {
-            active.ws.send(KEEPALIVE_PAYLOAD);
+            this.active.ws.send(KEEPALIVE_PAYLOAD);
         } catch {
             return;
         }
-    }
+    };
 
     /**
      * Respond to Jellyfin's ForceKeepAlive directive and schedule periodic heartbeats.
      * @param data - Server timeout value in seconds from the ForceKeepAlive payload.
      */
-    function handleForceKeepAlive(data: unknown): void {
-        clearKeepAlive();
-        sendKeepAlive();
+    private handleForceKeepAlive(data: unknown): void {
+        this.clearKeepAlive();
+        this.sendKeepAlive();
 
         const timeoutSec =
             typeof data === 'number' && Number.isFinite(data) && data > 0
@@ -280,23 +396,23 @@ export function createJellyfinWebSocket(
             )
         );
 
-        keepAliveTimer = setInterval(sendKeepAlive, intervalMs);
+        this.keepAliveTimer = setInterval(this.sendKeepAlive, intervalMs);
     }
 
     /**
      * Detach all event listeners from the active socket and optionally close it.
      * @param closeSocket - True to call socket.close() after detaching listeners.
      */
-    function teardownSocket(closeSocket: boolean): void {
-        clearKeepAlive();
+    private teardownSocket(closeSocket: boolean): void {
+        this.clearKeepAlive();
 
-        const current = active;
+        const current = this.active;
 
-        if (!current) {
+        if (current === null) {
             return;
         }
 
-        active = null;
+        this.active = null;
         current.detach();
 
         if (closeSocket) {
@@ -309,48 +425,92 @@ export function createJellyfinWebSocket(
     }
 
     /**
-     * Schedule an exponential-backoff reconnect attempt for the given auth context.
+     * Schedule a jittered exponential-backoff reconnect attempt unless consecutive retries hit the cap.
      * @param auth - Active Jellyfin authentication context.
      */
-    function scheduleReconnect(auth: JellyfinAuthContext): void {
-        clearReconnect();
+    private scheduleReconnect(auth: JellyfinAuthContext): void {
+        this.clearReconnect();
 
-        const delayMs = Math.min(
-            maxReconnectMs,
-            baseReconnectMs * 2 ** reconnectAttempt
+        if (this.reconnectAttempt >= this.maxReconnectAttempts) {
+            this.activeAuthKey = null;
+            this.reconnectAttempt = 0;
+            this.handlers.onStatusChange?.('disconnected', 0);
+
+            return;
+        }
+
+        const delayMs = computeJitteredBackoffMs(
+            this.baseReconnectMs,
+            this.maxReconnectMs,
+            this.reconnectAttempt,
+            this.random()
         );
 
-        reconnectAttempt += 1;
-        reconnectTimer = setTimeout(() => {
-            reconnectTimer = undefined;
-            openSocket(auth);
+        this.reconnectAttempt += 1;
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = undefined;
+            this.openSocket(auth);
         }, delayMs);
-        deps.handlers.onStatusChange?.('reconnecting', reconnectAttempt);
+        this.handlers.onStatusChange?.('reconnecting', this.reconnectAttempt);
     }
 
     /**
      * Reset reconnect backoff and notify listeners once a socket finishes opening.
      */
-    function onOpen(): void {
-        reconnectAttempt = 0;
-        deps.handlers.onStatusChange?.('connected', 0);
-    }
+    private readonly onOpen = (): void => {
+        this.reconnectAttempt = 0;
+        this.handlers.onStatusChange?.('connected', 0);
+    };
 
     /**
      * Ignore low-level socket error events since close events drive reconnection.
      */
-    function onError(): void {
+    private readonly onError = (): void => {
         return;
+    };
+
+    /**
+     * Dispatch a validated WebSocket data record to its matching typed handler.
+     * @param messageType - Jellyfin WebSocket MessageType name.
+     * @param data - Validated plain object record from message.Data.
+     */
+    private dispatchTypedFrame(
+        messageType: string,
+        data: Readonly<Record<string, unknown>>
+    ): void {
+        switch (messageType) {
+            case 'GeneralCommand':
+                this.handlers.onGeneralCommand?.(parseGeneralCommandData(data));
+                break;
+            case 'Play':
+                this.handlers.onPlay?.(parsePlayRequestData(data));
+                break;
+            case 'Playstate':
+                this.handlers.onPlaystate?.(parsePlaystateRequestData(data));
+                break;
+            case 'SyncPlayCommand':
+                this.handlers.onSyncPlayCommand?.(
+                    parseSyncPlayCommandData(data)
+                );
+                break;
+            case 'SyncPlayGroupUpdate':
+                this.handlers.onSyncPlayGroupUpdate?.(
+                    parseSyncPlayGroupUpdateData(data)
+                );
+                break;
+            default:
+                break;
+        }
     }
 
     /**
      * Parse and route incoming Jellyfin WebSocket frames to registered handlers.
      * @param event - Incoming WebSocket message event.
      */
-    function onMessage(event: unknown): void {
+    private readonly onMessage = (event: unknown): void => {
         const rawText = extractMessageText(event);
 
-        if (!rawText) {
+        if (rawText === null || rawText.length === 0) {
             return;
         }
 
@@ -374,41 +534,21 @@ export function createJellyfinWebSocket(
         }
 
         if (messageType === 'ForceKeepAlive') {
-            handleForceKeepAlive(data);
+            this.handleForceKeepAlive(data);
 
             return;
         }
 
-        if (!isRecord(data)) {
-            return;
+        if (isRecord(data)) {
+            this.dispatchTypedFrame(messageType, data);
         }
-
-        switch (messageType) {
-            case 'GeneralCommand':
-                deps.handlers.onGeneralCommand?.(data);
-                break;
-            case 'Play':
-                deps.handlers.onPlay?.(data);
-                break;
-            case 'Playstate':
-                deps.handlers.onPlaystate?.(data);
-                break;
-            case 'SyncPlayCommand':
-                deps.handlers.onSyncPlayCommand?.(data);
-                break;
-            case 'SyncPlayGroupUpdate':
-                deps.handlers.onSyncPlayGroupUpdate?.(data);
-                break;
-            default:
-                break;
-        }
-    }
+    };
 
     /**
      * Construct and bind a new WebSocket connection for the provided auth context.
      * @param auth - Jellyfin authentication context.
      */
-    function openSocket(auth: JellyfinAuthContext): void {
+    private openSocket(auth: JellyfinAuthContext): void {
         const url = buildWebSocketUrl(
             auth.serverAddress,
             auth.accessToken,
@@ -420,8 +560,8 @@ export function createJellyfinWebSocket(
             }
         );
 
-        if (!url) {
-            activeAuthKey = null;
+        if (url.length === 0) {
+            this.activeAuthKey = null;
 
             return;
         }
@@ -429,97 +569,49 @@ export function createJellyfinWebSocket(
         let nextSocket: WebSocketLike;
 
         try {
-            nextSocket = createSocket(url);
+            nextSocket = this.createSocket(url);
         } catch {
-            scheduleReconnect(auth);
+            this.scheduleReconnect(auth);
 
             return;
         }
 
         const handleClose = (): void => {
-            teardownSocket(false);
-            scheduleReconnect(auth);
+            this.teardownSocket(false);
+            this.scheduleReconnect(auth);
         };
 
-        active = {
+        this.active = {
             detach: (): void => {
-                nextSocket.removeEventListener('open', onOpen);
-                nextSocket.removeEventListener('message', onMessage);
-                nextSocket.removeEventListener('error', onError);
+                nextSocket.removeEventListener('open', this.onOpen);
+                nextSocket.removeEventListener('message', this.onMessage);
+                nextSocket.removeEventListener('error', this.onError);
                 nextSocket.removeEventListener('close', handleClose);
             },
             ws: nextSocket
         };
-        nextSocket.addEventListener('open', onOpen);
-        nextSocket.addEventListener('message', onMessage);
-        nextSocket.addEventListener('error', onError);
+        nextSocket.addEventListener('open', this.onOpen);
+        nextSocket.addEventListener('message', this.onMessage);
+        nextSocket.addEventListener('error', this.onError);
         nextSocket.addEventListener('close', handleClose);
     }
+}
 
-    /**
-     * Close the active connection, cancel all timers, and suppress automatic reconnection.
-     */
-    function disconnect(): void {
-        const wasActive = active !== null || activeAuthKey !== null;
-
-        activeAuthKey = null;
-        reconnectAttempt = 0;
-        clearReconnect();
-        teardownSocket(true);
-
-        if (wasActive) {
-            deps.handlers.onStatusChange?.('disconnected', 0);
-        }
-    }
-
-    /**
-     * Connect or reconnect the WebSocket using the given Jellyfin authentication context.
-     * No-ops when already connecting or open with identical credentials.
-     * @param auth - Active Jellyfin authentication context.
-     */
-    function connect(auth: JellyfinAuthContext): void {
-        if (disposed) {
-            return;
-        }
-
-        const nextKey = buildAuthKey(auth);
-
-        if (
-            activeAuthKey === nextKey &&
-            active !== null &&
-            (active.ws.readyState === WS_CONNECTING ||
-                active.ws.readyState === WS_OPEN)
-        ) {
-            return;
-        }
-
-        clearReconnect();
-        teardownSocket(true);
-        reconnectAttempt = 0;
-        activeAuthKey = nextKey;
-        openSocket(auth);
-    }
-
-    /**
-     * Permanently shut down the WebSocket client and release all timers and listeners.
-     */
-    function dispose(): void {
-        disposed = true;
-        disconnect();
-    }
-
-    /**
-     * Check whether the underlying WebSocket is currently in the OPEN state.
-     * @returns True when the socket is open.
-     */
-    function isConnected(): boolean {
-        return active?.ws.readyState === WS_OPEN;
-    }
+/**
+ * Create a resilient Jellyfin WebSocket client supporting KeepAlive heartbeats,
+ * jittered exponential-backoff reconnection, and typed remote-control and SyncPlay dispatch.
+ * @param deps - WebSocket factory, message handlers, and backoff timing configuration.
+ * @returns Frozen JellyfinWebSocketClient lifecycle handle.
+ */
+export function createJellyfinWebSocket(
+    deps: JellyfinWebSocketDeps
+): JellyfinWebSocketClient {
+    const controller = new JellyfinWebSocketController(deps);
 
     return Object.freeze({
-        connect,
-        disconnect,
-        dispose,
-        isConnected
+        connect: controller.connect,
+        disconnect: controller.disconnect,
+        dispose: controller.dispose,
+        isConnected: controller.isConnected
     });
 }

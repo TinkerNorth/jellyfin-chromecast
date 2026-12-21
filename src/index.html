@@ -1443,7 +1443,15 @@
                 </div>
                 <div class="pauseScrubRow">
                     <span id="pause-position" class="pauseTime"></span>
-                    <div id="pause-progress-track" class="pauseProgressTrack">
+                    <div
+                        id="pause-progress-track"
+                        class="pauseProgressTrack"
+                        role="slider"
+                        aria-label="Playback progress"
+                        aria-valuemin="0"
+                        aria-valuemax="100"
+                        aria-valuenow="0"
+                    >
                         <div
                             id="pause-progress-fill"
                             class="pauseProgressFill"

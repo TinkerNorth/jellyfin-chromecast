@@ -1,6 +1,12 @@
 {
     "extends": ["stylelint-config-standard"],
     "rules": {
+        "media-feature-range-notation": "prefix",
+        "no-duplicate-selectors": true,
+        "property-disallowed-list": [
+            "backdrop-filter",
+            "-webkit-backdrop-filter"
+        ],
         "selector-class-pattern": null,
         "selector-id-pattern": null,
         "selector-type-no-unknown": [

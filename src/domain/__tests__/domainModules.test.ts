@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import type { JellyfinItem, MediaSourceInfo } from '../../jellyfin/types';
+import type { JellyfinItem, MediaSourceInfo } from '../jellyfinTypes';
 import {
     buildAudiobookViewModel,
     buildLiveTvViewModel,
@@ -1024,12 +1024,36 @@ describe('mediaSource and metadata modules', () => {
             {
                 ...hlsSource,
                 IsInfiniteStream: true,
-                TranscodingUrl: undefined
+                TranscodingUrl: null
             },
             Number.NaN,
             SERVER,
             'tok'
         );
+
+        // AudioBook items with MediaType: 'Book' must use Audio/ endpoint and audio/* contentType
+        const bookAudiobookStream = buildStreamInfo(
+            {
+                Id: 'ab-book-1',
+                MediaType: 'Book',
+                Name: 'Project Hail Mary',
+                Type: 'AudioBook'
+            },
+            {
+                Container: 'm4b',
+                Id: 'ms-book-1',
+                Protocol: 'Http',
+                SupportsDirectPlay: true
+            },
+            0,
+            SERVER,
+            'tok'
+        );
+
+        expect(bookAudiobookStream.url).toBe(
+            'https://jellyfin.example/Audio/ab-book-1/stream.m4b?ApiKey=tok&MediaSourceId=ms-book-1&Static=true'
+        );
+        expect(bookAudiobookStream.contentType).toBe('audio/m4b');
 
         expect(hlsLive.canClientSeek).toBe(false);
         expect(hlsLive.isLive).toBe(true);
@@ -1298,6 +1322,7 @@ describe('mediaSource and metadata modules', () => {
                 IndexNumber: 4,
                 Name: 'Pilot',
                 ParentIndexNumber: 1,
+                PremiereDate: '2017-12-01T00:00:00Z',
                 SeriesId: 's-1',
                 SeriesName: 'Dark',
                 SeriesPrimaryImageTag: 'sp-1',
@@ -1309,6 +1334,7 @@ describe('mediaSource and metadata modules', () => {
         expect(episodeFull).toMatchObject({
             episode: 4,
             kind: 'tvShow',
+            releaseDate: '2017-12-01T00:00:00Z',
             season: 1,
             seriesTitle: 'Dark',
             title: 'Pilot'
@@ -1320,12 +1346,8 @@ describe('mediaSource and metadata modules', () => {
         );
 
         expect(episodeMinimal).toStrictEqual({
-            episode: undefined,
             kind: 'tvShow',
             posterUrl: null,
-            releaseDate: undefined,
-            season: undefined,
-            seriesTitle: undefined,
             title: ''
         });
 
@@ -1334,8 +1356,6 @@ describe('mediaSource and metadata modules', () => {
         expect(movieMinimal).toStrictEqual({
             kind: 'movie',
             posterUrl: null,
-            releaseDate: undefined,
-            subtitle: undefined,
             title: ''
         });
 
@@ -1347,6 +1367,7 @@ describe('mediaSource and metadata modules', () => {
                 AlbumPrimaryImageTag: 'ap-1',
                 Artists: ['Miles Davis', 'John Coltrane'],
                 Name: 'So What',
+                PremiereDate: '1959-08-17T00:00:00Z',
                 Type: 'Audio'
             },
             SERVER
@@ -1357,18 +1378,15 @@ describe('mediaSource and metadata modules', () => {
             albumName: 'Kind of Blue',
             artist: 'Miles Davis, John Coltrane',
             kind: 'music',
+            releaseDate: '1959-08-17T00:00:00Z',
             title: 'So What'
         });
 
         const musicMinimal = buildMediaMetadataSpec({ Type: 'Audio' }, SERVER);
 
         expect(musicMinimal).toStrictEqual({
-            albumArtist: undefined,
-            albumName: undefined,
-            artist: undefined,
             kind: 'music',
             posterUrl: null,
-            releaseDate: undefined,
             title: ''
         });
 
@@ -1376,8 +1394,24 @@ describe('mediaSource and metadata modules', () => {
             buildMediaMetadataSpec({ Name: 'Pic', Type: 'Photo' }, SERVER).kind
         ).toBe('photo');
         expect(
-            buildMediaMetadataSpec({ Name: 'Other', Type: 'Video' }, SERVER)
+            buildMediaMetadataSpec(
+                {
+                    Name: 'Other',
+                    PremiereDate: '2024-01-01T00:00:00Z',
+                    Type: 'Video'
+                },
+                SERVER
+            )
+        ).toMatchObject({
+            kind: 'generic',
+            releaseDate: '2024-01-01T00:00:00Z'
+        });
+        expect(
+            buildMediaMetadataSpec({ Name: 'NullType', Type: null }, SERVER)
                 .kind
+        ).toBe('generic');
+        expect(
+            buildMediaMetadataSpec({ Name: 'MissingType' }, SERVER).kind
         ).toBe('generic');
 
         const audiobookFull = buildMediaMetadataSpec(
@@ -1430,7 +1464,6 @@ describe('mediaSource and metadata modules', () => {
             chapterTitle: 'Prologue',
             kind: 'audiobook',
             posterUrl: null,
-            releaseDate: undefined,
             title: 'Standalone Book'
         });
 
@@ -1440,13 +1473,8 @@ describe('mediaSource and metadata modules', () => {
         );
 
         expect(audiobookMinimal).toStrictEqual({
-            artist: undefined,
-            bookTitle: undefined,
-            chapterNumber: undefined,
-            chapterTitle: undefined,
             kind: 'audiobook',
             posterUrl: null,
-            releaseDate: undefined,
             title: ''
         });
 
@@ -2277,7 +2305,50 @@ describe('reporting, formatting, and viewModel modules', () => {
 
         expect(playingVm.mode).toBe('playback');
         expect(playingVm.stats?.playMethod).toBe('DirectPlay');
-        expect(playingVm.playerBackdropUrl).toContain('bd-1');
+        expect(playingVm.details).toBeNull();
+
+        // Prototype-chain lookup safety for codec and transcode reason labels
+        const protoStats = buildPlaybackStats(
+            patchPlaybackSession(createEmptySession(), {
+                item: MOVIE,
+                itemId: 'm-proto',
+                mediaSource: {
+                    Container: 'mkv',
+                    MediaStreams: [
+                        { Codec: 'toString', Type: 'Video' },
+                        { Channels: 2, Codec: 'constructor', Type: 'Audio' }
+                    ],
+                    TranscodingUrl:
+                        '/videos/m-proto/master.m3u8?TranscodeReasons=toString,valueOf'
+                },
+                playMethod: 'Transcode'
+            })
+        );
+
+        expect(protoStats?.videoCodec).toBe('TOSTRING (Copy)');
+        expect(protoStats?.audioCodec).toBe('CONSTRUCTOR 2.0');
+        expect(protoStats?.playMethod).toBe('Transcode (toString, valueOf)');
+
+        // Non-null telemetry with null droppedFrames returns 'N/A'
+        const nullDroppedStats = buildPlaybackStats(
+            patchPlaybackSession(createEmptySession(), {
+                item: MOVIE,
+                itemId: 'm-1',
+                mediaSource: { Container: 'mp4' },
+                playMethod: 'DirectPlay'
+            }),
+            {
+                decodedFrames: null,
+                droppedFrames: null,
+                estimatedBandwidthBps: null,
+                height: null,
+                stallsDetected: null,
+                streamBandwidthBps: null,
+                width: null
+            }
+        );
+
+        expect(nullDroppedStats?.droppedFrames).toBe('N/A');
 
         for (const phase of ['loading', 'buffering'] as const) {
             expect(deriveViewModel({ ...initial, phase }).mode).toBe('loading');
@@ -2293,6 +2364,20 @@ describe('reporting, formatting, and viewModel modules', () => {
         expect(deriveViewModel({ ...initial, phase: 'paused' }).mode).toBe(
             'playback'
         );
+
+        // Photo mode works cleanly when auth is null (omits accessToken without throwing)
+        const unauthPhotoVm = deriveViewModel({
+            ...initial,
+            auth: null,
+            phase: 'playing',
+            session: patchPlaybackSession(createEmptySession(), {
+                item: { Id: 'p-noauth', Name: 'Sunset', Type: 'Photo' },
+                itemId: 'p-noauth'
+            })
+        });
+
+        expect(unauthPhotoVm.mode).toBe('photo');
+        expect(unauthPhotoVm.photo?.imageUrl).toBe('');
     });
 
     test('formats media badges, HDR labels, clock times, durations, music view model, and all v4 viewModel overlays', () => {

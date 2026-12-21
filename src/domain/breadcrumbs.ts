@@ -1,8 +1,14 @@
+import { isRecord, readOwnProperty } from './guards';
+
 export type DiagnosticBreadcrumb = Readonly<{
     detail: string;
     kind: string;
     timestampMs: number;
 }>;
+
+export type BreadcrumbReadStorage = Pick<Storage, 'getItem'>;
+export type BreadcrumbWriteStorage = Pick<Storage, 'setItem'>;
+export type BreadcrumbStorage = BreadcrumbReadStorage & BreadcrumbWriteStorage;
 
 export const MAX_BREADCRUMBS = 20;
 export const BREADCRUMBS_STORAGE_KEY = 'tinkernorth:breadcrumbs:v1';
@@ -38,7 +44,8 @@ function sanitizeBreadcrumbDetail(raw: string): string {
 function sanitizeBreadcrumbEntry(
     entry: DiagnosticBreadcrumb
 ): DiagnosticBreadcrumb {
-    const kind = entry.kind.trim().slice(0, MAX_KIND_LENGTH) || 'event';
+    const trimmedKind = entry.kind.trim().slice(0, MAX_KIND_LENGTH);
+    const kind = trimmedKind.length > 0 ? trimmedKind : 'event';
     const detail = sanitizeBreadcrumbDetail(entry.detail);
     const timestampMs =
         Number.isFinite(entry.timestampMs) && entry.timestampMs >= 0
@@ -106,7 +113,7 @@ export function formatBreadcrumbTrail(
     const lines = visible.map((entry) => {
         const time = formatClockSeconds(entry.timestampMs);
 
-        return entry.detail
+        return entry.detail.length > 0
             ? `${time} ${entry.kind}: ${entry.detail}`
             : `${time} ${entry.kind}`;
     });
@@ -115,45 +122,89 @@ export function formatBreadcrumbTrail(
 }
 
 /**
- * Read the raw serialized breadcrumb payload from a storage provider, catching all storage access errors.
- * @param getStorage - Lazy getter returning a Storage-compatible object or null/undefined.
+ * Read the raw serialized breadcrumb payload from an explicit storage provider, catching all storage errors.
+ * @param storage - Optional storage provider implementing getItem.
  * @returns Raw JSON string or null when unavailable or throwing.
  */
-function tryReadRaw(
-    getStorage: () => Pick<Storage, 'getItem'> | null | undefined
-): string | null {
-    try {
-        const target = getStorage();
+function tryReadRaw(storage?: BreadcrumbReadStorage | null): string | null {
+    if (storage === null || storage === undefined) {
+        return null;
+    }
 
-        return target ? target.getItem(BREADCRUMBS_STORAGE_KEY) : null;
+    try {
+        return storage.getItem(BREADCRUMBS_STORAGE_KEY);
     } catch {
         return null;
     }
 }
 
 /**
- * Write a serialized breadcrumb payload to a storage provider, catching all storage access errors.
- * @param getStorage - Lazy getter returning a Storage-compatible object or null/undefined.
+ * Write a serialized breadcrumb payload to an explicit storage provider, catching all storage errors.
+ * @param storage - Optional storage provider implementing setItem.
  * @param payload - Serialized JSON string to persist.
  * @returns True when the write succeeded, false when unavailable or throwing.
  */
 function tryWriteRaw(
-    getStorage: () => Pick<Storage, 'setItem'> | null | undefined,
+    storage: BreadcrumbWriteStorage | null | undefined,
     payload: string
 ): boolean {
+    if (storage === null || storage === undefined) {
+        return false;
+    }
+
     try {
-        const target = getStorage();
-
-        if (!target) {
-            return false;
-        }
-
-        target.setItem(BREADCRUMBS_STORAGE_KEY, payload);
+        storage.setItem(BREADCRUMBS_STORAGE_KEY, payload);
 
         return true;
     } catch {
         return false;
     }
+}
+
+/**
+ * Parse and validate a single unknown breadcrumb entry using runtime guards.
+ * @param item - Unknown JSON element to inspect.
+ * @returns Frozen DiagnosticBreadcrumb or null when invalid.
+ */
+function parseBreadcrumbItem(item: unknown): DiagnosticBreadcrumb | null {
+    if (!isRecord(item)) {
+        return null;
+    }
+
+    const rawDetail = readOwnProperty(item, 'detail');
+    const rawKind = readOwnProperty(item, 'kind');
+    const rawTimestamp = readOwnProperty(item, 'timestampMs');
+
+    if (
+        typeof rawDetail !== 'string' ||
+        typeof rawKind !== 'string' ||
+        typeof rawTimestamp !== 'number' ||
+        !Number.isFinite(rawTimestamp) ||
+        rawTimestamp < 0
+    ) {
+        return null;
+    }
+
+    const kind = rawKind.trim().slice(0, MAX_KIND_LENGTH);
+
+    if (kind.length === 0) {
+        return null;
+    }
+
+    return Object.freeze({
+        detail: sanitizeBreadcrumbDetail(rawDetail),
+        kind,
+        timestampMs: Math.floor(rawTimestamp)
+    });
+}
+
+/**
+ * Parse a JSON string into an unknown value without type assertions.
+ * @param raw - Raw JSON text.
+ * @returns Parsed JSON value.
+ */
+function parseJsonUnknown(raw: string): unknown {
+    return JSON.parse(raw);
 }
 
 /**
@@ -164,14 +215,14 @@ function tryWriteRaw(
 function parseBreadcrumbPayload(
     raw: string | null
 ): readonly DiagnosticBreadcrumb[] {
-    if (!raw) {
+    if (raw === null || raw.length === 0) {
         return Object.freeze([]);
     }
 
     let parsed: unknown;
 
     try {
-        parsed = JSON.parse(raw) as unknown;
+        parsed = parseJsonUnknown(raw);
     } catch {
         return Object.freeze([]);
     }
@@ -183,47 +234,11 @@ function parseBreadcrumbPayload(
     const result: DiagnosticBreadcrumb[] = [];
 
     for (const item of parsed) {
-        if (typeof item !== 'object' || item === null || Array.isArray(item)) {
-            continue;
+        const entry = parseBreadcrumbItem(item);
+
+        if (entry !== null) {
+            result.push(entry);
         }
-
-        const record = item as Readonly<Record<string, unknown>>;
-        const rawDetail = Object.prototype.hasOwnProperty.call(record, 'detail')
-            ? record['detail']
-            : undefined;
-        const rawKind = Object.prototype.hasOwnProperty.call(record, 'kind')
-            ? record['kind']
-            : undefined;
-        const rawTimestamp = Object.prototype.hasOwnProperty.call(
-            record,
-            'timestampMs'
-        )
-            ? record['timestampMs']
-            : undefined;
-
-        if (
-            typeof rawDetail !== 'string' ||
-            typeof rawKind !== 'string' ||
-            typeof rawTimestamp !== 'number' ||
-            !Number.isFinite(rawTimestamp) ||
-            rawTimestamp < 0
-        ) {
-            continue;
-        }
-
-        const kind = rawKind.trim().slice(0, MAX_KIND_LENGTH);
-
-        if (!kind) {
-            continue;
-        }
-
-        result.push(
-            Object.freeze({
-                detail: sanitizeBreadcrumbDetail(rawDetail),
-                kind,
-                timestampMs: Math.floor(rawTimestamp)
-            })
-        );
     }
 
     return Object.freeze(result.slice(-MAX_BREADCRUMBS));
@@ -241,76 +256,70 @@ function serializeTrail(trail: readonly DiagnosticBreadcrumb[]): string {
 }
 
 /**
- * Safely read and validate crash-surviving diagnostic breadcrumbs.
- * When storage is omitted, prefers globalThis.localStorage with automatic fallback to globalThis.sessionStorage.
- * @param storage - Optional explicit storage implementation (pass null to skip storage access).
+ * Safely read and validate crash-surviving diagnostic breadcrumbs from injected storage.
+ * When storage is omitted or null, returns an empty frozen array without accessing global storage.
+ * @param storage - Optional primary storage implementation (typically localStorage injected by the app layer).
+ * @param fallbackStorage - Optional secondary storage implementation (typically sessionStorage injected by the app layer).
  * @returns Frozen array of validated DiagnosticBreadcrumb entries capped at MAX_BREADCRUMBS.
  */
 export function readPersistedBreadcrumbs(
-    storage?: Pick<Storage, 'getItem'> | null
+    storage?: BreadcrumbReadStorage | null,
+    fallbackStorage?: BreadcrumbReadStorage | null
 ): readonly DiagnosticBreadcrumb[] {
-    if (storage !== undefined) {
-        return parseBreadcrumbPayload(tryReadRaw(() => storage));
-    }
-
-    const raw =
-        tryReadRaw(() => globalThis.localStorage) ??
-        tryReadRaw(() => globalThis.sessionStorage);
+    const raw = tryReadRaw(storage) ?? tryReadRaw(fallbackStorage);
 
     return parseBreadcrumbPayload(raw);
 }
 
 /**
- * Safely persist diagnostic breadcrumbs to crash-surviving storage.
- * When storage is omitted, prefers globalThis.localStorage with automatic fallback to globalThis.sessionStorage.
+ * Safely persist diagnostic breadcrumbs to injected crash-surviving storage with optional fallback.
+ * When storage is omitted or null, performs a safe no-op without accessing global storage.
  * @param trail - Breadcrumb trail to persist (sanitized and capped to the latest MAX_BREADCRUMBS entries).
- * @param storage - Optional explicit storage implementation (pass null to skip storage access).
+ * @param storage - Optional primary storage implementation.
+ * @param fallbackStorage - Optional secondary storage implementation used if primary write fails.
  */
 export function writePersistedBreadcrumbs(
     trail: readonly DiagnosticBreadcrumb[],
-    storage?: Pick<Storage, 'setItem'> | null
+    storage?: BreadcrumbWriteStorage | null,
+    fallbackStorage?: BreadcrumbWriteStorage | null
 ): void {
-    const payload = serializeTrail(trail);
-
-    if (storage !== undefined) {
-        tryWriteRaw(() => storage, payload);
-
+    if (
+        (storage === null || storage === undefined) &&
+        (fallbackStorage === null || fallbackStorage === undefined)
+    ) {
         return;
     }
 
-    if (!tryWriteRaw(() => globalThis.localStorage, payload)) {
-        tryWriteRaw(() => globalThis.sessionStorage, payload);
+    const payload = serializeTrail(trail);
+
+    if (!tryWriteRaw(storage, payload)) {
+        tryWriteRaw(fallbackStorage, payload);
     }
 }
 
 /**
- * Safely read and validate persisted diagnostic breadcrumbs from sessionStorage.
- * @param storage - Optional storage implementation (defaults to globalThis.sessionStorage when available).
+ * Safely read and validate persisted diagnostic breadcrumbs from an injected session storage provider.
+ * @param storage - Optional storage implementation; returns empty list when omitted or null.
  * @returns Frozen array of validated DiagnosticBreadcrumb entries capped at MAX_BREADCRUMBS.
  */
 export function readSessionBreadcrumbs(
-    storage?: Pick<Storage, 'getItem'> | null
+    storage?: BreadcrumbReadStorage | null
 ): readonly DiagnosticBreadcrumb[] {
-    const raw = tryReadRaw(() =>
-        storage === undefined ? globalThis.sessionStorage : storage
-    );
-
-    return parseBreadcrumbPayload(raw);
+    return parseBreadcrumbPayload(tryReadRaw(storage));
 }
 
 /**
- * Safely persist diagnostic breadcrumbs to sessionStorage, ignoring restricted-storage errors.
+ * Safely persist diagnostic breadcrumbs to an injected session storage provider, ignoring restricted-storage errors.
  * @param trail - Breadcrumb trail to persist (capped to the latest MAX_BREADCRUMBS entries).
- * @param storage - Optional storage implementation (defaults to globalThis.sessionStorage when available).
+ * @param storage - Optional storage implementation; no-ops safely when omitted or null.
  */
 export function writeSessionBreadcrumbs(
     trail: readonly DiagnosticBreadcrumb[],
-    storage?: Pick<Storage, 'setItem'> | null
+    storage?: BreadcrumbWriteStorage | null
 ): void {
-    const payload = serializeTrail(trail);
+    if (storage === null || storage === undefined) {
+        return;
+    }
 
-    tryWriteRaw(
-        () => (storage === undefined ? globalThis.sessionStorage : storage),
-        payload
-    );
+    tryWriteRaw(storage, serializeTrail(trail));
 }
