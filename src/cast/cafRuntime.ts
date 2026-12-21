@@ -29,7 +29,6 @@ const HIGH_BITRATE_THRESHOLD_BPS = 15_000_000;
 const MAX_PLAYBACK_RATE = 2;
 const MEDIA_READY_STATE_CURRENT_DATA = 2;
 const MIN_PLAYBACK_RATE = 0.5;
-const NATIVE_PLAYING_FALLBACK_MS = 80;
 
 interface ShakaBufferBounds {
     readonly bufferBehind: number;
@@ -97,18 +96,11 @@ type PartialSessionStatePayload<
     sessionState?: framework.messages.SessionState | null;
 };
 
-interface VideoFrameElement extends HTMLMediaElement {
-    cancelVideoFrameCallback?: (handle: number) => void;
-    requestVideoFrameCallback?: (callback: () => void) => number;
-    readonly videoWidth?: number;
-}
-
 interface CastMediaPlayerElement extends HTMLElement {
-    getMediaElement?: () => VideoFrameElement | null;
+    getMediaElement?: () => HTMLMediaElement | null;
 }
 
 interface LoadStartMetadata {
-    readonly isAudioOnly: boolean;
     readonly isLive: boolean;
 }
 
@@ -117,7 +109,7 @@ interface LoadStartMetadata {
  * @param video - Target media element or null.
  * @returns True when readyState > 0, currentTime > 0, or playback is not paused.
  */
-function hasActiveOutgoingMedia(video: VideoFrameElement | null): boolean {
+function hasActiveOutgoingMedia(video: HTMLMediaElement | null): boolean {
     if (!video) {
         return false;
     }
@@ -137,8 +129,8 @@ function hasActiveOutgoingMedia(video: VideoFrameElement | null): boolean {
  * @returns True when addEventListener and removeEventListener are callable functions.
  */
 function hasDomEventListeners(
-    element: VideoFrameElement | null
-): element is VideoFrameElement {
+    element: HTMLMediaElement | null
+): element is HTMLMediaElement {
     const raw: unknown = element;
 
     return (
@@ -155,7 +147,7 @@ function hasDomEventListeners(
  * @returns True when readyState >= 2 or unavailable with a true fallback.
  */
 function hasVideoCurrentData(
-    video: VideoFrameElement,
+    video: HTMLMediaElement,
     fallbackWhenUnavailable: boolean
 ): boolean {
     const readyState = readFiniteNumber(video.readyState);
@@ -170,7 +162,7 @@ function hasVideoCurrentData(
  * @param element - Candidate DOM node or test stub.
  * @returns True when the element is an HTMLMediaElement or video-like node.
  */
-function isDirectMediaElement(element: unknown): element is VideoFrameElement {
+function isDirectMediaElement(element: unknown): element is HTMLMediaElement {
     if (!isRecord(element)) {
         return false;
     }
@@ -189,9 +181,9 @@ function isDirectMediaElement(element: unknown): element is VideoFrameElement {
 
 /**
  * Locate the pure `<video id="video-player">` element or fall back to `<cast-media-player>`.
- * @returns VideoFrameElement or null when no media element is attached.
+ * @returns HTMLMediaElement or null when no media element is attached.
  */
-function resolveCastMediaElement(): VideoFrameElement | null {
+function resolveCastMediaElement(): HTMLMediaElement | null {
     if (typeof document === 'undefined') {
         return null;
     }
@@ -298,9 +290,8 @@ function buildCafQueueItem(
     mediaInfo.contentType = item.contentType;
     mediaInfo.metadata = buildCafMetadata(item.metadata);
 
-    const queueItem = new messages.QueueItem(item.itemId);
+    const queueItem = new messages.QueueItem();
 
-    queueItem.itemId = item.itemId;
     queueItem.media = mediaInfo;
 
     return queueItem;
@@ -1072,9 +1063,6 @@ export function createCafRuntime(): CastRuntimePort {
         },
         loadMedia: async (spec: MediaLoadSpec): Promise<void> => {
             const loadMeta: LoadStartMetadata = {
-                isAudioOnly: spec.contentType
-                    .toLowerCase()
-                    .startsWith('audio/'),
                 isLive: spec.streamType === 'LIVE'
             };
 
@@ -1351,52 +1339,28 @@ export function createCafRuntime(): CastRuntimePort {
         ): (() => void) => {
             const { ErrorSeverity, EventType } = cast.framework.events;
             const resolvedVideo = resolveCastMediaElement();
-            let activeLoadIsAudioOnly = false;
             let activeLoadIsLive = false;
             let awaitingFirstFrame = true;
             let awaitingMediaReset = false;
+            let awaitingResume = false;
             let notifiedPlaying = false;
-            let pendingFallbackTimer: ReturnType<typeof setTimeout> | null =
-                null;
-            let pendingFrameElement: VideoFrameElement | null = null;
-            let pendingFrameHandle: number | null = null;
 
-            const cancelPendingFirstFrame = (): void => {
-                if (
-                    pendingFrameElement !== null &&
-                    pendingFrameHandle !== null
-                ) {
-                    pendingFrameElement.cancelVideoFrameCallback?.(
-                        pendingFrameHandle
-                    );
-                }
-
-                if (pendingFallbackTimer !== null) {
-                    clearTimeout(pendingFallbackTimer);
-                }
-
-                pendingFallbackTimer = null;
-                pendingFrameElement = null;
-                pendingFrameHandle = null;
-            };
             const disarmPlaybackTransitionState = (): void => {
-                activeLoadIsAudioOnly = false;
                 activeLoadIsLive = false;
                 awaitingFirstFrame = false;
                 awaitingMediaReset = false;
+                awaitingResume = false;
                 notifiedPlaying = false;
-                cancelPendingFirstFrame();
             };
             const onLoadStart = (meta: LoadStartMetadata): void => {
-                activeLoadIsAudioOnly = meta.isAudioOnly;
                 activeLoadIsLive = meta.isLive;
                 awaitingFirstFrame = true;
                 awaitingMediaReset = hasActiveOutgoingMedia(resolvedVideo);
+                awaitingResume = false;
                 notifiedPlaying = false;
-                cancelPendingFirstFrame();
             };
             const readBestCurrentTimeSec = (
-                video: VideoFrameElement | null
+                video: HTMLMediaElement | null
             ): number => {
                 const cafTime = playerManager.getCurrentTimeSec();
 
@@ -1420,11 +1384,19 @@ export function createCafRuntime(): CastRuntimePort {
                 return playerState === 'PAUSED' || playerState === 'IDLE';
             };
             const isVideoActivelyPlaying = (
-                video: VideoFrameElement
-            ): boolean => !video.paused && !video.ended;
-            const emitPlayingOnce = (video: VideoFrameElement | null): void => {
-                cancelPendingFirstFrame();
+                video: HTMLMediaElement
+            ): boolean => {
+                const playbackRate = readFiniteNumber(video.playbackRate);
+
+                return (
+                    !video.paused &&
+                    !video.ended &&
+                    (playbackRate === null || playbackRate > 0)
+                );
+            };
+            const emitPlayingOnce = (video: HTMLMediaElement | null): void => {
                 awaitingFirstFrame = false;
+                awaitingResume = false;
 
                 if (notifiedPlaying) {
                     return;
@@ -1436,75 +1408,24 @@ export function createCafRuntime(): CastRuntimePort {
                 notifiedPlaying = true;
                 callbacks.onPlaying(currentTimeSec);
             };
-            const armFirstVideoFrame = (
-                videoOverride: VideoFrameElement | null,
-                armFallbackTimer: boolean
+            const tryPromotePlayback = (
+                video: HTMLMediaElement | null
             ): void => {
-                if (notifiedPlaying) {
-                    return;
-                }
-
                 if (
-                    !armFallbackTimer &&
-                    (pendingFrameHandle !== null ||
-                        pendingFallbackTimer !== null)
+                    !video ||
+                    awaitingMediaReset ||
+                    !awaitingFirstFrame ||
+                    !isVideoActivelyPlaying(video) ||
+                    !hasVideoCurrentData(video, false)
                 ) {
                     return;
                 }
 
-                cancelPendingFirstFrame();
-
-                const video = videoOverride ?? resolveCastMediaElement();
-
-                if (!video) {
-                    return;
-                }
-
-                if (armFallbackTimer) {
-                    const isAudioOnlyTrack =
-                        activeLoadIsAudioOnly ||
-                        ((video.videoWidth ?? 0) === 0 &&
-                            !activeLoadIsLive &&
-                            hasVideoCurrentData(video, false));
-
-                    if (
-                        isAudioOnlyTrack ||
-                        (!video.requestVideoFrameCallback &&
-                            hasVideoCurrentData(video, true))
-                    ) {
-                        emitPlayingOnce(video);
-
-                        return;
-                    }
-                }
-
-                if (video.requestVideoFrameCallback) {
-                    pendingFrameElement = video;
-                    pendingFrameHandle = video.requestVideoFrameCallback(() => {
-                        pendingFrameElement = null;
-                        pendingFrameHandle = null;
-
-                        if (isVideoActivelyPlaying(video)) {
-                            emitPlayingOnce(video);
-                        }
-                    });
-                }
-
-                if (armFallbackTimer) {
-                    pendingFallbackTimer = setTimeout(() => {
-                        pendingFallbackTimer = null;
-
-                        if (
-                            isVideoActivelyPlaying(video) &&
-                            hasVideoCurrentData(video, true)
-                        ) {
-                            emitPlayingOnce(video);
-                        }
-                    }, NATIVE_PLAYING_FALLBACK_MS);
-                }
+                emitPlayingOnce(video);
             };
             const onPlayerLoading = (): void => {
                 awaitingFirstFrame = true;
+                awaitingResume = false;
                 notifiedPlaying = false;
 
                 if (
@@ -1514,7 +1435,6 @@ export function createCafRuntime(): CastRuntimePort {
                     awaitingMediaReset = true;
                 }
 
-                cancelPendingFirstFrame();
                 callbacks.onBuffering();
             };
             const onBuffering = (event: framework.events.Event): void => {
@@ -1527,28 +1447,43 @@ export function createCafRuntime(): CastRuntimePort {
 
                 if (isBuffering) {
                     if (playerManager.getPlayerState() !== 'PAUSED') {
+                        awaitingResume = false;
                         notifiedPlaying = false;
-                        cancelPendingFirstFrame();
                         callbacks.onBuffering();
                     }
 
                     return;
                 }
 
-                if (!isPlayerPausedOrIdle()) {
-                    emitPlayingOnce(resolveCastMediaElement());
+                if (awaitingMediaReset || isPlayerPausedOrIdle()) {
+                    return;
                 }
+
+                const video = resolveCastMediaElement();
+
+                if (
+                    !video ||
+                    (isVideoActivelyPlaying(video) &&
+                        hasVideoCurrentData(video, true))
+                ) {
+                    emitPlayingOnce(video);
+
+                    return;
+                }
+
+                awaitingFirstFrame = true;
             };
             const onLoadedData = (): void => {
                 awaitingMediaReset = false;
-                armFirstVideoFrame(null, false);
+                tryPromotePlayback(resolveCastMediaElement());
             };
             const onPlaying = (): void => {
                 emitPlayingOnce(resolveCastMediaElement());
             };
             const onPaused = (): void => {
+                awaitingFirstFrame = false;
+                awaitingResume = true;
                 notifiedPlaying = false;
-                cancelPendingFirstFrame();
                 callbacks.onPaused(
                     readBestCurrentTimeSec(resolveCastMediaElement())
                 );
@@ -1566,11 +1501,26 @@ export function createCafRuntime(): CastRuntimePort {
                 );
             };
             const onTimeUpdate = (): void => {
+                if (awaitingMediaReset) {
+                    return;
+                }
+
+                const video = resolveCastMediaElement();
+
+                if (
+                    video &&
+                    (!hasVideoCurrentData(video, true) ||
+                        readFiniteNumber(video.playbackRate) === 0 ||
+                        (awaitingFirstFrame && !isVideoActivelyPlaying(video)))
+                ) {
+                    return;
+                }
+
                 callbacks.onTimeUpdate(playerManager.getCurrentTimeSec());
             };
             const onLoadComplete = (): void => {
                 awaitingMediaReset = false;
-                armFirstVideoFrame(null, false);
+                tryPromotePlayback(resolveCastMediaElement());
                 callbacks.onLoadComplete();
             };
             const onError = (event: framework.events.Event): void => {
@@ -1629,33 +1579,17 @@ export function createCafRuntime(): CastRuntimePort {
                 const onNativeMediaReset = (): void => {
                     awaitingMediaReset = false;
                 };
-                const onNativeLoadedData = (): void => {
-                    if (awaitingMediaReset) {
-                        return;
-                    }
-
-                    armFirstVideoFrame(resolvedVideo, false);
+                const onNativePlaybackReady = (): void => {
+                    tryPromotePlayback(resolvedVideo);
                 };
                 const onNativePlaying = (): void => {
                     if (
                         !awaitingMediaReset &&
-                        isVideoActivelyPlaying(resolvedVideo)
-                    ) {
-                        armFirstVideoFrame(resolvedVideo, true);
-                    }
-                };
-                const onNativeTimeUpdate = (): void => {
-                    if (
-                        !awaitingMediaReset &&
-                        awaitingFirstFrame &&
+                        (awaitingFirstFrame || awaitingResume) &&
                         isVideoActivelyPlaying(resolvedVideo) &&
-                        hasVideoCurrentData(resolvedVideo, false) &&
-                        Number.isFinite(resolvedVideo.currentTime) &&
-                        resolvedVideo.currentTime > 0
+                        hasVideoCurrentData(resolvedVideo, true)
                     ) {
-                        callbacks.onTimeUpdate(
-                            readBestCurrentTimeSec(resolvedVideo)
-                        );
+                        emitPlayingOnce(resolvedVideo);
                     }
                 };
 
@@ -1663,12 +1597,20 @@ export function createCafRuntime(): CastRuntimePort {
                 resolvedVideo.addEventListener('loadstart', onNativeMediaReset);
                 resolvedVideo.addEventListener(
                     'loadeddata',
-                    onNativeLoadedData
+                    onNativePlaybackReady
+                );
+                resolvedVideo.addEventListener(
+                    'canplay',
+                    onNativePlaybackReady
+                );
+                resolvedVideo.addEventListener(
+                    'ratechange',
+                    onNativePlaybackReady
                 );
                 resolvedVideo.addEventListener('playing', onNativePlaying);
                 resolvedVideo.addEventListener(
                     'timeupdate',
-                    onNativeTimeUpdate
+                    onNativePlaybackReady
                 );
 
                 detachNativeListeners = (): void => {
@@ -1682,7 +1624,15 @@ export function createCafRuntime(): CastRuntimePort {
                     );
                     resolvedVideo.removeEventListener(
                         'loadeddata',
-                        onNativeLoadedData
+                        onNativePlaybackReady
+                    );
+                    resolvedVideo.removeEventListener(
+                        'canplay',
+                        onNativePlaybackReady
+                    );
+                    resolvedVideo.removeEventListener(
+                        'ratechange',
+                        onNativePlaybackReady
                     );
                     resolvedVideo.removeEventListener(
                         'playing',
@@ -1690,7 +1640,7 @@ export function createCafRuntime(): CastRuntimePort {
                     );
                     resolvedVideo.removeEventListener(
                         'timeupdate',
-                        onNativeTimeUpdate
+                        onNativePlaybackReady
                     );
                 };
             }
@@ -1721,7 +1671,6 @@ export function createCafRuntime(): CastRuntimePort {
                 loadStartHooks.delete(onLoadStart);
                 stopHooks.delete(disarmPlaybackTransitionState);
                 detachNativeListeners?.();
-                cancelPendingFirstFrame();
                 playerManager.removeEventListener(
                     EventType.BUFFERING,
                     onBuffering
@@ -1859,37 +1808,12 @@ export function createCafRuntime(): CastRuntimePort {
                     queueManager.removeItems(removableIds);
                 }
 
-                const usedIds = new Set<number>([currentItemId]);
-                let nextFallbackId = 1;
-                const allocateQueueItem = (
-                    item: CastQueueSyncItem
-                ): framework.messages.QueueItem => {
-                    let resolvedId = item.itemId;
-
-                    if (usedIds.has(resolvedId)) {
-                        while (usedIds.has(nextFallbackId)) {
-                            nextFallbackId += 1;
-                        }
-
-                        resolvedId = nextFallbackId;
-                        nextFallbackId += 1;
-                    }
-
-                    usedIds.add(resolvedId);
-
-                    return buildCafQueueItem(
-                        resolvedId === item.itemId
-                            ? item
-                            : { ...item, itemId: resolvedId }
-                    );
-                };
-
                 const prevItems = items
                     .slice(0, safeStartIndex)
-                    .map(allocateQueueItem);
+                    .map(buildCafQueueItem);
                 const nextItems = items
                     .slice(safeStartIndex + 1)
-                    .map(allocateQueueItem);
+                    .map(buildCafQueueItem);
 
                 if (prevItems.length > 0) {
                     queueManager.insertItems(prevItems, currentItemId);

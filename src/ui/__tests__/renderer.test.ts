@@ -299,6 +299,7 @@ const BASE_VM: ReceiverViewModel = {
     detailsLoading: false,
     errorBanner: null,
     errorCountdownSec: null,
+    hasClientSubtitle: false,
     isMuted: false,
     isShuttingDown: false,
     liveTv: null,
@@ -409,6 +410,7 @@ function cloneViewModel(vm: ReceiverViewModel): ReceiverViewModel {
         detailsLoading: vm.detailsLoading,
         errorBanner: vm.errorBanner,
         errorCountdownSec: vm.errorCountdownSec,
+        hasClientSubtitle: vm.hasClientSubtitle,
         isMuted: vm.isMuted,
         isShuttingDown: vm.isShuttingDown,
         liveTv: vm.liveTv ? { ...vm.liveTv } : null,
@@ -624,6 +626,7 @@ describe('createDomRenderer', () => {
 
         renderer.render({
             ...BASE_VM,
+            hasClientSubtitle: false,
             isShuttingDown: false,
             mode: 'playback',
             pauseHud: { ...BASE_PAUSE_HUD, isDimmed: true }
@@ -636,12 +639,26 @@ describe('createDomRenderer', () => {
         expect(document.body.classList.contains('hud-bottom-active')).toBe(
             true
         );
+        expect(document.body.classList.contains('has-client-subtitle')).toBe(
+            false
+        );
         expect(document.body.classList.contains('is-shutting-down')).toBe(
             false
         );
 
         renderer.render({
             ...BASE_VM,
+            hasClientSubtitle: true,
+            mode: 'playback'
+        });
+        expect(document.body.classList.contains('playback')).toBe(true);
+        expect(document.body.classList.contains('has-client-subtitle')).toBe(
+            true
+        );
+
+        renderer.render({
+            ...BASE_VM,
+            hasClientSubtitle: false,
             mode: 'photo',
             photo: { ...BASE_PHOTO, captionVisible: true }
         });
@@ -650,6 +667,9 @@ describe('createDomRenderer', () => {
         expect(document.body.classList.contains('is-dimmed')).toBe(false);
         expect(document.body.classList.contains('is-photo-caption')).toBe(true);
         expect(document.body.classList.contains('hud-bottom-active')).toBe(
+            false
+        );
+        expect(document.body.classList.contains('has-client-subtitle')).toBe(
             false
         );
 
@@ -1015,7 +1035,7 @@ describe('createDomRenderer', () => {
             'https://jf.local/load-poster.jpg'
         );
 
-        // Subsequent playback renders during the 180ms dissolve preserve textures until unmount
+        // Subsequent playback renders during the 150ms dissolve preserve textures until unmount
         renderer.render({
             ...BASE_VM,
             loading: null,
@@ -1024,7 +1044,7 @@ describe('createDomRenderer', () => {
         expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
         expect(backdrop.style.backgroundImage).toContain('load-bd.jpg');
 
-        vi.advanceTimersByTime(199);
+        vi.advanceTimersByTime(169);
         expect(loadingOverlay.classList.contains('is-dissolving')).toBe(true);
 
         vi.advanceTimersByTime(1);
@@ -3030,6 +3050,7 @@ describe('createDomRenderer', () => {
             customAccentHex: '#D08770',
             details: BASE_DETAILS,
             errorBanner: 'Buffering slowly',
+            hasClientSubtitle: true,
             liveTv: BASE_LIVE_TV,
             loading: {
                 ...BASE_LOADING,
@@ -3212,6 +3233,7 @@ describe('createDomRenderer', () => {
             ...BASE_VM,
             audiobook: BASE_AUDIOBOOK,
             details: BASE_DETAILS,
+            hasClientSubtitle: true,
             liveTv: BASE_LIVE_TV,
             loaderStyle: 'dual-swap',
             loading: BASE_LOADING,
@@ -3236,6 +3258,9 @@ describe('createDomRenderer', () => {
         renderer.dispose();
 
         expect(document.body.className).toBe('waiting');
+        expect(document.body.classList.contains('has-client-subtitle')).toBe(
+            false
+        );
         expect(document.body.dataset['loader']).toBe('shimmer-nord');
         expect(waitingA.style.backgroundImage).toBe('');
         expect(waitingB.style.backgroundImage).toBe('');

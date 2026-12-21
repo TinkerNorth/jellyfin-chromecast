@@ -709,7 +709,6 @@ body.hud-bottom-active > #subtitle-canvas {
         var(--tn-frost-hi) 88%,
         transparent 100%
     );
-    box-shadow: 0 0 10px var(--tn-accent-glow);
     animation: tn-shimmer 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
@@ -917,7 +916,6 @@ body[data-loader='shimmer-dual'] .tn-loader-shimmer-bar {
         #88c0d0 82%,
         transparent 100%
     );
-    box-shadow: none;
 }
 
 body[data-loader='ring-nord'] .tn-loader-ring {
@@ -1336,7 +1334,7 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     overflow: hidden;
     background-color: #141a26;
     box-shadow:
-        0 20px 50px rgb(0 0 0 / 78%),
+        0 10px 24px rgb(0 0 0 / 68%),
         0 0 0 1px rgb(136 192 208 / 36%);
 }
 
@@ -1484,6 +1482,10 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     object-fit: contain;
     object-position: left center;
     display: block;
+}
+
+.loadingClearLogo.tv-clearlogo-shadow {
+    filter: drop-shadow(0 2px 8px rgb(0 0 0 / 85%));
 }
 
 .loadingTitle {
@@ -4216,7 +4218,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
 }
 
 /* =========================================================================
-   17. Mode Visibility Matrix (Zero-Idle-Layer Unmount + 180 ms Stage 4 Dissolve)
+   17. Mode Visibility Matrix (Zero-Idle-Layer Unmount + 150 ms Stage 4 Dissolve)
    ========================================================================= */
 
 body:not(.boot, .waiting) > #boot-stage,
@@ -4234,6 +4236,7 @@ body:not(.photo) > #photo-stage,
 body:not(.syncplay_lobby) > #syncplay-lobby,
 body:not(.error) > #error-screen,
 body:not(.playback) > #subtitle-canvas,
+body:not(.has-client-subtitle) > #subtitle-canvas,
 body:not(.playback) > #pause-hud,
 body:not(.playback) > #livetv-bar,
 body:not(.playback) > #rebuffer-scrim,
@@ -4287,7 +4290,13 @@ body.waiting:not(.is-branded-idle) > #waiting-container {
         visibility 0s linear 0s;
 }
 
-body.loading > #loading-overlay,
+body.loading > #loading-overlay {
+    opacity: 1;
+    visibility: visible;
+    transform: translateZ(0);
+    transition: none;
+}
+
 body.details > .detailContent,
 body.music > #music-overlay,
 body.audiobook > #audiobook-overlay,
@@ -4302,15 +4311,15 @@ body.error > #error-screen {
         visibility 0s linear 0s;
 }
 
-/* Frame-synced 180 ms GPU-composited Stage 4 dissolve into live video, then unmounted by display: none */
+/* Frame-synced 150 ms GPU-composited Stage 4 dissolve into live video, then unmounted by display: none */
 body.playback > #loading-overlay.is-dissolving {
     display: block;
     opacity: 0;
     visibility: visible;
     pointer-events: none;
-    will-change: opacity;
+    transform: translateZ(0);
     transition: none;
-    animation: stage4-dissolve-out 180ms var(--tn-ease-out) forwards;
+    animation: stage4-dissolve-out 150ms var(--tn-ease-out) forwards;
 }
 
 body.waiting > #waiting-container-backdrop.backdropActive,
@@ -4551,7 +4560,6 @@ body.is-dpad .upNextOverlay {
     .tn-loader-swap-jf,
     .tn-loader-swap-tn,
     body.waiting.is-branded-idle .waitingBrandedInner,
-    body.loading > #loading-overlay,
     body.details > .detailContent,
     body.music > #music-overlay,
     body.audiobook > #audiobook-overlay,

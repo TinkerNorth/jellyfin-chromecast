@@ -38,7 +38,6 @@ import type {
     ReceiverEvent,
     ReceiverState
 } from '../state';
-import { resolveClientSubtitleSpec } from '../subtitles';
 import {
     beginQueueStep,
     beginStreamReload,
@@ -53,7 +52,6 @@ import {
     createStartLoadingFields,
     ERROR_AUTO_RETURN_MS,
     ERROR_SKIP_NEXT_MS,
-    getClientSubtitleOptions,
     maybeCloseLiveStreamEffect,
     NETWORK_RETRY_DELAYS_MS,
     OSD_RECOVERY_TOAST_DURATION_MS,
@@ -108,24 +106,6 @@ function getActiveSubtitleStream(
 }
 
 /**
- * Check whether the session's active subtitle track is client-rendered (VTT/PGS/ASS/SSA).
- * @param state - Current ReceiverState.
- * @returns True when an external client-rendered subtitle track is currently selected and enabled.
- */
-export function isSessionClientSubtitleActive(state: ReceiverState): boolean {
-    return (
-        resolveClientSubtitleSpec(
-            getActiveSubtitleStream(state.session),
-            state.auth?.serverAddress ?? '',
-            getClientSubtitleOptions(
-                state.preferences,
-                state.recovery.overrides
-            )
-        ) !== null
-    );
-}
-
-/**
  * Extract active video, audio, and client-subtitle stream traits needed for surgical multi-step error recovery.
  * @param state - Current ReceiverState.
  * @param detailedErrorCode - Optional CAF detailed error code.
@@ -147,7 +127,7 @@ function buildRecoveryContext(
     const videoCodec = delivered?.videoCodec?.toLowerCase();
     const isHevcOrAv1Active =
         videoCodec === 'hevc' || videoCodec === 'h265' || videoCodec === 'av1';
-    const isClientSubtitleActive = isSessionClientSubtitleActive(state);
+    const isClientSubtitleActive = state.session.hasActiveClientSubtitle;
 
     return {
         detailedErrorCode,
@@ -891,15 +871,7 @@ export function handlePlayerLoadComplete(state: ReceiverState): ReduceResult {
     const subIdx = state.session.subtitleStreamIndex;
     const activeSubStream = getActiveSubtitleStream(state.session);
     const isBurnedIn = activeSubStream?.DeliveryMethod === 'Encode';
-    const isClientRendered =
-        resolveClientSubtitleSpec(
-            activeSubStream,
-            state.auth?.serverAddress ?? '',
-            getClientSubtitleOptions(
-                state.preferences,
-                state.recovery.overrides
-            )
-        ) !== null;
+    const isClientRendered = state.session.hasActiveClientSubtitle;
 
     return transition(state, [
         {
@@ -1025,6 +997,12 @@ export function handlePlayerPlaying(
         pausedSinceMs: null,
         pendingItem: null,
         phase: 'playing',
+        progressThrottle: clearedSession.hasReportedStart
+            ? state.progressThrottle
+            : Object.freeze({
+                  lastSenderReportMs: nowMs,
+                  lastServerReportMs: nowMs
+              }),
         recoveryReason: null,
         session: clearedSession.hasReportedStart
             ? clearedSession
@@ -1424,9 +1402,16 @@ export function handleClientSubtitleLoadFailed(
         { type: 'ClearClientSubtitle' },
         { type: 'ClearFontAttachments' }
     ];
-    const isClientSubtitleActive = isSessionClientSubtitleActive(state);
 
-    if (isClientSubtitleActive && state.session.item !== null) {
+    if (!state.session.hasActiveClientSubtitle) {
+        return transition(state, cleanupEffects);
+    }
+
+    const clearedSession = patchPlaybackSession(state.session, {
+        hasActiveClientSubtitle: false
+    });
+
+    if (state.session.item !== null) {
         const positionTicks = computePositionTicks(
             state.session,
             event.currentMediaTimeSec
@@ -1445,7 +1430,8 @@ export function handleClientSubtitleLoadFailed(
                 errorBanner: null,
                 recovery: nextRecovery,
                 recoveryError: null,
-                recoveryReason: 'Falling back to server-rendered subtitles'
+                recoveryReason: 'Falling back to server-rendered subtitles',
+                session: clearedSession
             },
             buildReloadOptions(state.session, {
                 startPositionTicks: positionTicks
@@ -1455,7 +1441,13 @@ export function handleClientSubtitleLoadFailed(
         );
     }
 
-    return transition(state, cleanupEffects);
+    return transition(
+        {
+            ...state,
+            session: clearedSession
+        },
+        cleanupEffects
+    );
 }
 
 /**
@@ -1711,6 +1703,7 @@ export function handleMediaFinished(
                 ...createClearedPlaybackFields(),
                 phase: 'idle',
                 session: patchPlaybackSession(state.session, {
+                    hasActiveClientSubtitle: false,
                     liveStreamId: null,
                     mediaSource: null,
                     playNextItemBool: true
@@ -1730,6 +1723,7 @@ export function handleMediaFinished(
             pendingItem: null,
             phase: 'idle',
             session: patchPlaybackSession(state.session, {
+                hasActiveClientSubtitle: false,
                 liveStreamId: null,
                 mediaSource: null,
                 playNextItemBool: false
