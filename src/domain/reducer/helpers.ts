@@ -399,7 +399,6 @@ export function createStartLoadingFields(): Pick<
     ReceiverState,
     | 'bufferingSinceMs'
     | 'detailsLoadingItemId'
-    | 'errorBanner'
     | 'hasRenderedFirstFrame'
     | 'networkRetryAttempt'
     | 'osdToast'
@@ -411,7 +410,6 @@ export function createStartLoadingFields(): Pick<
     return {
         bufferingSinceMs: null,
         detailsLoadingItemId: null,
-        errorBanner: null,
         hasRenderedFirstFrame: false,
         networkRetryAttempt: 0,
         osdToast: null,
@@ -431,7 +429,6 @@ export function createClearedPlaybackFields(): Pick<
     | 'bufferingSinceMs'
     | 'cinemaIntroFeatureTitle'
     | 'currentMediaTimeSec'
-    | 'errorBanner'
     | 'hasRenderedFirstFrame'
     | 'lyrics'
     | 'mediaBadgesVisibleUntilMs'
@@ -458,7 +455,6 @@ export function createClearedPlaybackFields(): Pick<
         bufferingSinceMs: null,
         cinemaIntroFeatureTitle: null,
         currentMediaTimeSec: 0,
-        errorBanner: null,
         hasRenderedFirstFrame: false,
         lyrics: Object.freeze([]),
         mediaBadgesVisibleUntilMs: 0,

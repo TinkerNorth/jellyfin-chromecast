@@ -553,7 +553,6 @@ function handleDisplayContentRequested(
         {
             ...state,
             detailsLoadingItemId: event.itemId,
-            errorBanner: null,
             overlayIntent: 'details',
             recoveryError: null
         },

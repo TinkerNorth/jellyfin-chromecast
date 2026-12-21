@@ -15,10 +15,10 @@ import type { TextTrackStyleSpec } from '../domain/subtitles';
 import { installCafInterceptors } from './cafInterceptors';
 import {
     buildCafLoadRequest,
+    buildCafTextTrackStyle,
     buildShakaConfig,
     parseSystemVolume,
     resolveEstimatedBitrateBps,
-    toCafEdgeType,
     type SystemVolumeSnapshot
 } from './cafMetadata';
 import {
@@ -27,6 +27,7 @@ import {
     type LoadStartMetadata
 } from './cafPlayerEvents';
 import { CafQueueSyncController } from './cafQueueSync';
+import { tryCafCall, tryCafRead } from './cafSdkBoundary';
 import type {
     CastAuthHeaderProvider,
     CastBufferProfile,
@@ -123,32 +124,52 @@ export class CafRuntimeAdapter implements CastRuntimePort {
         trackId: number,
         language?: string
     ): boolean => {
-        try {
-            const manager = this.playerManager.getAudioTracksManager();
-            const existingTrack: unknown = manager.getTrackById(trackId);
+        const managerResult = tryCafRead(() =>
+            this.playerManager.getAudioTracksManager()
+        );
 
-            if (existingTrack !== null && existingTrack !== undefined) {
-                manager.setActiveById(trackId);
-
-                return true;
-            }
-
-            const trimmedLanguage = language?.trim();
-
-            if (
-                trimmedLanguage !== undefined &&
-                trimmedLanguage.length > 0 &&
-                manager.getTracksByLanguage(trimmedLanguage).length > 0
-            ) {
-                manager.setActiveByLanguage(trimmedLanguage);
-
-                return true;
-            }
-
-            return false;
-        } catch {
+        if (!managerResult.ok) {
             return false;
         }
+
+        const manager = managerResult.value;
+        const existingResult = tryCafRead((): unknown =>
+            manager.getTrackById(trackId)
+        );
+
+        if (!existingResult.ok) {
+            return false;
+        }
+
+        if (
+            existingResult.value !== null &&
+            existingResult.value !== undefined
+        ) {
+            return tryCafCall(() => {
+                manager.setActiveById(trackId);
+            });
+        }
+
+        const trimmedLanguage = language?.trim();
+
+        if (trimmedLanguage === undefined || trimmedLanguage.length === 0) {
+            return false;
+        }
+
+        const languageTracksResult = tryCafRead(() =>
+            manager.getTracksByLanguage(trimmedLanguage)
+        );
+
+        if (
+            !languageTracksResult.ok ||
+            languageTracksResult.value.length === 0
+        ) {
+            return false;
+        }
+
+        return tryCafCall(() => {
+            manager.setActiveByLanguage(trimmedLanguage);
+        });
     };
 
     /**
@@ -162,41 +183,53 @@ export class CafRuntimeAdapter implements CastRuntimePort {
         styleSpec: TextTrackStyleSpec,
         language?: string | null
     ): void => {
-        try {
-            const manager = this.playerManager.getTextTracksManager();
+        const managerResult = tryCafRead(() =>
+            this.playerManager.getTextTracksManager()
+        );
 
-            if (trackIndex === null) {
-                manager.setActiveByIds(null);
-
-                return;
-            }
-
-            const resolvedTrackId = this.resolveTextTrackId(
-                manager.getTracks(),
-                trackIndex,
-                language
-            );
-
-            if (resolvedTrackId === undefined) {
-                return;
-            }
-
-            const style = new cast.framework.messages.TextTrackStyle();
-
-            style.backgroundColor = styleSpec.backgroundColor;
-            style.edgeColor = styleSpec.edgeColor;
-            style.edgeType = toCafEdgeType(styleSpec.edgeType);
-            style.fontFamily = styleSpec.fontFamily;
-            style.fontScale = styleSpec.fontScale;
-            style.foregroundColor = styleSpec.foregroundColor;
-            style.windowColor = styleSpec.windowColor;
-            style.windowType = cast.framework.messages.TextTrackWindowType.NONE;
-
-            manager.setTextTrackStyle(style);
-            manager.setActiveByIds([resolvedTrackId]);
-        } catch {
+        if (!managerResult.ok) {
             return;
         }
+
+        const manager = managerResult.value;
+
+        if (trackIndex === null) {
+            tryCafCall(() => {
+                manager.setActiveByIds(null);
+            });
+
+            return;
+        }
+
+        const tracksResult = tryCafRead(() => manager.getTracks());
+
+        if (!tracksResult.ok) {
+            return;
+        }
+
+        const resolvedTrackId = this.resolveTextTrackId(
+            tracksResult.value,
+            trackIndex,
+            language
+        );
+
+        if (resolvedTrackId === undefined) {
+            return;
+        }
+
+        const style = buildCafTextTrackStyle(styleSpec);
+
+        if (
+            !tryCafCall(() => {
+                manager.setTextTrackStyle(style);
+            })
+        ) {
+            return;
+        }
+
+        tryCafCall(() => {
+            manager.setActiveByIds([resolvedTrackId]);
+        });
     };
 
     /**
@@ -227,50 +260,47 @@ export class CafRuntimeAdapter implements CastRuntimePort {
         audioStreamIndex: number,
         language?: string | null
     ): number | undefined => {
-        try {
-            const tracks = this.playerManager
-                .getAudioTracksManager()
-                .getTracks();
+        const tracksResult = tryCafRead(() =>
+            this.playerManager.getAudioTracksManager().getTracks()
+        );
 
-            if (tracks.length <= 1) {
-                return undefined;
-            }
-
-            const exactMatch = tracks.find(
-                (track) => track.trackId === audioStreamIndex
-            );
-
-            if (exactMatch !== undefined) {
-                return exactMatch.trackId;
-            }
-
-            const normalizedLanguage = normalizeLanguageTag(language);
-
-            if (normalizedLanguage.length === 0) {
-                return undefined;
-            }
-
-            const exactLanguageMatches = tracks.filter(
-                (track) =>
-                    normalizeLanguageTag(track.language) === normalizedLanguage
-            );
-            const [exactFirst, exactSecond] = exactLanguageMatches;
-
-            if (exactFirst !== undefined && exactSecond === undefined) {
-                return exactFirst.trackId;
-            }
-
-            const languageMatches = tracks.filter((track) =>
-                matchesLanguageTag(track.language, normalizedLanguage)
-            );
-            const [firstMatch, secondMatch] = languageMatches;
-
-            return firstMatch !== undefined && secondMatch === undefined
-                ? firstMatch.trackId
-                : undefined;
-        } catch {
+        if (!tracksResult.ok || tracksResult.value.length <= 1) {
             return undefined;
         }
+
+        const tracks = tracksResult.value;
+        const exactMatch = tracks.find(
+            (track) => track.trackId === audioStreamIndex
+        );
+
+        if (exactMatch !== undefined) {
+            return exactMatch.trackId;
+        }
+
+        const normalizedLanguage = normalizeLanguageTag(language);
+
+        if (normalizedLanguage.length === 0) {
+            return undefined;
+        }
+
+        const exactLanguageMatches = tracks.filter(
+            (track) =>
+                normalizeLanguageTag(track.language) === normalizedLanguage
+        );
+        const [exactFirst, exactSecond] = exactLanguageMatches;
+
+        if (exactFirst !== undefined && exactSecond === undefined) {
+            return exactFirst.trackId;
+        }
+
+        const languageMatches = tracks.filter((track) =>
+            matchesLanguageTag(track.language, normalizedLanguage)
+        );
+        const [firstMatch, secondMatch] = languageMatches;
+
+        return firstMatch !== undefined && secondMatch === undefined
+            ? firstMatch.trackId
+            : undefined;
     };
 
     /**
@@ -313,35 +343,31 @@ export class CafRuntimeAdapter implements CastRuntimePort {
      * @returns Frozen PlaybackTelemetry snapshot, or null when unavailable.
      */
     public readonly getPlaybackTelemetry = (): PlaybackTelemetry | null => {
-        try {
-            const rawStats: unknown = this.playerManager.getStats();
+        const statsResult = tryCafRead((): unknown =>
+            this.playerManager.getStats()
+        );
 
-            if (!isRecord(rawStats)) {
-                return null;
-            }
-
-            return Object.freeze({
-                decodedFrames: readNullableFiniteNumber(
-                    rawStats['decodedFrames']
-                ),
-                droppedFrames: readNullableFiniteNumber(
-                    rawStats['droppedFrames']
-                ),
-                estimatedBandwidthBps: readNullableFiniteNumber(
-                    rawStats['estimatedBandwidth']
-                ),
-                height: readNullableFiniteNumber(rawStats['height']),
-                stallsDetected: readNullableFiniteNumber(
-                    rawStats['stallsDetected']
-                ),
-                streamBandwidthBps: readNullableFiniteNumber(
-                    rawStats['streamBandwidth']
-                ),
-                width: readNullableFiniteNumber(rawStats['width'])
-            });
-        } catch {
+        if (!statsResult.ok || !isRecord(statsResult.value)) {
             return null;
         }
+
+        const rawStats = statsResult.value;
+
+        return Object.freeze({
+            decodedFrames: readNullableFiniteNumber(rawStats['decodedFrames']),
+            droppedFrames: readNullableFiniteNumber(rawStats['droppedFrames']),
+            estimatedBandwidthBps: readNullableFiniteNumber(
+                rawStats['estimatedBandwidth']
+            ),
+            height: readNullableFiniteNumber(rawStats['height']),
+            stallsDetected: readNullableFiniteNumber(
+                rawStats['stallsDetected']
+            ),
+            streamBandwidthBps: readNullableFiniteNumber(
+                rawStats['streamBandwidth']
+            ),
+            width: readNullableFiniteNumber(rawStats['width'])
+        });
     };
 
     /**
@@ -349,21 +375,17 @@ export class CafRuntimeAdapter implements CastRuntimePort {
      * @returns Primary sender ID or null.
      */
     public readonly getPrimarySenderId = (): string | null => {
-        try {
-            const senders: unknown = this.context.getSenders();
+        const senders = this.readConnectedSenders();
 
-            if (!Array.isArray(senders)) {
-                return null;
-            }
-
-            const first: unknown = senders[0];
-
-            return isRecord(first) && typeof first['id'] === 'string'
-                ? first['id']
-                : null;
-        } catch {
+        if (senders === null) {
             return null;
         }
+
+        const first: unknown = senders[0];
+
+        return isRecord(first) && typeof first['id'] === 'string'
+            ? first['id']
+            : null;
     };
 
     /**
@@ -378,23 +400,24 @@ export class CafRuntimeAdapter implements CastRuntimePort {
      * @returns Frozen array of CastTextTrackInfo records.
      */
     public readonly getTextTracks = (): readonly CastTextTrackInfo[] => {
-        try {
-            return Object.freeze(
-                this.playerManager
-                    .getTextTracksManager()
-                    .getTracks()
-                    .map((track) =>
-                        Object.freeze({
-                            ...(track.language !== undefined
-                                ? { language: track.language }
-                                : {}),
-                            trackId: track.trackId
-                        })
-                    )
-            );
-        } catch {
+        const tracksResult = tryCafRead(() =>
+            this.playerManager.getTextTracksManager().getTracks()
+        );
+
+        if (!tracksResult.ok) {
             return Object.freeze([]);
         }
+
+        return Object.freeze(
+            tracksResult.value.map((track) =>
+                Object.freeze({
+                    ...(track.language !== undefined
+                        ? { language: track.language }
+                        : {}),
+                    trackId: track.trackId
+                })
+            )
+        );
     };
 
     /**
@@ -507,11 +530,9 @@ export class CafRuntimeAdapter implements CastRuntimePort {
             return;
         }
 
-        try {
+        tryCafCall(() => {
             this.context.setApplicationState(trimmed);
-        } catch {
-            return;
-        }
+        });
     };
 
     /**
@@ -899,11 +920,24 @@ export class CafRuntimeAdapter implements CastRuntimePort {
             return null;
         }
 
-        try {
-            return parseSystemVolume(volContext.getSystemVolume());
-        } catch {
-            return null;
-        }
+        const readVolume = volContext.getSystemVolume;
+        const volumeResult = tryCafRead(() => readVolume.call(volContext));
+
+        return volumeResult.ok ? parseSystemVolume(volumeResult.value) : null;
+    }
+
+    /**
+     * Read the connected Cast sender list safely without throwing on CAF errors.
+     * @returns Sender array or null when unavailable or throwing.
+     */
+    private readConnectedSenders(): readonly unknown[] | null {
+        const sendersResult = tryCafRead((): unknown =>
+            this.context.getSenders()
+        );
+
+        return sendersResult.ok && Array.isArray(sendersResult.value)
+            ? sendersResult.value
+            : null;
     }
 
     /**
@@ -911,13 +945,7 @@ export class CafRuntimeAdapter implements CastRuntimePort {
      * @returns Non-negative connected sender count.
      */
     private readConnectedSenderCount(): number {
-        try {
-            const senders: unknown = this.context.getSenders();
-
-            return Array.isArray(senders) ? senders.length : 0;
-        } catch {
-            return 0;
-        }
+        return this.readConnectedSenders()?.length ?? 0;
     }
 
     /**

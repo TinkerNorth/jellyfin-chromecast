@@ -14,6 +14,7 @@ import {
     evaluatePreferenceDiagnostics,
     type ReachabilityCheckItem
 } from '../../domain/settingsDiagnostics';
+import { ts } from '../../domain/settingsI18n';
 import { buildServerUrl } from '../../jellyfin/client';
 import type { DisplayPreferencesDto } from '../../jellyfin/types';
 import {
@@ -22,8 +23,6 @@ import {
     buildTinkerNorthSendStringArgs,
     DEFAULT_ACCENT_PICKER_HEX,
     diffReceiverPreferences,
-    INVALID_ACCENT_HEX_ERROR_MESSAGE,
-    INVALID_BITRATE_ERROR_MESSAGE,
     MAX_CUSTOM_BITRATE_MBPS,
     mergeDisplayPreferencesDto,
     MIN_CUSTOM_BITRATE_MBPS,
@@ -443,6 +442,23 @@ export class PreferencesController {
     }
 
     /**
+     * Recompute and display live preference trade-off diagnostics for the current form draft.
+     */
+    public refreshPreferenceDiagnostics(): void {
+        const draft = this.readPreferencesFromForm(false);
+
+        this.renderDiagnosticList(
+            this.ctx.elements.preferencesDiagnostics,
+            draft !== null
+                ? evaluatePreferenceDiagnostics(
+                      draft,
+                      this.ctx.state.activeLocale
+                  )
+                : Object.freeze([])
+        );
+    }
+
+    /**
      * Update preset accent swatch aria-pressed and active styling for activeHex.
      * @param activeHex - Normalized `#RRGGBB`, `''` for default, or `'__none__'` to clear all swatches.
      */
@@ -525,7 +541,10 @@ export class PreferencesController {
 
         elements.customAccentHexInput.setAttribute('aria-invalid', 'true');
         this.syncAccentSwatches('__none__');
-        this.ctx.showStatus('error', INVALID_ACCENT_HEX_ERROR_MESSAGE);
+        this.ctx.showStatus(
+            'error',
+            ts('errInvalidAccentHex', this.ctx.state.activeLocale)
+        );
     }
 
     /**
@@ -538,7 +557,7 @@ export class PreferencesController {
         parsedSelectCap: number | null,
         reportError: boolean
     ): Readonly<{ ok: false } | { ok: true; value: number | null }> {
-        const { elements } = this.ctx;
+        const { elements, state } = this.ctx;
 
         if (elements.maxBitrateSelect.value !== 'custom') {
             elements.customBitrateInput.removeAttribute('aria-invalid');
@@ -560,7 +579,10 @@ export class PreferencesController {
                     'aria-invalid',
                     'true'
                 );
-                this.ctx.showStatus('error', INVALID_BITRATE_ERROR_MESSAGE);
+                this.ctx.showStatus(
+                    'error',
+                    ts('errInvalidBitrate', state.activeLocale)
+                );
             }
 
             return { ok: false };
@@ -579,7 +601,7 @@ export class PreferencesController {
     private parseCustomAccentFromForm(
         reportError: boolean
     ): Readonly<{ ok: false } | { ok: true; value: string }> {
-        const { elements } = this.ctx;
+        const { elements, state } = this.ctx;
         const rawAccent = elements.customAccentHexInput.value.trim();
         const normalizedAccent = normalizeCustomAccentHex(rawAccent);
 
@@ -589,7 +611,10 @@ export class PreferencesController {
                     'aria-invalid',
                     'true'
                 );
-                this.ctx.showStatus('error', INVALID_ACCENT_HEX_ERROR_MESSAGE);
+                this.ctx.showStatus(
+                    'error',
+                    ts('errInvalidAccentHex', state.activeLocale)
+                );
             }
 
             return { ok: false };
@@ -634,20 +659,6 @@ export class PreferencesController {
     }
 
     /**
-     * Recompute and display live preference trade-off diagnostics for the current form draft.
-     */
-    private refreshPreferenceDiagnostics(): void {
-        const draft = this.readPreferencesFromForm(false);
-
-        this.renderDiagnosticList(
-            this.ctx.elements.preferencesDiagnostics,
-            draft !== null
-                ? evaluatePreferenceDiagnostics(draft)
-                : Object.freeze([])
-        );
-    }
-
-    /**
      * Respond to bubbling change events anywhere inside #preferences-form.
      */
     private handlePreferencesFormChange(): void {
@@ -671,7 +682,9 @@ export class PreferencesController {
             this.applyPreferencesToForm(state.globalPrefs);
             this.ctx.showStatus(
                 'info',
-                `Reset "${state.selectedProfile}" to Global Defaults. Click Save to Jellyfin to apply.`
+                ts('statusProfileReset', state.activeLocale, {
+                    name: state.selectedProfile
+                })
             );
 
             return;
@@ -680,7 +693,7 @@ export class PreferencesController {
         this.applyPreferencesToForm(DEFAULT_RECEIVER_PREFERENCES);
         this.ctx.showStatus(
             'info',
-            'Form reset to recommended defaults. Click Save to Jellyfin to apply.'
+            ts('statusFormResetDefaults', state.activeLocale)
         );
     }
 
@@ -750,7 +763,10 @@ export class PreferencesController {
         const { signal } = controller;
 
         this.ctx.setBusy(true);
-        this.ctx.showStatus('info', 'Saving preferences to Jellyfin…');
+        this.ctx.showStatus(
+            'info',
+            ts('statusSavingPrefs', state.activeLocale)
+        );
 
         try {
             await runFetchWithTimeout(
@@ -771,7 +787,7 @@ export class PreferencesController {
                     method: 'POST'
                 },
                 signal,
-                assertOkResponse
+                (response) => assertOkResponse(response, state.activeLocale)
             );
 
             if (params.activeSession.ownsSession && !params.keepLiveOpen) {
@@ -784,7 +800,7 @@ export class PreferencesController {
                 this.ctx.clearConnectedSessionState();
                 this.ctx.showStatus(
                     'success',
-                    'Preferences saved to Jellyfin and temporary session signed out.'
+                    ts('statusSavedAndSignedOut', state.activeLocale)
                 );
 
                 return;
@@ -847,7 +863,10 @@ export class PreferencesController {
             return;
         }
 
-        this.ctx.showStatus('success', 'Preferences saved to Jellyfin.');
+        this.ctx.showStatus(
+            'success',
+            ts('statusSavedPrefs', state.activeLocale)
+        );
     }
 
     /**
@@ -881,11 +900,15 @@ export class PreferencesController {
             return;
         }
 
+        const locale = this.ctx.state.activeLocale;
+
         this.ctx.showStatus(
             'success',
             reloadPushed
-                ? `Preferences saved to Jellyfin and pushed live to ${selectedRemote.summary.deviceName}.`
-                : 'Preferences saved to Jellyfin (could not push live reload to TV).'
+                ? ts('statusSavedAndPushedLive', locale, {
+                      device: selectedRemote.summary.deviceName
+                  })
+                : ts('statusSavedPushFailed', locale)
         );
     }
 }

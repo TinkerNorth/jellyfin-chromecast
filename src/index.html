@@ -33,15 +33,10 @@
                     Helvetica,
                     Arial,
                     sans-serif;
-                font-weight: 400;
                 line-height: 1.3;
             }
 
-            .d-none {
-                display: none !important;
-            }
-
-            .tn-svg-defs {
+            .svg-defs {
                 position: absolute;
                 width: 0;
                 height: 0;
@@ -49,35 +44,8 @@
                 pointer-events: none;
             }
 
-            body.boot > #video-player,
-            body.boot > #subtitle-canvas,
-            body.boot > #waiting-container-backdrop,
-            body.boot > #waiting-backdrop-alt,
-            body.boot > #waiting-container,
-            body.boot > #browse-shelf,
-            body.boot > #loading-overlay,
-            body.boot > #details-backdrop-a,
-            body.boot > #details-backdrop-b,
-            body.boot > .detailContent,
-            body.boot > #music-overlay,
-            body.boot > #audiobook-overlay,
-            body.boot > #photo-stage,
-            body.boot > #syncplay-lobby,
-            body.boot > #error-screen,
-            body.boot > #pause-hud,
-            body.boot > #livetv-bar,
-            body.boot > #rebuffer-scrim,
-            body.boot > #corner-anchor,
-            body.boot > #top-left-stack,
-            body.boot > #top-center-stack,
-            body.boot > #segment-toast,
-            body.boot > #error-toast,
-            body.boot > #trickplay-preview,
-            body.boot > #up-next-overlay {
+            body.boot > :not(#boot-stage):not(.svg-defs) {
                 display: none;
-                opacity: 0;
-                visibility: hidden;
-                pointer-events: none;
             }
 
             #boot-stage {
@@ -94,27 +62,12 @@
                     #1b2230 48%,
                     #0f131b 100%
                 );
-                opacity: 0;
-                visibility: hidden;
+                opacity: 1;
+                visibility: visible;
                 pointer-events: none;
             }
 
-            body.boot > #boot-stage {
-                opacity: 1;
-                visibility: visible;
-            }
-
-            .waitingBrandedCenter {
-                width: 100%;
-                height: 100%;
-                display: flex;
-                flex-direction: column;
-                align-items: center;
-                justify-content: center;
-                padding: 5% 6%;
-                isolation: isolate;
-            }
-
+            .waitingBrandedCenter,
             .waitingBrandedInner {
                 width: 100%;
                 display: flex;
@@ -123,13 +76,17 @@
                 justify-content: center;
             }
 
+            .waitingBrandedCenter {
+                height: 100%;
+                padding: 5% 6%;
+            }
+
             .tn-lockup-centered {
                 position: relative;
                 z-index: 2;
                 display: inline-flex;
                 align-items: center;
                 justify-content: center;
-                flex-wrap: nowrap;
                 gap: clamp(32px, 4.5vw, 96px);
                 padding: clamp(10px, 1.4vw, 28px) clamp(18px, 2.5vw, 44px);
                 margin-bottom: clamp(14px, 1.9vw, 34px);
@@ -181,8 +138,6 @@
             }
 
             .tn-brand-glyph {
-                position: relative;
-                z-index: 1;
                 width: clamp(48px, 5.6vw, 112px);
                 height: clamp(48px, 5.6vw, 112px);
                 display: inline-flex;
@@ -197,17 +152,7 @@
                 display: block;
             }
 
-            .tn-brand-jf .tn-brand-glyph {
-                filter: drop-shadow(0 2px 10px rgb(0 164 220 / 28%));
-            }
-
-            .tn-brand-tn .tn-brand-glyph {
-                filter: drop-shadow(0 2px 10px rgb(136 192 208 / 30%));
-            }
-
             .tn-brand-word-jf {
-                position: relative;
-                z-index: 1;
                 color: #eceff4;
                 font-size: clamp(26px, 3vw, 60px);
                 font-weight: 600;
@@ -218,8 +163,6 @@
             }
 
             .tn-brand-word-tn {
-                position: relative;
-                z-index: 1;
                 color: #88c0d0;
                 font-family:
                     ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
@@ -240,7 +183,6 @@
                 display: flex;
                 align-items: center;
                 justify-content: center;
-                opacity: 1;
             }
 
             .tn-status-slot {
@@ -332,7 +274,13 @@
         data-theme="nord"
         data-scale="standard"
     >
-        <svg class="tn-svg-defs" aria-hidden="true" focusable="false">
+        <svg
+            class="svg-defs"
+            width="0"
+            height="0"
+            aria-hidden="true"
+            focusable="false"
+        >
             <defs>
                 <linearGradient
                     id="jf-brand-grad"
@@ -356,144 +304,154 @@
                     <stop offset="50%" stop-color="#00a4dc" />
                     <stop offset="100%" stop-color="#88c0d0" />
                 </linearGradient>
+                <symbol id="jf-mark-sym" viewBox="0 0 512 512">
+                    <path
+                        d="M256,201.6c-20.4,0-86.2,119.3-76.2,139.4s142.5,19.9,152.4,0S276.5,201.6,256,201.6z"
+                        fill="url(#jf-brand-grad)"
+                    />
+                    <path
+                        d="M256,23.3c-61.6,0-259.8,359.4-229.6,420.1s429.3,60,459.2,0S317.6,23.3,256,23.3z M406.5,390.8c-19.6,39.3-281.1,39.8-300.9,0s110.1-275.3,150.4-275.3S426.1,351.4,406.5,390.8z"
+                        fill="url(#jf-brand-grad)"
+                    />
+                </symbol>
+                <symbol id="tn-mark-sym" viewBox="0 0 200 200">
+                    <path
+                        fill="none"
+                        stroke="#88c0d0"
+                        stroke-width="11"
+                        stroke-linejoin="round"
+                        d="M88 18 H112 L117 34 A66 66 0 0 1 136 42 L150 32 L168 50 L158 64 A66 66 0 0 1 166 83 L182 88 V112 L166 117 A66 66 0 0 1 158 136 L168 150 L150 168 L136 158 A66 66 0 0 1 117 166 L112 182 H88 L83 166 A66 66 0 0 1 64 158 L50 168 L32 150 L42 136 A66 66 0 0 1 34 117 L18 112 V88 L34 83 A66 66 0 0 1 42 64 L32 50 L50 32 L64 42 A66 66 0 0 1 83 34 Z"
+                    />
+                    <circle
+                        cx="100"
+                        cy="100"
+                        r="46"
+                        fill="none"
+                        stroke="#88c0d0"
+                        stroke-width="5.5"
+                        opacity="0.9"
+                    />
+                    <polygon
+                        points="100,162 94,122 100,128 106,122"
+                        fill="#88c0d0"
+                        opacity="0.85"
+                    />
+                    <polygon
+                        points="38,100 76,94 72,100 76,106"
+                        fill="#88c0d0"
+                        opacity="0.85"
+                    />
+                    <polygon
+                        points="162,100 124,94 128,100 124,106"
+                        fill="#88c0d0"
+                        opacity="0.85"
+                    />
+                    <polygon
+                        points="62,62 84,78 78,84"
+                        fill="#8fbcbb"
+                        opacity="0.7"
+                    />
+                    <polygon
+                        points="138,62 122,84 116,78"
+                        fill="#8fbcbb"
+                        opacity="0.7"
+                    />
+                    <polygon
+                        points="100,32 71,134 100,115"
+                        fill="none"
+                        stroke="#88c0d0"
+                        stroke-width="6.5"
+                        stroke-linejoin="round"
+                    />
+                    <polygon
+                        points="100,32 129,134 100,115"
+                        fill="#88c0d0"
+                        stroke="#88c0d0"
+                        stroke-width="4"
+                        stroke-linejoin="round"
+                    />
+                </symbol>
+                <symbol id="icon-pause" viewBox="0 0 24 24">
+                    <rect
+                        x="6"
+                        y="4"
+                        width="4"
+                        height="16"
+                        rx="1.5"
+                        fill="currentColor"
+                    />
+                    <rect
+                        x="14"
+                        y="4"
+                        width="4"
+                        height="16"
+                        rx="1.5"
+                        fill="currentColor"
+                    />
+                </symbol>
+                <symbol id="icon-sleep" viewBox="0 0 24 24">
+                    <path
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
+                    />
+                </symbol>
+                <symbol id="icon-loader-ring" viewBox="0 0 36 36">
+                    <circle
+                        cx="18"
+                        cy="18"
+                        r="14"
+                        fill="none"
+                        stroke="#88c0d0"
+                        stroke-opacity="0.18"
+                        stroke-width="2.6"
+                    />
+                    <path
+                        d="M18 4 A14 14 0 0 1 32 18"
+                        fill="none"
+                        stroke="url(#nord-ring-grad)"
+                        stroke-width="2.9"
+                        stroke-linecap="round"
+                    />
+                    <path
+                        d="M18 32 A14 14 0 0 1 5.5 24"
+                        fill="none"
+                        stroke="#81a1c1"
+                        stroke-width="2.4"
+                        stroke-linecap="round"
+                        opacity="0.52"
+                    />
+                </symbol>
+                <symbol id="icon-loader-swap-ring" viewBox="0 0 44 44">
+                    <circle
+                        cx="22"
+                        cy="22"
+                        r="19"
+                        fill="none"
+                        stroke="#d8dee9"
+                        stroke-opacity="0.15"
+                        stroke-width="2.2"
+                    />
+                    <path
+                        d="M22 3 A19 19 0 0 1 41 22"
+                        fill="none"
+                        stroke="url(#swap-ring-grad)"
+                        stroke-width="2.6"
+                        stroke-linecap="round"
+                    />
+                    <path
+                        d="M22 41 A19 19 0 0 1 3 22"
+                        fill="none"
+                        stroke="#88c0d0"
+                        stroke-width="2.2"
+                        stroke-linecap="round"
+                        opacity="0.45"
+                    />
+                </symbol>
             </defs>
-            <symbol id="icon-jellyfin" viewBox="0 0 512 512">
-                <path
-                    d="M256,201.6c-20.4,0-86.2,119.3-76.2,139.4s142.5,19.9,152.4,0S276.5,201.6,256,201.6z"
-                    fill="url(#jf-brand-grad)"
-                />
-                <path
-                    d="M256,23.3c-61.6,0-259.8,359.4-229.6,420.1s429.3,60,459.2,0S317.6,23.3,256,23.3z M406.5,390.8c-19.6,39.3-281.1,39.8-300.9,0s110.1-275.3,150.4-275.3S426.1,351.4,406.5,390.8z"
-                    fill="url(#jf-brand-grad)"
-                />
-            </symbol>
-            <symbol id="icon-tinkernorth" viewBox="0 0 200 200">
-                <path
-                    fill="none"
-                    stroke="#88c0d0"
-                    stroke-width="11"
-                    stroke-linejoin="round"
-                    d="M88 18 H112 L117 34 A66 66 0 0 1 136 42 L150 32 L168 50 L158 64 A66 66 0 0 1 166 83 L182 88 V112 L166 117 A66 66 0 0 1 158 136 L168 150 L150 168 L136 158 A66 66 0 0 1 117 166 L112 182 H88 L83 166 A66 66 0 0 1 64 158 L50 168 L32 150 L42 136 A66 66 0 0 1 34 117 L18 112 V88 L34 83 A66 66 0 0 1 42 64 L32 50 L50 32 L64 42 A66 66 0 0 1 83 34 Z"
-                />
-                <circle
-                    cx="100"
-                    cy="100"
-                    r="46"
-                    fill="none"
-                    stroke="#88c0d0"
-                    stroke-width="5.5"
-                    opacity="0.9"
-                />
-                <polygon
-                    points="100,162 94,122 100,128 106,122"
-                    fill="#88c0d0"
-                    opacity="0.85"
-                />
-                <polygon
-                    points="38,100 76,94 72,100 76,106"
-                    fill="#88c0d0"
-                    opacity="0.85"
-                />
-                <polygon
-                    points="162,100 124,94 128,100 124,106"
-                    fill="#88c0d0"
-                    opacity="0.85"
-                />
-                <polygon
-                    points="62,62 84,78 78,84"
-                    fill="#8fbcbb"
-                    opacity="0.7"
-                />
-                <polygon
-                    points="138,62 122,84 116,78"
-                    fill="#8fbcbb"
-                    opacity="0.7"
-                />
-                <polygon
-                    points="100,32 71,134 100,115"
-                    fill="none"
-                    stroke="#88c0d0"
-                    stroke-width="6.5"
-                    stroke-linejoin="round"
-                />
-                <polygon
-                    points="100,32 129,134 100,115"
-                    fill="#88c0d0"
-                    stroke="#88c0d0"
-                    stroke-width="4"
-                    stroke-linejoin="round"
-                />
-            </symbol>
-            <symbol id="icon-pause" viewBox="0 0 24 24">
-                <rect
-                    x="6"
-                    y="4"
-                    width="4"
-                    height="16"
-                    rx="1.5"
-                    fill="currentColor"
-                />
-                <rect
-                    x="14"
-                    y="4"
-                    width="4"
-                    height="16"
-                    rx="1.5"
-                    fill="currentColor"
-                />
-            </symbol>
-            <symbol id="icon-loader-ring" viewBox="0 0 36 36">
-                <circle
-                    cx="18"
-                    cy="18"
-                    r="14"
-                    fill="none"
-                    stroke="#88c0d0"
-                    stroke-opacity="0.18"
-                    stroke-width="2.6"
-                />
-                <path
-                    d="M18 4 A14 14 0 0 1 32 18"
-                    fill="none"
-                    stroke="url(#nord-ring-grad)"
-                    stroke-width="2.9"
-                    stroke-linecap="round"
-                />
-                <path
-                    d="M18 32 A14 14 0 0 1 5.5 24"
-                    fill="none"
-                    stroke="#81a1c1"
-                    stroke-width="2.4"
-                    stroke-linecap="round"
-                    opacity="0.52"
-                />
-            </symbol>
-            <symbol id="icon-loader-swap-ring" viewBox="0 0 44 44">
-                <circle
-                    cx="22"
-                    cy="22"
-                    r="19"
-                    fill="none"
-                    stroke="#d8dee9"
-                    stroke-opacity="0.15"
-                    stroke-width="2.2"
-                />
-                <path
-                    d="M22 3 A19 19 0 0 1 41 22"
-                    fill="none"
-                    stroke="url(#swap-ring-grad)"
-                    stroke-width="2.6"
-                    stroke-linecap="round"
-                />
-                <path
-                    d="M22 41 A19 19 0 0 1 3 22"
-                    fill="none"
-                    stroke="#88c0d0"
-                    stroke-width="2.2"
-                    stroke-linecap="round"
-                    opacity="0.45"
-                />
-            </symbol>
         </svg>
 
         <!-- Active Video Player & Stylized Subtitle Canvas -->
@@ -511,7 +469,7 @@
                         <div class="tn-brand-unit tn-brand-jf">
                             <span class="tn-brand-glyph">
                                 <svg viewBox="0 0 512 512" aria-hidden="true">
-                                    <use href="#icon-jellyfin"></use>
+                                    <use href="#jf-mark-sym" />
                                 </svg>
                             </span>
                             <span class="tn-brand-word-jf">Jellyfin</span>
@@ -519,7 +477,7 @@
                         <div class="tn-brand-unit tn-brand-tn">
                             <span class="tn-brand-glyph">
                                 <svg viewBox="0 0 200 200" aria-hidden="true">
-                                    <use href="#icon-tinkernorth"></use>
+                                    <use href="#tn-mark-sym" />
                                 </svg>
                             </span>
                             <span class="tn-brand-word-tn">TinkerNorth</span>
@@ -541,14 +499,14 @@
                                 <span class="tn-loader-pulse-ring"></span>
                                 <span class="tn-loader-pulse-mark">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
                             <div class="tn-loader-relay">
                                 <span class="tn-loader-relay-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-relay-bridge">
@@ -556,7 +514,7 @@
                                 </span>
                                 <span class="tn-loader-relay-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -569,12 +527,12 @@
                                 </svg>
                                 <span class="tn-loader-swap-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-swap-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -639,7 +597,7 @@
                             viewBox="0 0 200 200"
                             aria-hidden="true"
                         >
-                            <use href="#icon-tinkernorth"></use>
+                            <use href="#tn-mark-sym" />
                         </svg>
                         <span id="loading-media-noun" class="skeletonNoun">
                             VIDEO
@@ -685,14 +643,14 @@
                                 <span class="tn-loader-pulse-ring"></span>
                                 <span class="tn-loader-pulse-mark">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
                             <div class="tn-loader-relay">
                                 <span class="tn-loader-relay-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-relay-bridge">
@@ -700,7 +658,7 @@
                                 </span>
                                 <span class="tn-loader-relay-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -713,12 +671,12 @@
                                 </svg>
                                 <span class="tn-loader-swap-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-swap-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -751,7 +709,7 @@
                         viewBox="0 0 200 200"
                         aria-hidden="true"
                     >
-                        <use href="#icon-tinkernorth"></use>
+                        <use href="#tn-mark-sym" />
                     </svg>
                 </div>
                 <div class="detailsSkeletonMeta">
@@ -781,14 +739,14 @@
                                 <span class="tn-loader-pulse-ring"></span>
                                 <span class="tn-loader-pulse-mark">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
                             <div class="tn-loader-relay">
                                 <span class="tn-loader-relay-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-relay-bridge">
@@ -796,7 +754,7 @@
                                 </span>
                                 <span class="tn-loader-relay-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -809,12 +767,12 @@
                                 </svg>
                                 <span class="tn-loader-swap-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-swap-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -955,14 +913,14 @@
                                 <span class="tn-loader-pulse-ring"></span>
                                 <span class="tn-loader-pulse-mark">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
                             <div class="tn-loader-relay">
                                 <span class="tn-loader-relay-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-relay-bridge">
@@ -970,7 +928,7 @@
                                 </span>
                                 <span class="tn-loader-relay-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -983,12 +941,12 @@
                                 </svg>
                                 <span class="tn-loader-swap-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-swap-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -1100,14 +1058,14 @@
                                 <span class="tn-loader-pulse-ring"></span>
                                 <span class="tn-loader-pulse-mark">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
                             <div class="tn-loader-relay">
                                 <span class="tn-loader-relay-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-relay-bridge">
@@ -1115,7 +1073,7 @@
                                 </span>
                                 <span class="tn-loader-relay-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -1128,12 +1086,12 @@
                                 </svg>
                                 <span class="tn-loader-swap-jf">
                                     <svg viewBox="0 0 512 512">
-                                        <use href="#icon-jellyfin"></use>
+                                        <use href="#jf-mark-sym" />
                                     </svg>
                                 </span>
                                 <span class="tn-loader-swap-tn">
                                     <svg viewBox="0 0 200 200">
-                                        <use href="#icon-tinkernorth"></use>
+                                        <use href="#tn-mark-sym" />
                                     </svg>
                                 </span>
                             </div>
@@ -1225,14 +1183,14 @@
                             <span class="tn-loader-pulse-ring"></span>
                             <span class="tn-loader-pulse-mark">
                                 <svg viewBox="0 0 200 200">
-                                    <use href="#icon-tinkernorth"></use>
+                                    <use href="#tn-mark-sym" />
                                 </svg>
                             </span>
                         </div>
                         <div class="tn-loader-relay">
                             <span class="tn-loader-relay-jf">
                                 <svg viewBox="0 0 512 512">
-                                    <use href="#icon-jellyfin"></use>
+                                    <use href="#jf-mark-sym" />
                                 </svg>
                             </span>
                             <span class="tn-loader-relay-bridge">
@@ -1240,7 +1198,7 @@
                             </span>
                             <span class="tn-loader-relay-tn">
                                 <svg viewBox="0 0 200 200">
-                                    <use href="#icon-tinkernorth"></use>
+                                    <use href="#tn-mark-sym" />
                                 </svg>
                             </span>
                         </div>
@@ -1253,12 +1211,12 @@
                             </svg>
                             <span class="tn-loader-swap-jf">
                                 <svg viewBox="0 0 512 512">
-                                    <use href="#icon-jellyfin"></use>
+                                    <use href="#jf-mark-sym" />
                                 </svg>
                             </span>
                             <span class="tn-loader-swap-tn">
                                 <svg viewBox="0 0 200 200">
-                                    <use href="#icon-tinkernorth"></use>
+                                    <use href="#tn-mark-sym" />
                                 </svg>
                             </span>
                         </div>
@@ -1345,14 +1303,14 @@
                             <span class="tn-loader-pulse-ring"></span>
                             <span class="tn-loader-pulse-mark">
                                 <svg viewBox="0 0 200 200">
-                                    <use href="#icon-tinkernorth"></use>
+                                    <use href="#tn-mark-sym" />
                                 </svg>
                             </span>
                         </div>
                         <div class="tn-loader-relay">
                             <span class="tn-loader-relay-jf">
                                 <svg viewBox="0 0 512 512">
-                                    <use href="#icon-jellyfin"></use>
+                                    <use href="#jf-mark-sym" />
                                 </svg>
                             </span>
                             <span class="tn-loader-relay-bridge">
@@ -1360,7 +1318,7 @@
                             </span>
                             <span class="tn-loader-relay-tn">
                                 <svg viewBox="0 0 200 200">
-                                    <use href="#icon-tinkernorth"></use>
+                                    <use href="#tn-mark-sym" />
                                 </svg>
                             </span>
                         </div>
@@ -1373,12 +1331,12 @@
                             </svg>
                             <span class="tn-loader-swap-jf">
                                 <svg viewBox="0 0 512 512">
-                                    <use href="#icon-jellyfin"></use>
+                                    <use href="#jf-mark-sym" />
                                 </svg>
                             </span>
                             <span class="tn-loader-swap-tn">
                                 <svg viewBox="0 0 200 200">
-                                    <use href="#icon-tinkernorth"></use>
+                                    <use href="#tn-mark-sym" />
                                 </svg>
                             </span>
                         </div>
@@ -1649,14 +1607,7 @@
                         aria-label="Cycle sleep timer"
                     >
                         <svg viewBox="0 0 24 24" aria-hidden="true">
-                            <path
-                                fill="none"
-                                stroke="currentColor"
-                                stroke-width="2"
-                                stroke-linecap="round"
-                                stroke-linejoin="round"
-                                d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
-                            />
+                            <use href="#icon-sleep" />
                         </svg>
                     </button>
                 </div>
@@ -1729,14 +1680,14 @@
                         <span class="tn-loader-pulse-ring"></span>
                         <span class="tn-loader-pulse-mark">
                             <svg viewBox="0 0 200 200">
-                                <use href="#icon-tinkernorth"></use>
+                                <use href="#tn-mark-sym" />
                             </svg>
                         </span>
                     </div>
                     <div class="tn-loader-relay">
                         <span class="tn-loader-relay-jf">
                             <svg viewBox="0 0 512 512">
-                                <use href="#icon-jellyfin"></use>
+                                <use href="#jf-mark-sym" />
                             </svg>
                         </span>
                         <span class="tn-loader-relay-bridge">
@@ -1744,7 +1695,7 @@
                         </span>
                         <span class="tn-loader-relay-tn">
                             <svg viewBox="0 0 200 200">
-                                <use href="#icon-tinkernorth"></use>
+                                <use href="#tn-mark-sym" />
                             </svg>
                         </span>
                     </div>
@@ -1754,12 +1705,12 @@
                         </svg>
                         <span class="tn-loader-swap-jf">
                             <svg viewBox="0 0 512 512">
-                                <use href="#icon-jellyfin"></use>
+                                <use href="#jf-mark-sym" />
                             </svg>
                         </span>
                         <span class="tn-loader-swap-tn">
                             <svg viewBox="0 0 200 200">
-                                <use href="#icon-tinkernorth"></use>
+                                <use href="#tn-mark-sym" />
                             </svg>
                         </span>
                     </div>
@@ -1810,14 +1761,7 @@
                     aria-hidden="true"
                 >
                     <svg viewBox="0 0 24 24">
-                        <path
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
-                        />
+                        <use href="#icon-sleep" />
                     </svg>
                 </span>
                 <span id="osd-toast-label" class="osdToastLabel"></span>
@@ -1842,7 +1786,7 @@
                 <span class="cornerUnit">
                     <span class="cornerIcon">
                         <svg viewBox="0 0 512 512" aria-hidden="true">
-                            <use href="#icon-jellyfin"></use>
+                            <use href="#jf-mark-sym" />
                         </svg>
                     </span>
                     <span class="cornerWordJf">Jellyfin</span>
@@ -1851,7 +1795,7 @@
                 <span class="cornerUnit">
                     <span class="cornerIcon">
                         <svg viewBox="0 0 200 200" aria-hidden="true">
-                            <use href="#icon-tinkernorth"></use>
+                            <use href="#tn-mark-sym" />
                         </svg>
                     </span>
                     <span class="cornerWordTn">TinkerNorth</span>
@@ -1870,7 +1814,6 @@
 
         <!-- Bottom Contextual Playback Overlays -->
         <div id="segment-toast" class="segmentToast d-none"></div>
-        <div id="error-toast" class="errorToast d-none"></div>
         <div id="trickplay-preview" class="trickplayPreview d-none">
             <div id="trickplay-footer" class="trickplayFooter">
                 <span id="trickplay-time" class="trickplayTime"></span>

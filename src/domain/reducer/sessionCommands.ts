@@ -141,7 +141,7 @@ function handleAuthenticate(
         ...state,
         auth: nextAuth,
         capabilitiesReportedKey: serverKey,
-        ...(clearAuthError ? { errorBanner: null, recoveryError: null } : {}),
+        ...(clearAuthError ? { recoveryError: null } : {}),
         ...(event.locale !== undefined
             ? { locale: resolveLocale(event.locale) }
             : {}),
@@ -232,7 +232,6 @@ function handleIdentifyRequested(
             {
                 ...state,
                 detailsLoadingItemId: null,
-                errorBanner: null,
                 overlayIntent: 'waiting',
                 recoveryError: null
             },
@@ -552,8 +551,7 @@ function handleShutdownRequested(
             queue: createEmptyQueue(),
             session: createEmptySession(),
             sleepTimer: null,
-            syncPlay: EMPTY_SYNC_PLAY,
-            syncPlayGroupId: null
+            syncPlay: EMPTY_SYNC_PLAY
         },
         effects
     );

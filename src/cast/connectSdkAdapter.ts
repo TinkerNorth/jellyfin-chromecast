@@ -1,15 +1,15 @@
 import {
-    isRecord,
-    parseFiniteNumber,
-    readFiniteNumber
-} from '../domain/guards';
-import type { JellyfinItem, RepeatMode } from '../domain/jellyfinTypes';
+    parsePlaybackRateValue,
+    parseRepeatModeValue,
+    parseSanitizedPreferencesPatch,
+    parseSleepTimerPayload,
+    parseSubtitleOffsetPayload
+} from '../domain/commandParsing';
+import { isRecord, readFiniteNumber } from '../domain/guards';
+import type { JellyfinItem } from '../domain/jellyfinTypes';
 import { secondsToTicks } from '../domain/mediaSource';
 import { classifyServerAddress } from '../domain/networkDiagnostics';
-import {
-    parseDeviceProfiles,
-    type ReceiverPreferences
-} from '../domain/preferences';
+import type { ReceiverPreferences } from '../domain/preferences';
 import {
     resolveDeviceIdentity,
     type JellyfinAuthContext
@@ -149,19 +149,6 @@ function parsePlayOptions(
 }
 
 /**
- * Parse a RepeatMode string, defaulting to RepeatNone for unrecognized values.
- * @param value - Candidate RepeatMode value.
- * @returns Valid RepeatMode.
- */
-function parseRepeatMode(value: unknown): RepeatMode {
-    if (value === 'RepeatAll' || value === 'RepeatOne') {
-        return value;
-    }
-
-    return 'RepeatNone';
-}
-
-/**
  * Decode an untrusted Cast custom message payload (object or JSON string) into a record.
  * @param rawData - Incoming CAF custom message data.
  * @returns Plain object record or null if malformed.
@@ -201,17 +188,6 @@ function singleEventResult(event: ReceiverEvent): LegacyTranslationResult {
         events: Object.freeze([event]),
         kind: 'events'
     });
-}
-
-/**
- * Sanitize an untrusted preference patch record through parseDeviceProfiles.
- * @param raw - Untrusted preference key-value record.
- * @returns Frozen validated partial preferences.
- */
-function sanitizePreferencePatch(
-    raw: Readonly<Record<string, unknown>>
-): Partial<ReceiverPreferences> {
-    return parseDeviceProfiles({ patch: raw })['patch'] ?? Object.freeze({});
 }
 
 /**
@@ -449,10 +425,10 @@ const LEGACY_COMMAND_HANDLERS: ReadonlyMap<string, LegacyCommandHandler> =
             'SetPlaybackRate',
             (ctx): ReceiverEvent | null => {
                 const playbackRate =
-                    readNumber(ctx.options, 'rate') ??
-                    readNumber(ctx.options, 'playbackRate');
+                    parsePlaybackRateValue(ctx.options['rate']) ??
+                    parsePlaybackRateValue(ctx.options['playbackRate']);
 
-                return playbackRate !== undefined && playbackRate > 0
+                return playbackRate !== null
                     ? Object.freeze({
                           playbackRate,
                           type: 'SetPlaybackRateRequested'
@@ -465,7 +441,9 @@ const LEGACY_COMMAND_HANDLERS: ReadonlyMap<string, LegacyCommandHandler> =
             (ctx): ReceiverEvent =>
                 Object.freeze({
                     currentMediaTimeSec: ctx.currentMediaTimeSec,
-                    repeatMode: parseRepeatMode(ctx.options['RepeatMode']),
+                    repeatMode:
+                        parseRepeatModeValue(ctx.options['RepeatMode']) ??
+                        'RepeatNone',
                     type: 'SetRepeatModeRequested'
                 })
         ],
@@ -521,7 +499,9 @@ const TINKERNORTH_COMMAND_HANDLERS: ReadonlyMap<
     [
         'PreviewPreferences',
         (ctx): LegacyTranslationResult => {
-            if (!isRecord(ctx.rawOptions)) {
+            const patch = parseSanitizedPreferencesPatch(ctx.rawOptions);
+
+            if (patch === null) {
                 return errorResult(
                     'PreviewPreferences requires an options object'
                 );
@@ -529,7 +509,7 @@ const TINKERNORTH_COMMAND_HANDLERS: ReadonlyMap<
 
             return singleEventResult(
                 Object.freeze({
-                    patch: sanitizePreferencePatch(ctx.rawOptions),
+                    patch,
                     type: 'PreviewPreferencesRequested'
                 })
             );
@@ -598,10 +578,10 @@ const TINKERNORTH_COMMAND_HANDLERS: ReadonlyMap<
         'SetPlaybackRate',
         (ctx): LegacyTranslationResult => {
             const playbackRate =
-                readNumber(ctx.params, 'rate') ??
-                readNumber(ctx.params, 'playbackRate');
+                parsePlaybackRateValue(ctx.params['rate']) ??
+                parsePlaybackRateValue(ctx.params['playbackRate']);
 
-            if (playbackRate === undefined || playbackRate <= 0) {
+            if (playbackRate === null) {
                 return errorResult(
                     'SetPlaybackRate requires a positive numeric rate'
                 );
@@ -618,24 +598,17 @@ const TINKERNORTH_COMMAND_HANDLERS: ReadonlyMap<
     [
         'SetSleepTimer',
         (ctx): LegacyTranslationResult => {
-            const rawMode = readString(ctx.params, 'mode');
+            const parsed = parseSleepTimerPayload(ctx.params);
 
-            if (
-                rawMode !== 'end_of_item' &&
-                rawMode !== 'minutes' &&
-                rawMode !== 'off'
-            ) {
+            if (parsed === null) {
                 return errorResult(
                     'SetSleepTimer requires a valid mode (off, minutes, or end_of_item)'
                 );
             }
 
-            const minutes = readNumber(ctx.params, 'minutes');
-
             return singleEventResult(
                 Object.freeze({
-                    ...(minutes !== undefined ? { minutes } : {}),
-                    mode: rawMode,
+                    ...parsed,
                     type: 'SleepTimerRequested'
                 })
             );
@@ -644,10 +617,9 @@ const TINKERNORTH_COMMAND_HANDLERS: ReadonlyMap<
     [
         'SetSubtitleOffset',
         (ctx): LegacyTranslationResult => {
-            const deltaMs = parseFiniteNumber(ctx.params['deltaMs']);
-            const offsetMs = parseFiniteNumber(ctx.params['offsetMs']);
+            const parsed = parseSubtitleOffsetPayload(ctx.params);
 
-            if (deltaMs === undefined && offsetMs === undefined) {
+            if (parsed === null) {
                 return errorResult(
                     'SetSubtitleOffset requires a finite numeric offsetMs or deltaMs'
                 );
@@ -655,8 +627,7 @@ const TINKERNORTH_COMMAND_HANDLERS: ReadonlyMap<
 
             return singleEventResult(
                 Object.freeze({
-                    ...(deltaMs !== undefined ? { deltaMs } : {}),
-                    ...(offsetMs !== undefined ? { offsetMs } : {}),
+                    ...parsed,
                     type: 'SetSubtitleOffsetRequested'
                 })
             );
@@ -679,9 +650,11 @@ const TINKERNORTH_COMMAND_HANDLERS: ReadonlyMap<
     [
         'UpdatePreferences',
         (ctx): LegacyTranslationResult => {
-            const preferences = ctx.record['preferences'];
+            const patch = parseSanitizedPreferencesPatch(
+                ctx.record['preferences']
+            );
 
-            if (!isRecord(preferences)) {
+            if (patch === null) {
                 return errorResult(
                     'UpdatePreferences requires a preferences object'
                 );
@@ -689,9 +662,7 @@ const TINKERNORTH_COMMAND_HANDLERS: ReadonlyMap<
 
             return singleEventResult(
                 Object.freeze({
-                    patch: toFrozenPreferenceRecord(
-                        sanitizePreferencePatch(preferences)
-                    ),
+                    patch: toFrozenPreferenceRecord(patch),
                     type: 'UpdatePreferencesRequested'
                 })
             );

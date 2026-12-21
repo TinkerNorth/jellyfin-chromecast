@@ -4,90 +4,22 @@ import {
     normalizeSettingsLocalePreference,
     resolveSettingsLocale,
     SETTINGS_LOCALE_PREF_VALUES,
-    ts,
-    type SettingsMessageKey
+    SETTINGS_MESSAGES,
+    ts
 } from '../settingsI18n';
 
 const ALL_LOCALES: readonly SupportedLocale[] = ['de', 'en', 'es', 'fr'];
 
-const ALL_SETTINGS_KEYS: readonly SettingsMessageKey[] = [
-    'ambientDateDesc',
-    'ambientDateTitle',
-    'apiTokenLabel',
-    'authModeLabel',
-    'authModePassword',
-    'authModeQuickConnect',
-    'authModeToken',
-    'checkReachabilityButton',
-    'connectButton',
-    'connectHeading',
-    'customAccentDefault',
-    'customAccentDesc',
-    'customAccentHexLabel',
-    'customAccentLabel',
-    'disconnectButton',
-    'heroSubtitle',
-    'heroTitle',
-    'installReceiverButton',
-    'languageAuto',
-    'languageLabel',
-    'liveRemoteBadge',
-    'liveRemoteHeading',
-    'liveRemoteOptInDesc',
-    'liveRemoteOptInTitle',
-    'liveRemoteSubtitle',
-    'passwordLabel',
-    'preferencesHeading',
-    'privacyNote',
-    'profileAddButton',
-    'profileAddLabel',
-    'profileAddPlaceholder',
-    'profileGlobalDefault',
-    'profileLabel',
-    'profileRemoveButton',
-    'profileScopeDeviceNote',
-    'profileScopeGlobalNote',
-    'quickConnectCancel',
-    'quickConnectCodeLabel',
-    'quickConnectHint',
-    'remoteActiveTvLabel',
-    'remoteApplySavedButton',
-    'remoteAudioTrackLabel',
-    'remoteCreateProfileButton',
-    'remoteDisconnectButton',
-    'remoteNextButton',
-    'remoteNoTvsOption',
-    'remotePlayPauseButton',
-    'remotePreviewButton',
-    'remotePreviousButton',
-    'remoteReadOnlyNotice',
-    'remoteReadOnlyTag',
-    'remoteRefreshButton',
-    'remoteRevertPreviewButton',
-    'remoteSleepApplyButton',
-    'remoteSleepTimerLabel',
-    'remoteStopButton',
-    'remoteSubtitleOffOption',
-    'remoteSubtitleSyncLabel',
-    'remoteSubtitleSyncResetButton',
-    'remoteSubtitleTrackLabel',
-    'remoteToggleStatsButton',
-    'removeReceiverButton',
-    'resetDefaultsButton',
-    'saveButton',
-    'sectionAmbient',
-    'sectionAppearance',
-    'sectionBinge',
-    'sectionPlayback',
-    'sectionSubtitles',
-    'serverSetupHeading',
-    'serverUrlLabel',
-    'themeDark',
-    'themeGroupLabel',
-    'themeLight',
-    'themeSystem',
-    'usernameLabel'
-];
+/**
+ * Extract sorted `{placeholder}` token names from a message template string.
+ * @param template - Localized settings message string.
+ * @returns Sorted placeholder token list (preserving duplicate counts).
+ */
+function extractPlaceholderTokens(template: string): string[] {
+    return [...template.matchAll(/\{(\w+)\}/g)]
+        .map((match) => match[1] ?? '')
+        .sort();
+}
 
 afterEach(() => {
     vi.unstubAllGlobals();
@@ -179,13 +111,50 @@ describe('settingsI18n module', () => {
             'Server Cast Receiver Setup'
         );
 
-        for (const locale of ALL_LOCALES) {
-            for (const key of ALL_SETTINGS_KEYS) {
-                const value = ts(key, locale);
+        const enEntries = Object.entries(SETTINGS_MESSAGES.en);
+        const enKeys = enEntries.map(([key]) => key).sort();
 
-                expect(value.length).toBeGreaterThan(0);
+        expect(Object.isFrozen(SETTINGS_MESSAGES)).toBe(true);
+
+        for (const locale of ALL_LOCALES) {
+            const catalog = SETTINGS_MESSAGES[locale];
+            const catalogMap = new Map(Object.entries(catalog));
+
+            expect(Object.isFrozen(catalog)).toBe(true);
+            expect(Object.keys(catalog).sort()).toStrictEqual(enKeys);
+
+            for (const [key, enValue] of enEntries) {
+                const value = catalogMap.get(key);
+
+                expect(value).toBeDefined();
+
+                if (value !== undefined) {
+                    expect(value.trim().length).toBeGreaterThan(0);
+                    expect(extractPlaceholderTokens(value)).toStrictEqual(
+                        extractPlaceholderTokens(enValue)
+                    );
+                }
             }
         }
+
+        expect(ts('statusSavedPrefs', 'en')).toBe(
+            'Preferences saved to Jellyfin.'
+        );
+        expect(ts('statusSavedPrefs', 'de')).toBe(
+            'Einstellungen in Jellyfin gespeichert.'
+        );
+        expect(ts('statusSavedPrefs', 'es')).toBe(
+            'Preferencias guardadas en Jellyfin.'
+        );
+        expect(ts('statusSavedPrefs', 'fr')).toBe(
+            'Préférences enregistrées sur Jellyfin.'
+        );
+        expect(
+            ts('statusReceiverRegistered', 'fr', {
+                appId: 'B6A716E6',
+                name: 'TinkerNorth'
+            })
+        ).toContain('TinkerNorth (B6A716E6)');
 
         expect(
             ts('profileScopeDeviceNote', 'en', { device: 'Living Room TV' })

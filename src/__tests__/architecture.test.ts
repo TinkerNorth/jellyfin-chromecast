@@ -8,6 +8,8 @@ import {
     translateLegacyMessage,
     translateTinkerNorthMessage
 } from '../cast/connectSdkAdapter';
+import { MESSAGES } from '../domain/i18n';
+import { SETTINGS_MESSAGES } from '../domain/settingsI18n';
 
 const REPO_ROOT = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
@@ -16,6 +18,27 @@ const REPO_ROOT = path.resolve(
 );
 
 const SUPPORTED_LOCALES = ['de', 'en', 'es', 'fr'] as const;
+
+type LocaleKey = (typeof SUPPORTED_LOCALES)[number];
+
+const TYPE_GUARD_FILES = [
+    'src/jellyfin/types.ts',
+    'src/cast/types.ts',
+    'src/domain/stateTypes.ts'
+] as const;
+
+const DELETED_DEAD_SYMBOLS = [
+    'QuickConnectResult',
+    'JellyfinWebSocketMessage',
+    'errorBanner',
+    'syncPlayGroupId',
+    '#error-toast'
+] as const;
+
+const MAX_CASTOS_BOX_SHADOW_BLUR_PX = 24;
+
+const CSS_LENGTH_TOKEN_PATTERN =
+    /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(px|rem|em|vw|vh|vmin|vmax|ch|ex|cm|mm|in|pt|pc|%)?$/i;
 
 const PURE_TYPE_ONLY_FILES = [
     'src/domain/capabilities.ts',
@@ -208,160 +231,280 @@ function findTemplateLiteralClassDefinitions(
 }
 
 /**
- * Unwrap nested Object.freeze(...) calls around an AST expression.
- * @param expr - Initial AST expression.
- * @returns Innermost unwrapped expression.
+ * Determine whether an AST expression passes a raw string or template literal as a user-facing message.
+ * @param expr - Argument AST expression to inspect.
+ * @param allowEmptyString - True when an empty string literal '' is permitted (e.g. clearing status).
+ * @returns True when the expression contains a disallowed raw string/template literal.
  */
-function unwrapObjectFreeze(expr: ts.Expression): ts.Expression {
-    let current = expr;
+function containsRawMessageLiteral(
+    expr: ts.Expression,
+    allowEmptyString: boolean
+): boolean {
+    if (ts.isParenthesizedExpression(expr)) {
+        return containsRawMessageLiteral(expr.expression, allowEmptyString);
+    }
 
-    while (
-        ts.isCallExpression(current) &&
-        ts.isPropertyAccessExpression(current.expression) &&
-        ts.isIdentifier(current.expression.expression) &&
-        current.expression.expression.text === 'Object' &&
-        current.expression.name.text === 'freeze' &&
-        current.arguments.length === 1
+    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+        return !(allowEmptyString && expr.text === '');
+    }
+
+    if (ts.isTemplateExpression(expr)) {
+        return true;
+    }
+
+    if (ts.isConditionalExpression(expr)) {
+        return (
+            containsRawMessageLiteral(expr.whenTrue, allowEmptyString) ||
+            containsRawMessageLiteral(expr.whenFalse, allowEmptyString)
+        );
+    }
+
+    if (
+        ts.isBinaryExpression(expr) &&
+        expr.operatorToken.kind === ts.SyntaxKind.PlusToken
     ) {
-        const firstArg = current.arguments[0];
-
-        if (firstArg === undefined) {
-            break;
-        }
-
-        current = firstArg;
+        return (
+            containsRawMessageLiteral(expr.left, false) ||
+            containsRawMessageLiteral(expr.right, false)
+        );
     }
 
-    return current;
+    return false;
 }
 
 /**
- * Extract the property key string from an ObjectLiteral property name node.
- * @param name - PropertyName AST node.
- * @returns Key text, or null when computed/unsupported.
+ * Inspect a settings UI TypeScript module for raw string literals passed to showStatus(...) or new SettingsAppError(...).
+ * @param fileName - Display file path for diagnostic messages.
+ * @param sourceText - TypeScript source content.
+ * @returns List of human-readable violation strings (empty when compliant).
  */
-function readPropertyName(name: ts.PropertyName): string | null {
-    if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
-        return name.text;
-    }
-
-    return null;
-}
-
-/**
- * Parse a string-literal type union and its multi-locale message catalog from an i18n TypeScript module.
- * @param relativePath - Repository-relative path to the i18n module.
- * @param typeName - Exported union type name (e.g. 'MessageKey').
- * @param catalogConstName - Constant holding the locale -> key -> message object literal.
- * @returns Extracted union keys and per-locale message maps.
- */
-function parseI18nModule(
-    relativePath: string,
-    typeName: string,
-    catalogConstName: string
-): Readonly<{
-    catalog: ReadonlyMap<string, ReadonlyMap<string, string>>;
-    keys: readonly string[];
-}> {
-    const fullPath = path.join(REPO_ROOT, relativePath);
-    const sourceText = fs.readFileSync(fullPath, 'utf8');
+function findHardcodedSettingsMessageViolations(
+    fileName: string,
+    sourceText: string
+): string[] {
     const sourceFile = ts.createSourceFile(
-        relativePath,
+        fileName,
         sourceText,
         ts.ScriptTarget.Latest,
         true
     );
-    const keys: string[] = [];
-    const catalog = new Map<string, Map<string, string>>();
+    const violations: string[] = [];
 
     /**
-     * Extract string-literal members from a union type declaration.
-     * @param typeNode - TypeNode of the type alias.
+     * Visit AST nodes checking showStatus(...) calls and new SettingsAppError(...) constructions.
+     * @param node - Current AST node.
      */
-    function collectUnionLiterals(typeNode: ts.TypeNode): void {
-        if (ts.isUnionTypeNode(typeNode)) {
-            for (const member of typeNode.types) {
-                collectUnionLiterals(member);
+    function visit(node: ts.Node): void {
+        if (ts.isCallExpression(node)) {
+            const isShowStatus =
+                (ts.isIdentifier(node.expression) &&
+                    node.expression.text === 'showStatus') ||
+                (ts.isPropertyAccessExpression(node.expression) &&
+                    node.expression.name.text === 'showStatus');
+            const messageArg = node.arguments[1];
+
+            if (
+                isShowStatus &&
+                messageArg !== undefined &&
+                containsRawMessageLiteral(messageArg, true)
+            ) {
+                violations.push(
+                    `${fileName}:${getLineNumber(sourceFile, messageArg)}: hardcoded string literal passed to showStatus(...)`
+                );
             }
-
-            return;
         }
 
-        if (
-            ts.isLiteralTypeNode(typeNode) &&
-            ts.isStringLiteral(typeNode.literal)
-        ) {
-            keys.push(typeNode.literal.text);
+        if (ts.isNewExpression(node)) {
+            const isSettingsAppError =
+                (ts.isIdentifier(node.expression) &&
+                    node.expression.text === 'SettingsAppError') ||
+                (ts.isPropertyAccessExpression(node.expression) &&
+                    node.expression.name.text === 'SettingsAppError');
+            const messageArg = node.arguments?.[0];
+
+            if (
+                isSettingsAppError &&
+                messageArg !== undefined &&
+                containsRawMessageLiteral(messageArg, false)
+            ) {
+                violations.push(
+                    `${fileName}:${getLineNumber(sourceFile, messageArg)}: hardcoded string literal passed to new SettingsAppError(...)`
+                );
+            }
         }
+
+        ts.forEachChild(node, visit);
     }
+
+    visit(sourceFile);
+
+    return violations;
+}
+
+/**
+ * Inspect TypeScript source text via the compiler AST for forbidden `waitForTimeout(...)` calls.
+ * @param fileName - Display file path for diagnostic messages.
+ * @param sourceText - TypeScript source content.
+ * @returns List of human-readable violation strings (empty when compliant).
+ */
+function findWaitForTimeoutCalls(
+    fileName: string,
+    sourceText: string
+): string[] {
+    const sourceFile = ts.createSourceFile(
+        fileName,
+        sourceText,
+        ts.ScriptTarget.Latest,
+        true
+    );
+    const violations: string[] = [];
 
     /**
-     * Extract locale -> key -> string message entries from a catalog object literal.
-     * @param initializer - Initializer expression for the catalog variable.
+     * Visit AST nodes flagging any call to waitForTimeout.
+     * @param node - Current AST node.
      */
-    function collectCatalog(initializer: ts.Expression): void {
-        const rootObj = unwrapObjectFreeze(initializer);
+    function visit(node: ts.Node): void {
+        if (ts.isCallExpression(node)) {
+            const expr = node.expression;
+            const isWaitForTimeout =
+                (ts.isPropertyAccessExpression(expr) &&
+                    expr.name.text === 'waitForTimeout') ||
+                (ts.isIdentifier(expr) && expr.text === 'waitForTimeout') ||
+                (ts.isElementAccessExpression(expr) &&
+                    ts.isStringLiteral(expr.argumentExpression) &&
+                    expr.argumentExpression.text === 'waitForTimeout');
 
-        if (!ts.isObjectLiteralExpression(rootObj)) {
-            return;
+            if (isWaitForTimeout) {
+                violations.push(
+                    `${fileName}:${getLineNumber(sourceFile, node)}: forbidden waitForTimeout(...) call`
+                );
+            }
         }
 
-        for (const localeProp of rootObj.properties) {
-            if (!ts.isPropertyAssignment(localeProp)) {
-                continue;
-            }
-
-            const localeName = readPropertyName(localeProp.name);
-
-            if (localeName === null) {
-                continue;
-            }
-
-            const localeObj = unwrapObjectFreeze(localeProp.initializer);
-
-            if (!ts.isObjectLiteralExpression(localeObj)) {
-                continue;
-            }
-
-            const entries = new Map<string, string>();
-
-            for (const msgProp of localeObj.properties) {
-                if (!ts.isPropertyAssignment(msgProp)) {
-                    continue;
-                }
-
-                const keyName = readPropertyName(msgProp.name);
-
-                if (
-                    keyName !== null &&
-                    (ts.isStringLiteral(msgProp.initializer) ||
-                        ts.isNoSubstitutionTemplateLiteral(msgProp.initializer))
-                ) {
-                    entries.set(keyName, msgProp.initializer.text);
-                }
-            }
-
-            catalog.set(localeName, entries);
-        }
+        ts.forEachChild(node, visit);
     }
+
+    visit(sourceFile);
+
+    return violations;
+}
+
+/**
+ * Extract top-level exported interface and type alias declaration names (excluding re-export declarations).
+ * @param fileName - Display file path.
+ * @param sourceText - TypeScript source content.
+ * @returns Sorted list of locally declared exported interface/type names.
+ */
+function extractExportedTypeNames(
+    fileName: string,
+    sourceText: string
+): string[] {
+    const sourceFile = ts.createSourceFile(
+        fileName,
+        sourceText,
+        ts.ScriptTarget.Latest,
+        true
+    );
+    const names: string[] = [];
 
     for (const stmt of sourceFile.statements) {
-        if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === typeName) {
-            collectUnionLiterals(stmt.type);
-        } else if (ts.isVariableStatement(stmt)) {
-            for (const decl of stmt.declarationList.declarations) {
-                if (
-                    ts.isIdentifier(decl.name) &&
-                    decl.name.text === catalogConstName &&
-                    decl.initializer !== undefined
-                ) {
-                    collectCatalog(decl.initializer);
-                }
+        if (
+            !ts.isInterfaceDeclaration(stmt) &&
+            !ts.isTypeAliasDeclaration(stmt)
+        ) {
+            continue;
+        }
+
+        const hasExportModifier =
+            stmt.modifiers?.some(
+                (mod) => mod.kind === ts.SyntaxKind.ExportKeyword
+            ) ?? false;
+
+        if (hasExportModifier) {
+            names.push(stmt.name.text);
+        }
+    }
+
+    return names.sort();
+}
+
+/**
+ * Verify 4-locale key parity, non-empty values, identical placeholder tokens, and zero dead runtime keys for an i18n catalog.
+ * @param catalogName - Human-readable catalog identifier for diagnostic output.
+ * @param catalog - Per-locale message catalog imported from the i18n module.
+ * @param runtimeCorpus - Combined runtime source text excluding i18n catalog files.
+ */
+function assertI18nCatalogContract(
+    catalogName: string,
+    catalog: Readonly<Record<LocaleKey, Readonly<Record<string, string>>>>,
+    runtimeCorpus: string
+): void {
+    expect(Object.keys(catalog).sort()).toEqual([...SUPPORTED_LOCALES].sort());
+
+    const localeMaps = new Map<LocaleKey, Map<string, string>>();
+
+    for (const locale of SUPPORTED_LOCALES) {
+        localeMaps.set(locale, new Map(Object.entries(catalog[locale])));
+    }
+
+    const enMap = localeMaps.get('en');
+
+    expect(enMap).toBeDefined();
+
+    if (enMap === undefined) {
+        return;
+    }
+
+    const sortedExpectedKeys = [...enMap.keys()].sort();
+
+    expect(sortedExpectedKeys.length).toBeGreaterThan(0);
+
+    for (const locale of SUPPORTED_LOCALES) {
+        const localeMap = localeMaps.get(locale);
+
+        expect(localeMap).toBeDefined();
+
+        if (localeMap === undefined) {
+            continue;
+        }
+
+        expect([...localeMap.keys()].sort()).toEqual(sortedExpectedKeys);
+
+        for (const key of sortedExpectedKeys) {
+            const value = localeMap.get(key);
+
+            expect(value).toBeDefined();
+            expect((value ?? '').trim().length).toBeGreaterThan(0);
+        }
+    }
+
+    const placeholderMismatches: string[] = [];
+
+    for (const key of sortedExpectedKeys) {
+        const enTokens = extractPlaceholders(enMap.get(key) ?? '');
+
+        for (const locale of SUPPORTED_LOCALES) {
+            const localeTokens = extractPlaceholders(
+                localeMaps.get(locale)?.get(key) ?? ''
+            );
+
+            if (JSON.stringify(localeTokens) !== JSON.stringify(enTokens)) {
+                placeholderMismatches.push(
+                    `${catalogName}.${locale}.${key}: expected ${JSON.stringify(enTokens)}, got ${JSON.stringify(localeTokens)}`
+                );
             }
         }
     }
 
-    return { catalog, keys };
+    expect(placeholderMismatches).toEqual([]);
+
+    const deadKeys = sortedExpectedKeys.filter((key) => {
+        const pattern = new RegExp(`["'\`]${key}["'\`]`);
+
+        return !pattern.test(runtimeCorpus);
+    });
+
+    expect(deadKeys).toEqual([]);
 }
 
 /**
@@ -621,6 +764,161 @@ function extractCssSelectors(cssText: string): string[] {
 }
 
 /**
+ * Split a CSS value on top-level commas (outside nested parentheses).
+ * @param value - Raw CSS declaration value.
+ * @returns Array of trimmed top-level comma-separated segments.
+ */
+function splitTopLevelCommas(value: string): string[] {
+    const parts: string[] = [];
+    let depth = 0;
+    let current = '';
+
+    for (const ch of value) {
+        if (ch === '(') {
+            depth += 1;
+            current += ch;
+        } else if (ch === ')') {
+            depth = Math.max(0, depth - 1);
+            current += ch;
+        } else if (ch === ',' && depth === 0) {
+            parts.push(current.trim());
+            current = '';
+        } else {
+            current += ch;
+        }
+    }
+
+    const tail = current.trim();
+
+    if (tail.length > 0) {
+        parts.push(tail);
+    }
+
+    return parts;
+}
+
+/**
+ * Replace parenthesized CSS function expressions with spaces so length tokens can be scanned cleanly.
+ * @param layer - Single CSS shadow layer string.
+ * @returns Layer text with all parenthesized spans removed.
+ */
+function stripParenthesizedFunctions(layer: string): string {
+    let depth = 0;
+    let result = '';
+
+    for (const ch of layer) {
+        if (ch === '(') {
+            depth += 1;
+            result += ' ';
+        } else if (ch === ')') {
+            depth = Math.max(0, depth - 1);
+            result += ' ';
+        } else if (depth === 0) {
+            result += ch;
+        }
+    }
+
+    return result;
+}
+
+/**
+ * Parse a CSS blur-radius length token into pixels (returns Infinity for non-zero non-px units).
+ * @param token - CSS length token (e.g. '0', '14px', '24px').
+ * @returns Numeric blur radius in pixels.
+ */
+function parseCssBlurPx(token: string): number {
+    const match = CSS_LENGTH_TOKEN_PATTERN.exec(token);
+
+    if (match === null) {
+        return Number.POSITIVE_INFINITY;
+    }
+
+    const numeric = Number.parseFloat(token);
+    const unit = (match[1] ?? '').toLowerCase();
+
+    if (numeric === 0) {
+        return 0;
+    }
+
+    if (unit === 'px') {
+        return numeric;
+    }
+
+    return Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Inspect CSS text for forbidden `filter: blur(...)` or `filter: brightness(...)` declarations.
+ * @param cssText - Raw CSS stylesheet text.
+ * @returns List of human-readable violation strings.
+ */
+function findForbiddenFilterBlurOrBrightness(cssText: string): string[] {
+    const clean = stripCssComments(cssText);
+    const violations: string[] = [];
+    const filterDeclRegex = /(?:^|[;{\s])filter\s*:\s*([^;{}]+)/gi;
+    let match = filterDeclRegex.exec(clean);
+
+    while (match !== null) {
+        const rawValue = (match[1] ?? '').trim();
+
+        if (/\b(?:blur|brightness)\s*\(/i.test(rawValue)) {
+            violations.push(`forbidden filter declaration: ${rawValue}`);
+        }
+
+        match = filterDeclRegex.exec(clean);
+    }
+
+    return violations;
+}
+
+/**
+ * Inspect CSS text for any `box-shadow` layer whose blur radius (3rd length token) exceeds `maxBlurPx`.
+ * @param cssText - Raw CSS stylesheet text.
+ * @param maxBlurPx - Maximum permitted blur radius in pixels.
+ * @returns List of human-readable violation strings.
+ */
+function findBoxShadowBlurViolations(
+    cssText: string,
+    maxBlurPx: number
+): string[] {
+    const clean = stripCssComments(cssText);
+    const violations: string[] = [];
+    const shadowDeclRegex = /(?:^|[;{\s])box-shadow\s*:\s*([^;{}]+)/gi;
+    let match = shadowDeclRegex.exec(clean);
+
+    while (match !== null) {
+        const rawValue = (match[1] ?? '').trim();
+
+        if (rawValue.toLowerCase() !== 'none') {
+            for (const layer of splitTopLevelCommas(rawValue)) {
+                const stripped = stripParenthesizedFunctions(layer);
+                const tokens = stripped
+                    .split(/\s+/)
+                    .filter((token) => token.length > 0);
+                const lengthTokens = tokens.filter((token) =>
+                    CSS_LENGTH_TOKEN_PATTERN.test(token)
+                );
+                const blurToken = lengthTokens[2];
+
+                if (blurToken !== undefined) {
+                    const blurPx = parseCssBlurPx(blurToken);
+
+                    if (blurPx > maxBlurPx) {
+                        violations.push(
+                            `box-shadow blur '${blurToken}' exceeds ${maxBlurPx}px in '${layer.replace(/\s+/g, ' ')}'`
+                        );
+                    }
+                }
+            }
+        }
+
+        match = shadowDeclRegex.exec(clean);
+    }
+
+    return violations;
+}
+
+/**
  * Check whether an unknown value is a non-null, non-array plain object record.
  * @param value - Value to inspect.
  * @returns True when value is a plain object record.
@@ -754,7 +1052,7 @@ describe('TinkerNorth Architecture Contract — Code-Shape AST Rules', () => {
         }
 
         expect(violations).toEqual([]);
-    });
+    }, 30_000);
 
     test('zero raw-string JavaScript class definitions inside template literals across e2e/', () => {
         const e2eFiles = collectFiles(path.join(REPO_ROOT, 'e2e'), (filePath) =>
@@ -775,10 +1073,48 @@ describe('TinkerNorth Architecture Contract — Code-Shape AST Rules', () => {
         }
 
         expect(violations).toEqual([]);
+    }, 30_000);
+
+    test('AST waitForTimeout detector catches synthetic waitForTimeout calls and ignores comments or deterministic waits', () => {
+        expect(
+            findWaitForTimeoutCalls(
+                'synthetic.spec.ts',
+                [
+                    'await page.waitForTimeout(250);',
+                    'waitForTimeout(100);',
+                    'await page["waitForTimeout"](50);',
+                    '// waitForTimeout(999) inside comment is ignored',
+                    'await expect.poll(() => ready).toBe(true);'
+                ].join('\n')
+            )
+        ).toEqual([
+            'synthetic.spec.ts:1: forbidden waitForTimeout(...) call',
+            'synthetic.spec.ts:2: forbidden waitForTimeout(...) call',
+            'synthetic.spec.ts:3: forbidden waitForTimeout(...) call'
+        ]);
     });
+
+    test('zero waitForTimeout calls across all e2e/ TypeScript files', () => {
+        const e2eFiles = collectFiles(path.join(REPO_ROOT, 'e2e'), (filePath) =>
+            filePath.endsWith('.ts')
+        );
+
+        expect(e2eFiles.length).toBeGreaterThan(0);
+
+        const violations: string[] = [];
+
+        for (const fullPath of e2eFiles) {
+            const relPath = path.relative(REPO_ROOT, fullPath);
+            const content = fs.readFileSync(fullPath, 'utf8');
+
+            violations.push(...findWaitForTimeoutCalls(relPath, content));
+        }
+
+        expect(violations).toEqual([]);
+    }, 30_000);
 });
 
-describe('TinkerNorth Architecture Contract — Dead-Asset & i18n Parity', () => {
+describe('TinkerNorth Architecture Contract — Dead-Asset, Dead-Type & i18n Parity', () => {
     test('every image asset in src/img/ is referenced in runtime src/ (HTML, CSS, or TS)', () => {
         const imgDir = path.join(REPO_ROOT, 'src', 'img');
         const imgFiles = fs
@@ -803,93 +1139,155 @@ describe('TinkerNorth Architecture Contract — Dead-Asset & i18n Parity', () =>
         expect(unreferenced).toEqual([]);
     });
 
-    test('MessageKey and SettingsMessageKey have 100% 4-locale parity, identical {placeholder} tokens, and zero dead runtime keys', () => {
-        const runtimeFiles = collectFiles(
-            path.join(REPO_ROOT, 'src'),
-            (filePath) => /\.(?:html|ts)$/.test(filePath),
-            (_dirPath, name) => name === '__tests__' || name === 'test'
+    test('MESSAGES and SETTINGS_MESSAGES have 100% 4-locale parity, identical {placeholder} tokens, and zero dead runtime keys', () => {
+        const i18nDir = path.join(REPO_ROOT, 'src', 'domain', 'i18n');
+        const settingsI18nDir = path.join(
+            REPO_ROOT,
+            'src',
+            'domain',
+            'settingsI18n'
         );
         const excludedCatalogPaths = new Set([
             path.join(REPO_ROOT, 'src', 'domain', 'i18n.ts'),
             path.join(REPO_ROOT, 'src', 'domain', 'settingsI18n.ts')
         ]);
+        const runtimeFiles = collectFiles(
+            path.join(REPO_ROOT, 'src'),
+            (filePath) => /\.(?:html|ts)$/.test(filePath),
+            (_dirPath, name) => name === '__tests__' || name === 'test'
+        );
         const runtimeCorpus = runtimeFiles
-            .filter((filePath) => !excludedCatalogPaths.has(filePath))
+            .filter(
+                (filePath) =>
+                    !excludedCatalogPaths.has(filePath) &&
+                    !filePath.startsWith(`${i18nDir}${path.sep}`) &&
+                    !filePath.startsWith(`${settingsI18nDir}${path.sep}`)
+            )
             .map((filePath) => fs.readFileSync(filePath, 'utf8'))
             .join('\n');
 
-        const catalogs = [
-            parseI18nModule('src/domain/i18n.ts', 'MessageKey', 'MESSAGES'),
-            parseI18nModule(
-                'src/domain/settingsI18n.ts',
-                'SettingsMessageKey',
-                'SETTINGS_MESSAGES'
+        assertI18nCatalogContract('MESSAGES', MESSAGES, runtimeCorpus);
+        assertI18nCatalogContract(
+            'SETTINGS_MESSAGES',
+            SETTINGS_MESSAGES,
+            runtimeCorpus
+        );
+    });
+
+    test('hardcoded English guard catches raw string literals in showStatus(...) / new SettingsAppError(...) and verifies zero violations in src/ui/settings/**', () => {
+        expect(
+            findHardcodedSettingsMessageViolations(
+                'synthetic.settings.ts',
+                [
+                    "this.showStatus('error', 'Hardcoded error');",
+                    'this.ctx.showStatus("info", `Hardcoded template`);',
+                    'showStatus("info", `Failed: ${code}`);',
+                    "this.showStatus('info', cond ? 'Oops' : ts('statusSavedPrefs', locale));",
+                    "throw new SettingsAppError('Hardcoded message');",
+                    'throw new SettingsAppError(`Hardcoded template`);',
+                    "this.showStatus('info', '');",
+                    "this.showStatus('info', ts('statusSavingPrefs', locale));",
+                    "this.showStatus('error', settingsError.message);",
+                    "throw new SettingsAppError(ts('errAuthFailed', locale));"
+                ].join('\n')
+            )
+        ).toEqual([
+            'synthetic.settings.ts:1: hardcoded string literal passed to showStatus(...)',
+            'synthetic.settings.ts:2: hardcoded string literal passed to showStatus(...)',
+            'synthetic.settings.ts:3: hardcoded string literal passed to showStatus(...)',
+            'synthetic.settings.ts:4: hardcoded string literal passed to showStatus(...)',
+            'synthetic.settings.ts:5: hardcoded string literal passed to new SettingsAppError(...)',
+            'synthetic.settings.ts:6: hardcoded string literal passed to new SettingsAppError(...)'
+        ]);
+
+        const settingsFiles = [
+            path.join(REPO_ROOT, 'src', 'ui', 'settingsApp.ts'),
+            ...collectFiles(
+                path.join(REPO_ROOT, 'src', 'ui', 'settings'),
+                (filePath) => filePath.endsWith('.ts')
             )
         ];
 
-        for (const parsed of catalogs) {
-            expect(parsed.keys.length).toBeGreaterThan(0);
+        expect(settingsFiles.length).toBeGreaterThan(1);
 
-            const sortedExpectedKeys = [...parsed.keys].sort();
+        const violations: string[] = [];
 
-            for (const locale of SUPPORTED_LOCALES) {
-                const localeMap = parsed.catalog.get(locale);
+        for (const fullPath of settingsFiles) {
+            const relPath = path.relative(REPO_ROOT, fullPath);
+            const content = fs.readFileSync(fullPath, 'utf8');
 
-                expect(localeMap).toBeDefined();
-
-                if (localeMap === undefined) {
-                    continue;
-                }
-
-                expect([...localeMap.keys()].sort()).toEqual(
-                    sortedExpectedKeys
-                );
-
-                for (const key of sortedExpectedKeys) {
-                    const value = localeMap.get(key);
-
-                    expect(value).toBeDefined();
-                    expect((value ?? '').trim().length).toBeGreaterThan(0);
-                }
-            }
-
-            const enMap = parsed.catalog.get('en');
-
-            expect(enMap).toBeDefined();
-
-            if (enMap !== undefined) {
-                const placeholderMismatches: string[] = [];
-
-                for (const key of sortedExpectedKeys) {
-                    const enTokens = extractPlaceholders(enMap.get(key) ?? '');
-
-                    for (const locale of SUPPORTED_LOCALES) {
-                        const localeTokens = extractPlaceholders(
-                            parsed.catalog.get(locale)?.get(key) ?? ''
-                        );
-
-                        if (
-                            JSON.stringify(localeTokens) !==
-                            JSON.stringify(enTokens)
-                        ) {
-                            placeholderMismatches.push(
-                                `${locale}.${key}: expected ${JSON.stringify(enTokens)}, got ${JSON.stringify(localeTokens)}`
-                            );
-                        }
-                    }
-                }
-
-                expect(placeholderMismatches).toEqual([]);
-            }
-
-            const deadKeys = sortedExpectedKeys.filter((key) => {
-                const pattern = new RegExp(`["'\`]${key}["'\`]`);
-
-                return !pattern.test(runtimeCorpus);
-            });
-
-            expect(deadKeys).toEqual([]);
+            violations.push(
+                ...findHardcodedSettingsMessageViolations(relPath, content)
+            );
         }
+
+        expect(violations).toEqual([]);
+    });
+
+    test('exported types in src/jellyfin/types.ts, src/cast/types.ts, and src/domain/stateTypes.ts are all referenced and deleted dead symbols do not exist in runtime src/', () => {
+        expect(
+            extractExportedTypeNames(
+                'synthetic.types.ts',
+                [
+                    "export type * from '../domain/jellyfinTypes';",
+                    "export type { Foo as Bar } from '../domain/jellyfinTypes';",
+                    'export interface LocalInterface { readonly id: string; }',
+                    'export type LocalAlias = string;',
+                    'interface InternalOnly { readonly id: string; }'
+                ].join('\n')
+            )
+        ).toEqual(['LocalAlias', 'LocalInterface']);
+
+        const runtimeTsFiles = collectFiles(
+            path.join(REPO_ROOT, 'src'),
+            (filePath) => filePath.endsWith('.ts'),
+            (_dirPath, name) => name === '__tests__' || name === 'test'
+        );
+        const runtimeTsContents = new Map<string, string>();
+
+        for (const fullPath of runtimeTsFiles) {
+            runtimeTsContents.set(fullPath, fs.readFileSync(fullPath, 'utf8'));
+        }
+
+        const unreferencedTypes: string[] = [];
+
+        for (const relPath of TYPE_GUARD_FILES) {
+            const targetPath = path.join(REPO_ROOT, relPath);
+            const sourceText = runtimeTsContents.get(targetPath) ?? '';
+            const exportedNames = extractExportedTypeNames(relPath, sourceText);
+            const otherRuntimeCorpus = [...runtimeTsContents.entries()]
+                .filter(([filePath]) => filePath !== targetPath)
+                .map(([, text]) => text)
+                .join('\n');
+
+            for (const typeName of exportedNames) {
+                if (!new RegExp(`\\b${typeName}\\b`).test(otherRuntimeCorpus)) {
+                    unreferencedTypes.push(`${relPath}: ${typeName}`);
+                }
+            }
+        }
+
+        expect(unreferencedTypes).toEqual([]);
+
+        const runtimeAssetFiles = collectFiles(
+            path.join(REPO_ROOT, 'src'),
+            (filePath) => /\.(?:css|html|ts)$/.test(filePath),
+            (_dirPath, name) => name === '__tests__' || name === 'test'
+        );
+        const resurrectedSymbols: string[] = [];
+
+        for (const fullPath of runtimeAssetFiles) {
+            const relPath = path.relative(REPO_ROOT, fullPath);
+            const content = fs.readFileSync(fullPath, 'utf8');
+
+            for (const symbol of DELETED_DEAD_SYMBOLS) {
+                if (content.includes(symbol)) {
+                    resurrectedSymbols.push(`${relPath}: ${symbol}`);
+                }
+            }
+        }
+
+        expect(resurrectedSymbols).toEqual([]);
     });
 });
 
@@ -1010,6 +1408,117 @@ describe('TinkerNorth Architecture Contract — CastOS UI, CSS & CSP Security', 
         );
 
         expect(unapprovedRadialSelectors).toEqual([]);
+    });
+
+    test('src/css/receiver.css forbids filter: blur()/brightness() and keeps every box-shadow blur radius <= 24px', () => {
+        expect(
+            findForbiddenFilterBlurOrBrightness(
+                [
+                    '.ok { filter: drop-shadow(0 2px 8px rgb(0 0 0 / 80%)); }',
+                    '.none { filter: none; }',
+                    '.badBlur { filter: blur(12px); }',
+                    '.badBrightness { filter: brightness(0.6); }',
+                    '.badChain { filter: drop-shadow(0 2px 6px #000) blur(4px); }'
+                ].join('\n')
+            )
+        ).toEqual([
+            'forbidden filter declaration: blur(12px)',
+            'forbidden filter declaration: brightness(0.6)',
+            'forbidden filter declaration: drop-shadow(0 2px 6px #000) blur(4px)'
+        ]);
+
+        expect(
+            findBoxShadowBlurViolations(
+                [
+                    '.ok { box-shadow: 0 10px 24px rgb(0 0 0 / 68%); }',
+                    '.okSpread { box-shadow: 0 0 0 32px var(--tn-accent-glow); }',
+                    '.okMulti { box-shadow: 0 0 0 3px var(--tn-accent-glow), 0 12px 24px rgba(0, 0, 0, 0.7); }',
+                    '.badSingle { box-shadow: 0 10px 25px rgb(0 0 0 / 70%); }',
+                    '.badMulti { box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5), inset 0 8px 36px rgba(0, 0, 0, 0.8); }'
+                ].join('\n'),
+                MAX_CASTOS_BOX_SHADOW_BLUR_PX
+            )
+        ).toEqual([
+            "box-shadow blur '25px' exceeds 24px in '0 10px 25px rgb(0 0 0 / 70%)'",
+            "box-shadow blur '36px' exceeds 24px in 'inset 0 8px 36px rgba(0, 0, 0, 0.8)'"
+        ]);
+
+        const receiverCss = fs.readFileSync(
+            path.join(REPO_ROOT, 'src', 'css', 'receiver.css'),
+            'utf8'
+        );
+
+        expect(findForbiddenFilterBlurOrBrightness(receiverCss)).toEqual([]);
+        expect(
+            findBoxShadowBlurViolations(
+                receiverCss,
+                MAX_CASTOS_BOX_SHADOW_BLUR_PX
+            )
+        ).toEqual([]);
+    });
+});
+
+describe('TinkerNorth Architecture Contract — CI & Supply-Chain Hardening', () => {
+    test('.github/workflows/codeql.yml analyzes javascript-typescript, python, and actions', () => {
+        const codeqlYml = fs.readFileSync(
+            path.join(REPO_ROOT, '.github', 'workflows', 'codeql.yml'),
+            'utf8'
+        );
+        const requiredLanguages = [
+            'javascript-typescript',
+            'python',
+            'actions'
+        ] as const;
+
+        for (const lang of requiredLanguages) {
+            expect(codeqlYml).toMatch(
+                new RegExp(`^\\s*-\\s*['"]?${lang}['"]?\\s*$`, 'm')
+            );
+        }
+    });
+
+    test('.github/dependabot.yml specifies cooldown for both npm and github-actions', () => {
+        const dependabotYml = fs.readFileSync(
+            path.join(REPO_ROOT, '.github', 'dependabot.yml'),
+            'utf8'
+        );
+        const sections = dependabotYml.split(
+            /^\s*-\s+package-ecosystem\s*:\s*/m
+        );
+        const ecosystemBlocks = new Map<string, string>();
+
+        for (const section of sections.slice(1)) {
+            const ecoMatch = /^['"]?([a-z0-9-]+)['"]?/i.exec(section.trim());
+            const ecoName = ecoMatch?.[1];
+
+            if (ecoName !== undefined) {
+                ecosystemBlocks.set(ecoName, section);
+            }
+        }
+
+        for (const ecosystem of ['npm', 'github-actions'] as const) {
+            const block = ecosystemBlocks.get(ecosystem);
+
+            expect(block).toBeDefined();
+            expect(block ?? '').toMatch(/^\s+cooldown\s*:/m);
+            expect(block ?? '').toMatch(/^\s+default-days\s*:\s*[1-9]\d*/m);
+        }
+    });
+
+    test('.github/workflows/ci.yml runs shellcheck, ruff, and mypy', () => {
+        const ciYml = fs.readFileSync(
+            path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'),
+            'utf8'
+        );
+        const activeLines = ciYml
+            .split(/\r?\n/)
+            .filter((line) => !line.trimStart().startsWith('#'))
+            .join('\n');
+
+        expect(activeLines).toMatch(/\bshellcheck\b/);
+        expect(activeLines).toMatch(/\bruff\s+check\b/);
+        expect(activeLines).toMatch(/\bruff\s+format\s+--check\b/);
+        expect(activeLines).toMatch(/\bmypy\b/);
     });
 });
 

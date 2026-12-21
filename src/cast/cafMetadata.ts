@@ -1,9 +1,10 @@
+import { parseRepeatModeValue } from '../domain/commandParsing';
 import {
     isRecord,
     readFiniteNumber,
     readNonEmptyString
 } from '../domain/guards';
-import type { JellyfinItem, RepeatMode } from '../domain/jellyfinTypes';
+import type { JellyfinItem } from '../domain/jellyfinTypes';
 import type {
     MediaLoadSpec,
     MediaMetadataSpec,
@@ -12,7 +13,7 @@ import type {
 import { classifyServerAddress } from '../domain/networkDiagnostics';
 import { parseReceiverPreferences } from '../domain/preferences';
 import type { JellyfinAuthContext } from '../domain/serverUrl';
-import type { SubtitleEdgeType } from '../domain/subtitles';
+import type { SubtitleEdgeType, TextTrackStyleSpec } from '../domain/subtitles';
 import type { CastBufferProfile, CastQueueSyncItem } from './types';
 
 export interface SystemVolumeSnapshot {
@@ -294,6 +295,28 @@ export function toCafEdgeType(
 }
 
 /**
+ * Build a CAF TextTrackStyle instance from a pure subtitle styling specification.
+ * @param styleSpec - Pure subtitle styling specification.
+ * @returns Populated CAF TextTrackStyle instance.
+ */
+export function buildCafTextTrackStyle(
+    styleSpec: TextTrackStyleSpec
+): framework.messages.TextTrackStyle {
+    const style = new cast.framework.messages.TextTrackStyle();
+
+    style.backgroundColor = styleSpec.backgroundColor;
+    style.edgeColor = styleSpec.edgeColor;
+    style.edgeType = toCafEdgeType(styleSpec.edgeType);
+    style.fontFamily = styleSpec.fontFamily;
+    style.fontScale = styleSpec.fontScale;
+    style.foregroundColor = styleSpec.foregroundColor;
+    style.windowColor = styleSpec.windowColor;
+    style.windowType = cast.framework.messages.TextTrackWindowType.NONE;
+
+    return style;
+}
+
+/**
  * Read a playSessionId string safely from CAF MediaInformation.customData.
  * @param mediaInfo - Active CAF MediaInformation, if any.
  * @returns playSessionId string or null.
@@ -309,23 +332,6 @@ export function readPlaySessionId(
         if (typeof value === 'string' && value.length > 0) {
             return value;
         }
-    }
-
-    return null;
-}
-
-/**
- * Validate a RepeatMode string from transferred session state.
- * @param value - Candidate RepeatMode value.
- * @returns Valid RepeatMode or null.
- */
-function parseTransferRepeatMode(value: unknown): RepeatMode | null {
-    if (
-        value === 'RepeatAll' ||
-        value === 'RepeatNone' ||
-        value === 'RepeatOne'
-    ) {
-        return value;
     }
 
     return null;
@@ -384,7 +390,7 @@ export function parseSessionTransferState(
     const rawPreferences = value['preferences'];
     const currentIndex = readFiniteNumber(value['currentIndex']);
     const playbackRate = readFiniteNumber(value['playbackRate']);
-    const repeatMode = parseTransferRepeatMode(value['repeatMode']);
+    const repeatMode = parseRepeatModeValue(value['repeatMode']);
     const startPositionTicks = readFiniteNumber(value['startPositionTicks']);
 
     if (

@@ -50,11 +50,13 @@ Every tagged GitHub Release publishes **two** CycloneDX Software Bill of Materia
 
 ### CI and Supply-Chain Security Tooling
 
-| Tool / Action                      | Role                                                          | License                            |
-| ---------------------------------- | ------------------------------------------------------------- | ---------------------------------- |
-| `PyYAML`                           | YAML parsing for `.security/allowlist.yaml` expiry checks     | MIT                                |
-| `OSV-Scanner`                      | Dependency vulnerability scanning against `package-lock.json` | Apache-2.0                         |
-| `Gitleaks`                         | Full git history secret scanning                              | MIT                                |
-| `CodeQL` (`github/codeql-action`)  | Semantic static security analysis (`javascript-typescript`)   | GitHub CodeQL Terms and Conditions |
-| `actions/dependency-review-action` | Blocks pull requests introducing high-severity CVEs           | MIT                                |
-| `actions/attest-build-provenance`  | Signed SLSA Build L2+ provenance attestations for releases    | MIT                                |
+| Tool / Action                      | Role                                                                             | License                            |
+| ---------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------- |
+| `PyYAML`                           | YAML parsing for `.security/allowlist.yaml` expiry checks                        | MIT                                |
+| `ruff`                             | Python linting and formatting for repository verification scripts                | MIT                                |
+| `mypy`                             | Strict static type checking for repository verification scripts                  | MIT                                |
+| `OSV-Scanner`                      | Dependency vulnerability scanning against `package-lock.json`                    | Apache-2.0                         |
+| `Gitleaks`                         | Full git history secret scanning                                                 | MIT                                |
+| `CodeQL` (`github/codeql-action`)  | Semantic static security analysis (`javascript-typescript`, `python`, `actions`) | GitHub CodeQL Terms and Conditions |
+| `actions/dependency-review-action` | Blocks pull requests introducing high-severity CVEs                              | MIT                                |
+| `actions/attest-build-provenance`  | Signed SLSA Build L2+ provenance attestations for releases                       | MIT                                |

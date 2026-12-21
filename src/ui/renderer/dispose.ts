@@ -316,8 +316,6 @@ function resetOverlaysAndStatsDom(elements: RendererElements): void {
     setElementVisible(elements.mediaBadges, false);
     elements.segmentToast.textContent = '';
     setElementVisible(elements.segmentToast, false);
-    elements.errorToast.textContent = '';
-    setElementVisible(elements.errorToast, false);
 
     elements.trickplayPreview.style.backgroundImage = '';
     elements.trickplayPreview.style.backgroundPosition = '';

@@ -32,6 +32,7 @@
 }
 
 body {
+    --tn-frost: var(--tn-accent);
     --tn-text-xs: calc(clamp(11px, 0.92vw, 18px) * var(--tn-ui-scale));
     --tn-text-sm: calc(clamp(13px, 1.08vw, 21px) * var(--tn-ui-scale));
     --tn-text-md: calc(clamp(15px, 1.28vw, 25px) * var(--tn-ui-scale));
@@ -44,32 +45,7 @@ body {
     --tn-shelf-card-w: calc(clamp(158px, 15vw, 268px) * var(--tn-ui-scale));
 }
 
-/* TV Color Theme Presets */
-
-body[data-theme='nord'] {
-    --tn-bg-deep: #090c12;
-    --tn-bg-0: #0c1017;
-    --tn-bg-1: #131924;
-    --tn-bg-2: #1b2230;
-    --tn-surface: rgb(14 19 29 / 92%);
-    --tn-surface-solid: #111723;
-    --tn-surface-pill: rgb(19 34 52 / 88%);
-    --tn-border: rgb(136 192 208 / 28%);
-    --tn-border-strong: rgb(136 192 208 / 54%);
-    --tn-text: #eceff4;
-    --tn-text-secondary: rgb(216 222 233 / 86%);
-    --tn-text-muted: rgb(216 222 233 / 62%);
-    --tn-accent: #88c0d0;
-    --tn-frost: var(--tn-accent);
-    --tn-frost-hi: #8fbcbb;
-    --tn-frost-mid: #81a1c1;
-    --tn-frost-deep: #5e81ac;
-    --tn-progress-start: #5e81ac;
-    --tn-progress-end: #88c0d0;
-    --tn-accent-glow: rgb(136 192 208 / 45%);
-    --tn-jf-violet: #aa5cc3;
-    --tn-jf-cyan: #00a4dc;
-}
+/* TV Color Theme Presets (Nord Polar defaults inherit from :root) */
 
 body[data-theme='jellyfin'] {
     --tn-bg-deep: #09090f;
@@ -85,15 +61,12 @@ body[data-theme='jellyfin'] {
     --tn-text-secondary: rgb(224 228 242 / 86%);
     --tn-text-muted: rgb(196 202 224 / 64%);
     --tn-accent: #00a4dc;
-    --tn-frost: var(--tn-accent);
     --tn-frost-hi: #38c0f0;
     --tn-frost-mid: #aa5cc3;
     --tn-frost-deep: #7a3e96;
     --tn-progress-start: #aa5cc3;
     --tn-progress-end: #00a4dc;
     --tn-accent-glow: rgb(0 164 220 / 48%);
-    --tn-jf-violet: #aa5cc3;
-    --tn-jf-cyan: #00a4dc;
 }
 
 body[data-theme='cinema'] {
@@ -110,7 +83,6 @@ body[data-theme='cinema'] {
     --tn-text-secondary: rgb(238 226 212 / 86%);
     --tn-text-muted: rgb(224 206 188 / 64%);
     --tn-accent: #ebcb8b;
-    --tn-frost: var(--tn-accent);
     --tn-frost-hi: #f2d9a0;
     --tn-frost-mid: #d08770;
     --tn-frost-deep: #a6624d;
@@ -132,13 +104,6 @@ body[data-theme='oled'] {
     --tn-text: #f4f7fb;
     --tn-text-secondary: rgb(224 232 242 / 88%);
     --tn-text-muted: rgb(192 204 220 / 64%);
-    --tn-accent: #88c0d0;
-    --tn-frost: var(--tn-accent);
-    --tn-frost-hi: #8fbcbb;
-    --tn-frost-mid: #81a1c1;
-    --tn-frost-deep: #5e81ac;
-    --tn-progress-start: #5e81ac;
-    --tn-progress-end: #88c0d0;
     --tn-accent-glow: rgb(136 192 208 / 40%);
 }
 
@@ -146,10 +111,6 @@ body[data-theme='oled'] {
 
 body[data-scale='compact'] {
     --tn-ui-scale: 0.88;
-}
-
-body[data-scale='standard'] {
-    --tn-ui-scale: 1;
 }
 
 body[data-scale='large'] {
@@ -203,7 +164,7 @@ body.is-shutting-down::after {
     display: none !important;
 }
 
-.tn-svg-defs {
+.svg-defs {
     position: absolute;
     width: 0;
     height: 0;
@@ -1149,7 +1110,7 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     cursor: pointer;
     display: flex;
     flex-direction: column;
-    box-shadow: 0 10px 26px rgb(0 0 0 / 54%);
+    box-shadow: 0 8px 20px rgb(0 0 0 / 54%);
     transition:
         transform 180ms var(--tn-ease-out),
         border-color 180ms ease-out,
@@ -1163,7 +1124,7 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     transform: translateY(-3px);
     box-shadow:
         0 0 0 3px var(--tn-accent-glow),
-        0 14px 32px rgb(0 0 0 / 68%);
+        0 10px 24px rgb(0 0 0 / 68%);
 }
 
 .browseCardMedia {
@@ -1650,7 +1611,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     background-size: cover;
     background-repeat: no-repeat;
     box-shadow:
-        0 20px 50px rgb(0 0 0 / 76%),
+        0 10px 24px rgb(0 0 0 / 74%),
         0 0 0 1px rgb(136 192 208 / 36%);
 }
 
@@ -1881,7 +1842,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     justify-content: center;
     background: linear-gradient(155deg, #1b2230 0%, #0d111a 100%);
     border: 1px solid rgb(136 192 208 / 28%);
-    box-shadow: 0 20px 50px rgb(0 0 0 / 68%);
+    box-shadow: 0 10px 24px rgb(0 0 0 / 68%);
 }
 
 .detailsSkeletonMeta {
@@ -1953,13 +1914,12 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
 .musicBackdrop,
 .audiobookBackdrop {
     position: absolute;
-    inset: -36px;
+    inset: 0;
     background-color: var(--tn-bg-0);
     background-position: center;
     background-size: cover;
     background-repeat: no-repeat;
-    filter: blur(20px) brightness(0.36) saturate(1.2);
-    transform: scale(1.08) translateZ(0);
+    opacity: 0.34;
 }
 
 .musicBackdrop {
@@ -1968,25 +1928,27 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
 }
 
 .musicBackdrop.backdropActive {
-    opacity: 1;
+    opacity: 0.34;
 }
 
-.musicVignette {
+.musicVignette,
+#photo-stage::after {
     position: absolute;
     inset: 0;
     z-index: 1;
+    pointer-events: none;
     background:
         linear-gradient(
             to bottom,
-            rgb(11 15 22 / 62%) 0%,
-            rgb(15 19 27 / 12%) 48%,
-            rgb(11 15 22 / 68%) 100%
+            rgb(11 15 22 / 72%) 0%,
+            rgb(15 19 27 / 30%) 48%,
+            rgb(11 15 22 / 76%) 100%
         ),
         linear-gradient(
             to right,
-            rgb(11 15 22 / 54%) 0%,
-            rgb(15 19 27 / 10%) 50%,
-            rgb(11 15 22 / 54%) 100%
+            rgb(11 15 22 / 64%) 0%,
+            rgb(15 19 27 / 22%) 50%,
+            rgb(11 15 22 / 64%) 100%
         );
 }
 
@@ -2000,12 +1962,12 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     gap: clamp(32px, 5vw, 88px);
     height: 100%;
     padding: 7vh 7vw;
-    transition: filter 900ms ease-in-out;
+    transition: opacity 900ms ease-in-out;
 }
 
 .musicContent.is-dimmed,
 .audiobookContent.is-dimmed {
-    filter: brightness(0.55);
+    opacity: 0.55;
 }
 
 .musicCoverWrap,
@@ -2018,7 +1980,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     overflow: hidden;
     background: linear-gradient(155deg, #1b2230 0%, #0d111a 100%);
     border: 1px solid var(--tn-border);
-    box-shadow: 0 26px 68px rgb(0 0 0 / 64%);
+    box-shadow: 0 12px 24px rgb(0 0 0 / 64%);
     transition:
         opacity 300ms ease-out,
         transform 300ms ease-out;
@@ -2067,7 +2029,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     background: rgb(14 19 29 / 84%);
     border: 1px solid rgb(136 192 208 / 48%);
     color: var(--tn-text);
-    box-shadow: 0 12px 32px rgb(0 0 0 / 65%);
+    box-shadow: 0 8px 20px rgb(0 0 0 / 65%);
 }
 
 .audioPauseBadge svg {
@@ -2506,21 +2468,23 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
         visibility 0s linear 450ms;
 }
 
+#photo-stage::after {
+    content: '';
+}
+
 .photoBgLayer {
     position: absolute;
-    inset: -36px;
+    inset: 0;
     z-index: 1;
     background-position: center;
     background-size: cover;
     background-repeat: no-repeat;
-    filter: blur(20px) brightness(0.32) saturate(1.15);
-    transform: scale(1.08) translateZ(0);
     opacity: 0;
     transition: opacity 900ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .photoBgLayer.photoActive {
-    opacity: 1;
+    opacity: 0.34;
 }
 
 .photoFgLayer {
@@ -2561,7 +2525,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 14px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    box-shadow: 0 12px 32px rgb(0 0 0 / 52%);
+    box-shadow: 0 8px 20px rgb(0 0 0 / 52%);
 }
 
 .photoCaptionLeft {
@@ -2677,7 +2641,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 20px;
     background: var(--tn-surface);
     border: 1px solid rgb(180 142 173 / 46%);
-    box-shadow: 0 24px 64px rgb(0 0 0 / 68%);
+    box-shadow: 0 12px 24px rgb(0 0 0 / 68%);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -2787,7 +2751,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 20px;
     background: var(--tn-surface);
     border: 1px solid rgb(191 97 106 / 44%);
-    box-shadow: 0 24px 64px rgb(0 0 0 / 68%);
+    box-shadow: 0 12px 24px rgb(0 0 0 / 68%);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -3020,7 +2984,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     background: var(--tn-surface);
     border: 2px solid var(--tn-border-strong);
     color: var(--tn-frost);
-    box-shadow: 0 16px 40px rgb(0 0 0 / 62%);
+    box-shadow: 0 10px 24px rgb(0 0 0 / 62%);
     pointer-events: none;
     transition: opacity 320ms var(--tn-ease-out);
 }
@@ -3242,7 +3206,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 9999px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    box-shadow: 0 12px 32px rgb(0 0 0 / 56%);
+    box-shadow: 0 8px 20px rgb(0 0 0 / 56%);
     pointer-events: auto;
 }
 
@@ -3350,7 +3314,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 16px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    box-shadow: 0 14px 36px rgb(0 0 0 / 56%);
+    box-shadow: 0 10px 24px rgb(0 0 0 / 56%);
 }
 
 .pauseHud.is-minimal .pauseTitle {
@@ -3398,7 +3362,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 16px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    box-shadow: 0 18px 44px rgb(0 0 0 / 64%);
+    box-shadow: 0 10px 24px rgb(0 0 0 / 64%);
 }
 
 .liveTvLogoWrap {
@@ -3748,7 +3712,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     font-size: clamp(12px, 0.98vw, 19px);
     line-height: 1.5;
     white-space: pre-line;
-    box-shadow: 0 14px 36px rgb(0 0 0 / 56%);
+    box-shadow: 0 10px 24px rgb(0 0 0 / 56%);
     animation: oled-pixel-orbit 180s linear infinite;
 }
 
@@ -3942,7 +3906,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     color: var(--tn-text);
     font-size: var(--tn-text-sm);
     font-weight: 500;
-    box-shadow: 0 12px 34px rgb(0 0 0 / 56%);
+    box-shadow: 0 8px 20px rgb(0 0 0 / 56%);
     animation: osd-drop-in 200ms var(--tn-ease-out);
 }
 
@@ -4071,32 +4035,11 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     color: var(--tn-text);
     font-size: clamp(15px, 1.25vw, 25px);
     font-weight: 600;
-    box-shadow: 0 12px 32px rgb(0 0 0 / 52%);
+    box-shadow: 0 8px 20px rgb(0 0 0 / 52%);
     opacity: 1;
     visibility: visible;
     pointer-events: none;
     animation: card-rise-in 260ms var(--tn-ease-out);
-}
-
-.errorToast {
-    position: fixed;
-    top: var(--tn-safe-y);
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 45;
-    max-width: 72vw;
-    padding: 12px 22px;
-    border-radius: 14px;
-    background: rgb(24 16 20 / 92%);
-    border: 1px solid rgb(191 97 106 / 58%);
-    color: #f4d5d8;
-    font-size: clamp(15px, 1.25vw, 25px);
-    font-weight: 500;
-    text-align: center;
-    box-shadow: 0 14px 36px rgb(0 0 0 / 58%);
-    opacity: 1;
-    visibility: visible;
-    pointer-events: none;
 }
 
 .trickplayPreview {
@@ -4109,7 +4052,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     background-repeat: no-repeat;
     border: 2px solid var(--tn-border-strong);
     border-radius: 12px;
-    box-shadow: 0 20px 48px rgb(0 0 0 / 74%);
+    box-shadow: 0 10px 24px rgb(0 0 0 / 74%);
     overflow: hidden;
     opacity: 1;
     visibility: visible;
@@ -4168,7 +4111,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 14px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    box-shadow: 0 20px 52px rgb(0 0 0 / 68%);
+    box-shadow: 0 10px 24px rgb(0 0 0 / 68%);
     opacity: 1;
     visibility: visible;
     pointer-events: none;
@@ -4476,14 +4419,6 @@ body.is-lite .tn-lockup-centered::before {
     opacity: 0.72;
 }
 
-body.is-lite .musicBackdrop,
-body.is-lite .audiobookBackdrop,
-body.is-lite .photoBgLayer {
-    inset: 0;
-    filter: brightness(0.28);
-    transform: none;
-}
-
 body.is-lite .photoFgLayer {
     filter: none;
 }
@@ -4533,7 +4468,7 @@ body.is-dpad .upNextOverlay {
     border-color: var(--tn-frost);
     box-shadow:
         0 0 0 2px var(--tn-accent-glow),
-        0 18px 46px rgb(0 0 0 / 68%);
+        0 10px 24px rgb(0 0 0 / 68%);
 }
 
 /* =========================================================================

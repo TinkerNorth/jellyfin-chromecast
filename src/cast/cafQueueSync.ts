@@ -1,5 +1,6 @@
 import { isRecord } from '../domain/guards';
 import { buildCafQueueItem } from './cafMetadata';
+import { tryCafCall, tryCafRead } from './cafSdkBoundary';
 import type { CastQueueSyncItem } from './types';
 
 interface PendingQueueSync {
@@ -8,25 +9,34 @@ interface PendingQueueSync {
 }
 
 /**
- * Normalize an optionally nullable CAF QueueManager return value to QueueManager or null.
- * @param queueManager - QueueManager instance returned by PlayerManager.getQueueManager().
- * @returns QueueManager instance, or null when unavailable at runtime.
+ * Safely read CAF's QueueManager instance from PlayerManager.
+ * @param playerManager - Active CAF PlayerManager instance.
+ * @returns QueueManager instance, or null when unavailable or throwing.
  */
-function normalizeQueueManager(
-    queueManager: framework.QueueManager | null | undefined
+function readQueueManager(
+    playerManager: framework.PlayerManager
 ): framework.QueueManager | null {
-    return queueManager ?? null;
+    const result = tryCafRead(() => playerManager.getQueueManager());
+
+    return result.ok ? (result.value ?? null) : null;
 }
 
 /**
  * Safely read all numeric queue item IDs from CAF's QueueManager.
  * @param queueManager - Active CAF QueueManager instance.
- * @returns Numeric queue item IDs currently present in CAF.
+ * @returns Numeric queue item IDs currently present in CAF, or null when CAF throws.
  */
-function readQueueItemIds(queueManager: framework.QueueManager): number[] {
-    const rawItems: unknown = queueManager.getItems();
-    const existingItems: readonly unknown[] = Array.isArray(rawItems)
-        ? rawItems
+function readQueueItemIds(
+    queueManager: framework.QueueManager
+): number[] | null {
+    const rawResult = tryCafRead((): unknown => queueManager.getItems());
+
+    if (!rawResult.ok) {
+        return null;
+    }
+
+    const existingItems: readonly unknown[] = Array.isArray(rawResult.value)
+        ? rawResult.value
         : [];
     const ids: number[] = [];
 
@@ -37,6 +47,23 @@ function readQueueItemIds(queueManager: framework.QueueManager): number[] {
     }
 
     return ids;
+}
+
+/**
+ * Safely read the active queue item ID from CAF's QueueManager.
+ * @param queueManager - Active CAF QueueManager instance.
+ * @returns Active numeric itemId, undefined when absent, or null when CAF throws.
+ */
+function readCurrentQueueItemId(
+    queueManager: framework.QueueManager
+): number | null | undefined {
+    const result = tryCafRead(() => queueManager.getCurrentItem());
+
+    if (!result.ok) {
+        return null;
+    }
+
+    return result.value?.itemId;
 }
 
 /**
@@ -76,27 +103,32 @@ export class CafQueueSyncController {
      * @param removeCurrent - When true, also remove the current queue item.
      */
     public clearPlaceholders(removeCurrent: boolean): void {
-        try {
-            const queueManager = normalizeQueueManager(
-                this.playerManager.getQueueManager()
-            );
+        const queueManager = readQueueManager(this.playerManager);
 
-            if (queueManager === null) {
-                return;
-            }
-
-            const currentItemId = removeCurrent
-                ? undefined
-                : queueManager.getCurrentItem()?.itemId;
-            const removableIds = readQueueItemIds(queueManager).filter(
-                (id) => id !== currentItemId
-            );
-
-            if (removableIds.length > 0) {
-                queueManager.removeItems(removableIds);
-            }
-        } catch {
+        if (queueManager === null) {
             return;
+        }
+
+        const currentItemId = removeCurrent
+            ? undefined
+            : readCurrentQueueItemId(queueManager);
+
+        if (currentItemId === null) {
+            return;
+        }
+
+        const existingIds = readQueueItemIds(queueManager);
+
+        if (existingIds === null) {
+            return;
+        }
+
+        const removableIds = existingIds.filter((id) => id !== currentItemId);
+
+        if (removableIds.length > 0) {
+            tryCafCall(() => {
+                queueManager.removeItems(removableIds);
+            });
         }
     }
 
@@ -111,53 +143,61 @@ export class CafQueueSyncController {
         items: readonly CastQueueSyncItem[],
         currentIndex: number
     ): boolean {
-        try {
-            if (items.length === 0) {
-                this.pendingQueueSync = null;
-
-                if (!this.loadInFlight) {
-                    this.clearPlaceholders(true);
-                }
-
-                return !this.loadInFlight;
-            }
-
-            if (this.loadInFlight) {
-                this.pendingQueueSync = { currentIndex, items };
-
-                return false;
-            }
-
-            const queueManager = normalizeQueueManager(
-                this.playerManager.getQueueManager()
-            );
-
-            if (queueManager === null) {
-                return false;
-            }
-
-            const existingIds = readQueueItemIds(queueManager);
-            const currentItemId = queueManager.getCurrentItem()?.itemId;
-
-            if (typeof currentItemId !== 'number') {
-                this.pendingQueueSync = { currentIndex, items };
-
-                return false;
-            }
-
-            this.replaceSurroundingItems(
-                queueManager,
-                existingIds,
-                currentItemId,
-                items,
-                currentIndex
-            );
+        if (items.length === 0) {
             this.pendingQueueSync = null;
 
-            return true;
-        } catch {
+            if (!this.loadInFlight) {
+                this.clearPlaceholders(true);
+            }
+
+            return !this.loadInFlight;
+        }
+
+        if (this.loadInFlight) {
+            this.pendingQueueSync = { currentIndex, items };
+
             return false;
         }
+
+        const queueManager = readQueueManager(this.playerManager);
+
+        if (queueManager === null) {
+            return false;
+        }
+
+        const existingIds = readQueueItemIds(queueManager);
+
+        if (existingIds === null) {
+            return false;
+        }
+
+        const currentItemId = readCurrentQueueItemId(queueManager);
+
+        if (currentItemId === null) {
+            return false;
+        }
+
+        if (typeof currentItemId !== 'number') {
+            this.pendingQueueSync = { currentIndex, items };
+
+            return false;
+        }
+
+        const synced = this.replaceSurroundingItems(
+            queueManager,
+            existingIds,
+            currentItemId,
+            items,
+            currentIndex
+        );
+
+        if (!synced) {
+            return false;
+        }
+
+        this.pendingQueueSync = null;
+
+        return true;
     }
 
     /**
@@ -180,6 +220,7 @@ export class CafQueueSyncController {
      * @param currentItemId - Active CAF queue item ID to preserve.
      * @param items - Ordered Jellyfin queue items.
      * @param currentIndex - Zero-based active item index.
+     * @returns True when every required QueueManager mutation succeeded.
      */
     private replaceSurroundingItems(
         queueManager: framework.QueueManager,
@@ -187,14 +228,19 @@ export class CafQueueSyncController {
         currentItemId: number,
         items: readonly CastQueueSyncItem[],
         currentIndex: number
-    ): void {
+    ): boolean {
         const safeStartIndex = Number.isFinite(currentIndex)
             ? Math.max(0, Math.min(Math.trunc(currentIndex), items.length - 1))
             : 0;
         const removableIds = existingIds.filter((id) => id !== currentItemId);
 
-        if (removableIds.length > 0) {
-            queueManager.removeItems(removableIds);
+        if (
+            removableIds.length > 0 &&
+            !tryCafCall(() => {
+                queueManager.removeItems(removableIds);
+            })
+        ) {
+            return false;
         }
 
         const prevItems = items.slice(0, safeStartIndex).map(buildCafQueueItem);
@@ -202,12 +248,24 @@ export class CafQueueSyncController {
             .slice(safeStartIndex + 1)
             .map(buildCafQueueItem);
 
-        if (prevItems.length > 0) {
-            queueManager.insertItems(prevItems, currentItemId);
+        if (
+            prevItems.length > 0 &&
+            !tryCafCall(() => {
+                queueManager.insertItems(prevItems, currentItemId);
+            })
+        ) {
+            return false;
         }
 
-        if (nextItems.length > 0) {
-            queueManager.insertItems(nextItems);
+        if (
+            nextItems.length > 0 &&
+            !tryCafCall(() => {
+                queueManager.insertItems(nextItems);
+            })
+        ) {
+            return false;
         }
+
+        return true;
     }
 }

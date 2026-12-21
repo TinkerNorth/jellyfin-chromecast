@@ -113,12 +113,17 @@ function resolveStatsMethodBadgeClass(playMethod: string): string {
 }
 
 /**
- * Build a deterministic cache signature for a PlaybackStatsSummary snapshot.
+ * Build a deterministic cache signature for a PlaybackStatsSummary snapshot and locale.
  * @param stats - Active PlaybackStatsSummary.
+ * @param locale - Active SupportedLocale.
  * @returns Joined cache key string.
  */
-function serializeStatsSignature(stats: PlaybackStatsSummary): string {
+function serializeStatsSignature(
+    stats: PlaybackStatsSummary,
+    locale: SupportedLocale
+): string {
     return [
+        locale,
         stats.playMethod,
         stats.videoCodec,
         stats.hdrRange,
@@ -140,11 +145,13 @@ function serializeStatsSignature(stats: PlaybackStatsSummary): string {
  * @param doc - Target Document.
  * @param container - Target `#stats-body` container.
  * @param stats - Active PlaybackStatsSummary.
+ * @param locale - Active SupportedLocale.
  */
 function buildStatsCardDom(
     doc: Document,
     container: HTMLElement,
-    stats: PlaybackStatsSummary
+    stats: PlaybackStatsSummary,
+    locale: SupportedLocale
 ): void {
     const header = doc.createElement('div');
     const title = doc.createElement('span');
@@ -152,7 +159,7 @@ function buildStatsCardDom(
 
     header.className = 'statsHeader';
     title.className = 'statsTitle';
-    title.textContent = 'Playback Telemetry';
+    title.textContent = t('statsTitle', locale);
     methodBadge.className = resolveStatsMethodBadgeClass(stats.playMethod);
     methodBadge.textContent = stats.playMethod;
     header.append(title, methodBadge);
@@ -163,19 +170,26 @@ function buildStatsCardDom(
 
     const rows: (readonly [string, string, string])[] = [
         [
-            'Video',
+            t('statsLabelVideo', locale),
             `${stats.videoCodec} • ${stats.hdrRange} • ${stats.resolution}`,
             ''
         ],
-        ['Audio', `${stats.audioCodec} • ${stats.container}`, ''],
         [
-            'Bitrate',
-            `${stats.bitrateMbps} (Live: ${stats.liveBitrateMbps})`,
+            t('statsLabelAudio', locale),
+            `${stats.audioCodec} • ${stats.container}`,
             ''
         ],
-        ['TV Output', stats.tvOutput, ''],
         [
-            'Dropped',
+            t('statsLabelBitrate', locale),
+            t('statsBitrateValue', locale, {
+                bitrate: stats.bitrateMbps,
+                live: stats.liveBitrateMbps
+            }),
+            ''
+        ],
+        [t('statsLabelTvOutput', locale), stats.tvOutput, ''],
+        [
+            t('statsLabelDropped', locale),
             stats.droppedFrames,
             resolveMetricSeverityClass(
                 stats.droppedFrames,
@@ -184,16 +198,16 @@ function buildStatsCardDom(
             )
         ],
         [
-            'Stalls',
+            t('statsLabelStalls', locale),
             stats.stalls,
             resolveMetricSeverityClass(stats.stalls, STALLS_WARN, STALLS_DANGER)
         ],
-        ['Subtitle', stats.subtitle, '']
+        [t('statsLabelSubtitle', locale), stats.subtitle, '']
     ];
     const subtitleSync = stats.subtitleSync ?? '';
 
     if (subtitleSync.length > 0) {
-        rows.push(['Subtitle Sync', subtitleSync, '']);
+        rows.push([t('statsLabelSubtitleSync', locale), subtitleSync, '']);
     }
 
     for (const [labelText, valueText, severityClass] of rows) {
@@ -311,7 +325,7 @@ export function renderSyncPlayLobby(
 }
 
 /**
- * Project the structured recovery error screen and legacy fallback error toast.
+ * Project the structured recovery error screen.
  * @param ctx - RendererContext.
  * @param viewModel - Active ReceiverViewModel.
  */
@@ -319,17 +333,6 @@ export function renderErrorUi(
     ctx: RendererContext,
     viewModel: ReceiverViewModel
 ): void {
-    const errorToastText =
-        viewModel.mode !== 'error' ? (viewModel.errorBanner ?? '') : '';
-
-    setText(ctx, 'errorToast', ctx.elements.errorToast, errorToastText);
-    setVisible(
-        ctx,
-        'errorToastVisible',
-        ctx.elements.errorToast,
-        errorToastText.length > 0
-    );
-
     const { recoveryError } = viewModel;
 
     if (viewModel.mode !== 'error' || recoveryError === null) {
@@ -441,10 +444,18 @@ export function renderStatsOverlay(
     viewModel: ReceiverViewModel
 ): void {
     if (viewModel.stats !== null) {
-        const signature = serializeStatsSignature(viewModel.stats);
+        const signature = serializeStatsSignature(
+            viewModel.stats,
+            viewModel.locale
+        );
 
         if (ctx.cache.strings.get('statsSignature') !== signature) {
-            buildStatsCardDom(ctx.doc, ctx.elements.statsBody, viewModel.stats);
+            buildStatsCardDom(
+                ctx.doc,
+                ctx.elements.statsBody,
+                viewModel.stats,
+                viewModel.locale
+            );
             ctx.cache.strings.set('statsSignature', signature);
         }
 

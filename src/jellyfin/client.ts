@@ -544,42 +544,21 @@ export class JellyfinHttpClient implements JellyfinClient {
     };
 
     /**
-     * Fetch cinema intros for a feature item, falling back to the user-scoped endpoint on 404/405.
+     * Fetch cinema intros for a feature item, returning an empty list on 404/405.
      * @param itemId - Feature item identifier.
-     * @param userId - Optional Jellyfin user ID for fallback endpoint.
+     * @param _userId - Deprecated optional Jellyfin user ID preserved for caller compatibility.
      * @param signal - Optional AbortSignal.
      * @returns Validated JellyfinItemsResult.
      */
     public readonly getIntros = async (
         itemId: string,
-        userId?: string | null,
+        _userId?: string | null,
         signal?: AbortSignal
     ): Promise<JellyfinItemsResult> => {
-        const encodedItemId = encodeURIComponent(itemId);
-
         try {
             return await this.transport.requestValidatedJson(
                 'GET',
-                `Items/${encodedItemId}/Intros`,
-                decodeJellyfinItemsResult,
-                undefined,
-                signal,
-                this.transport.optionalRequestTimeoutMs
-            );
-        } catch (error: unknown) {
-            if (!isNotFoundOrMethodNotAllowed(error)) {
-                throw error;
-            }
-        }
-
-        if (userId === undefined || userId === null || userId.length === 0) {
-            return Object.freeze({ Items: Object.freeze([]) });
-        }
-
-        try {
-            return await this.transport.requestValidatedJson(
-                'GET',
-                `Users/${encodeURIComponent(userId)}/Items/${encodedItemId}/Intros`,
+                `Items/${encodeURIComponent(itemId)}/Intros`,
                 decodeJellyfinItemsResult,
                 undefined,
                 signal,

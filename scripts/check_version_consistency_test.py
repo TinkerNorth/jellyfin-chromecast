@@ -11,7 +11,6 @@ from unittest import mock
 
 import check_version_consistency as checker
 
-
 VALID_CHANGELOG = """# Changelog
 
 All notable changes to this project will be documented in this file.

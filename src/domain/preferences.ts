@@ -502,7 +502,7 @@ function assignSpecialOverrides(
  * @param raw - Raw preferences or device profile entry record.
  * @returns Validated partial preferences object.
  */
-function parsePartialPreferences(
+export function parsePartialPreferences(
     raw: Readonly<Record<string, unknown>>
 ): Partial<ReceiverPreferences> {
     const result: MutablePartialPreferences = {};

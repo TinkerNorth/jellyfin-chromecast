@@ -401,5 +401,45 @@ export default [
                 'cast'
             ]
         }
+    },
+    {
+        files: ['src/**/__tests__/**/*.ts', 'e2e/**/*.ts'],
+        rules: {
+            'max-lines': [
+                'error',
+                { max: 2500, skipBlankLines: true, skipComments: true }
+            ]
+        }
+    },
+    {
+        files: ['e2e/**/*.ts'],
+        rules: {
+            'no-restricted-syntax': [
+                'error',
+                {
+                    message:
+                        'Anonymous class expressions are forbidden; declare a named top-level class or function.',
+                    selector: 'ClassExpression'
+                },
+                {
+                    message:
+                        'Inner class declarations inside functions or callbacks are forbidden; move to top-level.',
+                    selector:
+                        ':matches(FunctionDeclaration, FunctionExpression, ArrowFunctionExpression, MethodDefinition) ClassDeclaration'
+                },
+                {
+                    message:
+                        'Anonymous function expressions are forbidden; use a named function declaration or arrow.',
+                    selector:
+                        ':not(MethodDefinition, Property[method=true]) > FunctionExpression:not([id])'
+                },
+                {
+                    message:
+                        'Use deterministic Playwright assertions (expect.poll, waitForFunction, toBeVisible) instead of waitForTimeout sleeps.',
+                    selector:
+                        'CallExpression[callee.property.name="waitForTimeout"]'
+                }
+            ]
+        }
     }
 ];

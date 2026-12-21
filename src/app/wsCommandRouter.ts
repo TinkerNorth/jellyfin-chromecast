@@ -1,14 +1,18 @@
 import type { CastRuntimePort } from '../cast/types';
 import {
+    parseRepeatModeValue,
+    parseSanitizedPreferencesPatch,
+    parseSleepTimerPayload,
+    parseSubtitleOffsetPayload
+} from '../domain/commandParsing';
+import {
     isRecord,
+    parseFiniteNumber,
     readFiniteNumber,
     readNonEmptyString
 } from '../domain/guards';
 import { getStreamByIndex, secondsToTicks } from '../domain/mediaSource';
-import {
-    parseDeviceProfiles,
-    type ReceiverPreferences
-} from '../domain/preferences';
+import type { ReceiverPreferences } from '../domain/preferences';
 import { computePositionTicks } from '../domain/reporting';
 import type {
     PlayOptions,
@@ -42,41 +46,14 @@ export interface WsCommandRouterDeps {
 }
 
 /**
- * Parse a finite numeric argument (number or trimmed numeric string) from an untrusted Jellyfin GeneralCommand payload.
- * @param raw - Candidate numeric argument value.
- * @returns Finite number or undefined.
- */
-function parseFiniteNumberArg(raw: unknown): number | undefined {
-    if (typeof raw === 'number') {
-        return Number.isFinite(raw) ? raw : undefined;
-    }
-
-    if (typeof raw !== 'string' || raw.trim().length === 0) {
-        return undefined;
-    }
-
-    const parsed = Number(raw);
-
-    return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-/**
  * Parse an integer argument (integer number or numeric string) from an untrusted Jellyfin GeneralCommand payload.
  * @param raw - Candidate numeric argument value.
  * @returns Truncated finite integer or undefined.
  */
 function parseIntegerArg(raw: unknown): number | undefined {
-    if (typeof raw === 'number') {
-        return Number.isInteger(raw) ? raw : undefined;
-    }
+    const parsed = parseFiniteNumber(raw);
 
-    if (typeof raw !== 'string' || raw.trim().length === 0) {
-        return undefined;
-    }
-
-    const parsed = Number(raw);
-
-    return Number.isFinite(parsed) ? Math.trunc(parsed) : undefined;
+    return parsed !== undefined ? Math.trunc(parsed) : undefined;
 }
 
 /**
@@ -101,14 +78,7 @@ function parsePreviewPreferencesPatch(
         }
     }
 
-    if (!isRecord(candidate)) {
-        return null;
-    }
-
-    return (
-        parseDeviceProfiles({ preview: candidate })['preview'] ??
-        Object.freeze({})
-    );
+    return parseSanitizedPreferencesPatch(candidate);
 }
 
 /**
@@ -390,23 +360,14 @@ export class WsCommandRouter {
 
     /**
      * Validate and dispatch a sleep timer update from direct GeneralCommand or SendString tunneling.
-     * @param rawMode - Candidate sleep timer mode ('off' | 'minutes' | 'end_of_item').
-     * @param rawMinutes - Optional numeric or numeric-string duration in minutes.
+     * @param payload - Candidate payload record containing mode and optional minutes fields.
      */
-    private dispatchSleepTimerCommand(
-        rawMode: unknown,
-        rawMinutes: unknown
-    ): void {
-        if (
-            rawMode === 'end_of_item' ||
-            rawMode === 'minutes' ||
-            rawMode === 'off'
-        ) {
-            const minutes = parseIntegerArg(rawMinutes);
+    private dispatchSleepTimerCommand(payload: unknown): void {
+        const parsed = parseSleepTimerPayload(payload);
 
+        if (parsed !== null) {
             this.deps.dispatch({
-                ...(minutes !== undefined ? { minutes } : {}),
-                mode: rawMode,
+                ...parsed,
                 type: 'SleepTimerRequested'
             });
         }
@@ -414,25 +375,17 @@ export class WsCommandRouter {
 
     /**
      * Validate and dispatch a subtitle timing offset update from direct GeneralCommand or SendString tunneling.
-     * @param rawOffsetMs - Optional absolute subtitle offset in milliseconds.
-     * @param rawDeltaMs - Optional relative subtitle offset delta in milliseconds.
+     * @param payload - Candidate payload record containing offsetMs and/or deltaMs fields.
      */
-    private dispatchSubtitleOffsetCommand(
-        rawOffsetMs: unknown,
-        rawDeltaMs: unknown
-    ): void {
-        const deltaMs = parseFiniteNumberArg(rawDeltaMs);
-        const offsetMs = parseFiniteNumberArg(rawOffsetMs);
+    private dispatchSubtitleOffsetCommand(payload: unknown): void {
+        const parsed = parseSubtitleOffsetPayload(payload);
 
-        if (deltaMs === undefined && offsetMs === undefined) {
-            return;
+        if (parsed !== null) {
+            this.deps.dispatch({
+                ...parsed,
+                type: 'SetSubtitleOffsetRequested'
+            });
         }
-
-        this.deps.dispatch({
-            ...(deltaMs !== undefined ? { deltaMs } : {}),
-            ...(offsetMs !== undefined ? { offsetMs } : {}),
-            type: 'SetSubtitleOffsetRequested'
-        });
     }
 
     /**
@@ -521,16 +474,10 @@ export class WsCommandRouter {
                 this.dispatchPreviewPreferencesCommand(parsed['patch']);
                 break;
             case 'SetSleepTimer':
-                this.dispatchSleepTimerCommand(
-                    parsed['mode'],
-                    parsed['minutes']
-                );
+                this.dispatchSleepTimerCommand(parsed);
                 break;
             case 'SetSubtitleOffset':
-                this.dispatchSubtitleOffsetCommand(
-                    parsed['offsetMs'],
-                    parsed['deltaMs']
-                );
+                this.dispatchSubtitleOffsetCommand(parsed);
                 break;
             default:
                 break;
@@ -559,9 +506,7 @@ export class WsCommandRouter {
      */
     private handleRepeatModeCommand(rawMode: unknown): void {
         const repeatMode: RepeatMode =
-            rawMode === 'RepeatAll' || rawMode === 'RepeatOne'
-                ? rawMode
-                : 'RepeatNone';
+            parseRepeatModeValue(rawMode) ?? 'RepeatNone';
 
         this.deps.dispatch({
             currentMediaTimeSec: this.deps.castRuntime.getCurrentTimeSec(),
@@ -603,13 +548,10 @@ export class WsCommandRouter {
                 this.handleRepeatModeCommand(args['RepeatMode']);
                 break;
             case 'SetSleepTimer':
-                this.dispatchSleepTimerCommand(args['mode'], args['minutes']);
+                this.dispatchSleepTimerCommand(args);
                 break;
             case 'SetSubtitleOffset':
-                this.dispatchSubtitleOffsetCommand(
-                    args['offsetMs'],
-                    args['deltaMs']
-                );
+                this.dispatchSubtitleOffsetCommand(args);
                 break;
             case 'PreviewPreferences':
                 this.dispatchPreviewPreferencesCommand(args['patch']);
@@ -758,7 +700,7 @@ export class WsCommandRouter {
 
         const targetGroupId = resolveTargetSyncPlayGroupId(
             data,
-            this.deps.getState().syncPlayGroupId
+            this.deps.getState().syncPlay.groupId
         );
 
         if (targetGroupId === null) {

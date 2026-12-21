@@ -179,7 +179,6 @@ function handleOverlayTimerExpired(
         return transition(
             {
                 ...state,
-                errorBanner: null,
                 networkRetryAttempt: 0,
                 overlayIntent: 'waiting',
                 pendingPlayOptions: null,

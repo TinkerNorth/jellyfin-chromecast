@@ -234,14 +234,18 @@ function resolvePauseHudBadges(
 /**
  * Resolve the secondary subtitle line displayed under the title in the pause HUD.
  * @param item - Active Jellyfin item.
+ * @param locale - Active SupportedLocale.
  * @returns Series name for episodes when present, else formatted misc info.
  */
-function resolvePauseSubtitle(item: JellyfinItem): string {
+function resolvePauseSubtitle(
+    item: JellyfinItem,
+    locale: SupportedLocale
+): string {
     const seriesName = item.SeriesName ?? '';
 
     return item.Type === 'Episode' && seriesName.length > 0
         ? seriesName
-        : formatMiscInfo(item);
+        : formatMiscInfo(item, locale);
 }
 
 /**
@@ -305,7 +309,7 @@ export function buildPauseHudViewModel(
         remainingLabel: formatRemainingTime(remainingSec, options.playbackRate),
         sleepTimerLabel: badges.sleepTimerLabel,
         style: options.pauseHudStyle ?? 'rich',
-        subtitle: resolvePauseSubtitle(item),
+        subtitle: resolvePauseSubtitle(item, locale),
         subtitleOffsetLabel: badges.subtitleOffsetLabel,
         title: formatDisplayName(item),
         transcodeReasonLabel: badges.transcodeReasonLabel

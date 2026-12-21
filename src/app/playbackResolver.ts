@@ -362,10 +362,21 @@ export class AdaptiveBitrateResolver implements BitrateResolver {
         currentGeneration: number
     ): Promise<number> {
         try {
-            const measured = await client.detectBitrate(
-                undefined,
-                maxDefaultBitrate
-            );
+            let measured: number;
+
+            try {
+                measured = await client.detectBitrate(
+                    undefined,
+                    maxDefaultBitrate
+                );
+            } catch {
+                if (this.probeGeneration === currentGeneration) {
+                    this.failedProbeAtMs = this.nowMs();
+                    this.failedServerAddress = serverAddress;
+                }
+
+                return maxDefaultBitrate;
+            }
 
             if (this.probeGeneration === currentGeneration) {
                 this.cachedBitrate = measured;
@@ -376,13 +387,6 @@ export class AdaptiveBitrateResolver implements BitrateResolver {
             }
 
             return Math.min(measured, maxDefaultBitrate);
-        } catch {
-            if (this.probeGeneration === currentGeneration) {
-                this.failedProbeAtMs = this.nowMs();
-                this.failedServerAddress = serverAddress;
-            }
-
-            return maxDefaultBitrate;
         } finally {
             if (this.probeGeneration === currentGeneration) {
                 this.pendingProbe = null;

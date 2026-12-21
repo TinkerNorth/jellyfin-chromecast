@@ -1,4 +1,5 @@
 import { isRecord, readTrimmedString } from '../../domain/guards';
+import type { SupportedLocale } from '../../domain/i18n';
 import {
     DEVICE_PROFILES_PREF_KEY,
     RECEIVER_PREFERENCES_CLIENT,
@@ -12,7 +13,7 @@ import {
     formatRemoteSessionSummary,
     type ReachabilityLevel
 } from '../../domain/settingsDiagnostics';
-import type { SettingsMessageKey } from '../../domain/settingsI18n';
+import { ts, type SettingsMessageKey } from '../../domain/settingsI18n';
 import type {
     DisplayPreferencesDto,
     JellyfinSessionSummary,
@@ -47,17 +48,6 @@ export const BLOCKED_PROFILE_KEYS: ReadonlySet<string> = new Set([
     'constructor',
     'prototype'
 ]);
-
-export const INVALID_ACCENT_HEX_ERROR_MESSAGE =
-    'Enter a valid 6-digit hex accent color (for example, #88C0D0) or leave blank for Theme Default.';
-export const INVALID_BITRATE_ERROR_MESSAGE =
-    'Enter a positive custom bitrate cap between 0.5 and 500 Mbps (for example, 25).';
-export const MIXED_CONTENT_ERROR_MESSAGE =
-    'This HTTPS page cannot connect to an http:// server due to browser mixed-content rules. Use the Jellyfin Web Console snippet below or switch your server to HTTPS.';
-export const TIMEOUT_ERROR_MESSAGE =
-    'Timed out contacting the Jellyfin server. Check the URL and network access.';
-export const UNREACHABLE_ERROR_MESSAGE =
-    'Unable to reach the Jellyfin server. Verify the URL, network access, and HTTPS/CORS configuration.';
 
 export const PRESET_BITRATE_VALUES: ReadonlySet<string> = new Set([
     '',
@@ -366,11 +356,13 @@ function pickNullableNumber(
  * Convert a validated JellyfinSessionSummary entry into a frozen ActiveRemoteSession.
  * @param entry - Raw JellyfinSessionSummary from JellyfinClient.
  * @param id - Validated trimmed session ID.
+ * @param locale - Target SupportedLocale for session summary formatting.
  * @returns Frozen ActiveRemoteSession record.
  */
 function toActiveRemoteSession(
     entry: JellyfinSessionSummary,
-    id: string
+    id: string,
+    locale: SupportedLocale
 ): ActiveRemoteSession {
     return Object.freeze({
         audioStreamIndex: pickNullableNumber(
@@ -392,7 +384,7 @@ function toActiveRemoteSession(
             entry.PlayState?.SubtitleStreamIndex
         ),
         subtitleStreams: entry.subtitleStreams ?? EMPTY_TRACK_OPTIONS,
-        summary: formatRemoteSessionSummary(entry),
+        summary: formatRemoteSessionSummary(entry, locale),
         supportsRemoteControl: entry.SupportsRemoteControl !== false
     });
 }
@@ -400,10 +392,12 @@ function toActiveRemoteSession(
 /**
  * Normalize and filter active Jellyfin Cast session summaries (both controllable and read-only live status).
  * @param sessions - Raw JellyfinSessionSummary list returned by JellyfinClient.getActiveCastSessions.
+ * @param locale - Target SupportedLocale (defaults to 'en').
  * @returns Frozen array of ActiveRemoteSession items with valid non-empty IDs, track metadata, and remote-control capability.
  */
 export function normalizeRemoteSessions(
-    sessions: readonly JellyfinSessionSummary[]
+    sessions: readonly JellyfinSessionSummary[],
+    locale: SupportedLocale = 'en'
 ): readonly ActiveRemoteSession[] {
     const items: ActiveRemoteSession[] = [];
 
@@ -414,7 +408,7 @@ export function normalizeRemoteSessions(
             continue;
         }
 
-        items.push(toActiveRemoteSession(entry, id));
+        items.push(toActiveRemoteSession(entry, id, locale));
     }
 
     return Object.freeze(items);
@@ -637,17 +631,17 @@ export function buildDisplayPreferencesPath(userId: string): string {
  * @param payload - Decoded JSON payload from password or Quick Connect auth.
  * @param fallbackUserName - Fallback display name when User.Name is absent.
  * @param serverUrl - Normalized Jellyfin server URL.
+ * @param locale - Active SupportedLocale for localized error messages.
  * @returns Frozen ConnectedSession marked as owned by this companion page.
  */
 export function parseAuthResult(
     payload: unknown,
     fallbackUserName: string,
-    serverUrl: string
+    serverUrl: string,
+    locale: SupportedLocale
 ): ConnectedSession {
     if (!isRecord(payload)) {
-        throw new SettingsAppError(
-            'Unexpected authentication response from Jellyfin server.'
-        );
+        throw new SettingsAppError(ts('errUnexpectedAuthResponse', locale));
     }
 
     const userRecord = isRecord(payload['User']) ? payload['User'] : null;
@@ -670,15 +664,55 @@ export function parseAuthResult(
             : fallbackUserName;
 
     if (accessToken.length === 0 || userId.length === 0) {
-        throw new SettingsAppError(
-            'Unexpected authentication response from Jellyfin server.'
-        );
+        throw new SettingsAppError(ts('errUnexpectedAuthResponse', locale));
     }
 
     return Object.freeze({
         accessToken,
         isAdmin,
         ownsSession: true,
+        serverUrl,
+        userId,
+        userName
+    });
+}
+
+/**
+ * Parse a Jellyfin Users/Me payload into a validated non-owned ConnectedSession.
+ * @param payload - Decoded JSON payload from Users/Me.
+ * @param accessToken - Caller-provided Jellyfin user access token.
+ * @param serverUrl - Normalized Jellyfin server URL.
+ * @param locale - Active SupportedLocale for localized error messages.
+ * @returns Frozen ConnectedSession marked as non-owned.
+ */
+export function parseTokenUserResult(
+    payload: unknown,
+    accessToken: string,
+    serverUrl: string,
+    locale: SupportedLocale
+): ConnectedSession {
+    const policyRecord =
+        isRecord(payload) && isRecord(payload['Policy'])
+            ? payload['Policy']
+            : null;
+    const isAdmin = policyRecord?.['IsAdministrator'] === true;
+    const userId =
+        isRecord(payload) && typeof payload['Id'] === 'string'
+            ? payload['Id']
+            : '';
+    const userName =
+        isRecord(payload) && typeof payload['Name'] === 'string'
+            ? payload['Name']
+            : 'Jellyfin User';
+
+    if (userId.length === 0) {
+        throw new SettingsAppError(ts('errTokenUserUnknown', locale));
+    }
+
+    return Object.freeze({
+        accessToken,
+        isAdmin,
+        ownsSession: false,
         serverUrl,
         userId,
         userName

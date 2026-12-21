@@ -1,4 +1,5 @@
 import type { MaxResolutionCap } from './capabilities';
+import { t, type SupportedLocale } from './i18n';
 
 export interface CapabilityOverrides {
     readonly disableAssSubtitles?: boolean;
@@ -222,11 +223,13 @@ interface RecoveryContext {
  * Evaluate video, subtitle-secondary, and forced-transcode fallback steps after category-specific checks.
  * @param recovery - Current RecoveryState for the active item.
  * @param context - Active stream traits and detailed CAF error code.
+ * @param locale - Target SupportedLocale for user-facing recovery reasons.
  * @returns Next RecoveryStep or exhausted.
  */
 function computeGeneralFallbackStep(
     recovery: RecoveryState,
-    context: RecoveryContext
+    context: RecoveryContext,
+    locale: SupportedLocale
 ): RecoveryStep {
     if (
         context.isDolbyVisionActive === true &&
@@ -236,7 +239,7 @@ function computeGeneralFallbackStep(
         return createOverrideRetryStep(
             recovery,
             { disableDolbyVision: true },
-            'Falling back from Dolby Vision to HDR10'
+            t('recoveryFallbackDolbyVision', locale)
         );
     }
 
@@ -244,7 +247,7 @@ function computeGeneralFallbackStep(
         return createOverrideRetryStep(
             recovery,
             { disableHdr: true },
-            'Falling back to SDR video'
+            t('recoveryFallbackSdr', locale)
         );
     }
 
@@ -255,7 +258,7 @@ function computeGeneralFallbackStep(
         return createOverrideRetryStep(
             recovery,
             { disableAv1: true, disableHevc: true },
-            'Falling back to H.264 video'
+            t('recoveryFallbackH264', locale)
         );
     }
 
@@ -266,7 +269,7 @@ function computeGeneralFallbackStep(
         return createOverrideRetryStep(
             recovery,
             { disableClientSubtitles: true },
-            'Falling back to server-rendered subtitles'
+            t('recoveryFallbackSubtitles', locale)
         );
     }
 
@@ -278,7 +281,7 @@ function computeGeneralFallbackStep(
                 ...recovery,
                 usedForceTranscode: true
             }),
-            reason: 'Switching to server transcode'
+            reason: t('recoveryFallbackTranscode', locale)
         });
     }
 
@@ -292,11 +295,13 @@ function computeGeneralFallbackStep(
  * Advance surgical multi-step error recovery before resorting to full transcode or failing.
  * @param recovery - Current RecoveryState for the active item.
  * @param context - Active stream traits and detailed CAF error code.
+ * @param locale - Target SupportedLocale for user-facing recovery reasons (defaults to 'en').
  * @returns Next RecoveryStep (surgical retry or exhausted).
  */
 export function computeNextRecoveryStep(
     recovery: RecoveryState,
-    context: RecoveryContext
+    context: RecoveryContext,
+    locale: SupportedLocale = 'en'
 ): RecoveryStep {
     const category = classifyPlaybackError(context.detailedErrorCode);
 
@@ -308,7 +313,7 @@ export function computeNextRecoveryStep(
                 ...recovery,
                 networkRetryCount: recovery.networkRetryCount + 1
             }),
-            reason: 'Retrying after transient network error'
+            reason: t('recoveryRetryNetwork', locale)
         });
     }
 
@@ -320,7 +325,7 @@ export function computeNextRecoveryStep(
         return createOverrideRetryStep(
             recovery,
             { disableClientSubtitles: true },
-            'Falling back to server-rendered subtitles'
+            t('recoveryFallbackSubtitles', locale)
         );
     }
 
@@ -332,9 +337,9 @@ export function computeNextRecoveryStep(
         return createOverrideRetryStep(
             recovery,
             { disableSurround: true },
-            'Falling back to stereo audio'
+            t('recoveryFallbackStereo', locale)
         );
     }
 
-    return computeGeneralFallbackStep(recovery, context);
+    return computeGeneralFallbackStep(recovery, context, locale);
 }

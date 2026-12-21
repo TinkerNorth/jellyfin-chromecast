@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.0] - 2026-12-21
+
+### Added
+
+- **Full 4-Locale Localization (`en`, `de`, `es`, `fr`) Across Companion & TV Surfaces (`src/domain/i18n/{de,en,es,fr}.ts`, `src/domain/settingsI18n/{de,en,es,fr}.ts`, `src/domain/recoveryErrors.ts`, `src/domain/settingsDiagnostics.ts`, `src/domain/timeFormatting.ts`, `src/domain/viewModelHelpers.ts`, `src/ui/settings/**`)**:
+    - Split the TV (`121` keys) and Companion Settings (`186` keys) message catalogs into dedicated per-locale modules under `src/domain/i18n/` and `src/domain/settingsI18n/` with 100% 4-locale key and `{placeholder}` parity.
+    - Routed all companion status banners, `SettingsAppError` messages, and Cast reachability / preference diagnostics through `ts(...)`, eliminating hardcoded English across `src/ui/settings/**` and `src/ui/settingsApp.ts`.
+    - Localized TV recovery reasons, error guidance, Nerd Stats telemetry labels, Stage 4 media nouns, and date/year labels (`yearPresent`) across `en`, `de`, `es`, and `fr`.
+- **Live TV Remote Background Session Refresh (`src/ui/settings/remoteDeckController.ts`)**: Triggered an immediate, deduplicated, non-blocking background `/Sessions` refresh after successful transport, audio/subtitle track, and subtitle-sync remote commands so Now Playing metadata and track selections update immediately without stalling button interactions.
+- **Expanded Supply-Chain, Python & Architecture Quality Gates (`.github/workflows/codeql.yml`, `.github/dependabot.yml`, `.github/workflows/ci.yml`, `scripts/ci-local.sh`, `eslint.config.mjs`, `src/__tests__/architecture.test.ts`)**:
+    - Expanded CodeQL static security analysis to a 3-language matrix covering `javascript-typescript`, `python`, and `actions`.
+    - Added a 7-day release cooldown (`cooldown.default-days: 7`) to `github-actions` Dependabot updates alongside `npm`.
+    - Added `ruff` (`check` + `format --check`) and `mypy --strict` linting/typechecking for Python helper scripts in CI and `scripts/ci-local.sh`.
+    - Enforced ESLint `max-lines: 2500` across unit and E2E test files and banned `waitForTimeout(...)` calls in `e2e/**/*.ts`.
+    - Expanded `src/__tests__/architecture.test.ts` with direct 4-locale catalog parity and zero-dead-key assertions, a TypeScript AST hardcoded-English guard for `src/ui/settings/**`, a dead-type / dead-state guard across `src/jellyfin/types.ts`, `src/cast/types.ts`, and `src/domain/stateTypes.ts`, CastOS CSS zero `filter: blur()`/`brightness()` and `box-shadow` blur `<= 24px` caps, an E2E `waitForTimeout` AST guard, and CI/supply-chain workflow contracts.
+
+### Changed
+
+- **Unified Cast & WebSocket Command Parsing (`src/domain/commandParsing.ts`, `src/cast/connectSdkAdapter.ts`, `src/app/wsCommandRouter.ts`)**: Consolidated shared RepeatMode, PlaybackRate, SleepTimer, SubtitleOffset, and sanitized Preferences patch parsing into a single pure domain module reused by both Cast custom namespaces and Jellyfin WebSocket command routing.
+- **Narrowed CAF SDK & App-Layer Error Boundaries (`src/cast/cafSdkBoundary.ts`, `src/cast/cafRuntime.ts`, `src/cast/cafQueueSync.ts`, `src/app/**`)**: Isolated external Google Cast CAF SDK calls behind minimal `tryCafRead`/`tryCafCall` exception wrappers and narrowed app-layer `try/catch` scopes so domain and orchestration logic never swallows unexpected errors.
+- **Deduplicated HTML SVG Sprites, Trimmed Stage-1 Boot CSS & CastOS Paint Hardening (`src/index.html`, `src/settings.html`, `src/css/receiver.css`)**: Consolidated repeated brand marks, loader rings, and icons into shared `<symbol>` SVG sprites referenced via `<use>`, trimmed redundant Stage-1 inline CSS, removed all `filter: blur()` and `filter: brightness()` declarations from `receiver.css`, and capped every `box-shadow` blur radius at `<= 24px` for Chrome 90 CastOS software rasterization.
+- **Modularized Test Suites & Deterministic E2E Execution (`src/**/__tests__/`, `src/test/fakeJellyfinClient.ts`, `e2e/`)**: Split all mega unit and E2E test suites into focused files `<= 2,500` lines, introduced a shared `FakeJellyfinClient` test double under `src/test/fakeJellyfinClient.ts`, replaced all 17 Playwright `waitForTimeout` sleeps with deterministic assertions, and sustained 100.00% V8 coverage across all 123 covered runtime modules (132 runtime TS modules).
+
+### Removed
+
+- **Dead State, DOM & Unused Types (`src/domain/stateTypes.ts`, `src/domain/state.ts`, `src/ui/renderer/`, `src/index.html`, `src/css/receiver.css`, `src/jellyfin/types.ts`, `src/cast/types.ts`, `src/jellyfin/client.ts`)**: Removed dead `errorBanner` state and `#error-toast` DOM/CSS, duplicate `syncPlayGroupId` state, unused `QuickConnectResult`, `JellyfinWebSocketMessage`, and `CastQueueSyncItem.itemId` type fields, and the unreachable legacy `Users/{userId}/Items/{itemId}/Intros` fallback endpoint.
+
 ## [4.6.0] - 2026-12-21
 
 ### Added

@@ -12,10 +12,7 @@ import {
 } from '../../domain/recovery';
 import type { ReceiverEvent } from '../../domain/state';
 import { resolveVttRenderStyle } from '../../domain/subtitles';
-import {
-    createJellyfinClient,
-    type JellyfinClient
-} from '../../jellyfin/client';
+import type { JellyfinClient } from '../../jellyfin/client';
 import type {
     DisplayPreferencesDto,
     JellyfinItem,
@@ -26,6 +23,7 @@ import type {
     PlaybackInfoResponse
 } from '../../jellyfin/types';
 import type { CanvasSubtitleRenderer } from '../../subtitles/canvasSubtitleRenderer';
+import { createMockJellyfinClient } from '../../test/fakeJellyfinClient';
 import {
     createMediaEnricher,
     MAX_FONT_ATTACHMENTS,
@@ -219,12 +217,7 @@ function createMockSubtitleRenderer(): {
 function createMockClient(
     overrides: Partial<JellyfinClient> = {}
 ): JellyfinClient {
-    const base = createJellyfinClient(AUTH, () =>
-        Promise.resolve(new Response('{}', { status: 200 }))
-    );
-
-    return {
-        ...base,
+    return createMockJellyfinClient(AUTH, {
         detectBitrate: vi.fn(() => Promise.resolve(20_000_000)),
         fetchBinary: vi.fn(() => Promise.resolve(buildMinimalPgsBytes())),
         fetchText: vi.fn(() => Promise.resolve(SAMPLE_ASS)),
@@ -234,7 +227,7 @@ function createMockClient(
         getMediaSegments: vi.fn(() => Promise.resolve({ Items: [] })),
         getPlaybackInfo: vi.fn(() => Promise.resolve(DIRECT_PLAY_INFO)),
         ...overrides
-    };
+    });
 }
 
 /**
@@ -1699,11 +1692,7 @@ describe('mediaEnricher', () => {
             ...AUTH,
             deviceName: '  Living Room   TV  '
         });
-        const base = createJellyfinClient(customAuth, () =>
-            Promise.resolve(new Response('{}', { status: 200 }))
-        );
-        const client: JellyfinClient = {
-            ...base,
+        const client = createMockJellyfinClient(customAuth, {
             fetchText: vi.fn(() => Promise.resolve(sampleVtt)),
             getDisplayPreferences: vi.fn(() =>
                 Promise.resolve({
@@ -1721,7 +1710,7 @@ describe('mediaEnricher', () => {
                     }
                 })
             )
-        };
+        });
         const enricher = createMediaEnricher({
             bitrateResolver,
             dispatch: (e) => {

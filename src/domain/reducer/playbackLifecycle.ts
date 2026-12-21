@@ -135,7 +135,6 @@ function commitPhotoLoad(
         ...state,
         bufferingSinceMs: null,
         currentMediaTimeSec: 0,
-        errorBanner: null,
         hasRenderedFirstFrame: false,
         lyrics: Object.freeze([]),
         mediaBadgesVisibleUntilMs: 0,
@@ -290,7 +289,6 @@ function buildMediaLoadState(
         ...preserved,
         bufferingSinceMs: null,
         currentMediaTimeSec: startSec,
-        errorBanner: null,
         mediaBadgesVisibleUntilMs: resolveMediaBadgesVisibleUntilMs(
             nowMs,
             state.preferences

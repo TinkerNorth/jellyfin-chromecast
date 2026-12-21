@@ -1,9 +1,11 @@
+import type { SupportedLocale } from './i18n';
 import type { JellyfinSessionSummary, PublicSystemInfo } from './jellyfinTypes';
 import {
     classifyServerAddress,
     type ServerAddressDiagnostics
 } from './networkDiagnostics';
 import type { ReceiverPreferences } from './preferences';
+import { ts } from './settingsI18n';
 
 export type ReachabilityLevel = 'error' | 'info' | 'ok' | 'warn';
 
@@ -82,40 +84,44 @@ export function buildConsoleInstallSnippet(
  * @param diag - Classified server address diagnostics.
  * @param pageProtocol - Current hosting page protocol.
  * @param serverAddress - Target Jellyfin server URL.
+ * @param locale - Target SupportedLocale.
  * @returns Frozen ReachabilityCheckItem for transport security.
  */
 function buildTransportCheckItem(
     diag: ServerAddressDiagnostics,
     pageProtocol: string,
-    serverAddress: string
+    serverAddress: string,
+    locale: SupportedLocale
 ): ReachabilityCheckItem {
     if (diag.isHttps) {
         return Object.freeze({
             level: 'ok',
-            text: 'HTTPS transport enabled (verify your certificate is publicly trusted, not self-signed).'
+            text: ts('diagHttpsEnabled', locale)
         });
     }
 
     if (isMixedContentBlocked(pageProtocol, serverAddress)) {
         return Object.freeze({
             level: 'error',
-            text: 'This HTTPS page cannot call an http:// server (browser mixed-content block). Use the Jellyfin Web Console snippet below or switch your server to HTTPS.'
+            text: ts('diagMixedContentBlocked', locale)
         });
     }
 
     return Object.freeze({
         level: 'warn',
-        text: 'Plain HTTP is unencrypted on your LAN; trusted HTTPS is recommended for full Chromecast compatibility.'
+        text: ts('diagPlainHttp', locale)
     });
 }
 
 /**
  * Build a reachability check item summarizing successful PublicSystemInfo CORS probe metadata.
  * @param publicInfo - Optional PublicSystemInfo returned by /System/Info/Public.
+ * @param locale - Target SupportedLocale.
  * @returns Frozen ReachabilityCheckItem or null when absent.
  */
 function buildPublicInfoCheckItem(
-    publicInfo: PublicSystemInfo | null | undefined
+    publicInfo: PublicSystemInfo | null | undefined,
+    locale: SupportedLocale
 ): ReachabilityCheckItem | null {
     if (publicInfo === null || publicInfo === undefined) {
         return null;
@@ -128,30 +134,32 @@ function buildPublicInfoCheckItem(
 
     return Object.freeze({
         level: 'ok',
-        text: `Server reachable from this browser with CORS enabled (${label}).`
+        text: ts('diagCorsReachable', locale, { label })
     });
 }
 
 /**
  * Evaluate Chromecast and browser reachability checks for a Jellyfin server URL.
- * @param params - Server address, hosting page protocol, and optional probe outcome.
+ * @param params - Server address, hosting page protocol, optional probe outcome, and optional locale.
  * @returns Frozen list of actionable ReachabilityCheckItem diagnostics.
  */
 export function evaluateCastReachability(
     params: Readonly<{
         fetchError?: string | null;
+        locale?: SupportedLocale;
         pageProtocol: string;
         publicInfo?: PublicSystemInfo | null;
         serverAddress: string;
     }>
 ): readonly ReachabilityCheckItem[] {
+    const locale = params.locale ?? 'en';
     const diag = classifyServerAddress(params.serverAddress);
 
     if (!diag.isValid) {
         return Object.freeze([
             Object.freeze({
                 level: 'error',
-                text: 'Enter a valid http:// or https:// Jellyfin server URL.'
+                text: ts('diagInvalidServerUrl', locale)
             })
         ]);
     }
@@ -162,7 +170,7 @@ export function evaluateCastReachability(
         items.push(
             Object.freeze({
                 level: 'error',
-                text: 'Chromecast cannot reach localhost or loopback addresses. Use your server LAN IP or domain name instead.'
+                text: ts('diagLoopbackAddress', locale)
             })
         );
     }
@@ -171,25 +179,30 @@ export function evaluateCastReachability(
         items.push(
             Object.freeze({
                 level: 'warn',
-                text: 'Local hostnames may fail on Chromecast because Google Cast uses hardcoded Google DNS (8.8.8.8). Use a LAN IP or public domain.'
+                text: ts('diagLocalHostname', locale)
             })
         );
     }
 
     items.push(
-        buildTransportCheckItem(diag, params.pageProtocol, params.serverAddress)
+        buildTransportCheckItem(
+            diag,
+            params.pageProtocol,
+            params.serverAddress,
+            locale
+        )
     );
 
     if (diag.isPrivateIp) {
         items.push(
             Object.freeze({
                 level: 'info',
-                text: 'LAN-only private IP detected. Casting works on your local network without internet exposure.'
+                text: ts('diagPrivateIp', locale)
             })
         );
     }
 
-    const publicInfoItem = buildPublicInfoCheckItem(params.publicInfo);
+    const publicInfoItem = buildPublicInfoCheckItem(params.publicInfo, locale);
 
     if (publicInfoItem !== null) {
         items.push(publicInfoItem);
@@ -212,10 +225,12 @@ export function evaluateCastReachability(
 /**
  * Evaluate receiver preference combinations for conflicting or noteworthy playback trade-offs.
  * @param prefs - Current ReceiverPreferences draft to inspect.
+ * @param locale - Target SupportedLocale (defaults to 'en').
  * @returns Frozen list of actionable diagnostic hints, or an empty array when no conflicts exist.
  */
 export function evaluatePreferenceDiagnostics(
-    prefs: ReceiverPreferences
+    prefs: ReceiverPreferences,
+    locale: SupportedLocale = 'en'
 ): readonly ReachabilityCheckItem[] {
     const items: ReachabilityCheckItem[] = [];
 
@@ -223,7 +238,7 @@ export function evaluatePreferenceDiagnostics(
         items.push(
             Object.freeze({
                 level: 'warn',
-                text: 'Force Stereo Downmix overrides Surround Sound passthrough — audio will be limited to 2.0 stereo.'
+                text: ts('diagPrefStereoOverridesSurround', locale)
             })
         );
     }
@@ -232,7 +247,7 @@ export function evaluatePreferenceDiagnostics(
         items.push(
             Object.freeze({
                 level: 'info',
-                text: 'HDR playback is disabled, so Dolby Vision is already disabled.'
+                text: ts('diagPrefHdrDisabledDv', locale)
             })
         );
     }
@@ -244,7 +259,7 @@ export function evaluatePreferenceDiagnostics(
         items.push(
             Object.freeze({
                 level: 'info',
-                text: 'Client-side canvas subtitles are disabled; ASS/SSA and PGS tracks will fall back to server burn-in.'
+                text: ts('diagPrefClientSubsDisabled', locale)
             })
         );
     }
@@ -253,7 +268,7 @@ export function evaluatePreferenceDiagnostics(
         items.push(
             Object.freeze({
                 level: 'info',
-                text: 'Fast Startup buffer with no bitrate cap may stall on high-bitrate 4K streams over Wi-Fi.'
+                text: ts('diagPrefFastBufferUncapped', locale)
             })
         );
     }
@@ -285,9 +300,13 @@ function formatPlayMethodSuffix(session: JellyfinSessionSummary): string {
 /**
  * Format the play-state and transcode-method suffix for a Jellyfin remote session summary.
  * @param session - Active JellyfinSessionSummary.
- * @returns Concise play state label (e.g. 'Playing: Dune [DirectPlay]' or 'Idle / Ready').
+ * @param locale - Target SupportedLocale.
+ * @returns Concise localized play state label (e.g. 'Playing: Dune [DirectPlay]' or 'Idle / Ready').
  */
-function formatSessionPlayState(session: JellyfinSessionSummary): string {
+function formatSessionPlayState(
+    session: JellyfinSessionSummary,
+    locale: SupportedLocale
+): string {
     const rawTitle = session.NowPlayingItem?.Name?.trim() ?? '';
     const rawSeries = session.NowPlayingItem?.SeriesName?.trim() ?? '';
     const nowPlayingTitle =
@@ -296,13 +315,13 @@ function formatSessionPlayState(session: JellyfinSessionSummary): string {
             : rawTitle;
 
     if (nowPlayingTitle.length === 0) {
-        return 'Idle / Ready';
+        return ts('remoteSessionIdle', locale);
     }
 
     const basePlayState =
         session.PlayState?.IsPaused === true
-            ? `Paused: ${nowPlayingTitle}`
-            : `Playing: ${nowPlayingTitle}`;
+            ? ts('remoteSessionPaused', locale, { title: nowPlayingTitle })
+            : ts('remoteSessionPlaying', locale, { title: nowPlayingTitle });
 
     return `${basePlayState}${formatPlayMethodSuffix(session)}`;
 }
@@ -310,10 +329,12 @@ function formatSessionPlayState(session: JellyfinSessionSummary): string {
 /**
  * Format an active Jellyfin Cast session summary into clean selector and status labels.
  * @param session - Active JellyfinSessionSummary reported by Jellyfin /Sessions.
+ * @param locale - Target SupportedLocale (defaults to 'en').
  * @returns Frozen RemoteSessionDisplay with option label, detail line, and normalized device name.
  */
 export function formatRemoteSessionSummary(
-    session: JellyfinSessionSummary
+    session: JellyfinSessionSummary,
+    locale: SupportedLocale = 'en'
 ): RemoteSessionDisplay {
     const rawDeviceName = session.DeviceName?.trim() ?? '';
     const hasDeviceName = rawDeviceName.length > 0;
@@ -321,7 +342,7 @@ export function formatRemoteSessionSummary(
     const version = session.ApplicationVersion?.trim() ?? '';
     const label =
         version.length > 0 ? `${deviceName} (v${version})` : deviceName;
-    const playStateText = formatSessionPlayState(session);
+    const playStateText = formatSessionPlayState(session, locale);
     const detail =
         version.length > 0
             ? `${deviceName} · v${version} · ${playStateText}`

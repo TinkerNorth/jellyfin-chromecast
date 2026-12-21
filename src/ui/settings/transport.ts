@@ -15,8 +15,7 @@ import {
     LOCALE_STORAGE_KEY,
     SETTINGS_MESSAGE_KEYS,
     SettingsAppError,
-    THEME_STORAGE_KEY,
-    TIMEOUT_ERROR_MESSAGE
+    THEME_STORAGE_KEY
 } from './helpers';
 import type { HttpFetchConfig, ThemeMode } from './types';
 
@@ -58,36 +57,42 @@ export function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Convert an HTTP failure status into a clear user-facing error.
+ * Convert an HTTP failure status into a localized user-facing error.
  * @param status - HTTP response status code.
+ * @param locale - Active SupportedLocale.
  * @returns SettingsAppError instance.
  */
-export function createHttpError(status: number): SettingsAppError {
+export function createHttpError(
+    status: number,
+    locale: SupportedLocale
+): SettingsAppError {
     if (status === 401 || status === 403) {
-        return new SettingsAppError(
-            'Authentication failed. Check your server credentials and try again.'
-        );
+        return new SettingsAppError(ts('errAuthFailed', locale));
     }
 
-    return new SettingsAppError(`Jellyfin server returned HTTP ${status}.`);
+    return new SettingsAppError(ts('errHttpStatus', locale, { status }));
 }
 
 /**
- * Convert known domain, HTTP, or timeout errors into a user-facing SettingsAppError.
+ * Convert known domain, HTTP, or timeout errors into a localized user-facing SettingsAppError.
  * @param error - Unknown thrown error.
+ * @param locale - Active SupportedLocale.
  * @returns SettingsAppError when recognized, or null for generic network failures.
  */
-export function toSettingsError(error: unknown): SettingsAppError | null {
+export function toSettingsError(
+    error: unknown,
+    locale: SupportedLocale
+): SettingsAppError | null {
     if (error instanceof SettingsAppError) {
         return error;
     }
 
     if (error instanceof JellyfinHttpError) {
-        return createHttpError(error.status);
+        return createHttpError(error.status, locale);
     }
 
     if (error instanceof JellyfinTimeoutError) {
-        return new SettingsAppError(TIMEOUT_ERROR_MESSAGE);
+        return new SettingsAppError(ts('errServerTimeout', locale));
     }
 
     return null;
@@ -96,11 +101,15 @@ export function toSettingsError(error: unknown): SettingsAppError | null {
 /**
  * Throw a SettingsAppError when an HTTP response status is not OK.
  * @param response - Fetch Response to inspect.
+ * @param locale - Active SupportedLocale.
  * @returns Resolved promise when response.ok is true.
  */
-export function assertOkResponse(response: Response): Promise<void> {
+export function assertOkResponse(
+    response: Response,
+    locale: SupportedLocale
+): Promise<void> {
     if (!response.ok) {
-        throw createHttpError(response.status);
+        throw createHttpError(response.status, locale);
     }
 
     return Promise.resolve();
@@ -181,18 +190,20 @@ export async function runFetchWithTimeout<T>(
 }
 
 /**
- * Fetch a JSON response with timeout enforcement and HTTP error mapping.
+ * Fetch a JSON response with timeout enforcement and localized HTTP error mapping.
  * @param http - Injected fetch implementation and timeout duration.
  * @param url - Request URL.
  * @param init - RequestInit options without signal.
  * @param externalSignal - Optional caller AbortSignal.
+ * @param locale - Active SupportedLocale.
  * @returns Decoded JSON payload.
  */
 export function fetchJsonWithTimeout(
     http: HttpFetchConfig,
     url: string,
     init: Omit<RequestInit, 'signal'>,
-    externalSignal?: AbortSignal
+    externalSignal: AbortSignal | undefined,
+    locale: SupportedLocale
 ): Promise<unknown> {
     return runFetchWithTimeout(
         http,
@@ -201,7 +212,7 @@ export function fetchJsonWithTimeout(
         externalSignal,
         async (response, timeoutSignal) => {
             if (!response.ok) {
-                throw createHttpError(response.status);
+                throw createHttpError(response.status, locale);
             }
 
             return readJsonWithSignal(response, timeoutSignal);

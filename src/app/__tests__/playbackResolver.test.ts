@@ -5,7 +5,6 @@ import {
     type CapabilityOverrides
 } from '../../domain/recovery';
 import {
-    createJellyfinClient,
     JellyfinHttpError,
     JellyfinTimeoutError,
     type JellyfinClient
@@ -17,6 +16,7 @@ import type {
     PlaybackInfoRequest,
     PlaybackInfoResponse
 } from '../../jellyfin/types';
+import { createMockJellyfinClient } from '../../test/fakeJellyfinClient';
 import {
     BITRATE_CACHE_TTL_MS,
     BITRATE_FAILURE_COOLDOWN_MS,
@@ -76,18 +76,13 @@ const DIRECT_PLAY_INFO: PlaybackInfoResponse = {
 function createMockClient(
     overrides: Partial<JellyfinClient> = {}
 ): JellyfinClient {
-    const base = createJellyfinClient(AUTH, () =>
-        Promise.resolve(new Response('{}', { status: 200 }))
-    );
-
-    return {
-        ...base,
+    return createMockJellyfinClient(AUTH, {
         detectBitrate: vi.fn(() => Promise.resolve(15_000_000)),
         getItem: vi.fn(() => Promise.resolve(MOVIE)),
         getPlaybackInfo: vi.fn(() => Promise.resolve(DIRECT_PLAY_INFO)),
         openLiveStream: vi.fn(() => Promise.resolve({})),
         ...overrides
-    };
+    });
 }
 
 describe('isAbortError', () => {
@@ -324,15 +319,11 @@ describe('createBitrateResolver', () => {
         expect(detectBitrate).toHaveBeenCalledTimes(1);
 
         // Switching to a different server bypasses the old server's failure cooldown
-        const otherClientBase = createJellyfinClient(
-            { ...AUTH, serverAddress: 'https://jf-other.example' },
-            () => Promise.resolve(new Response('{}', { status: 200 }))
-        );
         const otherDetect = vi.fn(() => Promise.resolve(21_000_000));
-        const otherClient: JellyfinClient = {
-            ...otherClientBase,
-            detectBitrate: otherDetect
-        };
+        const otherClient = createMockJellyfinClient(
+            { ...AUTH, serverAddress: 'https://jf-other.example' },
+            { detectBitrate: otherDetect }
+        );
 
         expect(
             await resolver.resolve({
@@ -354,19 +345,17 @@ describe('createBitrateResolver', () => {
 
         // Stale rejected probe from an earlier server does not clobber the active server's cache or cooldown
         let rejectSlowFail: ((err: Error) => void) | undefined;
-        const slowFailBase = createJellyfinClient(
+        const slowFailClient = createMockJellyfinClient(
             { ...AUTH, serverAddress: 'https://jf-slow-fail.example' },
-            () => Promise.resolve(new Response('{}', { status: 200 }))
+            {
+                detectBitrate: vi.fn(
+                    () =>
+                        new Promise<number>((_resolve, reject) => {
+                            rejectSlowFail = reject;
+                        })
+                )
+            }
         );
-        const slowFailClient: JellyfinClient = {
-            ...slowFailBase,
-            detectBitrate: vi.fn(
-                () =>
-                    new Promise<number>((_resolve, reject) => {
-                        rejectSlowFail = reject;
-                    })
-            )
-        };
         const stalePendingFail = resolver.resolve({
             client: slowFailClient,
             maxBitrateOverride: null
@@ -416,27 +405,21 @@ describe('createBitrateResolver', () => {
 
         // Switching to a different Jellyfin server invalidates server A's cache and probes server B
         let resolveSlowB: ((v: number) => void) | undefined;
-        const clientB = createJellyfinClient(
+        const mockClientB = createMockJellyfinClient(
             { ...AUTH, serverAddress: 'https://jf-b.example' },
-            () => Promise.resolve(new Response('{}', { status: 200 }))
+            {
+                detectBitrate: vi.fn(
+                    () =>
+                        new Promise<number>((resolve) => {
+                            resolveSlowB = resolve;
+                        })
+                )
+            }
         );
-        const mockClientB: JellyfinClient = {
-            ...clientB,
-            detectBitrate: vi.fn(
-                () =>
-                    new Promise<number>((resolve) => {
-                        resolveSlowB = resolve;
-                    })
-            )
-        };
-        const clientC = createJellyfinClient(
+        const mockClientC = createMockJellyfinClient(
             { ...AUTH, serverAddress: 'https://jf-c.example' },
-            () => Promise.resolve(new Response('{}', { status: 200 }))
+            { detectBitrate: vi.fn(() => Promise.resolve(24_000_000)) }
         );
-        const mockClientC: JellyfinClient = {
-            ...clientC,
-            detectBitrate: vi.fn(() => Promise.resolve(24_000_000))
-        };
 
         const slowBPromise = resolver.resolve({
             allowRefresh: false,

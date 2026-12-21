@@ -1,6 +1,7 @@
 import { isRecord, readTrimmedString } from '../../domain/guards';
 import { parseCustomPrefsBundle } from '../../domain/preferences';
 import { isMixedContentBlocked } from '../../domain/settingsDiagnostics';
+import { ts, type SettingsMessageKey } from '../../domain/settingsI18n';
 import { buildServerUrl } from '../../jellyfin/client';
 import type {
     DisplayPreferencesDto,
@@ -10,10 +11,10 @@ import type {
 import {
     buildDisplayPreferencesPath,
     buildSettingsAuthHeader,
-    MIXED_CONTENT_ERROR_MESSAGE,
     normalizeServerUrl,
     parseAuthResult,
     parseDisplayPreferencesDto,
+    parseTokenUserResult,
     SETTINGS_CLIENT_DEVICE_ID,
     SettingsAppError
 } from './helpers';
@@ -33,7 +34,7 @@ import type {
 } from './types';
 
 interface RemoteProbeResult {
-    readonly errorNote?: string;
+    readonly errorKey?: SettingsMessageKey;
     readonly sessions: readonly JellyfinSessionSummary[];
 }
 
@@ -103,28 +104,27 @@ export class AuthController {
 
         state.authMode = nextMode;
 
-        const isPassword = nextMode === 'password';
-        const isQuickConnect = nextMode === 'quickconnect';
-        const isToken = nextMode === 'token';
+        const modeEntries: readonly (readonly [
+            AuthMode,
+            HTMLButtonElement,
+            HTMLElement
+        ])[] = [
+            ['password', elements.authModePassword, elements.passwordFields],
+            [
+                'quickconnect',
+                elements.authModeQuickConnect,
+                elements.quickConnectFields
+            ],
+            ['token', elements.authModeToken, elements.tokenFields]
+        ];
 
-        elements.authModePassword.classList.toggle('isActive', isPassword);
-        elements.authModePassword.setAttribute(
-            'aria-pressed',
-            String(isPassword)
-        );
-        elements.authModeQuickConnect.classList.toggle(
-            'isActive',
-            isQuickConnect
-        );
-        elements.authModeQuickConnect.setAttribute(
-            'aria-pressed',
-            String(isQuickConnect)
-        );
-        elements.authModeToken.classList.toggle('isActive', isToken);
-        elements.authModeToken.setAttribute('aria-pressed', String(isToken));
-        elements.passwordFields.classList.toggle('d-none', !isPassword);
-        elements.quickConnectFields.classList.toggle('d-none', !isQuickConnect);
-        elements.tokenFields.classList.toggle('d-none', !isToken);
+        for (const [mode, button, fields] of modeEntries) {
+            const active = nextMode === mode;
+
+            button.classList.toggle('isActive', active);
+            button.setAttribute('aria-pressed', String(active));
+            fields.classList.toggle('d-none', !active);
+        }
     }
 
     /**
@@ -226,13 +226,26 @@ export class AuthController {
                 }
 
                 this.ctx.clearConnectedSessionState();
-                this.ctx.showStatus('info', 'Disconnected from Jellyfin.');
+                this.ctx.showStatus('info', this.t('statusDisconnected'));
             } finally {
                 if (!this.ctx.isDisposed()) {
                     this.ctx.setBusy(false);
                 }
             }
         })();
+    }
+
+    /**
+     * Translate a companion settings message key using the active locale.
+     * @param key - SettingsMessageKey to resolve.
+     * @param params - Optional placeholder interpolation values.
+     * @returns Localized message string.
+     */
+    private t(
+        key: SettingsMessageKey,
+        params?: Readonly<Record<string, number | string>>
+    ): string {
+        return ts(key, this.ctx.state.activeLocale, params);
     }
 
     /**
@@ -279,7 +292,7 @@ export class AuthController {
         state.activeAbort = null;
         this.hideQuickConnectCodeBox();
         this.ctx.setBusy(false);
-        this.ctx.showStatus('info', 'Quick Connect cancelled.');
+        this.ctx.showStatus('info', this.t('statusQuickConnectCancelled'));
     }
 
     /**
@@ -292,12 +305,12 @@ export class AuthController {
         serverUrl: string,
         signal: AbortSignal
     ): Promise<ConnectedSession> {
-        const { config, elements } = this.ctx;
+        const { config, elements, state } = this.ctx;
         const username = elements.username.value.trim();
         const password = elements.password.value;
 
         if (username.length === 0) {
-            throw new SettingsAppError('Enter your Jellyfin username.');
+            throw new SettingsAppError(this.t('errUsernameRequired'));
         }
 
         const payload = await fetchJsonWithTimeout(
@@ -313,10 +326,16 @@ export class AuthController {
                 },
                 method: 'POST'
             },
-            signal
+            signal,
+            state.activeLocale
         );
 
-        return parseAuthResult(payload, username, serverUrl);
+        return parseAuthResult(
+            payload,
+            username,
+            serverUrl,
+            state.activeLocale
+        );
     }
 
     /**
@@ -336,7 +355,7 @@ export class AuthController {
             async (enabledRes, timeoutSignal) => {
                 if (!enabledRes.ok) {
                     throw new SettingsAppError(
-                        'Quick Connect is disabled or unsupported on this Jellyfin server.'
+                        this.t('errQuickConnectUnsupported')
                     );
                 }
 
@@ -345,9 +364,7 @@ export class AuthController {
         );
 
         if (enabledPayload !== true) {
-            throw new SettingsAppError(
-                'Quick Connect is disabled or unsupported on this Jellyfin server.'
-            );
+            throw new SettingsAppError(this.t('errQuickConnectUnsupported'));
         }
     }
 
@@ -381,12 +398,15 @@ export class AuthController {
 
                     if (initRes.status === 401) {
                         throw new SettingsAppError(
-                            'Quick Connect is disabled on this Jellyfin server.'
+                            this.t('errQuickConnectDisabled')
                         );
                     }
 
                     if (!initRes.ok) {
-                        throw createHttpError(initRes.status);
+                        throw createHttpError(
+                            initRes.status,
+                            this.ctx.state.activeLocale
+                        );
                     }
 
                     return {
@@ -418,9 +438,7 @@ export class AuthController {
                 : undefined;
 
         if (secret === undefined || code === undefined) {
-            throw new SettingsAppError(
-                'Unexpected Quick Connect response from Jellyfin server.'
-            );
+            throw new SettingsAppError(this.t('errQuickConnectUnexpected'));
         }
 
         return Object.freeze({ code, secret });
@@ -437,7 +455,7 @@ export class AuthController {
         secret: string,
         signal: AbortSignal
     ): Promise<void> {
-        const { config } = this.ctx;
+        const { config, state } = this.ctx;
         const startedAt = config.nowMs();
 
         for (;;) {
@@ -454,12 +472,15 @@ export class AuthController {
                 async (pollRes, timeoutSignal) => {
                     if (pollRes.status === 401 || pollRes.status === 404) {
                         throw new SettingsAppError(
-                            'Quick Connect code expired or was rejected. Try again.'
+                            this.t('errQuickConnectExpired')
                         );
                     }
 
                     if (!pollRes.ok) {
-                        throw createHttpError(pollRes.status);
+                        throw createHttpError(
+                            pollRes.status,
+                            state.activeLocale
+                        );
                     }
 
                     return readJsonWithSignal(pollRes, timeoutSignal);
@@ -474,9 +495,7 @@ export class AuthController {
             }
 
             if (config.nowMs() - startedAt >= config.quickConnectTimeoutMs) {
-                throw new SettingsAppError(
-                    'Quick Connect timed out waiting for approval. Try again.'
-                );
+                throw new SettingsAppError(this.t('errQuickConnectTimedOut'));
             }
         }
     }
@@ -491,7 +510,7 @@ export class AuthController {
         serverUrl: string,
         signal: AbortSignal
     ): Promise<ConnectedSession> {
-        const { config, elements } = this.ctx;
+        const { config, elements, state } = this.ctx;
 
         await this.assertQuickConnectEnabled(serverUrl, signal);
 
@@ -503,8 +522,9 @@ export class AuthController {
         );
 
         elements.quickConnectCode.textContent = code;
-        elements.quickConnectStatus.textContent =
-            'Approve this code in your Jellyfin app (User Settings -> Quick Connect)…';
+        elements.quickConnectStatus.textContent = this.t(
+            'statusQuickConnectApprove'
+        );
         elements.quickConnectCodeBox.classList.remove('d-none');
         elements.quickConnectCode.focus();
 
@@ -523,10 +543,16 @@ export class AuthController {
                     },
                     method: 'POST'
                 },
-                signal
+                signal,
+                state.activeLocale
             );
 
-            return parseAuthResult(authPayload, 'Jellyfin User', serverUrl);
+            return parseAuthResult(
+                authPayload,
+                'Jellyfin User',
+                serverUrl,
+                state.activeLocale
+            );
         } finally {
             this.hideQuickConnectCodeBox();
         }
@@ -542,13 +568,11 @@ export class AuthController {
         serverUrl: string,
         signal: AbortSignal
     ): Promise<ConnectedSession> {
-        const { config, elements } = this.ctx;
+        const { config, elements, state } = this.ctx;
         const accessToken = elements.apiToken.value.trim();
 
         if (accessToken.length === 0) {
-            throw new SettingsAppError(
-                'Enter your Jellyfin user access token.'
-            );
+            throw new SettingsAppError(this.t('errAccessTokenRequired'));
         }
 
         const payload = await fetchJsonWithTimeout(
@@ -563,36 +587,16 @@ export class AuthController {
                 },
                 method: 'GET'
             },
-            signal
+            signal,
+            state.activeLocale
         );
-        const policyRecord =
-            isRecord(payload) && isRecord(payload['Policy'])
-                ? payload['Policy']
-                : null;
-        const isAdmin = policyRecord?.['IsAdministrator'] === true;
-        const userId =
-            isRecord(payload) && typeof payload['Id'] === 'string'
-                ? payload['Id']
-                : '';
-        const userName =
-            isRecord(payload) && typeof payload['Name'] === 'string'
-                ? payload['Name']
-                : 'Jellyfin User';
 
-        if (userId.length === 0) {
-            throw new SettingsAppError(
-                'Unable to identify Jellyfin user for the provided token.'
-            );
-        }
-
-        return Object.freeze({
+        return parseTokenUserResult(
+            payload,
             accessToken,
-            isAdmin,
-            ownsSession: false,
             serverUrl,
-            userId,
-            userName
-        });
+            state.activeLocale
+        );
     }
 
     /**
@@ -675,7 +679,7 @@ export class AuthController {
         activeSession: ConnectedSession,
         signal: AbortSignal
     ): Promise<DisplayPreferencesDto> {
-        const { config } = this.ctx;
+        const { config, state } = this.ctx;
         const payload = await fetchJsonWithTimeout(
             config,
             buildServerUrl(
@@ -691,7 +695,8 @@ export class AuthController {
                 },
                 method: 'GET'
             },
-            signal
+            signal,
+            state.activeLocale
         );
 
         return parseDisplayPreferencesDto(payload);
@@ -747,8 +752,7 @@ export class AuthController {
             return Object.freeze({ sessions });
         } catch {
             return Object.freeze({
-                errorNote:
-                    'Unable to query active Chromecast sessions right now. Click Refresh TVs to retry.',
+                errorKey: 'remoteQueryFailedNote',
                 sessions: Object.freeze([])
             });
         }
@@ -771,17 +775,14 @@ export class AuthController {
 
         if (normalizedUrl === null) {
             elements.mixedContentHelper.classList.add('d-none');
-            this.ctx.showStatus(
-                'error',
-                'Enter a valid Jellyfin server URL starting with http:// or https://.'
-            );
+            this.ctx.showStatus('error', this.t('errInvalidServerUrl'));
 
             return;
         }
 
         if (isMixedContentBlocked(config.pageProtocol, normalizedUrl)) {
             elements.mixedContentHelper.classList.remove('d-none');
-            this.ctx.showStatus('error', MIXED_CONTENT_ERROR_MESSAGE);
+            this.ctx.showStatus('error', this.t('errMixedContent'));
 
             return;
         }
@@ -817,10 +818,7 @@ export class AuthController {
         const { signal } = controller;
 
         this.ctx.setBusy(true);
-        this.ctx.showStatus(
-            'info',
-            'Connecting to Jellyfin and loading preferences…'
-        );
+        this.ctx.showStatus('info', this.t('statusConnecting'));
 
         let createdSession: ConnectedSession | null = null;
 
@@ -901,7 +899,7 @@ export class AuthController {
             elements.liveRemoteCard.classList.remove('d-none');
             this.ctx.renderRemoteSessions(
                 outcome.remoteProbe.sessions,
-                outcome.remoteProbe.errorNote
+                outcome.remoteProbe.errorKey
             );
         } else {
             elements.liveRemoteCard.classList.add('d-none');
@@ -911,14 +909,23 @@ export class AuthController {
         this.ctx.renderServerSetup(outcome.serverConfig);
         this.ctx.renderProfileSelector();
         this.ctx.applyPreferencesToForm(state.globalPrefs);
-        elements.connectionSummary.textContent = `Connected as ${outcome.nextSession.userName} on ${outcome.nextSession.serverUrl}`;
+        elements.connectionSummary.textContent = this.t(
+            'statusConnectedSummary',
+            {
+                server: outcome.nextSession.serverUrl,
+                user: outcome.nextSession.userName
+            }
+        );
         elements.preferencesSection.classList.remove('d-none');
         elements.preferencesHeading.focus();
         this.ctx.showStatus(
             'success',
-            outcome.wantsLiveRemote
-                ? `Loaded Cast receiver preferences for ${outcome.nextSession.userName} with Live TV Remote enabled.`
-                : `Loaded Cast receiver preferences for ${outcome.nextSession.userName}.`
+            this.t(
+                outcome.wantsLiveRemote
+                    ? 'statusLoadedPrefsLiveRemote'
+                    : 'statusLoadedPrefs',
+                { user: outcome.nextSession.userName }
+            )
         );
     }
 }

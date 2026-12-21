@@ -400,4 +400,90 @@ describe('formatRemoteSessionSummary', () => {
             'Living Room TV · v4.5.0 · Idle / Ready'
         );
     });
+
+    test('localizes reachability, preference diagnostics, and remote session summaries across de, es, and fr', () => {
+        const invalidDe = evaluateCastReachability({
+            locale: 'de',
+            pageProtocol: 'https:',
+            serverAddress: 'invalid'
+        });
+
+        expect(invalidDe[0]?.text).toBe(
+            'Gib eine gültige Jellyfin-Server-URL mit http:// oder https:// ein.'
+        );
+
+        const loopbackMixedEs = evaluateCastReachability({
+            locale: 'es',
+            pageProtocol: 'https:',
+            serverAddress: 'http://localhost:8096'
+        });
+
+        expect(loopbackMixedEs[0]?.text).toContain('localhost');
+        expect(loopbackMixedEs[1]?.text).toContain('contenido mixto');
+
+        const localHttpFr = evaluateCastReachability({
+            locale: 'fr',
+            pageProtocol: 'http:',
+            serverAddress: 'http://jellyfin.local:8096'
+        });
+
+        expect(localHttpFr[0]?.text).toContain('8.8.8.8');
+        expect(localHttpFr[1]?.text).toContain('chiffré');
+
+        const httpsPrivateDe = evaluateCastReachability({
+            locale: 'de',
+            pageProtocol: 'https:',
+            publicInfo: { ServerName: 'Heimkino', Version: '10.10.7' },
+            serverAddress: 'https://192.168.1.50:8920'
+        });
+
+        expect(httpsPrivateDe[0]?.text).toContain('HTTPS-Transport');
+        expect(httpsPrivateDe[1]?.text).toContain('Private LAN-IP');
+        expect(httpsPrivateDe[2]?.text).toContain('Heimkino 10.10.7');
+
+        const prefDiagFr = evaluatePreferenceDiagnostics(
+            {
+                ...DEFAULT_RECEIVER_PREFERENCES,
+                bufferProfile: 'fast',
+                disableDolbyVision: true,
+                enableAssSubtitles: true,
+                enableClientSubtitles: false,
+                enableHdr: false,
+                enableSurroundSound: true,
+                forceStereoDownmix: true,
+                maxBitrateCap: null
+            },
+            'fr'
+        );
+
+        expect(prefDiagFr).toHaveLength(4);
+        expect(prefDiagFr[0]?.text).toContain('stéréo 2.0');
+        expect(prefDiagFr[1]?.text).toContain('Dolby Vision');
+        expect(prefDiagFr[2]?.text).toContain('incrustation serveur');
+        expect(prefDiagFr[3]?.text).toContain('Wi-Fi');
+
+        expect(formatRemoteSessionSummary({}, 'de').detail).toBe(
+            'Chromecast · Bereit / Inaktiv'
+        );
+        expect(
+            formatRemoteSessionSummary(
+                {
+                    DeviceName: 'Salón',
+                    NowPlayingItem: { Name: 'Dune' },
+                    PlayState: { IsPaused: false }
+                },
+                'es'
+            ).detail
+        ).toBe('Salón · Reproduciendo: Dune');
+        expect(
+            formatRemoteSessionSummary(
+                {
+                    DeviceName: 'Salon',
+                    NowPlayingItem: { Name: 'Dune' },
+                    PlayState: { IsPaused: true }
+                },
+                'fr'
+            ).detail
+        ).toBe('Salon · En pause : Dune');
+    });
 });

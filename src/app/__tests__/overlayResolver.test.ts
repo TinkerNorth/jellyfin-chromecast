@@ -7,6 +7,7 @@ import {
     type JellyfinClient
 } from '../../jellyfin/client';
 import type { JellyfinItem } from '../../jellyfin/types';
+import { createMockJellyfinClient } from '../../test/fakeJellyfinClient';
 import {
     BACKDROP_POOL_TTL_MS,
     BACKDROP_ROTATION_MS,
@@ -64,17 +65,12 @@ const NO_BACKDROP_ITEM: JellyfinItem = {
 function createMockClient(
     overrides: Partial<JellyfinClient> = {}
 ): JellyfinClient {
-    const base = createJellyfinClient(AUTH, () =>
-        Promise.resolve(new Response('{}', { status: 200 }))
-    );
-
-    return {
-        ...base,
+    return createMockJellyfinClient(AUTH, {
         getAmbientItems: vi.fn(() => Promise.resolve([])),
         getItem: vi.fn(() => Promise.resolve(SAMPLE_ITEM)),
         getItems: vi.fn(() => Promise.resolve({ Items: [SAMPLE_ITEM] })),
         ...overrides
-    };
+    });
 }
 
 /**
