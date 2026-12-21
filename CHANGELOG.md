@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.6.0] - 2026-12-21
+
 ### Added
 
 - **TinkerNorth Strict Tooling & Layer Isolation Gates (`eslint.config.mjs`, `tsconfig.base.json`, `tsconfig.app.json`, `tsconfig.test.json`, `tsconfig.node.json`, `.stylelintrc.json`, `scripts/check_no_suppressions.py`, `.github/workflows/ci.yml`, `scripts/ci-local.sh`, `.githooks/pre-commit`)**:
@@ -29,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Word-Boundary Subtitle Error Classification (`src/domain/recovery.ts`)**: Anchored `pgs`/`ass`/`ssa` matching on word boundaries after underscore normalization so error codes containing `PASSTHROUGH`, `ASSET`, `CLASS`, or `ASSERTION` are never misclassified as `'subtitle'`.
 - **PGS OOM Ceilings & Monotonic PTS Normalization (`src/subtitles/pgsParser.ts`, `src/subtitles/pgsRle.ts`)**: Enforced `MAX_PGS_OBJECT_PIXELS`, `MAX_PGS_CUE_PIXELS`, and `MAX_PGS_ODS_BYTES` (4 MiB) caps and sorted cues monotonically by `startSec` with clamped overlap bounds after non-monotonic PTS resyncs.
-- **CastOS CSS Animation & Media-Query Hardening (`src/css/receiver.css`, `src/css/settings.css`)**: Eliminated animated `filter: drop-shadow(...)` and layout-thrashing `left:` mutations from `receiver.css` `@keyframes` (`tn-relay-beam` now translates on GPU), removed dead `.paused` selectors, added idle-stage `display: none` / `animation: none` guards and `lyric-roll-up-alt` alternating keyframes, converted CSS Level 4 range media queries (`width <=`) in `settings.css` to Chrome-90-safe `max-width`, and removed unused `src/img/spinner.svg`.
+- **CastOS CSS Animation & Media-Query Hardening (`src/css/receiver.css`, `src/css/settings.css`)**: Eliminated animated `filter: drop-shadow(...)` and layout-thrashing `left:` mutations from `receiver.css` and `settings.css` `@keyframes` (`tn-relay-beam` now translates on GPU), removed dead `.paused` selectors, added idle-stage `display: none` / `animation: none` guards and `lyric-roll-up-alt` zero-reflow alternating keyframes, converted CSS Level 4 range media queries (`width <=`) in `settings.css` to Chrome-90-safe `max-width`, and removed unused `src/img/spinner.svg`.
+- **FSM, Subtitle, Transport & Companion Runtime Hardening (`src/domain/reducer/`, `src/app/`, `src/cast/`, `src/jellyfin/`, `src/subtitles/`, `src/ui/settings/`)**: Fixed `END_OF_STREAM` swallowed during post-first-frame `buffering`, added FIFO event draining to `ReceiverController.dispatch()`, preserved value-equal `auth` contexts to stop unnecessary client/backdrop pool resets, gated ASS `requestAnimationFrame` strictly to active animated cues with clamped/reused/released scratch canvases and 24 MiB PGS LRU budgets, replaced untrusted plain-object lookups with `ReadonlyMap`/`readOwnProperty`, emitted `PlayerStop` on Video-to-Photo transitions, unified `autoSkipOutro` with manual skip, added `AbortSignal`/generation fencing for `PlayNext`/`PlayLast`/`ReportCapabilities` and lazy `<video>` listener binding in CAF, measured `BitrateTest` throughput using actual `arrayBuffer.byteLength`, cleared companion `apiToken` input on auth/sign-out/`pagehide`/`dispose`, and removed dead `i18n` keys.
 
 ## [4.5.6] - 2026-12-20
 
