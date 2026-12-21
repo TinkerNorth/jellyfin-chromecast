@@ -489,16 +489,6 @@ body.is-shutting-down::after {
     }
 }
 
-@keyframes stage4-dissolve-out {
-    from {
-        opacity: 1;
-    }
-
-    to {
-        opacity: 0;
-    }
-}
-
 @keyframes music-eq-bounce {
     0%,
     100% {
@@ -1252,9 +1242,6 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
-    transition:
-        opacity 340ms var(--tn-ease-out),
-        visibility 0s linear 340ms;
 }
 
 .loadingCanvasBg {
@@ -1262,17 +1249,17 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     inset: 0;
     z-index: 0;
     background:
-        radial-gradient(
-            ellipse 55% 65% at 14% 88%,
+        linear-gradient(
+            48deg,
             rgb(170 92 195 / 22%) 0%,
-            rgb(0 164 220 / 12%) 42%,
-            transparent 74%
+            rgb(0 164 220 / 10%) 28%,
+            transparent 54%
         ),
-        radial-gradient(
-            ellipse 50% 60% at 86% 14%,
+        linear-gradient(
+            228deg,
             rgb(136 192 208 / 22%) 0%,
-            rgb(143 188 187 / 10%) 44%,
-            transparent 72%
+            rgb(143 188 187 / 10%) 28%,
+            transparent 54%
         ),
         linear-gradient(
             155deg,
@@ -1290,7 +1277,6 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     background-size: cover;
     background-repeat: no-repeat;
     opacity: 0.9;
-    transition: opacity 420ms var(--tn-ease-out);
 }
 
 .loadingBackdrop.is-pending {
@@ -1363,7 +1349,6 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     gap: 12px;
     background: linear-gradient(155deg, #1b2230 0%, #0d111a 100%);
     overflow: hidden;
-    transition: opacity 280ms ease-out;
 }
 
 .loadingPosterCard.has-poster .loadingPosterSkeleton {
@@ -1415,7 +1400,6 @@ body[data-loader='dual-swap'] .tn-loader-swap {
     display: block;
     object-fit: cover;
     opacity: 0;
-    transition: opacity 360ms ease-out;
 }
 
 .loadingPosterImg.is-loaded {
@@ -1991,11 +1975,19 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     position: absolute;
     inset: 0;
     z-index: 1;
-    background: radial-gradient(
-        ellipse 82% 82% at 50% 48%,
-        rgb(15 19 27 / 20%) 0%,
-        rgb(11 15 22 / 78%) 100%
-    );
+    background:
+        linear-gradient(
+            to bottom,
+            rgb(11 15 22 / 62%) 0%,
+            rgb(15 19 27 / 12%) 48%,
+            rgb(11 15 22 / 68%) 100%
+        ),
+        linear-gradient(
+            to right,
+            rgb(11 15 22 / 54%) 0%,
+            rgb(15 19 27 / 10%) 50%,
+            rgb(11 15 22 / 54%) 100%
+        );
 }
 
 .musicContent,
@@ -2658,11 +2650,19 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     position: absolute;
     inset: 0;
     z-index: 1;
-    background: radial-gradient(
-        ellipse 78% 78% at 50% 50%,
-        rgb(15 19 27 / 45%) 0%,
-        rgb(11 15 22 / 90%) 100%
-    );
+    background:
+        linear-gradient(
+            to bottom,
+            rgb(11 15 22 / 78%) 0%,
+            rgb(15 19 27 / 26%) 50%,
+            rgb(11 15 22 / 78%) 100%
+        ),
+        linear-gradient(
+            to right,
+            rgb(11 15 22 / 70%) 0%,
+            rgb(15 19 27 / 26%) 50%,
+            rgb(11 15 22 / 70%) 100%
+        );
 }
 
 .syncPlayCard {
@@ -3529,7 +3529,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 18px;
     background: var(--tn-surface);
     border: 1px solid var(--tn-border);
-    box-shadow: 0 18px 46px rgb(0 0 0 / 65%);
+    box-shadow: 0 10px 24px rgb(0 0 0 / 60%);
     max-width: min(560px, 76vw);
 }
 
@@ -3591,20 +3591,14 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     border-radius: 9999px;
     border: 1px solid var(--tn-border);
     background:
-        radial-gradient(
-            ellipse 58% 140% at 24% 50%,
-            rgb(170 92 195 / 26%) 0%,
-            rgb(0 164 220 / 14%) 55%,
-            transparent 85%
-        ),
-        radial-gradient(
-            ellipse 58% 140% at 78% 50%,
-            rgb(136 192 208 / 26%) 0%,
-            rgb(143 188 187 / 10%) 58%,
-            transparent 86%
+        linear-gradient(
+            90deg,
+            rgb(170 92 195 / 22%) 0%,
+            rgb(0 164 220 / 12%) 42%,
+            rgb(136 192 208 / 22%) 100%
         ),
         rgb(12 16 24 / 90%);
-    box-shadow: 0 6px 22px rgb(0 0 0 / 48%);
+    box-shadow: 0 3px 10px rgb(0 0 0 / 45%);
 }
 
 .cornerUnit {
@@ -3706,7 +3700,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
     font-weight: 600;
     letter-spacing: 0.05em;
     text-transform: uppercase;
-    box-shadow: 0 4px 14px rgb(0 0 0 / 48%);
+    box-shadow: 0 2px 6px rgb(0 0 0 / 42%);
 }
 
 .mediaBadge.is-accent {
@@ -4218,7 +4212,7 @@ body[data-loader='shimmer-dual'] .loadingIndicatorRow {
 }
 
 /* =========================================================================
-   17. Mode Visibility Matrix (Zero-Idle-Layer Unmount + 150 ms Stage 4 Dissolve)
+   17. Mode Visibility Matrix (Zero-Idle-Layer Instant Unmount)
    ========================================================================= */
 
 body:not(.boot, .waiting) > #boot-stage,
@@ -4293,7 +4287,6 @@ body.waiting:not(.is-branded-idle) > #waiting-container {
 body.loading > #loading-overlay {
     opacity: 1;
     visibility: visible;
-    transform: translateZ(0);
     transition: none;
 }
 
@@ -4309,17 +4302,6 @@ body.error > #error-screen {
     transition:
         opacity 340ms var(--tn-ease-out),
         visibility 0s linear 0s;
-}
-
-/* Frame-synced 150 ms GPU-composited Stage 4 dissolve into live video, then unmounted by display: none */
-body.playback > #loading-overlay.is-dissolving {
-    display: block;
-    opacity: 0;
-    visibility: visible;
-    pointer-events: none;
-    transform: translateZ(0);
-    transition: none;
-    animation: stage4-dissolve-out 150ms var(--tn-ease-out) forwards;
 }
 
 body.waiting > #waiting-container-backdrop.backdropActive,
@@ -4346,8 +4328,7 @@ body.waiting.is-branded-idle .tn-boot-indicator-slot {
     opacity: 0;
 }
 
-body.waiting #boot-loader *,
-#loading-overlay.is-dissolving .tn-loader * {
+body.waiting #boot-loader * {
     animation-play-state: paused;
 }
 
@@ -4588,10 +4569,5 @@ body.is-dpad .upNextOverlay {
         width: 100%;
         opacity: 0.62;
         transform: none;
-    }
-
-    body.playback > #loading-overlay.is-dissolving {
-        display: none;
-        animation: none;
     }
 }

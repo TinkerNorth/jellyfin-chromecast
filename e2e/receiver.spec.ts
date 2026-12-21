@@ -5100,7 +5100,7 @@ test('best-in-class casting: live WebSocket KeepAlive and remote Playstate, play
     }
 });
 
-test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer ambient crossfade, Stage 4 frame-synced 150 ms dissolve + unmount, and Nord details', async ({
+test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer ambient crossfade, Stage 4 fast-raster CSS & instant zero-raster unmount, and Nord details', async ({
     page
 }) => {
     const indexHtml = readFileSync(join(DIST_DIR, 'index.html'), 'utf8');
@@ -5215,9 +5215,13 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
 
         const holdingBeforeReady = await page.evaluate(() => {
             const bootStage = document.getElementById('boot-stage');
-            const lockupRect = document
-                .querySelector('.tn-lockup-centered')
-                ?.getBoundingClientRect();
+            const bootLockup = document.querySelector(
+                '#boot-stage .tn-lockup-centered'
+            );
+            const lockupRect = bootLockup?.getBoundingClientRect();
+            const lockupAuraBg = bootLockup
+                ? getComputedStyle(bootLockup, '::before').backgroundImage
+                : '';
 
             let backdropBlurCount = 0;
             let blurCount = 0;
@@ -5260,6 +5264,7 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                         ?.textContent.trim() ?? '',
                 fixedHidden,
                 loader: document.body.dataset['loader'] ?? '',
+                lockupAuraBg,
                 lockupLeft: lockupRect?.left ?? -1,
                 lockupTop: lockupRect?.top ?? -1,
                 runningAnims: document
@@ -5272,6 +5277,7 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
         expect(holdingBeforeReady.loader).toBe('shimmer-nord');
         expect(holdingBeforeReady.bootStatus).toBe('Starting up…');
         expect(holdingBeforeReady.bootOpacity).toBe('1');
+        expect(holdingBeforeReady.lockupAuraBg).toContain('radial-gradient(');
         expect(holdingBeforeReady.blurCount).toBe(0);
         expect(holdingBeforeReady.backdropBlurCount).toBe(0);
         expect(holdingBeforeReady.fixedHidden).toBe(0);
@@ -5502,23 +5508,53 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
 
         const bufferingStage4 = await page.evaluate(() => {
             const loadingOverlay = document.getElementById('loading-overlay');
+            const loadingCanvasBg = document.querySelector('.loadingCanvasBg');
+            const loadingBackdrop = document.getElementById('loading-backdrop');
+            const loadingPosterCard = document.getElementById(
+                'loading-poster-card'
+            );
+            const loadingPosterSkeleton = document.getElementById(
+                'loading-poster-skeleton'
+            );
+            const loadingPosterImg =
+                document.getElementById('loading-poster-img');
+            const cornerLockup = document.getElementById('corner-lockup');
             const loadingStyle = loadingOverlay
                 ? getComputedStyle(loadingOverlay)
                 : null;
 
             return {
-                backdropBg:
-                    document.getElementById('loading-backdrop')?.style
-                        .backgroundImage ?? '',
+                backdropBg: loadingBackdrop?.style.backgroundImage ?? '',
+                backdropTransitionDuration: loadingBackdrop
+                    ? getComputedStyle(loadingBackdrop).transitionDuration
+                    : '',
                 badges: Array.from(
                     document.querySelectorAll(
                         '#loading-badges .loadingBadgePill'
                     )
                 ).map((el) => el.textContent.trim()),
                 bodyHasLoading: document.body.classList.contains('loading'),
+                canvasBgImage: loadingCanvasBg
+                    ? getComputedStyle(loadingCanvasBg).backgroundImage
+                    : '',
+                cornerLockupBg: cornerLockup
+                    ? getComputedStyle(cornerLockup).backgroundImage
+                    : '',
                 loadingAnimationName: loadingStyle?.animationName ?? '',
                 loadingTransform: loadingStyle?.transform ?? '',
+                loadingTransitionDuration:
+                    loadingStyle?.transitionDuration ?? '',
                 loadingWillChange: loadingStyle?.willChange ?? '',
+                posterCardHasPoster:
+                    loadingPosterCard?.classList.contains('has-poster') ??
+                    false,
+                posterImgTransitionDuration: loadingPosterImg
+                    ? getComputedStyle(loadingPosterImg).transitionDuration
+                    : '',
+                posterSkeletonTransitionDuration: loadingPosterSkeleton
+                    ? getComputedStyle(loadingPosterSkeleton).transitionDuration
+                    : '',
+                posterSrc: loadingPosterImg?.getAttribute('src') ?? null,
                 statusLabel:
                     document
                         .getElementById('loading-status-label')
@@ -5532,9 +5568,21 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
 
         expect(bufferingStage4.bodyHasLoading).toBe(true);
         expect(bufferingStage4.backdropBg).toContain('movie-stage4');
+        expect(bufferingStage4.posterCardHasPoster).toBe(true);
+        expect(bufferingStage4.posterSrc).toContain('movie-stage4');
         expect(bufferingStage4.loadingAnimationName).toBe('none');
-        expect(bufferingStage4.loadingTransform).not.toBe('none');
+        expect(bufferingStage4.loadingTransform).toBe('none');
+        expect(bufferingStage4.loadingTransitionDuration).toBe('0s');
         expect(bufferingStage4.loadingWillChange).toBe('auto');
+        expect(bufferingStage4.canvasBgImage).toContain('linear-gradient(');
+        expect(bufferingStage4.canvasBgImage).not.toContain('radial-gradient(');
+        expect(bufferingStage4.backdropTransitionDuration).toBe('0s');
+        expect(bufferingStage4.posterSkeletonTransitionDuration).toBe('0s');
+        expect(bufferingStage4.posterImgTransitionDuration).toBe('0s');
+        expect(bufferingStage4.cornerLockupBg).toContain('linear-gradient(');
+        expect(bufferingStage4.cornerLockupBg).not.toContain(
+            'radial-gradient('
+        );
         expect(bufferingStage4.statusLabel).toBe('Loading movie…');
         expect(bufferingStage4.title).toBe('Interstellar');
         expect(bufferingStage4.badges).toContain('4K');
@@ -5548,51 +5596,16 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
             window.__testCast?.emitPlaying();
         });
 
-        const dissolveStart = await page.evaluate(() => {
+        const instantUnmount = await page.evaluate(() => {
             const loadingOverlay = document.getElementById('loading-overlay');
             const loadingBackdrop = document.getElementById('loading-backdrop');
-            const loadingStyle = loadingOverlay
-                ? getComputedStyle(loadingOverlay)
-                : null;
-
-            return {
-                backdropStillPresent: (
-                    loadingBackdrop?.style.backgroundImage ?? ''
-                ).includes('movie-stage4'),
-                bodyHasPlayback: document.body.classList.contains('playback'),
-                isDissolving:
-                    loadingOverlay?.classList.contains('is-dissolving') ??
-                    false,
-                loadingAnimationDuration: loadingStyle?.animationDuration ?? '',
-                loadingAnimationName: loadingStyle?.animationName ?? '',
-                loadingDisplay: loadingStyle?.display ?? '',
-                loadingTransform: loadingStyle?.transform ?? '',
-                loadingWillChange: loadingStyle?.willChange ?? ''
-            };
-        });
-
-        expect(dissolveStart.bodyHasPlayback).toBe(true);
-        expect(dissolveStart.isDissolving).toBe(true);
-        expect(dissolveStart.loadingDisplay).toBe('block');
-        expect(dissolveStart.loadingAnimationName).toBe('stage4-dissolve-out');
-        expect(dissolveStart.loadingAnimationDuration).toBe('0.15s');
-        expect(dissolveStart.loadingTransform).not.toBe('none');
-        expect(dissolveStart.loadingWillChange).toBe('auto');
-        expect(dissolveStart.backdropStillPresent).toBe(true);
-
-        await page.waitForFunction(() => {
-            const loadingOverlay = document.getElementById('loading-overlay');
-
-            return (
-                loadingOverlay !== null &&
-                !loadingOverlay.classList.contains('is-dissolving') &&
-                getComputedStyle(loadingOverlay).display === 'none'
+            const loadingPosterCard = document.getElementById(
+                'loading-poster-card'
             );
-        });
-
-        const afterDissolve = await page.evaluate(() => {
-            const loadingOverlay = document.getElementById('loading-overlay');
-            const loadingBackdrop = document.getElementById('loading-backdrop');
+            const loadingPosterImg =
+                document.getElementById('loading-poster-img');
+            const loadingClearLogo =
+                document.getElementById('loading-clearlogo');
             const cornerLockup = document.getElementById('corner-lockup');
             const loadingStyle = loadingOverlay
                 ? getComputedStyle(loadingOverlay)
@@ -5626,29 +5639,58 @@ test('fast-load first paint, Chrome 90 bundle scan, boot stages 1-3, dual-layer 
                 backdropBlurCount,
                 backdropCleared:
                     (loadingBackdrop?.style.backgroundImage ?? '') === '',
+                backdropPending:
+                    loadingBackdrop?.classList.contains('is-pending') ?? false,
                 blurCount,
+                bodyHasLoading: document.body.classList.contains('loading'),
                 bodyHasPlayback: document.body.classList.contains('playback'),
+                clearLogoHidden:
+                    loadingClearLogo?.classList.contains('d-none') ?? false,
+                clearLogoSrc: loadingClearLogo?.getAttribute('src') ?? null,
                 cornerDisplay: cornerLockup
                     ? getComputedStyle(cornerLockup).display
                     : '',
                 fixedHidden,
+                isDissolving:
+                    loadingOverlay?.classList.contains('is-dissolving') ??
+                    false,
+                loadingAnimationName: loadingStyle?.animationName ?? '',
                 loadingDisplay: loadingStyle?.display ?? '',
                 loadingOpacity: loadingStyle?.opacity ?? '',
+                loadingTransform: loadingStyle?.transform ?? '',
+                loadingWillChange: loadingStyle?.willChange ?? '',
+                posterCardHasPoster:
+                    loadingPosterCard?.classList.contains('has-poster') ??
+                    false,
+                posterLoaded:
+                    loadingPosterImg?.classList.contains('is-loaded') ?? false,
+                posterSrc: loadingPosterImg?.getAttribute('src') ?? null,
                 runningAnims: document
                     .getAnimations()
                     .filter((anim) => anim.playState === 'running').length
             };
         });
 
-        expect(afterDissolve.bodyHasPlayback).toBe(true);
-        expect(afterDissolve.loadingDisplay).toBe('none');
-        expect(afterDissolve.loadingOpacity).toBe('0');
-        expect(afterDissolve.backdropCleared).toBe(true);
-        expect(afterDissolve.runningAnims).toBe(0);
-        expect(afterDissolve.blurCount).toBe(0);
-        expect(afterDissolve.backdropBlurCount).toBe(0);
-        expect(afterDissolve.fixedHidden).toBe(0);
-        expect(afterDissolve.cornerDisplay).toBe('none');
+        expect(instantUnmount.bodyHasLoading).toBe(false);
+        expect(instantUnmount.bodyHasPlayback).toBe(true);
+        expect(instantUnmount.isDissolving).toBe(false);
+        expect(instantUnmount.loadingDisplay).toBe('none');
+        expect(instantUnmount.loadingOpacity).toBe('0');
+        expect(instantUnmount.loadingAnimationName).toBe('none');
+        expect(instantUnmount.loadingTransform).toBe('none');
+        expect(instantUnmount.loadingWillChange).toBe('auto');
+        expect(instantUnmount.backdropCleared).toBe(true);
+        expect(instantUnmount.backdropPending).toBe(true);
+        expect(instantUnmount.posterCardHasPoster).toBe(false);
+        expect(instantUnmount.posterLoaded).toBe(false);
+        expect(instantUnmount.posterSrc).toBeNull();
+        expect(instantUnmount.clearLogoHidden).toBe(true);
+        expect(instantUnmount.clearLogoSrc).toBeNull();
+        expect(instantUnmount.runningAnims).toBe(0);
+        expect(instantUnmount.blurCount).toBe(0);
+        expect(instantUnmount.backdropBlurCount).toBe(0);
+        expect(instantUnmount.fixedHidden).toBe(0);
+        expect(instantUnmount.cornerDisplay).toBe('none');
         await expectSteadyStatePlaybackGpuAudit(page);
 
         await page.evaluate((apiBaseUrl: string) => {
@@ -6145,6 +6187,9 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
 
         const musicQueueState = await page.evaluate(() => {
             const lyrics = document.querySelector('.musicLyrics');
+            const vignette = document.querySelector(
+                '#music-overlay .musicVignette'
+            );
             const queueTitles = Array.from(
                 document.querySelectorAll('#music-queue-list .musicQueueTitle')
             ).map((el) => el.textContent.trim());
@@ -6152,7 +6197,10 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
             return {
                 lyricsDisplay: lyrics ? getComputedStyle(lyrics).display : '',
                 lyricsHidden: lyrics?.classList.contains('d-none') ?? false,
-                queueTitles
+                queueTitles,
+                vignetteBg: vignette
+                    ? getComputedStyle(vignette).backgroundImage
+                    : ''
             };
         });
 
@@ -6162,6 +6210,8 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
             'Glacier Echo',
             'Midnight Solstice'
         ]);
+        expect(musicQueueState.vignetteBg).toContain('linear-gradient(');
+        expect(musicQueueState.vignetteBg).not.toContain('radial-gradient(');
         await expectComputedVisible(page, '#corner-anchor');
         await expectComputedVisible(page, '#corner-lockup');
 
@@ -6206,34 +6256,45 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
             window.__testCast?.emitTimeUpdate(4_500);
         });
 
-        const audiobookState = await page.evaluate(() => ({
-            author:
-                document
-                    .getElementById('audiobook-author')
-                    ?.textContent.trim() ?? '',
-            chapterName:
-                document
-                    .getElementById('audiobook-chapter-name')
-                    ?.textContent.trim() ?? '',
-            remaining:
-                document
-                    .getElementById('audiobook-remaining')
-                    ?.textContent.trim() ?? '',
-            speedPill:
-                document
-                    .getElementById('audiobook-speed-pill')
-                    ?.textContent.trim() ?? '',
-            title:
-                document
-                    .getElementById('audiobook-title')
-                    ?.textContent.trim() ?? ''
-        }));
+        const audiobookState = await page.evaluate(() => {
+            const vignette = document.querySelector(
+                '#audiobook-overlay .musicVignette'
+            );
+
+            return {
+                author:
+                    document
+                        .getElementById('audiobook-author')
+                        ?.textContent.trim() ?? '',
+                chapterName:
+                    document
+                        .getElementById('audiobook-chapter-name')
+                        ?.textContent.trim() ?? '',
+                remaining:
+                    document
+                        .getElementById('audiobook-remaining')
+                        ?.textContent.trim() ?? '',
+                speedPill:
+                    document
+                        .getElementById('audiobook-speed-pill')
+                        ?.textContent.trim() ?? '',
+                title:
+                    document
+                        .getElementById('audiobook-title')
+                        ?.textContent.trim() ?? '',
+                vignetteBg: vignette
+                    ? getComputedStyle(vignette).backgroundImage
+                    : ''
+            };
+        });
 
         expect(audiobookState.title).toBe('Project Hail Mary');
         expect(audiobookState.author).toBe('Andy Weir');
         expect(audiobookState.chapterName).toBe('Chapter 2: The Lab');
         expect(audiobookState.speedPill).toBe('1.25x');
         expect(audiobookState.remaining).toContain('remaining');
+        expect(audiobookState.vignetteBg).toContain('linear-gradient(');
+        expect(audiobookState.vignetteBg).not.toContain('radial-gradient(');
         await expectComputedVisible(page, '#corner-anchor');
         await expectComputedVisible(page, '#corner-lockup');
         await expectComputedVisible(page, '#top-center-stack');
@@ -6360,6 +6421,9 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
             const shimmer = document.querySelector(
                 '#syncplay-loader .tn-loader-shimmer'
             );
+            const scrim = document.querySelector(
+                '#syncplay-lobby .syncPlayScrim'
+            );
 
             return {
                 groupName:
@@ -6371,6 +6435,7 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
                         '#syncplay-participants .syncPlayParticipant'
                     )
                 ).map((el) => el.textContent.trim()),
+                scrimBg: scrim ? getComputedStyle(scrim).backgroundImage : '',
                 shimmerDisplay: shimmer
                     ? getComputedStyle(shimmer).display
                     : '',
@@ -6389,6 +6454,8 @@ test('music queue preview without lyrics, audiobook mode, photo slideshow withou
         ]);
         expect(syncPlayLobby.status).toBe('Waiting for watch party…');
         expect(syncPlayLobby.shimmerDisplay).toBe('block');
+        expect(syncPlayLobby.scrimBg).toContain('linear-gradient(');
+        expect(syncPlayLobby.scrimBg).not.toContain('radial-gradient(');
         await expectComputedVisible(page, '#corner-anchor');
         await expectComputedVisible(page, '#corner-lockup');
 
@@ -7563,7 +7630,6 @@ test('v4.4.0 sleep timer (minutes + end_of_item), music 7-bar EQ visualizer & la
                 (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
                 document.body.classList.contains('playback') &&
                 loadingOverlay !== null &&
-                !loadingOverlay.classList.contains('is-dissolving') &&
                 getComputedStyle(loadingOverlay).display === 'none'
             );
         });
@@ -7735,7 +7801,6 @@ test('v4.4.0 sleep timer (minutes + end_of_item), music 7-bar EQ visualizer & la
                 (window.__testCast?.getLoadCalls().length ?? 0) === 3 &&
                 document.body.classList.contains('playback') &&
                 loadingOverlay !== null &&
-                !loadingOverlay.classList.contains('is-dissolving') &&
                 getComputedStyle(loadingOverlay).display === 'none'
             );
         });
@@ -8154,7 +8219,6 @@ test('v4.4.0 live Chromecast Ultra permanent-buffering regression: mid-playback 
                 (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
                 document.body.classList.contains('playback') &&
                 loadingOverlay !== null &&
-                !loadingOverlay.classList.contains('is-dissolving') &&
                 getComputedStyle(loadingOverlay).display === 'none'
             );
         });
@@ -8276,7 +8340,6 @@ test('v4.5.0 live subtitle sync offset (], WebSocket SendString, [, \\) shifts c
                 (window.__testCast?.getLoadCalls().length ?? 0) === 1 &&
                 document.body.classList.contains('playback') &&
                 loadingOverlay !== null &&
-                !loadingOverlay.classList.contains('is-dissolving') &&
                 getComputedStyle(loadingOverlay).display === 'none'
             );
         });
@@ -8624,24 +8687,39 @@ test('v4.5.0 plain-English transcode reason chip (Stage 4 + Rich/Minimal Pause +
             window.__testCast?.emitPlaying();
         });
 
-        await page.waitForFunction(() => {
+        const afterTxReasonUnmount = await page.evaluate(() => {
             const loadingOverlay = document.getElementById('loading-overlay');
+            const loadingBackdrop = document.getElementById('loading-backdrop');
+            const chip = document.getElementById('loading-transcode-reason');
+            const waitingDate = document.getElementById('waiting-date');
 
-            return (
-                document.body.classList.contains('playback') &&
-                loadingOverlay !== null &&
-                !loadingOverlay.classList.contains('is-dissolving') &&
-                getComputedStyle(loadingOverlay).display === 'none'
-            );
+            return {
+                backdropBg: loadingBackdrop?.style.backgroundImage ?? '',
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                isDissolving:
+                    loadingOverlay?.classList.contains('is-dissolving') ??
+                    false,
+                loadingDisplay: loadingOverlay
+                    ? getComputedStyle(loadingOverlay).display
+                    : '',
+                transcodeReasonHidden:
+                    chip?.classList.contains('d-none') ?? false,
+                transcodeReasonText: chip?.textContent.trim() ?? '',
+                waitingDateDisplay: waitingDate
+                    ? getComputedStyle(waitingDate).display
+                    : ''
+            };
         });
 
-        const waitingDateInPlayback = await page.evaluate(() => {
-            const el = document.getElementById('waiting-date');
-
-            return el ? getComputedStyle(el).display : '';
+        expect(afterTxReasonUnmount).toStrictEqual({
+            backdropBg: '',
+            bodyHasPlayback: true,
+            isDissolving: false,
+            loadingDisplay: 'none',
+            transcodeReasonHidden: true,
+            transcodeReasonText: '',
+            waitingDateDisplay: 'none'
         });
-
-        expect(waitingDateInPlayback).toBe('none');
         await expectSteadyStatePlaybackGpuAudit(page);
 
         await page.evaluate(() => {
@@ -9500,7 +9578,7 @@ test('v4.5.1 companion /settings.html read-only Chromecast session fallback unde
     }
 });
 
-test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage 4 while CAF stays IDLE, clears after 170 ms, and deduplicates delayed CAF PLAYING', async ({
+test('v4.5.5 native <video id="video-player"> first-frame reveal instantaneously unmounts Stage 4 while CAF stays IDLE, releases textures immediately, and deduplicates delayed CAF PLAYING', async ({
     page
 }) => {
     const server = await startTestServer();
@@ -9537,24 +9615,30 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
                 window.__testCast?.getPlayerState() === 'IDLE' &&
                 document.body.classList.contains('loading') &&
                 loadingOverlay !== null &&
-                !loadingOverlay.classList.contains('is-dissolving') &&
                 getComputedStyle(loadingOverlay).opacity === '1'
             );
         });
 
         const preRevealLoading = await page.evaluate(() => {
             const loadingOverlay = document.getElementById('loading-overlay');
+            const loadingBackdrop = document.getElementById('loading-backdrop');
             const cs = loadingOverlay ? getComputedStyle(loadingOverlay) : null;
 
             return {
                 animationName: cs?.animationName ?? '',
+                backdropBg: loadingBackdrop?.style.backgroundImage ?? '',
+                isDissolving:
+                    loadingOverlay?.classList.contains('is-dissolving') ??
+                    false,
                 transform: cs?.transform ?? '',
                 willChange: cs?.willChange ?? ''
             };
         });
 
         expect(preRevealLoading.animationName).toBe('none');
-        expect(preRevealLoading.transform).not.toBe('none');
+        expect(preRevealLoading.backdropBg).toContain('movie-stage4');
+        expect(preRevealLoading.isDissolving).toBe(false);
+        expect(preRevealLoading.transform).toBe('none');
         expect(preRevealLoading.willChange).toBe('auto');
 
         expect(
@@ -9570,189 +9654,131 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
             )
         ).toHaveLength(0);
 
-        const lifecycle = await page.evaluate(
-            () =>
-                new Promise<{
-                    readonly cleared: {
-                        readonly backdropBg: string;
-                        readonly dissolveDurationMs: number;
-                        readonly display: string;
-                        readonly isDissolving: boolean;
-                        readonly willChange: string;
-                    };
-                    readonly reveal: {
-                        readonly animationDuration: string;
-                        readonly animationName: string;
-                        readonly bodyHasLoading: boolean;
-                        readonly bodyHasPlayback: boolean;
-                        readonly cafPlayerState: string;
-                        readonly contain: string;
-                        readonly display: string;
-                        readonly elapsedMs: number;
-                        readonly isDissolving: boolean;
-                        readonly rvfcCalls: number;
-                        readonly transform: string;
-                        readonly willChange: string;
-                    };
-                }>((resolve, reject) => {
-                    const video = document.getElementById('video-player');
-                    const loadingOverlay =
-                        document.getElementById('loading-overlay');
-                    const loadingBackdrop =
-                        document.getElementById('loading-backdrop');
+        const reveal = await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+            const loadingOverlay = document.getElementById('loading-overlay');
+            const loadingBackdrop = document.getElementById('loading-backdrop');
+            const loadingPosterImg =
+                document.getElementById('loading-poster-img');
+            const loadingClearLogo =
+                document.getElementById('loading-clearlogo');
 
-                    if (
-                        !(video instanceof HTMLVideoElement) ||
-                        !loadingOverlay ||
-                        !loadingBackdrop
-                    ) {
-                        reject(new Error('Missing video or loading overlay'));
+            if (
+                !(video instanceof HTMLVideoElement) ||
+                !loadingOverlay ||
+                !loadingBackdrop ||
+                !loadingPosterImg ||
+                !loadingClearLogo
+            ) {
+                throw new Error('Missing video or loading overlay elements');
+            }
 
-                        return;
-                    }
+            let rvfcCalls = 0;
 
-                    let rvfcCalls = 0;
+            Object.defineProperty(video, 'requestVideoFrameCallback', {
+                configurable: true,
+                value: (): number => {
+                    rvfcCalls += 1;
 
-                    Object.defineProperty(video, 'requestVideoFrameCallback', {
-                        configurable: true,
-                        value: (): number => {
-                            rvfcCalls += 1;
+                    return rvfcCalls;
+                }
+            });
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 3
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: false
+            });
+            Object.defineProperty(video, 'ended', {
+                configurable: true,
+                value: false
+            });
+            Object.defineProperty(video, 'videoWidth', {
+                configurable: true,
+                value: 1920
+            });
+            Object.defineProperty(video, 'currentTime', {
+                configurable: true,
+                value: 0.04,
+                writable: true
+            });
 
-                            return rvfcCalls;
-                        }
-                    });
-                    Object.defineProperty(video, 'readyState', {
-                        configurable: true,
-                        value: 3
-                    });
-                    Object.defineProperty(video, 'paused', {
-                        configurable: true,
-                        value: false
-                    });
-                    Object.defineProperty(video, 'ended', {
-                        configurable: true,
-                        value: false
-                    });
-                    Object.defineProperty(video, 'videoWidth', {
-                        configurable: true,
-                        value: 1920
-                    });
-                    Object.defineProperty(video, 'currentTime', {
-                        configurable: true,
-                        value: 0.04,
-                        writable: true
-                    });
+            const dispatchedAt = performance.now();
 
-                    const dispatchedAt = performance.now();
-                    let revealedAt = 0;
-                    let revealSnapshot: {
-                        readonly animationDuration: string;
-                        readonly animationName: string;
-                        readonly bodyHasLoading: boolean;
-                        readonly bodyHasPlayback: boolean;
-                        readonly cafPlayerState: string;
-                        readonly contain: string;
-                        readonly display: string;
-                        readonly elapsedMs: number;
-                        readonly isDissolving: boolean;
-                        readonly rvfcCalls: number;
-                        readonly transform: string;
-                        readonly willChange: string;
-                    } | null = null;
+            video.dispatchEvent(new Event('playing'));
 
-                    const observer = new MutationObserver(() => {
-                        if (
-                            !revealSnapshot &&
-                            loadingOverlay.classList.contains('is-dissolving')
-                        ) {
-                            revealedAt = performance.now();
+            const unmountedAt = performance.now();
+            const cs = getComputedStyle(loadingOverlay);
 
-                            const cs = getComputedStyle(loadingOverlay);
+            let backdropBlurCount = 0;
+            let blurCount = 0;
 
-                            revealSnapshot = {
-                                animationDuration: cs.animationDuration,
-                                animationName: cs.animationName,
-                                bodyHasLoading:
-                                    document.body.classList.contains('loading'),
-                                bodyHasPlayback:
-                                    document.body.classList.contains(
-                                        'playback'
-                                    ),
-                                cafPlayerState:
-                                    window.__testCast?.getPlayerState() ?? '',
-                                contain: cs.contain,
-                                display: cs.display,
-                                elapsedMs: revealedAt - dispatchedAt,
-                                isDissolving: true,
-                                rvfcCalls,
-                                transform: cs.transform,
-                                willChange: cs.willChange
-                            };
+            for (const el of document.querySelectorAll('*')) {
+                if (el.getClientRects().length === 0) {
+                    continue;
+                }
 
-                            return;
-                        }
+                const elStyle = getComputedStyle(el);
 
-                        if (
-                            revealSnapshot &&
-                            !loadingOverlay.classList.contains('is-dissolving')
-                        ) {
-                            const clearedAt = performance.now();
-                            const cs = getComputedStyle(loadingOverlay);
+                if (elStyle.filter.includes('blur')) {
+                    blurCount += 1;
+                }
 
-                            clearTimeout(safetyTimer);
-                            observer.disconnect();
-                            resolve({
-                                cleared: {
-                                    backdropBg:
-                                        loadingBackdrop.style.backgroundImage,
-                                    display: cs.display,
-                                    dissolveDurationMs: clearedAt - revealedAt,
-                                    isDissolving: false,
-                                    willChange: cs.willChange
-                                },
-                                reveal: revealSnapshot
-                            });
-                        }
-                    });
+                if (elStyle.backdropFilter.includes('blur')) {
+                    backdropBlurCount += 1;
+                }
+            }
 
-                    const safetyTimer = setTimeout(() => {
-                        observer.disconnect();
-                        reject(
-                            new Error(
-                                'Timed out waiting for Stage 4 dissolve lifecycle'
-                            )
-                        );
-                    }, 4_000);
+            return {
+                animationName: cs.animationName,
+                backdropBg: loadingBackdrop.style.backgroundImage,
+                backdropBlurCount,
+                backdropPending:
+                    loadingBackdrop.classList.contains('is-pending'),
+                blurCount,
+                bodyHasLoading: document.body.classList.contains('loading'),
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                cafPlayerState: window.__testCast?.getPlayerState() ?? '',
+                clearLogoHidden: loadingClearLogo.classList.contains('d-none'),
+                clearLogoSrc: loadingClearLogo.getAttribute('src'),
+                contain: cs.contain,
+                display: cs.display,
+                elapsedMs: unmountedAt - dispatchedAt,
+                isDissolving:
+                    loadingOverlay.classList.contains('is-dissolving'),
+                posterLoaded: loadingPosterImg.classList.contains('is-loaded'),
+                posterSrc: loadingPosterImg.getAttribute('src'),
+                runningAnims: document
+                    .getAnimations()
+                    .filter((anim) => anim.playState === 'running').length,
+                rvfcCalls,
+                transform: cs.transform,
+                willChange: cs.willChange
+            };
+        });
 
-                    observer.observe(loadingOverlay, {
-                        attributeFilter: ['class'],
-                        attributes: true
-                    });
-                    video.dispatchEvent(new Event('playing'));
-                })
-        );
-
-        expect(lifecycle.reveal.bodyHasLoading).toBe(false);
-        expect(lifecycle.reveal.bodyHasPlayback).toBe(true);
-        expect(lifecycle.reveal.isDissolving).toBe(true);
-        expect(lifecycle.reveal.cafPlayerState).toBe('IDLE');
-        expect(lifecycle.reveal.display).toBe('block');
-        expect(lifecycle.reveal.animationName).toBe('stage4-dissolve-out');
-        expect(lifecycle.reveal.animationDuration).toBe('0.15s');
-        expect(lifecycle.reveal.willChange).toBe('auto');
-        expect(lifecycle.reveal.transform).not.toBe('none');
-        expect(lifecycle.reveal.rvfcCalls).toBe(0);
-        expect(lifecycle.reveal.contain).toBe('content');
-        expect(lifecycle.reveal.elapsedMs).toBeLessThan(400);
-
-        expect(lifecycle.cleared.isDissolving).toBe(false);
-        expect(lifecycle.cleared.display).toBe('none');
-        expect(lifecycle.cleared.willChange).toBe('auto');
-        expect(lifecycle.cleared.backdropBg).toBe('');
-        expect(lifecycle.cleared.dissolveDurationMs).toBeGreaterThanOrEqual(
-            150
-        );
-        expect(lifecycle.cleared.dissolveDurationMs).toBeLessThan(600);
+        expect(reveal.bodyHasLoading).toBe(false);
+        expect(reveal.bodyHasPlayback).toBe(true);
+        expect(reveal.isDissolving).toBe(false);
+        expect(reveal.cafPlayerState).toBe('IDLE');
+        expect(reveal.display).toBe('none');
+        expect(reveal.animationName).toBe('none');
+        expect(reveal.willChange).toBe('auto');
+        expect(reveal.transform).toBe('none');
+        expect(reveal.backdropBg).toBe('');
+        expect(reveal.backdropPending).toBe(true);
+        expect(reveal.posterLoaded).toBe(false);
+        expect(reveal.posterSrc).toBeNull();
+        expect(reveal.clearLogoHidden).toBe(true);
+        expect(reveal.clearLogoSrc).toBeNull();
+        expect(reveal.rvfcCalls).toBe(0);
+        expect(reveal.contain).toBe('content');
+        expect(reveal.runningAnims).toBe(0);
+        expect(reveal.blurCount).toBe(0);
+        expect(reveal.backdropBlurCount).toBe(0);
+        expect(reveal.elapsedMs).toBeLessThan(250);
 
         await expect
             .poll(
@@ -9780,14 +9806,7 @@ test('v4.5.3 native <video id="video-player"> first-frame reveal dissolves Stage
             )
         ).toHaveLength(0);
 
-        const remainingDelayMs = Math.max(
-            0,
-            Math.ceil(500 - lifecycle.cleared.dissolveDurationMs)
-        );
-
-        if (remainingDelayMs > 0) {
-            await page.waitForTimeout(remainingDelayMs);
-        }
+        await page.waitForTimeout(500);
 
         await page.evaluate(() => {
             window.__testCast?.emitPlaying();
@@ -10264,7 +10283,6 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
                 window.__testCast?.getPlayerState() === 'BUFFERING' &&
                 document.body.classList.contains('loading') &&
                 loadingOverlay !== null &&
-                !loadingOverlay.classList.contains('is-dissolving') &&
                 getComputedStyle(loadingOverlay).opacity === '1'
             );
         });
@@ -10330,7 +10348,7 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
         expect(afterPrematureBuffering.isDissolving).toBe(false);
         expect(afterPrematureBuffering.opacity).toBe('1');
         expect(afterPrematureBuffering.animationName).toBe('none');
-        expect(afterPrematureBuffering.transform).not.toBe('none');
+        expect(afterPrematureBuffering.transform).toBe('none');
         expect(afterPrematureBuffering.willChange).toBe('auto');
         expect(
             server.requests.filter(
@@ -10390,169 +10408,110 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
             )
         ).toHaveLength(0);
 
-        // Native timeupdate once readyState >= 2 and paused === false immediately reveals and dissolves in 150 ms / unmounts in ~170 ms
-        const timeupdateLifecycle = await page.evaluate(
-            () =>
-                new Promise<{
-                    readonly cleared: {
-                        readonly backdropBg: string;
-                        readonly dissolveDurationMs: number;
-                        readonly display: string;
-                        readonly isDissolving: boolean;
-                        readonly willChange: string;
-                    };
-                    readonly reveal: {
-                        readonly animationDuration: string;
-                        readonly animationName: string;
-                        readonly bodyHasLoading: boolean;
-                        readonly bodyHasPlayback: boolean;
-                        readonly display: string;
-                        readonly elapsedMs: number;
-                        readonly hasRvfc: boolean;
-                        readonly isDissolving: boolean;
-                        readonly transform: string;
-                        readonly willChange: string;
-                    };
-                }>((resolve, reject) => {
-                    const video = document.getElementById('video-player');
-                    const loadingOverlay =
-                        document.getElementById('loading-overlay');
-                    const loadingBackdrop =
-                        document.getElementById('loading-backdrop');
+        // Native timeupdate once readyState >= 2 and paused === false immediately unmounts Stage 4 (display: none, zero dissolve timer, immediate texture release)
+        const timeupdateUnmount = await page.evaluate(() => {
+            const video = document.getElementById('video-player');
+            const loadingOverlay = document.getElementById('loading-overlay');
+            const loadingBackdrop = document.getElementById('loading-backdrop');
+            const loadingPosterImg =
+                document.getElementById('loading-poster-img');
+            const loadingClearLogo =
+                document.getElementById('loading-clearlogo');
 
-                    if (
-                        !(video instanceof HTMLVideoElement) ||
-                        !loadingOverlay ||
-                        !loadingBackdrop
-                    ) {
-                        reject(new Error('Missing video or loading overlay'));
+            if (
+                !(video instanceof HTMLVideoElement) ||
+                !loadingOverlay ||
+                !loadingBackdrop ||
+                !loadingPosterImg ||
+                !loadingClearLogo
+            ) {
+                throw new Error('Missing video or loading overlay elements');
+            }
 
-                        return;
-                    }
+            Object.defineProperty(video, 'readyState', {
+                configurable: true,
+                value: 2,
+                writable: true
+            });
+            Object.defineProperty(video, 'paused', {
+                configurable: true,
+                value: false,
+                writable: true
+            });
+            video.currentTime = 0.08;
 
-                    Object.defineProperty(video, 'readyState', {
-                        configurable: true,
-                        value: 2,
-                        writable: true
-                    });
-                    Object.defineProperty(video, 'paused', {
-                        configurable: true,
-                        value: false,
-                        writable: true
-                    });
-                    video.currentTime = 0.08;
+            const dispatchedAt = performance.now();
 
-                    const dispatchedAt = performance.now();
-                    let revealedAt = 0;
-                    let revealSnapshot: {
-                        readonly animationDuration: string;
-                        readonly animationName: string;
-                        readonly bodyHasLoading: boolean;
-                        readonly bodyHasPlayback: boolean;
-                        readonly display: string;
-                        readonly elapsedMs: number;
-                        readonly hasRvfc: boolean;
-                        readonly isDissolving: boolean;
-                        readonly transform: string;
-                        readonly willChange: string;
-                    } | null = null;
+            video.dispatchEvent(new Event('timeupdate'));
 
-                    const observer = new MutationObserver(() => {
-                        if (
-                            !revealSnapshot &&
-                            loadingOverlay.classList.contains('is-dissolving')
-                        ) {
-                            revealedAt = performance.now();
+            const unmountedAt = performance.now();
+            const cs = getComputedStyle(loadingOverlay);
 
-                            const cs = getComputedStyle(loadingOverlay);
+            let backdropBlurCount = 0;
+            let blurCount = 0;
 
-                            revealSnapshot = {
-                                animationDuration: cs.animationDuration,
-                                animationName: cs.animationName,
-                                bodyHasLoading:
-                                    document.body.classList.contains('loading'),
-                                bodyHasPlayback:
-                                    document.body.classList.contains(
-                                        'playback'
-                                    ),
-                                display: cs.display,
-                                elapsedMs: revealedAt - dispatchedAt,
-                                hasRvfc:
-                                    typeof Reflect.get(
-                                        video,
-                                        'requestVideoFrameCallback'
-                                    ) === 'function',
-                                isDissolving: true,
-                                transform: cs.transform,
-                                willChange: cs.willChange
-                            };
+            for (const el of document.querySelectorAll('*')) {
+                if (el.getClientRects().length === 0) {
+                    continue;
+                }
 
-                            return;
-                        }
+                const elStyle = getComputedStyle(el);
 
-                        if (
-                            revealSnapshot &&
-                            !loadingOverlay.classList.contains('is-dissolving')
-                        ) {
-                            const clearedAt = performance.now();
-                            const cs = getComputedStyle(loadingOverlay);
+                if (elStyle.filter.includes('blur')) {
+                    blurCount += 1;
+                }
 
-                            clearTimeout(safetyTimer);
-                            observer.disconnect();
-                            resolve({
-                                cleared: {
-                                    backdropBg:
-                                        loadingBackdrop.style.backgroundImage,
-                                    display: cs.display,
-                                    dissolveDurationMs: clearedAt - revealedAt,
-                                    isDissolving: false,
-                                    willChange: cs.willChange
-                                },
-                                reveal: revealSnapshot
-                            });
-                        }
-                    });
+                if (elStyle.backdropFilter.includes('blur')) {
+                    backdropBlurCount += 1;
+                }
+            }
 
-                    const safetyTimer = setTimeout(() => {
-                        observer.disconnect();
-                        reject(
-                            new Error(
-                                'Timed out waiting for native timeupdate Stage 4 dissolve'
-                            )
-                        );
-                    }, 4_000);
+            return {
+                animationName: cs.animationName,
+                backdropBg: loadingBackdrop.style.backgroundImage,
+                backdropBlurCount,
+                backdropPending:
+                    loadingBackdrop.classList.contains('is-pending'),
+                blurCount,
+                bodyHasLoading: document.body.classList.contains('loading'),
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                clearLogoHidden: loadingClearLogo.classList.contains('d-none'),
+                clearLogoSrc: loadingClearLogo.getAttribute('src'),
+                display: cs.display,
+                elapsedMs: unmountedAt - dispatchedAt,
+                hasRvfc:
+                    typeof Reflect.get(video, 'requestVideoFrameCallback') ===
+                    'function',
+                isDissolving:
+                    loadingOverlay.classList.contains('is-dissolving'),
+                posterLoaded: loadingPosterImg.classList.contains('is-loaded'),
+                posterSrc: loadingPosterImg.getAttribute('src'),
+                runningAnims: document
+                    .getAnimations()
+                    .filter((anim) => anim.playState === 'running').length,
+                transform: cs.transform,
+                willChange: cs.willChange
+            };
+        });
 
-                    observer.observe(loadingOverlay, {
-                        attributeFilter: ['class'],
-                        attributes: true
-                    });
-                    video.dispatchEvent(new Event('timeupdate'));
-                })
-        );
-
-        expect(timeupdateLifecycle.reveal.hasRvfc).toBe(false);
-        expect(timeupdateLifecycle.reveal.bodyHasLoading).toBe(false);
-        expect(timeupdateLifecycle.reveal.bodyHasPlayback).toBe(true);
-        expect(timeupdateLifecycle.reveal.isDissolving).toBe(true);
-        expect(timeupdateLifecycle.reveal.display).toBe('block');
-        expect(timeupdateLifecycle.reveal.animationName).toBe(
-            'stage4-dissolve-out'
-        );
-        expect(timeupdateLifecycle.reveal.animationDuration).toBe('0.15s');
-        expect(timeupdateLifecycle.reveal.willChange).toBe('auto');
-        expect(timeupdateLifecycle.reveal.transform).not.toBe('none');
-        expect(timeupdateLifecycle.reveal.elapsedMs).toBeLessThan(250);
-
-        expect(timeupdateLifecycle.cleared.isDissolving).toBe(false);
-        expect(timeupdateLifecycle.cleared.display).toBe('none');
-        expect(timeupdateLifecycle.cleared.willChange).toBe('auto');
-        expect(timeupdateLifecycle.cleared.backdropBg).toBe('');
-        expect(
-            timeupdateLifecycle.cleared.dissolveDurationMs
-        ).toBeGreaterThanOrEqual(150);
-        expect(timeupdateLifecycle.cleared.dissolveDurationMs).toBeLessThan(
-            600
-        );
+        expect(timeupdateUnmount.hasRvfc).toBe(false);
+        expect(timeupdateUnmount.bodyHasLoading).toBe(false);
+        expect(timeupdateUnmount.bodyHasPlayback).toBe(true);
+        expect(timeupdateUnmount.isDissolving).toBe(false);
+        expect(timeupdateUnmount.display).toBe('none');
+        expect(timeupdateUnmount.animationName).toBe('none');
+        expect(timeupdateUnmount.willChange).toBe('auto');
+        expect(timeupdateUnmount.transform).toBe('none');
+        expect(timeupdateUnmount.backdropBg).toBe('');
+        expect(timeupdateUnmount.backdropPending).toBe(true);
+        expect(timeupdateUnmount.posterLoaded).toBe(false);
+        expect(timeupdateUnmount.posterSrc).toBeNull();
+        expect(timeupdateUnmount.clearLogoHidden).toBe(true);
+        expect(timeupdateUnmount.clearLogoSrc).toBeNull();
+        expect(timeupdateUnmount.runningAnims).toBe(0);
+        expect(timeupdateUnmount.blurCount).toBe(0);
+        expect(timeupdateUnmount.backdropBlurCount).toBe(0);
+        expect(timeupdateUnmount.elapsedMs).toBeLessThan(250);
 
         await expect
             .poll(
@@ -10713,11 +10672,17 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
                 document.body.classList.contains('loading')
         );
 
-        await page.evaluate(() => {
+        const canplayUnmount = await page.evaluate(() => {
             const video = document.getElementById('video-player');
+            const loadingOverlay = document.getElementById('loading-overlay');
+            const loadingBackdrop = document.getElementById('loading-backdrop');
 
-            if (!(video instanceof HTMLVideoElement)) {
-                throw new Error('Missing #video-player');
+            if (
+                !(video instanceof HTMLVideoElement) ||
+                !loadingOverlay ||
+                !loadingBackdrop
+            ) {
+                throw new Error('Missing #video-player or Stage 4 elements');
             }
 
             Object.defineProperty(video, 'readyState', {
@@ -10732,17 +10697,24 @@ test('Chromecast Ultra playback reveal & compositor: ignores premature BUFFERING
             });
             video.currentTime = 0.06;
             video.dispatchEvent(new Event('canplay'));
+
+            const cs = getComputedStyle(loadingOverlay);
+
+            return {
+                animationName: cs.animationName,
+                backdropBg: loadingBackdrop.style.backgroundImage,
+                bodyHasPlayback: document.body.classList.contains('playback'),
+                display: cs.display,
+                isDissolving: loadingOverlay.classList.contains('is-dissolving')
+            };
         });
 
-        await page.waitForFunction(() => {
-            const loadingOverlay = document.getElementById('loading-overlay');
-
-            return (
-                document.body.classList.contains('playback') &&
-                loadingOverlay !== null &&
-                !loadingOverlay.classList.contains('is-dissolving') &&
-                getComputedStyle(loadingOverlay).display === 'none'
-            );
+        expect(canplayUnmount).toStrictEqual({
+            animationName: 'none',
+            backdropBg: '',
+            bodyHasPlayback: true,
+            display: 'none',
+            isDissolving: false
         });
 
         // External WebVTT client subtitle activates body.has-client-subtitle and display: block on #subtitle-canvas
