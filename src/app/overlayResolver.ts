@@ -282,27 +282,26 @@ export class OverlayResolverController implements OverlayResolver {
         const { signal } = this.browseAbort;
         const effectiveFeed = feedSource === 'branded' ? 'resume' : feedSource;
 
+        let rawItems: readonly JellyfinItem[];
+
         try {
-            const rawItems = await client.getAmbientItems(
+            rawItems = await client.getAmbientItems(
                 effectiveFeed,
                 null,
                 signal
             );
-
-            if (isAborted(signal) || this.deps.isDisposed()) {
-                return;
-            }
-
-            this.deps.dispatch({
-                items: buildBrowseShelfItems(
-                    rawItems,
-                    client.auth.serverAddress
-                ),
-                type: 'BrowseItemsLoaded'
-            });
         } catch {
             return;
         }
+
+        if (isAborted(signal) || this.deps.isDisposed()) {
+            return;
+        }
+
+        this.deps.dispatch({
+            items: buildBrowseShelfItems(rawItems, client.auth.serverAddress),
+            type: 'BrowseItemsLoaded'
+        });
     };
 
     /**
@@ -324,15 +323,21 @@ export class OverlayResolverController implements OverlayResolver {
 
         const signal = this.resetAbort();
 
+        let rawItem: JellyfinItem;
+        let backdropUrl: string | null;
+        let posterUrl: string | null;
+        let logoUrl: string | null;
+
         try {
-            const rawItem = await client.getItem(itemId, signal);
+            rawItem = await client.getItem(itemId, signal);
 
             if (isAborted(signal) || this.deps.isDisposed()) {
                 return;
             }
 
             const { serverAddress } = client.auth;
-            const [backdropUrl, posterUrl, logoUrl] = await Promise.all([
+
+            [backdropUrl, posterUrl, logoUrl] = await Promise.all([
                 this.deps.preloadImage(
                     resolveBackdropImageUrl(rawItem, serverAddress),
                     signal
@@ -346,25 +351,27 @@ export class OverlayResolverController implements OverlayResolver {
                     signal
                 )
             ]);
-
-            if (isAborted(signal) || this.deps.isDisposed()) {
-                return;
-            }
-
-            this.deps.dispatch({
-                details: Object.freeze({
-                    backdropUrl,
-                    item: rawItem,
-                    logoUrl,
-                    posterUrl
-                }),
-                type: 'DetailsLoaded'
-            });
         } catch {
             if (!isAborted(signal) && !this.deps.isDisposed()) {
                 this.notifyDetailsFailed(itemId);
             }
+
+            return;
         }
+
+        if (isAborted(signal) || this.deps.isDisposed()) {
+            return;
+        }
+
+        this.deps.dispatch({
+            details: Object.freeze({
+                backdropUrl,
+                item: rawItem,
+                logoUrl,
+                posterUrl
+            }),
+            type: 'DetailsLoaded'
+        });
     };
 
     /**
@@ -514,17 +521,19 @@ export class OverlayResolverController implements OverlayResolver {
         const candidates: BackdropCandidate[] = [];
         const seenUrls = new Set<string>();
 
+        let feedItems: readonly JellyfinItem[] | null;
+
         try {
-            const feedItems = await client.getAmbientItems(
-                feedSource,
-                null,
-                signal
-            );
+            feedItems = await client.getAmbientItems(feedSource, null, signal);
+        } catch {
+            feedItems = null;
+        }
 
-            if (isAborted(signal) || this.deps.isDisposed()) {
-                return null;
-            }
+        if (isAborted(signal) || this.deps.isDisposed()) {
+            return null;
+        }
 
+        if (feedItems !== null) {
             appendBackdropCandidates(
                 feedItems,
                 client.auth.serverAddress,
@@ -532,13 +541,11 @@ export class OverlayResolverController implements OverlayResolver {
                 seenUrls,
                 candidates
             );
-        } catch {
-            if (isAborted(signal) || this.deps.isDisposed()) {
-                return null;
-            }
         }
 
         if (candidates.length < 2) {
+            let fallbackItems: readonly JellyfinItem[] | null;
+
             try {
                 const response = await client.getItems(
                     {
@@ -552,21 +559,23 @@ export class OverlayResolverController implements OverlayResolver {
                     signal
                 );
 
-                if (isAborted(signal) || this.deps.isDisposed()) {
-                    return null;
-                }
+                fallbackItems = response.Items ?? [];
+            } catch {
+                fallbackItems = null;
+            }
 
+            if (isAborted(signal) || this.deps.isDisposed()) {
+                return null;
+            }
+
+            if (fallbackItems !== null) {
                 appendBackdropCandidates(
-                    response.Items ?? [],
+                    fallbackItems,
                     client.auth.serverAddress,
                     false,
                     seenUrls,
                     candidates
                 );
-            } catch {
-                if (isAborted(signal) || this.deps.isDisposed()) {
-                    return null;
-                }
             }
         }
 
@@ -718,22 +727,24 @@ export class OverlayResolverController implements OverlayResolver {
             return;
         }
 
+        let preloaded: string | null;
+
         try {
-            const preloaded = await this.deps.preloadImage(chosen.url, signal);
-
-            if (
-                isAborted(signal) ||
-                this.deps.isDisposed() ||
-                preloaded === null ||
-                preloaded.length === 0
-            ) {
-                return;
-            }
-
-            this.dispatchWaitingBackdrop(chosen, preloaded);
+            preloaded = await this.deps.preloadImage(chosen.url, signal);
         } catch {
             return;
         }
+
+        if (
+            isAborted(signal) ||
+            this.deps.isDisposed() ||
+            preloaded === null ||
+            preloaded.length === 0
+        ) {
+            return;
+        }
+
+        this.dispatchWaitingBackdrop(chosen, preloaded);
     }
 }
 

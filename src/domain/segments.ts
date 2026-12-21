@@ -114,7 +114,7 @@ export function formatSegmentSkipLabel(
         case 'Outro':
             return t('skipOutro', locale);
         case 'Unknown':
-            return 'Skipped Segment';
+            return t('skippedSegment', locale);
     }
 }
 

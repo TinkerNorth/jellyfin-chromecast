@@ -1111,6 +1111,110 @@ describe('recovery module', () => {
             expect(hdrAlreadyDisabled.forceTranscode).toBe(true);
         }
     });
+
+    test('localizes all 7 recovery reason strings across de, es, and fr', () => {
+        const netDe = computeNextRecoveryStep(
+            createInitialRecoveryState(),
+            {
+                detailedErrorCode: '104',
+                isHdrActive: false,
+                isHevcOrAv1Active: false,
+                isSurroundActive: false,
+                isTranscoding: false
+            },
+            'de'
+        );
+        const subEs = computeNextRecoveryStep(
+            createInitialRecoveryState(),
+            {
+                detailedErrorCode: 'SUBTITLE_ERROR',
+                isClientSubtitleActive: true,
+                isHdrActive: false,
+                isHevcOrAv1Active: false,
+                isSurroundActive: false,
+                isTranscoding: false
+            },
+            'es'
+        );
+        const audioFr = computeNextRecoveryStep(
+            createInitialRecoveryState(),
+            {
+                detailedErrorCode: '301',
+                isHdrActive: false,
+                isHevcOrAv1Active: false,
+                isSurroundActive: true,
+                isTranscoding: false
+            },
+            'fr'
+        );
+        const dvDe = computeNextRecoveryStep(
+            createInitialRecoveryState(),
+            {
+                detailedErrorCode: '905',
+                isDolbyVisionActive: true,
+                isHdrActive: true,
+                isHevcOrAv1Active: false,
+                isSurroundActive: false,
+                isTranscoding: false
+            },
+            'de'
+        );
+        const sdrEs = computeNextRecoveryStep(
+            createInitialRecoveryState(),
+            {
+                detailedErrorCode: '905',
+                isHdrActive: true,
+                isHevcOrAv1Active: false,
+                isSurroundActive: false,
+                isTranscoding: false
+            },
+            'es'
+        );
+        const h264Fr = computeNextRecoveryStep(
+            createInitialRecoveryState(),
+            {
+                detailedErrorCode: '905',
+                isHdrActive: false,
+                isHevcOrAv1Active: true,
+                isSurroundActive: false,
+                isTranscoding: false
+            },
+            'fr'
+        );
+        const txDe = computeNextRecoveryStep(
+            createInitialRecoveryState(),
+            {
+                detailedErrorCode: '905',
+                isHdrActive: false,
+                isHevcOrAv1Active: false,
+                isSurroundActive: false,
+                isTranscoding: false
+            },
+            'de'
+        );
+
+        expect(netDe.kind === 'retry' ? netDe.reason : '').toBe(
+            'Erneuter Versuch nach kurzzeitigem Netzwerkfehler'
+        );
+        expect(subEs.kind === 'retry' ? subEs.reason : '').toBe(
+            'Cambiando a subtítulos procesados por el servidor'
+        );
+        expect(audioFr.kind === 'retry' ? audioFr.reason : '').toBe(
+            'Passage en audio stéréo'
+        );
+        expect(dvDe.kind === 'retry' ? dvDe.reason : '').toBe(
+            'Wechsel von Dolby Vision zu HDR10'
+        );
+        expect(sdrEs.kind === 'retry' ? sdrEs.reason : '').toBe(
+            'Cambiando a video SDR'
+        );
+        expect(h264Fr.kind === 'retry' ? h264Fr.reason : '').toBe(
+            'Passage à la vidéo H.264'
+        );
+        expect(txDe.kind === 'retry' ? txDe.reason : '').toBe(
+            'Wechsel zu Server-Transkodierung'
+        );
+    });
 });
 
 describe('segments module', () => {
@@ -1176,14 +1280,20 @@ describe('segments module', () => {
         expect(formatSegmentSkipLabel('Outro', 'de')).toBe(
             'Abspann wird übersprungen'
         );
-        expect(formatSegmentSkipLabel('Unknown', 'de')).toBe('Skipped Segment');
+        expect(formatSegmentSkipLabel('Unknown', 'de')).toBe(
+            'Segment übersprungen'
+        );
 
         expect(formatSegmentSkipLabel('Intro', 'es')).toBe('Intro omitida');
         expect(formatSegmentSkipLabel('Outro', 'es')).toBe('Saltando créditos');
+        expect(formatSegmentSkipLabel('Unknown', 'es')).toBe(
+            'Segmento omitido'
+        );
         expect(formatSegmentSkipLabel('Intro', 'fr')).toBe('Intro ignorée');
         expect(formatSegmentSkipLabel('Outro', 'fr')).toBe(
             'Générique de fin ignoré'
         );
+        expect(formatSegmentSkipLabel('Unknown', 'fr')).toBe('Segment ignoré');
     });
 
     test('evaluates auto-skip preferences, manual skippable windows, overlaps, and outro countdowns', () => {

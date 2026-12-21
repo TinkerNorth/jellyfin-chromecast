@@ -1,4 +1,4 @@
-import { ts } from '../../domain/settingsI18n';
+import { ts, type SettingsMessageKey } from '../../domain/settingsI18n';
 import type {
     JellyfinPlaystateCommand,
     JellyfinSessionSummary
@@ -21,7 +21,10 @@ interface RemoteCommandCallbacks {
  * Controls the Live TV Remote Deck: TV discovery, playback transport, track pickers, subtitle sync, live preview, and sleep timer.
  */
 export class RemoteDeckController {
+    private backgroundRefreshAbort: AbortController | null = null;
     private readonly ctx: SettingsContext;
+    private rawRemoteSessions: readonly JellyfinSessionSummary[] =
+        Object.freeze([]);
 
     /**
      * Construct a RemoteDeckController bound to the shared settings context.
@@ -37,6 +40,14 @@ export class RemoteDeckController {
     public bindEvents(): void {
         this.bindSessionAndTransportEvents();
         this.bindTrackAndActionEvents();
+    }
+
+    /**
+     * Cancel any in-flight silent background remote session refresh.
+     */
+    public cancelBackgroundRefresh(): void {
+        this.backgroundRefreshAbort?.abort();
+        this.backgroundRefreshAbort = null;
     }
 
     /**
@@ -56,26 +67,49 @@ export class RemoteDeckController {
     /**
      * Replace the active remote session list and re-render picker options, session readout, and track selectors.
      * @param sessions - Raw JellyfinSessionSummary list from JellyfinClient.
-     * @param errorNote - Optional error message displayed when no TVs are listed.
+     * @param errorKey - Optional localized error message key displayed when no TVs are listed.
      */
     public renderRemoteSessions(
         sessions: readonly JellyfinSessionSummary[],
-        errorNote?: string
+        errorKey?: SettingsMessageKey
     ): void {
         const { state } = this.ctx;
 
-        state.remoteSessionErrorNote = errorNote;
-        state.remoteSessions = normalizeRemoteSessions(sessions);
+        this.rawRemoteSessions = Object.freeze([...sessions]);
+        state.remoteSessionErrorKey = errorKey;
+        state.remoteSessions = normalizeRemoteSessions(
+            sessions,
+            state.activeLocale
+        );
         this.renderRemoteSessionOptions();
-        this.renderRemoteSessionInfo(errorNote);
+        this.renderRemoteSessionInfo(errorKey);
     }
 
     /**
-     * Re-render localized session picker tags, read-only notices, and subtitle Off option after a locale switch.
+     * Re-render localized session picker tags, session summaries, read-only notices, and subtitle Off option after a locale switch.
      */
     public renderLocaleViews(): void {
+        const { state } = this.ctx;
+
+        state.remoteSessions = normalizeRemoteSessions(
+            this.rawRemoteSessions,
+            state.activeLocale
+        );
         this.renderRemoteSessionOptions();
-        this.renderRemoteSessionInfo(this.ctx.state.remoteSessionErrorNote);
+        this.renderRemoteSessionInfo(state.remoteSessionErrorKey);
+    }
+
+    /**
+     * Translate a companion settings message key using the active locale.
+     * @param key - SettingsMessageKey to resolve.
+     * @param params - Optional placeholder interpolation values.
+     * @returns Localized message string.
+     */
+    private t(
+        key: SettingsMessageKey,
+        params?: Readonly<Record<string, number | string>>
+    ): string {
+        return ts(key, this.ctx.state.activeLocale, params);
     }
 
     /**
@@ -99,43 +133,43 @@ export class RemoteDeckController {
         listeners.add(elements.remotePrevButton, 'click', () => {
             this.runRemotePlaystateCommand(
                 'PreviousTrack',
-                'Skipping to previous track on Chromecast…',
-                (deviceName) => `Skipped to previous track on ${deviceName}.`
+                'remotePendingPrevTrack',
+                'remoteSuccessPrevTrack'
             );
         });
         listeners.add(elements.remoteBackButton, 'click', () => {
             this.runRemotePlaystateCommand(
                 'Rewind',
-                'Rewinding 30s on Chromecast…',
-                (deviceName) => `Rewound 30s on ${deviceName}.`
+                'remotePendingRewind',
+                'remoteSuccessRewind'
             );
         });
         listeners.add(elements.remotePlayPauseButton, 'click', () => {
             this.runRemotePlaystateCommand(
                 'PlayPause',
-                'Toggling playback on Chromecast…',
-                (deviceName) => `Toggled Play / Pause on ${deviceName}.`
+                'remotePendingPlayPause',
+                'remoteSuccessPlayPause'
             );
         });
         listeners.add(elements.remoteStopButton, 'click', () => {
             this.runRemotePlaystateCommand(
                 'Stop',
-                'Stopping playback on Chromecast…',
-                (deviceName) => `Stopped playback on ${deviceName}.`
+                'remotePendingStop',
+                'remoteSuccessStop'
             );
         });
         listeners.add(elements.remoteFwdButton, 'click', () => {
             this.runRemotePlaystateCommand(
                 'FastForward',
-                'Fast-forwarding 30s on Chromecast…',
-                (deviceName) => `Fast-forwarded 30s on ${deviceName}.`
+                'remotePendingFastForward',
+                'remoteSuccessFastForward'
             );
         });
         listeners.add(elements.remoteNextButton, 'click', () => {
             this.runRemotePlaystateCommand(
                 'NextTrack',
-                'Skipping to next track on Chromecast…',
-                (deviceName) => `Skipped to next track on ${deviceName}.`
+                'remotePendingNextTrack',
+                'remoteSuccessNextTrack'
             );
         });
     }
@@ -145,6 +179,11 @@ export class RemoteDeckController {
      */
     private bindTrackAndActionEvents(): void {
         const { elements, listeners } = this.ctx;
+        const refreshAfterCommand: RemoteCommandCallbacks = {
+            onSuccess: (): void => {
+                this.refreshRemoteSessionsBackground();
+            }
+        };
 
         listeners.add(elements.remoteAudioSelect, 'change', () => {
             this.runRemoteTrackSwitch(
@@ -165,9 +204,9 @@ export class RemoteDeckController {
                     deltaMs: -SUBTITLE_OFFSET_STEP_MS,
                     tinkernorth: 'SetSubtitleOffset'
                 }),
-                'Adjusting subtitle sync (-0.5s) on Chromecast…',
-                (deviceName) =>
-                    `Shifted subtitle sync by -0.5s on ${deviceName}.`
+                'remotePendingSubSyncBack',
+                (device) => this.t('remoteSuccessSubSyncBack', { device }),
+                refreshAfterCommand
             );
         });
         listeners.add(elements.remoteSubOffsetResetButton, 'click', () => {
@@ -177,8 +216,9 @@ export class RemoteDeckController {
                     offsetMs: 0,
                     tinkernorth: 'SetSubtitleOffset'
                 }),
-                'Resetting subtitle sync (0.0s) on Chromecast…',
-                (deviceName) => `Reset subtitle sync to 0.0s on ${deviceName}.`
+                'remotePendingSubSyncReset',
+                (device) => this.t('remoteSuccessSubSyncReset', { device }),
+                refreshAfterCommand
             );
         });
         listeners.add(elements.remoteSubOffsetFwdButton, 'click', () => {
@@ -188,9 +228,9 @@ export class RemoteDeckController {
                     deltaMs: SUBTITLE_OFFSET_STEP_MS,
                     tinkernorth: 'SetSubtitleOffset'
                 }),
-                'Adjusting subtitle sync (+0.5s) on Chromecast…',
-                (deviceName) =>
-                    `Shifted subtitle sync by +0.5s on ${deviceName}.`
+                'remotePendingSubSyncFwd',
+                (device) => this.t('remoteSuccessSubSyncFwd', { device }),
+                refreshAfterCommand
             );
         });
         listeners.add(elements.remotePreviewButton, 'click', () => {
@@ -205,17 +245,16 @@ export class RemoteDeckController {
                 buildTinkerNorthSendStringArgs({
                     tinkernorth: 'ReloadPreferences'
                 }),
-                'Applying saved preferences on Chromecast…',
-                (deviceName) =>
-                    `Triggered saved preference reload on ${deviceName}.`
+                'remotePendingReloadPrefs',
+                (device) => this.t('remoteSuccessReloadPrefs', { device })
             );
         });
         listeners.add(elements.remoteStatsButton, 'click', () => {
             this.runRemoteCommand(
                 'ToggleStats',
                 Object.freeze({}),
-                'Toggling Nerd Stats overlay on Chromecast…',
-                (deviceName) => `Toggled Nerd Stats overlay on ${deviceName}.`
+                'remotePendingToggleStats',
+                (device) => this.t('remoteSuccessToggleStats', { device })
             );
         });
         listeners.add(elements.remoteSleepApplyButton, 'click', () => {
@@ -335,10 +374,10 @@ export class RemoteDeckController {
 
     /**
      * Render the active TV readout line, read-only banner visibility, track pickers, and button disabled states.
-     * @param errorNote - Optional error guidance when no active TV is available.
+     * @param errorKey - Optional localized error guidance key when no active TV is available.
      */
-    private renderRemoteSessionInfo(errorNote?: string): void {
-        const { elements, state } = this.ctx;
+    private renderRemoteSessionInfo(errorKey?: SettingsMessageKey): void {
+        const { elements } = this.ctx;
         const selectedRemote = this.getSelectedRemoteSession();
 
         if (selectedRemote !== null) {
@@ -349,16 +388,15 @@ export class RemoteDeckController {
                 elements.remoteReadOnlyNotice.textContent = '';
                 elements.remoteReadOnlyNotice.classList.add('d-none');
             } else {
-                elements.remoteReadOnlyNotice.textContent = ts(
-                    'remoteReadOnlyNotice',
-                    state.activeLocale
+                elements.remoteReadOnlyNotice.textContent = this.t(
+                    'remoteReadOnlyNotice'
                 );
                 elements.remoteReadOnlyNotice.classList.remove('d-none');
             }
         } else {
-            elements.remoteSessionInfo.textContent =
-                errorNote ??
-                'Start casting with the TinkerNorth receiver on a Chromecast, then click Refresh TVs.';
+            elements.remoteSessionInfo.textContent = this.t(
+                errorKey ?? 'remoteEmptyHint'
+            );
             elements.remoteReadOnlyNotice.textContent = '';
             elements.remoteReadOnlyNotice.classList.add('d-none');
         }
@@ -429,17 +467,60 @@ export class RemoteDeckController {
     }
 
     /**
+     * Trigger a non-blocking, deduplicated silent refresh of active Chromecast sessions after a remote command succeeds.
+     */
+    private refreshRemoteSessionsBackground(): void {
+        const { state } = this.ctx;
+        const activeRemote = state.liveRemote;
+
+        if (this.backgroundRefreshAbort !== null || activeRemote === null) {
+            return;
+        }
+
+        const controller = new AbortController();
+
+        this.backgroundRefreshAbort = controller;
+
+        const { signal } = controller;
+
+        void (async (): Promise<void> => {
+            try {
+                const sessions =
+                    await activeRemote.client.getActiveCastSessions(
+                        signal,
+                        activeRemote.userId
+                    );
+
+                if (
+                    this.ctx.isCancelled(signal) ||
+                    state.liveRemote !== activeRemote
+                ) {
+                    return;
+                }
+
+                this.renderRemoteSessions(sessions);
+            } catch {
+                return;
+            } finally {
+                if (this.backgroundRefreshAbort === controller) {
+                    this.backgroundRefreshAbort = null;
+                }
+            }
+        })();
+    }
+
+    /**
      * Dispatch a Jellyfin GeneralCommand to the selected controllable TV session.
      * @param name - Jellyfin GeneralCommandType name.
      * @param args - Command Arguments record.
-     * @param pendingMessage - Status banner message while in flight.
+     * @param pendingKey - Status banner message key while in flight.
      * @param successMessage - Factory generating the completion status banner message.
      * @param callbacks - Optional onSuccess/onError hooks.
      */
     private runRemoteCommand(
         name: string,
         args: Readonly<Record<string, string>>,
-        pendingMessage: string,
+        pendingKey: SettingsMessageKey,
         successMessage: (deviceName: string) => string,
         callbacks?: RemoteCommandCallbacks
     ): void {
@@ -464,7 +545,7 @@ export class RemoteDeckController {
         const { signal } = controller;
 
         this.ctx.setBusy(true);
-        this.ctx.showStatus('info', pendingMessage);
+        this.ctx.showStatus('info', this.t(pendingKey));
 
         void (async (): Promise<void> => {
             try {
@@ -499,13 +580,13 @@ export class RemoteDeckController {
     /**
      * Dispatch a Jellyfin Playstate transport command to the selected controllable TV session.
      * @param command - JellyfinPlaystateCommand name.
-     * @param pendingMessage - Status banner message while in flight.
-     * @param successMessage - Factory generating the completion status banner message.
+     * @param pendingKey - Status banner message key while in flight.
+     * @param successKey - Status banner message key upon completion.
      */
     private runRemotePlaystateCommand(
         command: JellyfinPlaystateCommand,
-        pendingMessage: string,
-        successMessage: (deviceName: string) => string
+        pendingKey: SettingsMessageKey,
+        successKey: SettingsMessageKey
     ): void {
         const { state } = this.ctx;
         const selectedRemote = this.getSelectedRemoteSession();
@@ -526,7 +607,7 @@ export class RemoteDeckController {
         const { signal } = controller;
 
         this.ctx.setBusy(true);
-        this.ctx.showStatus('info', pendingMessage);
+        this.ctx.showStatus('info', this.t(pendingKey));
 
         void (async (): Promise<void> => {
             try {
@@ -543,8 +624,11 @@ export class RemoteDeckController {
 
                 this.ctx.showStatus(
                     'success',
-                    successMessage(selectedRemote.summary.deviceName)
+                    this.t(successKey, {
+                        device: selectedRemote.summary.deviceName
+                    })
                 );
+                this.refreshRemoteSessionsBackground();
             } catch (error: unknown) {
                 this.ctx.reportAsyncError(error);
             } finally {
@@ -563,6 +647,8 @@ export class RemoteDeckController {
             return;
         }
 
+        this.cancelBackgroundRefresh();
+
         const activeRemote = state.liveRemote;
         const controller = new AbortController();
 
@@ -571,7 +657,7 @@ export class RemoteDeckController {
         const { signal } = controller;
 
         this.ctx.setBusy(true);
-        this.ctx.showStatus('info', 'Scanning for active Chromecast TVs…');
+        this.ctx.showStatus('info', this.t('remotePendingScanTvs'));
 
         void (async (): Promise<void> => {
             try {
@@ -589,12 +675,22 @@ export class RemoteDeckController {
 
                 const count = state.remoteSessions.length;
 
-                this.ctx.showStatus(
-                    count > 0 ? 'success' : 'info',
-                    count > 0
-                        ? `Found ${count} active Chromecast TV${count === 1 ? '' : 's'}.`
-                        : 'No active Chromecast TVs found right now.'
-                );
+                if (count === 1) {
+                    this.ctx.showStatus(
+                        'success',
+                        this.t('remoteFoundTvSingular')
+                    );
+                } else if (count > 1) {
+                    this.ctx.showStatus(
+                        'success',
+                        this.t('remoteFoundTvsPlural', { count })
+                    );
+                } else {
+                    this.ctx.showStatus(
+                        'info',
+                        this.t('remoteNoActiveTvsFound')
+                    );
+                }
             } catch (error: unknown) {
                 this.ctx.reportAsyncError(error);
             } finally {
@@ -632,16 +728,16 @@ export class RemoteDeckController {
             commandName,
             Object.freeze({ Index: String(index) }),
             kind === 'audio'
-                ? 'Switching audio track on Chromecast…'
-                : 'Switching subtitle track on Chromecast…',
-            (deviceName) => {
+                ? 'remotePendingAudioTrack'
+                : 'remotePendingSubtitleTrack',
+            (device) => {
                 if (kind === 'audio') {
-                    return `Switched audio track on ${deviceName}.`;
+                    return this.t('remoteSuccessAudioTrack', { device });
                 }
 
                 return index === -1
-                    ? `Disabled subtitles on ${deviceName}.`
-                    : `Switched subtitle track on ${deviceName}.`;
+                    ? this.t('remoteSuccessSubtitlesDisabled', { device })
+                    : this.t('remoteSuccessSubtitleTrack', { device });
             },
             {
                 onError: (): void => {
@@ -656,6 +752,7 @@ export class RemoteDeckController {
                         )
                     );
                     this.renderRemoteTrackPickers();
+                    this.refreshRemoteSessionsBackground();
                 }
             }
         );
@@ -688,8 +785,8 @@ export class RemoteDeckController {
                 patch: draft,
                 tinkernorth: 'PreviewPreferences'
             }),
-            'Pushing live preview to Chromecast…',
-            (deviceName) => `Pushed live preview to ${deviceName}.`
+            'remotePendingPreview',
+            (device) => this.t('remoteSuccessPreview', { device })
         );
     }
 
@@ -704,9 +801,8 @@ export class RemoteDeckController {
             buildTinkerNorthSendStringArgs({
                 tinkernorth: 'ReloadPreferences'
             }),
-            'Reverting preview and reloading saved preferences on Chromecast…',
-            (deviceName) =>
-                `Reverted preview and reloaded saved preferences on ${deviceName}.`,
+            'remotePendingRevertPreview',
+            (device) => this.t('remoteSuccessRevertPreview', { device }),
             {
                 onSuccess: (): void => {
                     state.globalPrefs = state.savedGlobalPrefs;
@@ -741,17 +837,20 @@ export class RemoteDeckController {
         this.runRemoteCommand(
             'SendString',
             args,
-            'Updating sleep timer on Chromecast…',
-            (deviceName) => {
+            'remotePendingSleepTimer',
+            (device) => {
                 if (selection === 'off') {
-                    return `Cancelled sleep timer on ${deviceName}.`;
+                    return this.t('remoteSuccessSleepCancelled', { device });
                 }
 
                 if (selection === 'end_of_item') {
-                    return `Set sleep timer to End of Item on ${deviceName}.`;
+                    return this.t('remoteSuccessSleepEndOfItem', { device });
                 }
 
-                return `Set ${selection}-minute sleep timer on ${deviceName}.`;
+                return this.t('remoteSuccessSleepMinutes', {
+                    device,
+                    minutes: selection
+                });
             }
         );
     }

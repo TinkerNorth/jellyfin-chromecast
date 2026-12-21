@@ -2,105 +2,24 @@ import { describe, expect, test } from 'vitest';
 import {
     formatAmbientDate,
     formatLocaleClock,
+    MESSAGES,
     resolveLocale,
     t,
-    type MessageKey,
     type SupportedLocale
 } from '../i18n';
 
 const ALL_LOCALES: readonly SupportedLocale[] = ['de', 'en', 'es', 'fr'];
-const ALL_KEYS: readonly MessageKey[] = [
-    'ambientContinueWatching',
-    'audiobookLabel',
-    'bootCheckingTv',
-    'bootContactingJellyfin',
-    'bootStartingUp',
-    'breadcrumbsTitle',
-    'bufferingAudio',
-    'bufferingVideo',
-    'chapterNext',
-    'chapterPrevious',
-    'cinemaIntroUpNext',
-    'continueWatchingShelf',
-    'controllerDisconnected',
-    'endsAt',
-    'errAuthExpiredHeadline',
-    'errAuthForbiddenHeadline',
-    'errAuthStep1',
-    'errAuthStep2',
-    'errFatalGuidance',
-    'errFatalHeadline',
-    'errNetworkExhausted',
-    'errNetworkHeadline',
-    'errNoStreamBody',
-    'errNotFoundBody',
-    'errNotFoundHeadline',
-    'errServerHeadline',
-    'errStallHeadline',
-    'liveBadge',
-    'loadingAudio',
-    'loadingAudiobook',
-    'loadingChannel',
-    'loadingDetails',
-    'loadingEpisode',
-    'loadingIntro',
-    'loadingMovie',
-    'loadingPhoto',
-    'loadingVideo',
-    'mutedBadge',
-    'optimizingStream',
-    'pausedBadge',
-    'playbackRecovered',
-    'readyToCast',
-    'reconnectingJellyfin',
-    'remainingTime',
-    'repeatAll',
-    'repeatNone',
-    'repeatOne',
-    'retryingIn',
-    'returningToAmbient',
-    'shuffleOn',
-    'skipOutro',
-    'skippedCommercial',
-    'skippedIntro',
-    'skippedPreview',
-    'skippedRecap',
-    'skippingNextIn',
-    'sleepTimerCancelled',
-    'sleepTimerEndOfItem',
-    'sleepTimerMinutes',
-    'sleepTimerTriggered',
-    'speedLabel',
-    'statusListening',
-    'statusLoading',
-    'statusPaused',
-    'statusPlaying',
-    'statusReadyToCast',
-    'statusSyncPlay',
-    'statusViewing',
-    'subtitlesOff',
-    'subtitleSyncLabel',
-    'subtitleSyncReset',
-    'syncPlayActive',
-    'syncPlayJoined',
-    'syncPlayLeft',
-    'syncPlayLobbyTitle',
-    'syncPlayPausedByGroup',
-    'syncPlayResyncing',
-    'syncPlaySeekedByGroup',
-    'syncPlayWaiting',
-    'trackOf',
-    'transcodeReasonAudio',
-    'transcodeReasonAudioCodec',
-    'transcodeReasonBitrate',
-    'transcodeReasonHdr',
-    'transcodeReasonRemux',
-    'transcodeReasonSubtitles',
-    'transcodeReasonVideo',
-    'upNextIn',
-    'upNextQueueLabel',
-    'volumeLabel'
-];
+
+/**
+ * Extract sorted `{placeholder}` token names from a message template string.
+ * @param template - Localized message string.
+ * @returns Sorted placeholder token list (preserving duplicate counts).
+ */
+function extractPlaceholderTokens(template: string): string[] {
+    return [...template.matchAll(/\{(\w+)\}/g)]
+        .map((match) => match[1] ?? '')
+        .sort();
+}
 
 describe('resolveLocale', () => {
     test('normalizes regional hyphen and underscore tags into supported locales and falls back to en', () => {
@@ -139,13 +58,31 @@ describe('t', () => {
         expect(t('skippedRecap')).toBe('Skipped Recap');
         expect(t('upNextIn')).toBe('Up Next in {seconds}s');
 
-        for (const locale of ALL_LOCALES) {
-            for (const key of ALL_KEYS) {
-                const text = t(key, locale);
+        const enEntries = Object.entries(MESSAGES.en);
+        const enKeys = enEntries.map(([key]) => key).sort();
 
-                expect(text.length).toBeGreaterThan(0);
-                expect(text).not.toContain('×');
-                expect(text).not.toMatch(/\bCAF\b/);
+        expect(Object.isFrozen(MESSAGES)).toBe(true);
+
+        for (const locale of ALL_LOCALES) {
+            const catalog = MESSAGES[locale];
+            const catalogMap = new Map(Object.entries(catalog));
+
+            expect(Object.isFrozen(catalog)).toBe(true);
+            expect(Object.keys(catalog).sort()).toStrictEqual(enKeys);
+
+            for (const [key, enText] of enEntries) {
+                const text = catalogMap.get(key);
+
+                expect(text).toBeDefined();
+
+                if (text !== undefined) {
+                    expect(text.trim().length).toBeGreaterThan(0);
+                    expect(text).not.toContain('×');
+                    expect(text).not.toMatch(/\bCAF\b/);
+                    expect(extractPlaceholderTokens(text)).toStrictEqual(
+                        extractPlaceholderTokens(enText)
+                    );
+                }
             }
         }
 
@@ -188,6 +125,30 @@ describe('t', () => {
             'Burning in subtitles'
         );
         expect(t('transcodeReasonVideo', 'en')).toBe('Converting video');
+        expect(t('skippedSegment', 'en')).toBe('Skipped Segment');
+        expect(t('skippedSegment', 'de')).toBe('Segment übersprungen');
+        expect(t('skippedSegment', 'es')).toBe('Segmento omitido');
+        expect(t('skippedSegment', 'fr')).toBe('Segment ignoré');
+        expect(t('statsTitle', 'en')).toBe('Playback Telemetry');
+        expect(t('statsTitle', 'de')).toBe('Wiedergabe-Telemetrie');
+        expect(t('statsTitle', 'es')).toBe('Telemetría de reproducción');
+        expect(t('statsTitle', 'fr')).toBe('Télémétrie de lecture');
+        expect(
+            t('statsBitrateValue', 'en', {
+                bitrate: '12.5 Mbps',
+                live: '18.2 Mbps'
+            })
+        ).toBe('12.5 Mbps (Live: 18.2 Mbps)');
+        expect(
+            t('statsBitrateValue', 'fr', {
+                bitrate: '12.5 Mbps',
+                live: '18.2 Mbps'
+            })
+        ).toBe('12.5 Mbps (Direct : 18.2 Mbps)');
+        expect(t('yearPresent', 'en')).toBe('Present');
+        expect(t('yearPresent', 'de')).toBe('Heute');
+        expect(t('yearPresent', 'es')).toBe('Presente');
+        expect(t('yearPresent', 'fr')).toBe('En cours');
     });
 
     test('safely substitutes own-property parameters and preserves missing placeholders', () => {

@@ -679,7 +679,6 @@ export class ReceiverEffectExecutor {
                         item.MediaType?.toLowerCase() === 'audio'
                             ? 'audio/mp4'
                             : 'video/mp4',
-                    itemId: index + 1,
                     metadata: buildMediaMetadataSpec(item, serverAddress)
                 })
         );

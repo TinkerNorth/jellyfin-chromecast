@@ -124,18 +124,18 @@ function resolveNetworkGuidance(
     }
 
     if (diag.isLoopback) {
-        return "Chromecast can't reach localhost. Connect using your server's LAN IP or domain.";
+        return t('errNetworkLoopback', locale);
     }
 
     if (diag.isLocalOnlyHostname) {
-        return "Chromecast can't look up local hostnames. Try your server's LAN IP or public domain.";
+        return t('errNetworkLocalHostname', locale);
     }
 
     if (diag.isHttps) {
-        return 'Secure connection failed. Check that your server uses a publicly trusted HTTPS certificate.';
+        return t('errNetworkHttps', locale);
     }
 
-    return 'Check that your Jellyfin server is online and on the same network.';
+    return t('errNetworkOffline', locale);
 }
 
 /**

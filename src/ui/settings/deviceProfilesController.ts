@@ -93,7 +93,7 @@ export class DeviceProfilesController {
         ) {
             this.ctx.showStatus(
                 'error',
-                'Enter a valid TV or Cast device name (for example, Living Room TV).'
+                ts('errInvalidProfileName', state.activeLocale)
             );
 
             return;
@@ -125,7 +125,9 @@ export class DeviceProfilesController {
         if (normalizedKey === state.selectedProfile) {
             this.ctx.showStatus(
                 'info',
-                `Already editing TV profile "${normalizedKey}".`
+                ts('statusProfileAlreadyEditing', state.activeLocale, {
+                    name: normalizedKey
+                })
             );
 
             return;
@@ -140,7 +142,9 @@ export class DeviceProfilesController {
         this.ctx.applyPreferencesToForm(this.ctx.getDisplayedPreferences());
         this.ctx.showStatus(
             'info',
-            `Switched to existing TV profile "${normalizedKey}".`
+            ts('statusProfileSwitched', state.activeLocale, {
+                name: normalizedKey
+            })
         );
     }
 
@@ -154,7 +158,9 @@ export class DeviceProfilesController {
         if (Object.keys(state.deviceProfiles).length >= MAX_DEVICE_PROFILES) {
             this.ctx.showStatus(
                 'error',
-                `You can save up to ${MAX_DEVICE_PROFILES} TV profiles. Remove an existing profile first.`
+                ts('errProfileLimitReached', state.activeLocale, {
+                    max: MAX_DEVICE_PROFILES
+                })
             );
 
             return;
@@ -171,7 +177,9 @@ export class DeviceProfilesController {
         this.ctx.applyPreferencesToForm(this.ctx.getDisplayedPreferences());
         this.ctx.showStatus(
             'info',
-            `Created TV profile "${normalizedKey}". Customize overrides below and click Save to Jellyfin.`
+            ts('statusProfileCreated', state.activeLocale, {
+                name: normalizedKey
+            })
         );
     }
 
@@ -218,7 +226,9 @@ export class DeviceProfilesController {
         this.ctx.applyPreferencesToForm(state.globalPrefs);
         this.ctx.showStatus(
             'info',
-            `Removed TV profile "${removedName}". Click Save to Jellyfin to apply.`
+            ts('statusProfileRemoved', state.activeLocale, {
+                name: removedName
+            })
         );
     }
 }

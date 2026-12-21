@@ -101,7 +101,6 @@ export interface RendererElements {
     readonly errorScreen: HTMLElement;
     readonly errorSteps: HTMLElement;
     readonly errorTechFooter: HTMLElement;
-    readonly errorToast: HTMLElement;
     readonly genres: HTMLElement;
     readonly liveTvBar: HTMLElement;
     readonly liveTvChannelName: HTMLElement;

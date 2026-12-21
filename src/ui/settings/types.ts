@@ -6,6 +6,7 @@ import type {
     TvThemeId
 } from '../../domain/preferences';
 import type { RemoteSessionDisplay } from '../../domain/settingsDiagnostics';
+import type { SettingsMessageKey } from '../../domain/settingsI18n';
 import type {
     createJellyfinClient,
     FetchFn,
@@ -256,7 +257,7 @@ export interface SettingsStore {
     loadedDto: DisplayPreferencesDto | null;
     loadedServerConfig: Readonly<Record<string, unknown>> | null;
     pageHideAttached: boolean;
-    remoteSessionErrorNote: string | undefined;
+    remoteSessionErrorKey: SettingsMessageKey | undefined;
     remoteSessions: readonly ActiveRemoteSession[];
     savedDeviceProfiles: DeviceProfileMap;
     savedGlobalPrefs: ReceiverPreferences;
@@ -285,12 +286,13 @@ export interface SettingsContext {
     readonly readPreferencesFromForm: (
         reportValidationError: boolean
     ) => ReceiverPreferences | null;
+    readonly refreshPreferenceDiagnostics: () => void;
     readonly releaseAbortController: (controller: AbortController) => void;
     readonly renderProfileSelector: () => void;
     readonly renderRemoteLocaleViews: () => void;
     readonly renderRemoteSessions: (
         sessions: readonly JellyfinSessionSummary[],
-        errorNote?: string
+        errorKey?: SettingsMessageKey
     ) => void;
     readonly renderServerSetup: (
         config: Readonly<Record<string, unknown>> | null

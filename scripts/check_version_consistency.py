@@ -88,9 +88,12 @@ def validate_package_json(path: Path) -> str:
         raise ValidationError(f"package.json not found at {path}")
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data: object = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ValidationError(f"Invalid JSON in {path}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValidationError(f"package.json must contain a JSON object: {path}")
 
     version = data.get("version")
     if not isinstance(version, str) or not SEMVER_RE.match(version):
@@ -181,19 +184,32 @@ def main(argv: list[str] | None = None) -> int:
         help="Print extracted release notes for --tag to stdout.",
     )
     args = parser.parse_args(argv)
+    changelog_arg = args.changelog
+    package_json_arg = args.package_json
+    raw_tag = args.tag
+    print_notes = bool(args.print_notes)
+    changelog_path = (
+        changelog_arg if isinstance(changelog_arg, Path) else Path("CHANGELOG.md")
+    )
+    package_json_path = (
+        package_json_arg if isinstance(package_json_arg, Path) else Path("package.json")
+    )
 
-    tag = args.tag if args.tag is not None else resolve_tag_from_env()
-    if args.print_notes and not tag:
-        print("check_version_consistency: --print-notes requires --tag", file=sys.stderr)
+    tag = raw_tag if isinstance(raw_tag, str) else resolve_tag_from_env()
+    if print_notes and not tag:
+        print(
+            "check_version_consistency: --print-notes requires --tag",
+            file=sys.stderr,
+        )
         return 2
 
     try:
-        notes = check_consistency(args.changelog, args.package_json, tag)
+        notes = check_consistency(changelog_path, package_json_path, tag)
     except ValidationError as exc:
         print(f"check_version_consistency: {exc}", file=sys.stderr)
         return 1
 
-    if args.print_notes:
+    if print_notes:
         print(notes or "")
     elif tag:
         print(f"version-consistency: tag {tag} matches CHANGELOG.md and package.json.")

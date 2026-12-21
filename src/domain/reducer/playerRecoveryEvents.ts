@@ -1,5 +1,6 @@
 import { resolveDeliveredStream } from '../deliveredStream';
 import { formatDisplayName } from '../formatting';
+import { t } from '../i18n';
 import type { JellyfinItem } from '../jellyfinTypes';
 import { getNextQueueItem } from '../queue';
 import { computeNextRecoveryStep } from '../recovery';
@@ -117,14 +118,12 @@ function buildRecoveryContext(
 /**
  * Clean up playback, cancel all transient overlay timers, build a structured fatal error card, schedule auto-return, and broadcast playbackerror once recovery is exhausted.
  * @param state - Current ReceiverState.
- * @param errorBanner - Human-readable error message for the legacy TV error banner.
  * @param nowMs - Current timestamp in milliseconds.
  * @param detailedErrorCode - Optional CAF error code broadcast to senders.
  * @returns Frozen ReduceResult returning to idle with a structured RecoveryErrorState.
  */
 function buildExhaustedFailureResult(
     state: ReceiverState,
-    errorBanner: string,
     nowMs: number,
     detailedErrorCode?: string
 ): ReduceResult {
@@ -163,7 +162,6 @@ function buildExhaustedFailureResult(
         {
             ...state,
             ...createClearedPlaybackFields(),
-            errorBanner,
             loadGeneration: state.loadGeneration + 1,
             pendingItem: null,
             phase: 'idle',
@@ -193,7 +191,8 @@ function runRecoveryOrFail(
     if (session.item !== null) {
         const step = computeNextRecoveryStep(
             state.recovery,
-            buildRecoveryContext(state, detailedErrorCode)
+            buildRecoveryContext(state, detailedErrorCode),
+            state.locale
         );
 
         if (step.kind === 'retry') {
@@ -205,7 +204,6 @@ function runRecoveryOrFail(
             return beginStreamReload(
                 {
                     ...state,
-                    errorBanner: null,
                     recovery: step.nextRecovery,
                     recoveryError: null,
                     recoveryReason: step.reason
@@ -218,20 +216,10 @@ function runRecoveryOrFail(
             );
         }
 
-        return buildExhaustedFailureResult(
-            state,
-            step.message,
-            nowMs,
-            detailedErrorCode
-        );
+        return buildExhaustedFailureResult(state, nowMs, detailedErrorCode);
     }
 
-    return buildExhaustedFailureResult(
-        state,
-        `Playback failed (${detailedErrorCode ?? 'MediaError'})`,
-        nowMs,
-        detailedErrorCode
-    );
+    return buildExhaustedFailureResult(state, nowMs, detailedErrorCode);
 }
 
 /**
@@ -421,17 +409,13 @@ function buildGenericFailureOutcome(
  * @returns Frozen ReduceResult.
  */
 function handleErrorScreenExpired(state: ReceiverState): ReduceResult {
-    if (
-        state.phase !== 'idle' ||
-        (state.recoveryError === null && state.errorBanner === null)
-    ) {
+    if (state.phase !== 'idle' || state.recoveryError === null) {
         return transition(state);
     }
 
     return transition(
         {
             ...state,
-            errorBanner: null,
             networkRetryAttempt: 0,
             overlayIntent: 'waiting',
             pendingPlayOptions: null,
@@ -456,7 +440,6 @@ function handleNetworkRetryTriggered(state: ReceiverState): ReduceResult {
     if (retryItem === null) {
         return transition({
             ...state,
-            errorBanner: null,
             networkRetryAttempt: 0,
             pendingPlayOptions: null,
             recoveryError: null
@@ -472,7 +455,6 @@ function handleNetworkRetryTriggered(state: ReceiverState): ReduceResult {
         {
             ...state,
             bufferingSinceMs: null,
-            errorBanner: null,
             hasRenderedFirstFrame: false,
             loadGeneration: generation,
             pausedSinceMs: null,
@@ -558,27 +540,30 @@ function handlePlaybackResolutionFailed(
     }
 
     const effects = buildBaseTeardownEffects(state.session);
-    const errorBanner = formatResolutionFailureBanner({
-        errorCode: event.errorCode,
-        ...(event.httpStatus !== undefined
-            ? { httpStatus: event.httpStatus }
-            : {}),
-        isConnectionError: event.isConnectionError,
-        ...(event.isTimeout !== undefined
-            ? { isTimeout: event.isTimeout }
-            : {}),
-        ...(state.auth !== null
-            ? { serverAddress: state.auth.serverAddress }
-            : {})
-    });
+    const connectionBanner = event.isConnectionError
+        ? formatResolutionFailureBanner({
+              errorCode: event.errorCode,
+              ...(event.httpStatus !== undefined
+                  ? { httpStatus: event.httpStatus }
+                  : {}),
+              isConnectionError: event.isConnectionError,
+              ...(event.isTimeout !== undefined
+                  ? { isTimeout: event.isTimeout }
+                  : {}),
+              ...(state.auth !== null
+                  ? { serverAddress: state.auth.serverAddress }
+                  : {})
+          })
+        : null;
 
     effects.push({
-        message: event.isConnectionError
-            ? { message: errorBanner, type: 'connectionerror' }
-            : {
-                  message: event.errorCode,
-                  type: 'playbackerror'
-              },
+        message:
+            connectionBanner !== null
+                ? { message: connectionBanner, type: 'connectionerror' }
+                : {
+                      message: event.errorCode,
+                      type: 'playbackerror'
+                  },
         type: 'BroadcastBus'
     });
 
@@ -607,7 +592,6 @@ function handlePlaybackResolutionFailed(
                 failureDetail,
                 nowMs
             ),
-            errorBanner,
             loadGeneration: state.loadGeneration + 1,
             networkRetryAttempt: outcome.nextRetryAttempt,
             pendingItem: outcome.nextPendingItem,
@@ -701,10 +685,9 @@ function handleClientSubtitleLoadFailed(
         return beginStreamReload(
             {
                 ...state,
-                errorBanner: null,
                 recovery: nextRecovery,
                 recoveryError: null,
-                recoveryReason: 'Falling back to server-rendered subtitles',
+                recoveryReason: t('recoveryFallbackSubtitles', state.locale),
                 session: clearedSession
             },
             buildReloadOptions(state.session, {

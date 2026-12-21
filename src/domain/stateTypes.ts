@@ -203,7 +203,6 @@ export interface ReceiverState {
     readonly currentMediaTimeSec: number;
     readonly details: DetailsArtworkState | null;
     readonly detailsLoadingItemId: string | null;
-    readonly errorBanner: string | null;
     readonly hasRenderedFirstFrame: boolean;
     readonly isShuttingDown: boolean;
     readonly loadGeneration: number;
@@ -237,7 +236,6 @@ export interface ReceiverState {
     readonly subtitleAppearance: SubtitleAppearance | null;
     readonly subtitleOffsetMs: number;
     readonly syncPlay: SyncPlayUiState;
-    readonly syncPlayGroupId: string | null;
     readonly telemetry: PlaybackTelemetry | null;
     readonly trickplayBlobUrl: string | null;
     readonly trickplayPreview: TrickplayTilePreview | null;
@@ -345,7 +343,6 @@ export interface ReceiverViewModel {
     readonly customAccentHex: string;
     readonly details: DetailsViewModel | null;
     readonly detailsLoading: boolean;
-    readonly errorBanner: string | null;
     readonly errorCountdownSec: number | null;
     readonly hasClientSubtitle: boolean;
     readonly isMuted: boolean;

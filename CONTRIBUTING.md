@@ -5,9 +5,9 @@ Thank you for your interest in contributing. This repository follows TinkerNorth
 ## Prerequisites
 
 - **Node.js 24+** (matching `.nvmrc`)
-- **Python 3.12+** with **PyYAML** (`pip install pyyaml`, required by `scripts/security-allowlist.py` during git hooks and local CI checks)
+- **Python 3.12+** with **PyYAML** (`pip install pyyaml`, required by `scripts/security-allowlist.py` during git hooks and local CI checks), plus **`ruff`** and **`mypy`** (for linting and strict typechecking of Python verification scripts in `scripts/ci-local.sh`)
 - **Playwright Chromium** (installed via `npx playwright install chromium` for E2E tests)
-- Optional local security scanners: `osv-scanner` and `gitleaks`
+- Optional local security scanners: `osv-scanner`, `gitleaks`, and `shellcheck`
 
 ## Local Setup
 
@@ -28,10 +28,10 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
 - **Tests instead of comments**: Express invariants and edge cases through clear unit, integration, architecture contract (`src/__tests__/architecture.test.ts`), adversarial parser/FSM fuzz (`src/subtitles/__tests__/parsers.fuzz.test.ts`, `src/domain/__tests__/domain.fuzz.test.ts`), and E2E tests rather than inline commentary. Keep JSDoc annotations accurate on declared functions as enforced by ESLint.
 - **Strict static checks**:
     - Formatting is enforced via Prettier (`npm run format` / `npm run format:check`).
-    - ESLint runs `strictTypeChecked` + `stylisticTypeChecked` with `--max-warnings=0`, `noInlineConfig: true`, zero `as` type assertions (`consistent-type-assertions: never`), `strict-boolean-expressions`, banned `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`srcdoc`/`document.write`, zero inner/anonymous classes, and runtime complexity/size caps (`complexity <= 15`, `max-depth <= 4`, `max-lines <= 700`, `max-lines-per-function <= 100`, `max-params <= 6`).
+    - ESLint runs `strictTypeChecked` + `stylisticTypeChecked` with `--max-warnings=0`, `noInlineConfig: true`, zero `as` type assertions (`consistent-type-assertions: never`), `strict-boolean-expressions`, banned `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`srcdoc`/`document.write`, zero inner/anonymous classes, runtime complexity/size caps (`complexity <= 15`, `max-depth <= 4`, `max-lines <= 700`, `max-lines-per-function <= 100`, `max-params <= 6`), test file size caps (`max-lines <= 2500` across `src/**/__tests__/**/*.ts` and `e2e/**/*.ts`), and a ban on `waitForTimeout(...)` sleeps in `e2e/**/*.ts`.
     - TypeScript compiles cleanly across split ES2021 projects (`tsconfig.app.json`, `tsconfig.test.json`, `tsconfig.node.json`) with `strict: true`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `noPropertyAccessFromIndexSignature`, `verbatimModuleSyntax`, and `erasableSyntaxOnly` (`npm run lint:ts`).
-    - CSS is validated with Stylelint 18 (`npm run lint:css`) banning `backdrop-filter`, duplicate selectors, and CSS Level 4 range media queries, and shell scripts are linted with `shellcheck`.
-- **Coverage thresholds**: All pull requests must satisfy the Vitest V8 coverage thresholds in `vitest.config.ts` (**100% statements, branches, functions, and lines** across all covered runtime modules).
+    - CSS is validated with Stylelint 18 (`npm run lint:css`) banning `backdrop-filter`, duplicate selectors, and CSS Level 4 range media queries (plus CastOS `filter: blur()`/`brightness()` and `box-shadow` blur `<= 24px` limits enforced by `src/__tests__/architecture.test.ts`), shell scripts are linted with `shellcheck`, and Python helper scripts are checked with `ruff` and `mypy --strict`.
+- **Coverage thresholds**: All pull requests must satisfy the Vitest V8 coverage thresholds in `vitest.config.ts` (**100% statements, branches, functions, and lines** across all 123 covered runtime modules).
 
 ## Verification Commands
 

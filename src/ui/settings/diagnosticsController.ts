@@ -14,15 +14,13 @@ import { buildServerUrl } from '../../jellyfin/client';
 import {
     buildSettingsAuthHeader,
     buildUpdatedServerConfig,
-    MIXED_CONTENT_ERROR_MESSAGE,
     normalizeServerUrl,
     parseCastReceiverApplications,
     parsePublicSystemInfo,
     REACHABILITY_CLASS_BY_LEVEL,
     SettingsAppError,
     TINKERNORTH_CAST_APP_ID,
-    TINKERNORTH_CAST_APP_NAME,
-    UNREACHABLE_ERROR_MESSAGE
+    TINKERNORTH_CAST_APP_NAME
 } from './helpers';
 import {
     applySettingsLocaleToDocument,
@@ -179,7 +177,11 @@ export class DiagnosticsController {
         );
 
         if (matchIndex < 0) {
-            elements.serverSetupStatus.textContent = `TinkerNorth (${TINKERNORTH_CAST_APP_ID}) is not registered on this server yet.`;
+            elements.serverSetupStatus.textContent = ts(
+                'serverSetupNotRegistered',
+                state.activeLocale,
+                { appId: TINKERNORTH_CAST_APP_ID }
+            );
             elements.installReceiverButton.textContent = ts(
                 'installReceiverButton',
                 state.activeLocale
@@ -187,21 +189,35 @@ export class DiagnosticsController {
             elements.installReceiverButton.classList.remove('d-none');
             elements.removeReceiverButton.classList.add('d-none');
         } else if (matchIndex > 0) {
-            elements.serverSetupStatus.textContent = `TinkerNorth (${TINKERNORTH_CAST_APP_ID}) is registered, but another receiver is listed first.`;
-            elements.installReceiverButton.textContent =
-                'Move TinkerNorth to First (Default)';
+            elements.serverSetupStatus.textContent = ts(
+                'serverSetupNotFirst',
+                state.activeLocale,
+                { appId: TINKERNORTH_CAST_APP_ID }
+            );
+            elements.installReceiverButton.textContent = ts(
+                'moveReceiverFirstButton',
+                state.activeLocale
+            );
             elements.installReceiverButton.classList.remove('d-none');
             elements.removeReceiverButton.classList.remove('d-none');
         } else {
-            elements.serverSetupStatus.textContent = `TinkerNorth (${TINKERNORTH_CAST_APP_ID}) is installed and set as the default receiver.`;
+            elements.serverSetupStatus.textContent = ts(
+                'serverSetupInstalledDefault',
+                state.activeLocale,
+                { appId: TINKERNORTH_CAST_APP_ID }
+            );
             elements.installReceiverButton.classList.add('d-none');
             elements.removeReceiverButton.classList.remove('d-none');
         }
 
         elements.serverSetupList.textContent =
             apps.length > 0
-                ? `Registered Cast receivers: ${apps.map((entry) => `${entry.Name} (${entry.Id})`).join(', ')}`
-                : 'No Cast receivers are currently registered on this server.';
+                ? ts('serverSetupRegisteredList', state.activeLocale, {
+                      apps: apps
+                          .map((entry) => `${entry.Name} (${entry.Id})`)
+                          .join(', ')
+                  })
+                : ts('serverSetupNoReceivers', state.activeLocale);
         elements.serverSetupSection.classList.remove('d-none');
     }
 
@@ -253,9 +269,22 @@ export class DiagnosticsController {
         );
         elements.settingsLocaleSelect.value = normalizedPref;
         applySettingsLocaleToDocument(config.doc, state.activeLocale);
+
+        if (state.session !== null) {
+            elements.connectionSummary.textContent = ts(
+                'statusConnectedSummary',
+                state.activeLocale,
+                {
+                    server: state.session.serverUrl,
+                    user: state.session.userName
+                }
+            );
+        }
+
         this.ctx.renderProfileSelector();
         this.renderServerSetup(state.loadedServerConfig);
         this.ctx.renderRemoteLocaleViews();
+        this.ctx.refreshPreferenceDiagnostics();
 
         if (persist) {
             writeStoredLocale(config.doc, normalizedPref);
@@ -279,13 +308,14 @@ export class DiagnosticsController {
             this.renderDiagnosticList(
                 elements.reachabilityResults,
                 evaluateCastReachability({
+                    locale: state.activeLocale,
                     pageProtocol: config.pageProtocol,
                     serverAddress: elements.serverUrl.value
                 })
             );
             this.showStatus(
                 'error',
-                'Enter a valid Jellyfin server URL starting with http:// or https://.'
+                ts('errInvalidServerUrl', state.activeLocale)
             );
 
             return;
@@ -296,11 +326,12 @@ export class DiagnosticsController {
             this.renderDiagnosticList(
                 elements.reachabilityResults,
                 evaluateCastReachability({
+                    locale: state.activeLocale,
                     pageProtocol: config.pageProtocol,
                     serverAddress: normalizedUrl
                 })
             );
-            this.showStatus('error', MIXED_CONTENT_ERROR_MESSAGE);
+            this.showStatus('error', ts('errMixedContent', state.activeLocale));
 
             return;
         }
@@ -322,7 +353,10 @@ export class DiagnosticsController {
         const { signal } = controller;
 
         this.ctx.setBusy(true);
-        this.showStatus('info', 'Checking Cast reachability…');
+        this.showStatus(
+            'info',
+            ts('statusCheckingReachability', state.activeLocale)
+        );
 
         try {
             const payload = await runFetchWithTimeout(
@@ -333,7 +367,9 @@ export class DiagnosticsController {
                 async (response, timeoutSignal) => {
                     if (!response.ok) {
                         throw new SettingsAppError(
-                            `Jellyfin server returned HTTP ${response.status} for System/Info/Public.`
+                            ts('errPublicInfoHttpStatus', state.activeLocale, {
+                                status: response.status
+                            })
                         );
                     }
 
@@ -344,11 +380,12 @@ export class DiagnosticsController {
 
             if (publicInfo === null) {
                 throw new SettingsAppError(
-                    'Server responded, but did not return valid Jellyfin public system info.'
+                    ts('errInvalidPublicInfo', state.activeLocale)
                 );
             }
 
             const items = evaluateCastReachability({
+                locale: state.activeLocale,
                 pageProtocol: config.pageProtocol,
                 publicInfo,
                 serverAddress: normalizedUrl
@@ -362,23 +399,28 @@ export class DiagnosticsController {
 
             this.showStatus(
                 hasIssue ? 'info' : 'success',
-                hasIssue
-                    ? 'Cast reachability check completed with warnings or issues.'
-                    : 'Server is reachable and looks ready for Chromecast.'
+                ts(
+                    hasIssue
+                        ? 'statusReachabilityWarnings'
+                        : 'statusReachabilityOk',
+                    state.activeLocale
+                )
             );
         } catch (error: unknown) {
             if (isAbortError(error) || this.ctx.isDisposed()) {
                 return;
             }
 
-            const settingsError = toSettingsError(error);
+            const settingsError = toSettingsError(error, state.activeLocale);
             const fetchError =
-                settingsError?.message ?? UNREACHABLE_ERROR_MESSAGE;
+                settingsError?.message ??
+                ts('errServerUnreachable', state.activeLocale);
 
             this.renderDiagnosticList(
                 elements.reachabilityResults,
                 evaluateCastReachability({
                     fetchError,
+                    locale: state.activeLocale,
                     pageProtocol: config.pageProtocol,
                     serverAddress: normalizedUrl
                 })
@@ -413,16 +455,12 @@ export class DiagnosticsController {
             return;
         }
 
+        const locale = this.ctx.state.activeLocale;
+
         if (copied) {
-            this.showStatus(
-                'success',
-                'Copied Jellyfin Web Console snippet to clipboard.'
-            );
+            this.showStatus('success', ts('statusSnippetCopied', locale));
         } else {
-            this.showStatus(
-                'error',
-                'Unable to copy automatically. Select and copy the snippet manually.'
-            );
+            this.showStatus('error', ts('errSnippetCopyFailed', locale));
         }
     }
 
@@ -470,9 +508,12 @@ export class DiagnosticsController {
         this.ctx.setBusy(true);
         this.showStatus(
             'info',
-            action === 'install'
-                ? 'Registering TinkerNorth Cast receiver on Jellyfin…'
-                : 'Removing TinkerNorth Cast receiver from Jellyfin…'
+            ts(
+                action === 'install'
+                    ? 'statusRegisteringReceiver'
+                    : 'statusRemovingReceiver',
+                state.activeLocale
+            )
         );
 
         try {
@@ -491,7 +532,7 @@ export class DiagnosticsController {
                     method: 'POST'
                 },
                 signal,
-                assertOkResponse
+                (response) => assertOkResponse(response, state.activeLocale)
             );
 
             if (this.ctx.isDisposed()) {
@@ -502,9 +543,16 @@ export class DiagnosticsController {
             this.renderServerSetup(updatedConfig);
             this.showStatus(
                 'success',
-                action === 'install'
-                    ? `Registered ${TINKERNORTH_CAST_APP_NAME} (${TINKERNORTH_CAST_APP_ID}) on Jellyfin. Refresh your Jellyfin app and select ${TINKERNORTH_CAST_APP_NAME} under Playback -> Google Cast version.`
-                    : `Removed ${TINKERNORTH_CAST_APP_NAME} (${TINKERNORTH_CAST_APP_ID}) from Jellyfin.`
+                ts(
+                    action === 'install'
+                        ? 'statusReceiverRegistered'
+                        : 'statusReceiverRemoved',
+                    state.activeLocale,
+                    {
+                        appId: TINKERNORTH_CAST_APP_ID,
+                        name: TINKERNORTH_CAST_APP_NAME
+                    }
+                )
             );
         } catch (error: unknown) {
             this.ctx.reportAsyncError(error);

@@ -17,7 +17,13 @@ import {
     resolveAttachmentUrl,
     type JellyfinClient
 } from '../jellyfin/client';
-import type { JellyfinItem, MediaAttachment } from '../jellyfin/types';
+import type {
+    DisplayPreferencesDto,
+    JellyfinItem,
+    LyricResponseDto,
+    MediaAttachment,
+    MediaSegmentsResult
+} from '../jellyfin/types';
 import { parseAssSubtitles } from '../subtitles/assParser';
 import type { CanvasSubtitleRenderer } from '../subtitles/canvasSubtitleRenderer';
 import { parsePgsSup } from '../subtitles/pgsParser';
@@ -319,21 +325,23 @@ export class MediaEnricherController implements MediaEnricher {
 
         const { signal } = this.segmentsAbort;
 
+        let result: MediaSegmentsResult;
+
         try {
-            const result = await client.getMediaSegments(itemId, signal);
-
-            if (isAborted(signal) || this.deps.isDisposed()) {
-                return;
-            }
-
-            this.deps.dispatch({
-                itemId,
-                segments: normalizeMediaSegments(result.Items),
-                type: 'MediaSegmentsLoaded'
-            });
+            result = await client.getMediaSegments(itemId, signal);
         } catch {
             return;
         }
+
+        if (isAborted(signal) || this.deps.isDisposed()) {
+            return;
+        }
+
+        this.deps.dispatch({
+            itemId,
+            segments: normalizeMediaSegments(result.Items),
+            type: 'MediaSegmentsLoaded'
+        });
     };
 
     /**
@@ -355,21 +363,23 @@ export class MediaEnricherController implements MediaEnricher {
 
         const { signal } = this.lyricsAbort;
 
+        let result: LyricResponseDto | null;
+
         try {
-            const result = await client.getAudioLyrics(itemId, signal);
-
-            if (isAborted(signal) || this.deps.isDisposed()) {
-                return;
-            }
-
-            this.deps.dispatch({
-                itemId,
-                lines: normalizeLyrics(result?.Lyrics),
-                type: 'LyricsLoaded'
-            });
+            result = await client.getAudioLyrics(itemId, signal);
         } catch {
             return;
         }
+
+        if (isAborted(signal) || this.deps.isDisposed()) {
+            return;
+        }
+
+        this.deps.dispatch({
+            itemId,
+            lines: normalizeLyrics(result?.Lyrics),
+            type: 'LyricsLoaded'
+        });
     };
 
     /**
@@ -618,23 +628,25 @@ export class MediaEnricherController implements MediaEnricher {
 
         const { signal } = this.trickplayAbort;
 
+        let bytes: Uint8Array;
+
         try {
-            const bytes = await client.fetchBinary(url, signal);
-
-            if (isAborted(signal) || this.deps.isDisposed()) {
-                return;
-            }
-
-            const blobUrl = this.cacheTrickplayTile(url, bytes);
-
-            this.deps.dispatch({
-                blobUrl,
-                sourceUrl: url,
-                type: 'TrickplayTileLoaded'
-            });
+            bytes = await client.fetchBinary(url, signal);
         } catch {
             return;
         }
+
+        if (isAborted(signal) || this.deps.isDisposed()) {
+            return;
+        }
+
+        const blobUrl = this.cacheTrickplayTile(url, bytes);
+
+        this.deps.dispatch({
+            blobUrl,
+            sourceUrl: url,
+            type: 'TrickplayTileLoaded'
+        });
     };
 
     /**
@@ -698,31 +710,33 @@ export class MediaEnricherController implements MediaEnricher {
         client: JellyfinClient,
         signal: AbortSignal
     ): Promise<void> {
+        let dto: DisplayPreferencesDto | null;
+
         try {
-            const dto = await client.getDisplayPreferences(
+            dto = await client.getDisplayPreferences(
                 RECEIVER_PREFERENCES_CLIENT,
                 RECEIVER_PREFERENCES_ID,
                 signal
             );
-
-            if (isAborted(signal) || this.deps.isDisposed()) {
-                return;
-            }
-
-            const bundle = parseCustomPrefsBundle(dto?.CustomPrefs);
-            const preferences = resolveDevicePreferences(
-                bundle.preferences,
-                bundle.deviceProfiles,
-                client.auth.deviceName
-            );
-
-            this.deps.dispatch({
-                preferences,
-                type: 'PreferencesLoaded'
-            });
         } catch {
             return;
         }
+
+        if (isAborted(signal) || this.deps.isDisposed()) {
+            return;
+        }
+
+        const bundle = parseCustomPrefsBundle(dto?.CustomPrefs);
+        const preferences = resolveDevicePreferences(
+            bundle.preferences,
+            bundle.deviceProfiles,
+            client.auth.deviceName
+        );
+
+        this.deps.dispatch({
+            preferences,
+            type: 'PreferencesLoaded'
+        });
     }
 
     /**
@@ -800,6 +814,8 @@ export class MediaEnricherController implements MediaEnricher {
             return false;
         }
 
+        let cleanup: (() => void) | undefined;
+
         try {
             const bytes = await client.fetchBinary(url, signal);
 
@@ -807,24 +823,24 @@ export class MediaEnricherController implements MediaEnricher {
                 return false;
             }
 
-            const cleanup = await this.registerFontFace(family, bytes);
-
-            if (isAborted(signal) || this.deps.isDisposed()) {
-                cleanup?.();
-
-                return false;
-            }
-
-            if (cleanup !== undefined) {
-                this.fontCleanups.push(cleanup);
-
-                return true;
-            }
-
-            return false;
+            cleanup = await this.registerFontFace(family, bytes);
         } catch {
             return false;
         }
+
+        if (isAborted(signal) || this.deps.isDisposed()) {
+            cleanup?.();
+
+            return false;
+        }
+
+        if (cleanup !== undefined) {
+            this.fontCleanups.push(cleanup);
+
+            return true;
+        }
+
+        return false;
     }
 
     /**

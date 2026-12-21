@@ -33,7 +33,6 @@ export type CastBufferProfile = 'balanced' | 'fast' | 'stable';
 export interface CastQueueSyncItem {
     readonly contentId: string;
     readonly contentType: string;
-    readonly itemId: number;
     readonly metadata: MediaMetadataSpec;
 }
 

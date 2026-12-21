@@ -10,6 +10,7 @@ import type {
     ReceiverState
 } from '../domain/state';
 import type { JellyfinClient } from '../jellyfin/client';
+import type { JellyfinItem } from '../jellyfin/types';
 import type { DomRenderer } from '../ui/renderer';
 import {
     resolveRequestedItemsWithMeta,
@@ -469,41 +470,45 @@ export class AsyncEffectRunners {
 
         const { signal } = controller;
 
+        let items: readonly JellyfinItem[];
+
         try {
-            const { items } = await resolveRequestedItemsWithMeta(
-                client,
-                effect.options.items,
-                false,
-                signal,
-                initialState.preferences.enableCinemaIntros
-            );
-
-            if (signal.aborted || this.deps.isDisposed()) {
-                return;
-            }
-
-            const currentState = this.deps.getState();
-
-            if (
-                currentState.loadGeneration !== effect.generation ||
-                !areAuthContextsEqual(currentState.auth, expectedAuth) ||
-                (startedActive && currentState.phase === 'idle')
-            ) {
-                return;
-            }
-
-            this.deps.dispatch({
-                items,
-                type:
-                    effect.mode === 'PlayNext'
-                        ? 'QueueItemsInsertedNext'
-                        : 'QueueItemsAppended'
-            });
+            items = (
+                await resolveRequestedItemsWithMeta(
+                    client,
+                    effect.options.items,
+                    false,
+                    signal,
+                    initialState.preferences.enableCinemaIntros
+                )
+            ).items;
         } catch {
             return;
         } finally {
             this.queueResolutionAborts.delete(controller);
         }
+
+        if (signal.aborted || this.deps.isDisposed()) {
+            return;
+        }
+
+        const currentState = this.deps.getState();
+
+        if (
+            currentState.loadGeneration !== effect.generation ||
+            !areAuthContextsEqual(currentState.auth, expectedAuth) ||
+            (startedActive && currentState.phase === 'idle')
+        ) {
+            return;
+        }
+
+        this.deps.dispatch({
+            items,
+            type:
+                effect.mode === 'PlayNext'
+                    ? 'QueueItemsInsertedNext'
+                    : 'QueueItemsAppended'
+        });
     }
 
     /**
@@ -524,12 +529,19 @@ export class AsyncEffectRunners {
             this.capabilitiesGeneration === generation;
 
         try {
-            const bitrate = await this.deps.bitrateResolver.resolve({
-                allowRefresh: this.deps.getState().session.itemId === null,
-                client,
-                maxBitrateOverride: this.deps.getEffectiveMaxBitrateOverride(),
-                signal
-            });
+            let bitrate: number;
+
+            try {
+                bitrate = await this.deps.bitrateResolver.resolve({
+                    allowRefresh: this.deps.getState().session.itemId === null,
+                    client,
+                    maxBitrateOverride:
+                        this.deps.getEffectiveMaxBitrateOverride(),
+                    signal
+                });
+            } catch {
+                return;
+            }
 
             if (!isCurrent()) {
                 return;
@@ -541,25 +553,27 @@ export class AsyncEffectRunners {
                 this.deps.getEffectiveCapabilityOverrides()
             );
 
-            await client.postFullCapabilities(
-                {
-                    DeviceProfile: deviceProfile,
-                    PlayableMediaTypes: ['Audio', 'Photo', 'Video'],
-                    SupportedCommands: [
-                        'SendString',
-                        'ToggleStats',
-                        'SetAudioStreamIndex',
-                        'SetSubtitleStreamIndex',
-                        'SetRepeatMode',
-                        'SetShuffleQueue'
-                    ],
-                    SupportsMediaControl: true,
-                    SupportsPersistentIdentifier: false
-                },
-                signal
-            );
-        } catch {
-            return;
+            try {
+                await client.postFullCapabilities(
+                    {
+                        DeviceProfile: deviceProfile,
+                        PlayableMediaTypes: ['Audio', 'Photo', 'Video'],
+                        SupportedCommands: [
+                            'SendString',
+                            'ToggleStats',
+                            'SetAudioStreamIndex',
+                            'SetSubtitleStreamIndex',
+                            'SetRepeatMode',
+                            'SetShuffleQueue'
+                        ],
+                        SupportsMediaControl: true,
+                        SupportsPersistentIdentifier: false
+                    },
+                    signal
+                );
+            } catch {
+                return;
+            }
         } finally {
             if (this.capabilitiesAbort === controller) {
                 this.capabilitiesAbort = null;

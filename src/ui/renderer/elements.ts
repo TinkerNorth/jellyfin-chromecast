@@ -166,7 +166,6 @@ type OverlayAndErrorKeys =
     | 'errorScreen'
     | 'errorSteps'
     | 'errorTechFooter'
-    | 'errorToast'
     | 'mediaBadges'
     | 'osdToast'
     | 'osdToastDetail'
@@ -437,7 +436,6 @@ function resolveOverlayAndErrorElements(
         errorScreen: requireElement(doc, '#error-screen'),
         errorSteps: requireElement(doc, '#error-steps'),
         errorTechFooter: requireElement(doc, '#error-tech-footer'),
-        errorToast: requireElement(doc, '#error-toast'),
         mediaBadges: requireElement(doc, '#media-badges'),
         osdToast: requireElement(doc, '#osd-toast'),
         osdToastDetail: requireElement(doc, '#osd-toast-detail'),

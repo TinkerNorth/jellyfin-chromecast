@@ -60,7 +60,7 @@ function handleSyncPlayStateChanged(
     >,
     nowMs: number
 ): ReduceResult {
-    const prevGroupId = state.syncPlayGroupId;
+    const prevGroupId = state.syncPlay.groupId;
     const groupId = event.groupId;
     const nextGroupName =
         groupId !== null ? (event.groupName ?? state.syncPlay.groupName) : null;
@@ -85,8 +85,7 @@ function handleSyncPlayStateChanged(
     });
     const baseState: ReceiverState = {
         ...state,
-        syncPlay: nextSyncPlay,
-        syncPlayGroupId: groupId
+        syncPlay: nextSyncPlay
     };
 
     if (prevGroupId !== groupId && groupId !== null) {

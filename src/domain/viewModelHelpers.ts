@@ -85,50 +85,52 @@ export function buildBootViewModel(
 }
 
 /**
- * Resolve the concise uppercase media noun displayed on skeleton loading cards.
+ * Resolve the concise localized uppercase media noun displayed on skeleton loading cards.
  * @param item - Optional Jellyfin item being loaded.
  * @param isCinemaIntro - True when loading a Cinema Intro pre-roll.
  * @param isLiveTv - True when loading a Live TV channel or infinite stream.
- * @returns Uppercase noun label.
+ * @param locale - Active SupportedLocale.
+ * @returns Localized uppercase noun label.
  */
 function resolveMediaNoun(
     item: JellyfinItem | null,
     isCinemaIntro: boolean,
-    isLiveTv: boolean
+    isLiveTv: boolean,
+    locale: SupportedLocale
 ): string {
     if (isCinemaIntro) {
-        return 'CINEMA INTRO';
+        return t('mediaNounCinemaIntro', locale);
     }
 
     if (isLiveTv) {
-        return 'LIVE TV';
+        return t('mediaNounLiveTv', locale);
     }
 
     if (item === null) {
-        return 'VIDEO';
+        return t('mediaNounVideo', locale);
     }
 
     if (isPhotoItem(item)) {
-        return 'PHOTO';
+        return t('mediaNounPhoto', locale);
     }
 
     if (isAudiobookItem(item)) {
-        return 'AUDIOBOOK';
+        return t('mediaNounAudiobook', locale);
     }
 
     if (item.Type === 'Movie') {
-        return 'MOVIE';
+        return t('mediaNounMovie', locale);
     }
 
     if (item.Type === 'Episode') {
-        return 'EPISODE';
+        return t('mediaNounEpisode', locale);
     }
 
     if (item.Type === 'Audio' || item.MediaType?.toLowerCase() === 'audio') {
-        return 'TRACK';
+        return t('mediaNounTrack', locale);
     }
 
-    return 'VIDEO';
+    return t('mediaNounVideo', locale);
 }
 
 /**
@@ -160,7 +162,7 @@ export function buildDetailsViewModel(
         genres: item.Genres?.join(' / ') ?? '',
         isLoading: state.detailsLoadingItemId !== null,
         logoUrl,
-        miscInfo: formatMiscInfo(item),
+        miscInfo: formatMiscInfo(item, state.locale),
         overview: item.Overview ?? '',
         playedIndicator: resolvePlayedIndicator(item),
         posterUrl,
@@ -228,11 +230,17 @@ export function buildLoadingViewModel(
         isCinemaIntro,
         isLiveTv,
         logoUrl: resolveItemLogoUrl(activeItem, serverAddress),
-        mediaNoun: resolveMediaNoun(activeItem, isCinemaIntro, isLiveTv),
+        mediaNoun: resolveMediaNoun(
+            activeItem,
+            isCinemaIntro,
+            isLiveTv,
+            state.locale
+        ),
         posterUrl: resolveItemPosterUrl(activeItem, serverAddress),
         recoveryReason: state.recoveryReason,
         statusLabel,
-        subtitle: activeItem !== null ? formatMiscInfo(activeItem) : '',
+        subtitle:
+            activeItem !== null ? formatMiscInfo(activeItem, state.locale) : '',
         tagline: activeItem?.Taglines?.[0]?.trim() ?? '',
         title:
             activeItem !== null
@@ -325,7 +333,8 @@ export function buildSyncPlayLobbyViewModel(
             trimmedGroupName.length > 0
                 ? trimmedGroupName
                 : t('syncPlayLobbyTitle', state.locale),
-        itemSubtitle: activeItem !== null ? formatMiscInfo(activeItem) : '',
+        itemSubtitle:
+            activeItem !== null ? formatMiscInfo(activeItem, state.locale) : '',
         itemTitle: activeItem !== null ? formatDisplayName(activeItem) : null,
         participants: state.syncPlay.participants,
         statusLabel: t('syncPlayWaiting', state.locale)
@@ -363,7 +372,7 @@ export function buildUpNextViewModel(
     return Object.freeze({
         artworkUrl: resolveThumbnailImageUrl(nextItem, serverAddress),
         countdownSec: state.upNextCountdownSec,
-        subtitle: nextItem.SeriesName ?? formatMiscInfo(nextItem),
+        subtitle: nextItem.SeriesName ?? formatMiscInfo(nextItem, state.locale),
         title: formatDisplayName(nextItem)
     });
 }

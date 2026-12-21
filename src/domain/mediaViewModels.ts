@@ -85,6 +85,7 @@ export interface PhotoViewModelOptions {
     readonly captionVisible: boolean;
     readonly isPaused: boolean;
     readonly kenBurns: boolean;
+    readonly locale?: SupportedLocale;
     readonly queue: PlaybackQueue;
     readonly repeatMode: RepeatMode;
 }
@@ -127,12 +128,34 @@ export interface MusicProjection {
     readonly year: string;
 }
 
-const PHOTO_DATE_FORMATTER = new Intl.DateTimeFormat('en', {
-    day: 'numeric',
-    month: 'short',
-    timeZone: 'UTC',
-    year: 'numeric'
-});
+const PHOTO_DATE_FORMATTER_CACHE = new Map<
+    SupportedLocale,
+    Intl.DateTimeFormat
+>();
+
+/**
+ * Retrieve or construct a cached UTC date Intl.DateTimeFormat for photo capture dates.
+ * @param locale - Target SupportedLocale.
+ * @returns Memoized Intl.DateTimeFormat instance.
+ */
+function getPhotoDateFormatter(locale: SupportedLocale): Intl.DateTimeFormat {
+    const cached = PHOTO_DATE_FORMATTER_CACHE.get(locale);
+
+    if (cached !== undefined) {
+        return cached;
+    }
+
+    const formatter = new Intl.DateTimeFormat(locale, {
+        day: 'numeric',
+        month: 'short',
+        timeZone: 'UTC',
+        year: 'numeric'
+    });
+
+    PHOTO_DATE_FORMATTER_CACHE.set(locale, formatter);
+
+    return formatter;
+}
 
 /**
  * Format an item's joined Artists array or AlbumArtist fallback.
@@ -317,9 +340,10 @@ export function buildAudiobookViewModel(
 /**
  * Format a deterministic UTC date label for a photo item's capture date or year using a memoized Intl.DateTimeFormat.
  * @param item - Jellyfin photo item.
+ * @param locale - Target SupportedLocale.
  * @returns Formatted date string or empty string.
  */
-function formatPhotoDate(item: JellyfinItem): string {
+function formatPhotoDate(item: JellyfinItem, locale: SupportedLocale): string {
     if (
         item.PremiereDate !== null &&
         item.PremiereDate !== undefined &&
@@ -328,7 +352,7 @@ function formatPhotoDate(item: JellyfinItem): string {
         const ms = Date.parse(item.PremiereDate);
 
         if (Number.isFinite(ms)) {
-            return PHOTO_DATE_FORMATTER.format(new Date(ms));
+            return getPhotoDateFormatter(locale).format(new Date(ms));
         }
     }
 
@@ -380,7 +404,7 @@ export function buildPhotoViewModel(
     return Object.freeze({
         album: item.Album ?? '',
         captionVisible: options.captionVisible,
-        dateTaken: formatPhotoDate(item),
+        dateTaken: formatPhotoDate(item, options.locale ?? 'en'),
         imageUrl: resolvePhotoDisplayUrl(
             item,
             serverAddress,

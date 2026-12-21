@@ -418,6 +418,7 @@ function buildActiveMediaViewModels(ctx: ActiveMediaContext): Readonly<{
                           nowMs <= state.photoCaptionVisibleUntilMs),
                   isPaused,
                   kenBurns: state.preferences.photoKenBurns,
+                  locale: state.locale,
                   queue: state.queue,
                   repeatMode: state.repeatMode
               })
@@ -560,7 +561,6 @@ export function deriveViewModel(
         details: aux.details,
         detailsLoading:
             state.detailsLoadingItemId !== null && state.details === null,
-        errorBanner: state.errorBanner,
         errorCountdownSec: resolveErrorCountdownSec(state.recoveryError, nowMs),
         hasClientSubtitle: mode === 'playback' && clientSubtitleActive,
         isMuted: state.volume.muted,

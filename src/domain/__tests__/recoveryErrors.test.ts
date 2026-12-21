@@ -348,5 +348,45 @@ describe('buildStructuredRecoveryError', () => {
             'Still unable to reach Jellyfin. Try casting again once your server is back online.'
         );
         expect(exhausted.techCode).toBe('192.168.1.50 · NetworkError');
+
+        expect(
+            buildStructuredRecoveryError({
+                errorCode: 'FailedToFetch',
+                isConnectionError: true,
+                locale: 'de',
+                serverAddress: 'http://localhost:8096'
+            }).guidance
+        ).toBe(
+            'Chromecast kann localhost nicht erreichen. Verbinde dich über die LAN-IP oder Domain deines Servers.'
+        );
+        expect(
+            buildStructuredRecoveryError({
+                errorCode: 'FailedToFetch',
+                isConnectionError: true,
+                locale: 'es',
+                serverAddress: 'http://jellyfin.local:8096'
+            }).guidance
+        ).toBe(
+            'Chromecast no puede resolver nombres de host locales. Prueba la IP local o un dominio público de tu servidor.'
+        );
+        expect(
+            buildStructuredRecoveryError({
+                errorCode: 'TLS_ERROR',
+                isConnectionError: true,
+                locale: 'fr',
+                serverAddress: 'https://jellyfin.example.com'
+            }).guidance
+        ).toBe(
+            'Échec de la connexion sécurisée. Vérifiez que votre serveur utilise un certificat HTTPS publiquement reconnu.'
+        );
+        expect(
+            buildStructuredRecoveryError({
+                errorCode: 'Timeout',
+                isTimeout: true,
+                locale: 'de'
+            }).guidance
+        ).toBe(
+            'Prüfe, ob dein Jellyfin-Server online und im selben Netzwerk ist.'
+        );
     });
 });

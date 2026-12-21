@@ -1,6 +1,7 @@
 import { isAbortError } from '../domain/guards';
 import { DEFAULT_RECEIVER_PREFERENCES } from '../domain/preferences';
 import { buildConsoleInstallSnippet } from '../domain/settingsDiagnostics';
+import { ts } from '../domain/settingsI18n';
 import {
     createJellyfinClient,
     DEFAULT_REQUEST_TIMEOUT_MS,
@@ -28,8 +29,7 @@ import {
     SettingsAppError,
     THEME_STORAGE_KEY,
     TINKERNORTH_CAST_APP_ID,
-    TINKERNORTH_CAST_APP_NAME,
-    UNREACHABLE_ERROR_MESSAGE
+    TINKERNORTH_CAST_APP_NAME
 } from './settings/helpers';
 import { PreferencesController } from './settings/preferencesController';
 import { RemoteDeckController } from './settings/remoteDeckController';
@@ -138,7 +138,7 @@ function createInitialStore(): SettingsStore {
         loadedDto: null,
         loadedServerConfig: null,
         pageHideAttached: false,
-        remoteSessionErrorNote: undefined,
+        remoteSessionErrorKey: undefined,
         remoteSessions: Object.freeze([]),
         savedDeviceProfiles: Object.freeze({}),
         savedGlobalPrefs: DEFAULT_RECEIVER_PREFERENCES,
@@ -200,6 +200,9 @@ export class SettingsAppController implements SettingsAppHandle {
                 this.auth.logoutOwnedSession(activeSession, keepalive),
             readPreferencesFromForm: (reportValidationError: boolean) =>
                 this.preferences.readPreferencesFromForm(reportValidationError),
+            refreshPreferenceDiagnostics: (): void => {
+                this.preferences.refreshPreferenceDiagnostics();
+            },
             releaseAbortController: (controller: AbortController): void => {
                 this.releaseAbortController(controller);
             },
@@ -209,8 +212,8 @@ export class SettingsAppController implements SettingsAppHandle {
             renderRemoteLocaleViews: (): void => {
                 this.remoteDeck.renderLocaleViews();
             },
-            renderRemoteSessions: (sessions, errorNote): void => {
-                this.remoteDeck.renderRemoteSessions(sessions, errorNote);
+            renderRemoteSessions: (sessions, errorKey): void => {
+                this.remoteDeck.renderRemoteSessions(sessions, errorKey);
             },
             renderServerSetup: (config): void => {
                 this.diagnostics.renderServerSetup(config);
@@ -250,6 +253,7 @@ export class SettingsAppController implements SettingsAppHandle {
     public dispose(): void {
         this.state.disposed = true;
         this.auth.detachPageHideListener();
+        this.remoteDeck.cancelBackgroundRefresh();
         this.state.activeAbort?.abort();
         this.state.activeAbort = null;
         this.state.session = null;
@@ -259,7 +263,7 @@ export class SettingsAppController implements SettingsAppHandle {
         this.state.loadedServerConfig = null;
         this.state.savedGlobalPrefs = DEFAULT_RECEIVER_PREFERENCES;
         this.state.savedDeviceProfiles = Object.freeze({});
-        this.state.remoteSessionErrorNote = undefined;
+        this.state.remoteSessionErrorKey = undefined;
         this.state.remoteSessions = Object.freeze([]);
         this.elements.password.value = '';
         this.elements.apiToken.value = '';
@@ -409,6 +413,7 @@ export class SettingsAppController implements SettingsAppHandle {
      */
     private clearConnectedSessionState(): void {
         this.auth.detachPageHideListener();
+        this.remoteDeck.cancelBackgroundRefresh();
         this.state.session = null;
         this.state.liveRemote = null;
         this.state.liveRemoteActive = false;
@@ -441,7 +446,7 @@ export class SettingsAppController implements SettingsAppHandle {
             return;
         }
 
-        const settingsError = toSettingsError(error);
+        const settingsError = toSettingsError(error, this.state.activeLocale);
 
         if (settingsError !== null) {
             this.diagnostics.showStatus('error', settingsError.message);
@@ -449,7 +454,10 @@ export class SettingsAppController implements SettingsAppHandle {
             return;
         }
 
-        this.diagnostics.showStatus('error', UNREACHABLE_ERROR_MESSAGE);
+        this.diagnostics.showStatus(
+            'error',
+            ts('errServerUnreachable', this.state.activeLocale)
+        );
     }
 }
 

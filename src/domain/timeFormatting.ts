@@ -111,9 +111,13 @@ export function formatRunningTime(ticks: number): string {
 /**
  * Format the year or span label for a Jellyfin item (handling continuing/ended Series spans).
  * @param item - Jellyfin item.
+ * @param locale - Target SupportedLocale for continuing series labels.
  * @returns Year or range token, or null when ProductionYear is absent.
  */
-function formatItemYearToken(item: JellyfinItem): string | null {
+function formatItemYearToken(
+    item: JellyfinItem,
+    locale: SupportedLocale
+): string | null {
     const year = item.ProductionYear;
 
     if (year === null || year === undefined || year === 0) {
@@ -125,7 +129,7 @@ function formatItemYearToken(item: JellyfinItem): string | null {
     }
 
     if (item.Status === 'Continuing') {
-        return `${year} - Present`;
+        return `${year} - ${t('yearPresent', locale)}`;
     }
 
     if (
@@ -146,11 +150,15 @@ function formatItemYearToken(item: JellyfinItem): string | null {
 /**
  * Build the secondary metadata badge line (year, rating, runtime).
  * @param item - Jellyfin item.
+ * @param locale - Target SupportedLocale for localized year-span labels (defaults to 'en').
  * @returns Joined metadata string.
  */
-export function formatMiscInfo(item: JellyfinItem): string {
+export function formatMiscInfo(
+    item: JellyfinItem,
+    locale: SupportedLocale = 'en'
+): string {
     const tokens: string[] = [];
-    const yearToken = formatItemYearToken(item);
+    const yearToken = formatItemYearToken(item, locale);
 
     if (yearToken !== null) {
         tokens.push(yearToken);
