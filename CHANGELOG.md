@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.1] - 2026-12-27
+
+### Fixed
+
+- **4K HEVC playback on Chromecast Ultra** — The receiver now offers each fMP4 HLS video codec in a separate transcoding profile. Jellyfin can keep HEVC at 4K while respecting the Ultra’s 1080p limit when it falls back to H.264.
+
 ## [4.7.0] - 2026-12-21
 
 ### Added

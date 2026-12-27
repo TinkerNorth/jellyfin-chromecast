@@ -330,6 +330,17 @@ function videoHlsProfiles(profile: DeviceProfile): TranscodingProfile[] {
 }
 
 /**
+ * Read the ordered fMP4 video choices exactly as Jellyfin receives them.
+ * @param profile - Built DeviceProfile.
+ * @returns One video codec per fMP4 HLS profile.
+ */
+function fmp4VideoCodecs(profile: DeviceProfile): (string | undefined)[] {
+    return videoHlsProfiles(profile)
+        .filter((entry) => entry.Container === 'mp4')
+        .map((entry) => entry.VideoCodec);
+}
+
+/**
  * Look up the advertised AudioChannels ceiling for a given CodecProfile type and codec.
  * @param profile - Built DeviceProfile.
  * @param type - Target CodecProfile Type ('Audio' or 'VideoAudio').
@@ -378,34 +389,32 @@ describe('deviceProfile', () => {
             opusInMp4: true
         });
         const hls = videoHlsProfiles(profile);
-        const [fmp4Hls, tsHls] = hls;
 
         expect(profile.MusicStreamingTranscodingBitrate).toBe(320_000);
-        expect(hls.map((entry) => entry.Container)).toStrictEqual([
-            'mp4',
-            'ts'
+        expect(hls).toStrictEqual([
+            ...['av1', 'hevc', 'h264'].map((codec) => ({
+                AudioCodec: 'eac3,ac3,aac,opus,flac',
+                BreakOnNonKeyFrames: true,
+                Container: 'mp4',
+                Context: 'Streaming',
+                CopyTimestamps: true,
+                MinSegments: 1,
+                Protocol: 'hls',
+                Type: 'Video',
+                VideoCodec: codec
+            })),
+            {
+                AudioCodec: 'eac3,ac3,aac,mp3',
+                BreakOnNonKeyFrames: false,
+                Container: 'ts',
+                Context: 'Streaming',
+                MinSegments: 1,
+                Protocol: 'hls',
+                Type: 'Video',
+                VideoCodec: 'h264'
+            }
         ]);
-        expect(fmp4Hls).toStrictEqual({
-            AudioCodec: 'eac3,ac3,aac,opus,flac',
-            BreakOnNonKeyFrames: true,
-            Container: 'mp4',
-            Context: 'Streaming',
-            CopyTimestamps: true,
-            MinSegments: 1,
-            Protocol: 'hls',
-            Type: 'Video',
-            VideoCodec: 'av1,hevc,h264'
-        });
-        expect(tsHls).toStrictEqual({
-            AudioCodec: 'eac3,ac3,aac,mp3',
-            BreakOnNonKeyFrames: false,
-            Container: 'ts',
-            Context: 'Streaming',
-            MinSegments: 1,
-            Protocol: 'hls',
-            Type: 'Video',
-            VideoCodec: 'h264'
-        });
+        expect(hls.every((entry) => Object.isFrozen(entry))).toBe(true);
 
         const audioHls = profile.TranscodingProfiles.find(
             (entry) => entry.Protocol === 'hls' && entry.Type === 'Audio'
@@ -571,7 +580,6 @@ describe('deviceProfile', () => {
             ...EMPTY_CAPABILITY_OVERRIDES,
             disableSurround: true
         });
-        const [noSurroundFmp4, noSurroundTs] = videoHlsProfiles(noSurround);
         const noSurroundMp4 = noSurround.DirectPlayProfiles.find(
             (entry) => entry.Type === 'Video' && entry.Container.includes('mp4')
         );
@@ -579,8 +587,14 @@ describe('deviceProfile', () => {
             (entry) => entry.Type === 'Audio'
         ).map((entry) => entry.AudioCodec);
 
-        expect(noSurroundFmp4?.AudioCodec).toBe('aac,opus,flac');
-        expect(noSurroundTs?.AudioCodec).toBe('aac,mp3');
+        expect(
+            videoHlsProfiles(noSurround).map((entry) => entry.AudioCodec)
+        ).toStrictEqual([
+            'aac,opus,flac',
+            'aac,opus,flac',
+            'aac,opus,flac',
+            'aac,mp3'
+        ]);
         expect(noSurroundMp4?.AudioCodec).toBe('aac,mp3,opus,flac,alac');
         expect(noSurroundAudioDirect).toStrictEqual([
             'opus',
@@ -644,14 +658,14 @@ describe('deviceProfile', () => {
             )
         ).toStrictEqual(['main']);
 
-        expect(videoHlsProfiles(noHdr)[0]?.VideoCodec).toBe('av1,hevc,h264');
+        expect(fmp4VideoCodecs(noHdr)).toStrictEqual(['av1', 'hevc', 'h264']);
 
         const noHevc = buildDeviceProfile(flagshipCaps, 40_000_000, {
             ...EMPTY_CAPABILITY_OVERRIDES,
             disableHevc: true
         });
 
-        expect(videoHlsProfiles(noHevc)[0]?.VideoCodec).toBe('av1,h264');
+        expect(fmp4VideoCodecs(noHevc)).toStrictEqual(['av1', 'h264']);
         expect(
             noHevc.DirectPlayProfiles.find(
                 (entry) =>
@@ -674,7 +688,7 @@ describe('deviceProfile', () => {
             disableAv1: true
         });
 
-        expect(videoHlsProfiles(noAv1)[0]?.VideoCodec).toBe('hevc,h264');
+        expect(fmp4VideoCodecs(noAv1)).toStrictEqual(['hevc', 'h264']);
         expect(
             noAv1.DirectPlayProfiles.find(
                 (entry) =>
@@ -706,7 +720,7 @@ describe('deviceProfile', () => {
             disableSurround: true
         });
 
-        expect(videoHlsProfiles(allDisabled)[0]?.VideoCodec).toBe('h264');
+        expect(fmp4VideoCodecs(allDisabled)).toStrictEqual(['h264']);
         expect(videoHlsProfiles(allDisabled)[0]?.AudioCodec).toBe(
             'aac,opus,flac'
         );
@@ -1447,15 +1461,18 @@ describe('deviceProfile', () => {
             ...EMPTY_CAPABILITY_OVERRIDES,
             forceStereoDownmix: true
         });
-        const [stereoFmp4, stereoTs] = videoHlsProfiles(stereoDownmix);
         const stereoMp4Direct = stereoDownmix.DirectPlayProfiles.find(
             (entry) => entry.Type === 'Video' && entry.Container.includes('mp4')
         );
 
-        expect(stereoFmp4?.AudioCodec).toBe('aac,opus,flac');
-        expect(stereoFmp4?.MaxAudioChannels).toBe('2');
-        expect(stereoTs?.AudioCodec).toBe('aac,mp3');
-        expect(stereoTs?.MaxAudioChannels).toBe('2');
+        expect(
+            videoHlsProfiles(stereoDownmix).map((entry) => entry.AudioCodec)
+        ).toStrictEqual([
+            'aac,opus,flac',
+            'aac,opus,flac',
+            'aac,opus,flac',
+            'aac,mp3'
+        ]);
         expect(stereoMp4Direct?.AudioCodec).toBe('aac,mp3,opus,flac,alac');
         expect(
             stereoDownmix.TranscodingProfiles.every(
@@ -1644,13 +1661,13 @@ describe('deviceProfile', () => {
         const normalWebmDirect = normalUltraProfile.DirectPlayProfiles.filter(
             (entry) => entry.Type === 'Video' && entry.Container === 'webm'
         ).map((entry) => entry.VideoCodec);
-        const normalFmp4Hls = videoHlsProfiles(normalUltraProfile).find(
-            (entry) => entry.Container === 'mp4'
-        );
 
         expect(normalMp4Direct?.VideoCodec).toBe('hevc,vp9,h264');
         expect(normalWebmDirect).toStrictEqual(['vp9', 'vp8']);
-        expect(normalFmp4Hls?.VideoCodec).toBe('hevc,h264');
+        expect(fmp4VideoCodecs(normalUltraProfile)).toStrictEqual([
+            'hevc',
+            'h264'
+        ]);
 
         // Recovery disables HEVC -> HLS fMP4 must fall back straight to h264 (never vp9,h264)
         const noHevcUltraProfile = buildDeviceProfile(ultraCaps, 40_000_000, {
@@ -1663,13 +1680,10 @@ describe('deviceProfile', () => {
         const noHevcWebmDirect = noHevcUltraProfile.DirectPlayProfiles.filter(
             (entry) => entry.Type === 'Video' && entry.Container === 'webm'
         ).map((entry) => entry.VideoCodec);
-        const noHevcFmp4Hls = videoHlsProfiles(noHevcUltraProfile).find(
-            (entry) => entry.Container === 'mp4'
-        );
 
         expect(noHevcMp4Direct?.VideoCodec).toBe('vp9,h264');
         expect(noHevcWebmDirect).toStrictEqual(['vp9', 'vp8']);
-        expect(noHevcFmp4Hls?.VideoCodec).toBe('h264');
+        expect(fmp4VideoCodecs(noHevcUltraProfile)).toStrictEqual(['h264']);
 
         // Defense-in-depth: custom snapshots containing vp9 in hlsFmp4VideoCodecs never emit vp9 in HLS TranscodingProfiles
         const customSnapshotWithVp9: DeviceCapabilitiesSnapshot = Object.freeze(
@@ -1683,11 +1697,7 @@ describe('deviceProfile', () => {
             40_000_000
         );
 
-        expect(
-            videoHlsProfiles(customProfile).find(
-                (entry) => entry.Container === 'mp4'
-            )?.VideoCodec
-        ).toBe('h264');
+        expect(fmp4VideoCodecs(customProfile)).toStrictEqual(['h264']);
 
         const vp9OnlyHlsSnapshot: DeviceCapabilitiesSnapshot = Object.freeze({
             ...ultraCaps,

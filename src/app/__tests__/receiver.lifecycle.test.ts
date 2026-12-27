@@ -600,14 +600,17 @@ describe('createReceiver lifecycle, boot, shutdown, and fencing integration', ()
         expect(playbackRequests).toHaveLength(1);
         expect(firstRequest?.MaxStreamingBitrate).toBe(15_000_000);
 
-        const hlsFmp4 = firstRequest?.DeviceProfile?.TranscodingProfiles.find(
+        const hlsFmp4 = firstRequest?.DeviceProfile?.TranscodingProfiles.filter(
             (p) =>
                 p.Type === 'Video' &&
                 p.Protocol === 'hls' &&
                 p.Container === 'mp4'
         );
 
-        expect(hlsFmp4?.AudioCodec).toBe('eac3,ac3,aac');
+        expect(hlsFmp4).toMatchObject([
+            { AudioCodec: 'eac3,ac3,aac', VideoCodec: 'hevc' },
+            { AudioCodec: 'eac3,ac3,aac', VideoCodec: 'h264' }
+        ]);
 
         const hevcHdr = firstRequest?.DeviceProfile?.CodecProfiles.some(
             (cp) =>
