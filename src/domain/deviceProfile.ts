@@ -1,7 +1,8 @@
 import type {
     DeviceCapabilitiesSnapshot,
     ProbedVideoCodec,
-    ProbedVideoProfile
+    ProbedVideoProfile,
+    VideoResolutionTier
 } from './capabilities';
 import { applyCapabilityOverrides } from './capabilityOverrides';
 import type {
@@ -105,21 +106,38 @@ function createCondition(
 }
 
 /**
+ * Compare the frame rate and dimensions of two resolution tiers.
+ * @param first - Reference tier, when supported.
+ * @param other - Candidate tier, when supported.
+ * @returns True if both tiers are absent or have identical limits.
+ */
+function hasSameTier(
+    first: VideoResolutionTier | undefined,
+    other: VideoResolutionTier | undefined
+): boolean {
+    return (
+        first?.maxFramerate === other?.maxFramerate &&
+        first?.maxResolution.width === other?.maxResolution.width &&
+        first?.maxResolution.height === other?.maxResolution.height
+    );
+}
+
+/**
  * Check whether two probed video profiles have identical decoding constraints.
  * @param first - Reference profile constraints.
  * @param other - Candidate profile constraints.
- * @returns True when level, bit depth, resolution, and video ranges all match.
+ * @returns True when level, bit depth, resolution tiers, rates and ranges match.
  */
 function hasSameConstraints(
     first: ProbedVideoProfile,
     other: ProbedVideoProfile
 ): boolean {
     return (
+        hasSameTier(first, other) &&
+        hasSameTier(first.fasterTier, other.fasterTier) &&
         first.maxLevel === other.maxLevel &&
         first.minBitDepth === other.minBitDepth &&
         first.maxBitDepth === other.maxBitDepth &&
-        first.maxResolution.width === other.maxResolution.width &&
-        first.maxResolution.height === other.maxResolution.height &&
         first.ranges.length === other.ranges.length &&
         first.ranges.every((range, idx) => range === other.ranges[idx])
     );
@@ -128,12 +146,10 @@ function hasSameConstraints(
 /**
  * Build the constraint conditions shared by merged and per-profile video entries.
  * @param profile - Probed video profile constraints.
- * @param maxFramerate - Device max framerate ceiling from capability probing.
  * @returns Array of ProfileCondition entries.
  */
 function buildConstraintConditions(
-    profile: ProbedVideoProfile,
-    maxFramerate: number
+    profile: ProbedVideoProfile
 ): ProfileCondition[] {
     const conditions: ProfileCondition[] = [];
 
@@ -168,18 +184,19 @@ function buildConstraintConditions(
             'LessThanEqual',
             profile.maxResolution.height.toString()
         ),
-        createCondition('VideoRangeType', 'EqualsAny', profile.ranges.join('|'))
+        createCondition(
+            'VideoRangeType',
+            'EqualsAny',
+            profile.ranges.join('|')
+        ),
+        createCondition(
+            'VideoFramerate',
+            'LessThanEqual',
+            (
+                profile.fasterTier?.maxFramerate ?? profile.maxFramerate
+            ).toString()
+        )
     );
-
-    if (maxFramerate > 0 && maxFramerate < 60) {
-        conditions.push(
-            createCondition(
-                'VideoFramerate',
-                'LessThanEqual',
-                maxFramerate.toString()
-            )
-        );
-    }
 
     return conditions;
 }
@@ -312,67 +329,105 @@ function buildAudioCodecProfiles(
 }
 
 /**
- * Build video decoding CodecProfiles for a single ProbedVideoCodec entry.
- * @param entry - Probed video codec and its supported profiles.
- * @param maxFramerate - Device maximum framerate ceiling.
- * @returns Array of Video CodecProfile entries.
+ * Above either dimension of the faster tier, constrain playback to the peak
+ * resolution's rate. Jellyfin ANDs ApplyConditions, so each axis needs a rule.
+ * @param codec - Video codec identifier.
+ * @param profile - Effective profile after user and recovery overrides.
+ * @param selectors - Optional profile-name selector when limits differ.
+ * @returns Conditional frame rate rules for the larger tier.
  */
-function buildSingleVideoCodecProfiles(
-    entry: ProbedVideoCodec,
-    maxFramerate: number
+function buildTierRules(
+    codec: string,
+    profile: ProbedVideoProfile,
+    selectors: readonly ProfileCondition[] = []
 ): CodecProfile[] {
-    const [first] = entry.profiles;
+    const tier = profile.fasterTier;
 
-    if (first === undefined) {
+    if (tier === undefined) {
         return [];
     }
 
-    const profileNames = entry.profiles.map((p) => p.profile).join('|');
-    const allUniform = entry.profiles.every((candidate) =>
-        hasSameConstraints(first, candidate)
-    );
+    const conditions = Object.freeze([
+        createCondition(
+            'VideoFramerate',
+            'LessThanEqual',
+            profile.maxFramerate.toString()
+        )
+    ]);
+    const axes = [
+        ['Width', 'width'],
+        ['Height', 'height']
+    ] as const;
 
-    if (allUniform) {
-        return [
+    return axes
+        .filter(
+            ([, axis]) => profile.maxResolution[axis] > tier.maxResolution[axis]
+        )
+        .map(([property, axis]) =>
             Object.freeze({
-                Codec: entry.codec,
-                Conditions: Object.freeze([
-                    createCondition('IsAnamorphic', 'NotEquals', 'true'),
-                    createCondition('VideoProfile', 'EqualsAny', profileNames),
-                    ...buildConstraintConditions(first, maxFramerate)
+                ApplyConditions: Object.freeze([
+                    ...selectors,
+                    createCondition(
+                        property,
+                        'GreaterThanEqual',
+                        (tier.maxResolution[axis] + 1).toString()
+                    )
                 ]),
-                Type: 'Video'
+                Codec: codec,
+                Conditions: conditions,
+                Type: 'Video' as const
             })
-        ];
-    }
+        );
+}
 
+/**
+ * Build video decoding CodecProfiles for a single ProbedVideoCodec entry.
+ * @param entry - Probed video codec and its supported profiles.
+ * @returns Array of Video CodecProfile entries.
+ */
+function buildSingleVideoCodecProfiles(
+    entry: ProbedVideoCodec
+): CodecProfile[] {
+    const [first] = entry.profiles;
+    const profileNames = entry.profiles.map((p) => p.profile).join('|');
+    const allUniform =
+        first !== undefined &&
+        entry.profiles.every((candidate) =>
+            hasSameConstraints(first, candidate)
+        );
     const profiles: CodecProfile[] = [
         Object.freeze({
             Codec: entry.codec,
             Conditions: Object.freeze([
                 createCondition('IsAnamorphic', 'NotEquals', 'true'),
-                createCondition('VideoProfile', 'EqualsAny', profileNames)
+                createCondition('VideoProfile', 'EqualsAny', profileNames),
+                ...(allUniform ? buildConstraintConditions(first) : [])
             ]),
             Type: 'Video'
         })
     ];
 
+    if (allUniform) {
+        profiles.push(...buildTierRules(entry.codec, first));
+
+        return profiles;
+    }
+
     for (const videoProfile of entry.profiles) {
+        const selectors = Object.freeze([
+            createCondition('VideoProfile', 'Equals', videoProfile.profile)
+        ]);
+
         profiles.push(
             Object.freeze({
-                ApplyConditions: Object.freeze([
-                    createCondition(
-                        'VideoProfile',
-                        'Equals',
-                        videoProfile.profile
-                    )
-                ]),
+                ApplyConditions: selectors,
                 Codec: entry.codec,
                 Conditions: Object.freeze(
-                    buildConstraintConditions(videoProfile, maxFramerate)
+                    buildConstraintConditions(videoProfile)
                 ),
                 Type: 'Video'
-            })
+            }),
+            ...buildTierRules(entry.codec, videoProfile, selectors)
         );
     }
 
@@ -394,9 +449,24 @@ function buildCodecProfiles(
     }
 
     for (const entry of capabilities.videoCodecs) {
-        profiles.push(
-            ...buildSingleVideoCodecProfiles(entry, capabilities.maxFramerate)
+        const rules = buildSingleVideoCodecProfiles(entry);
+        const multipleContainers = capabilities.videoCodecs.some(
+            (other) =>
+                other.codec === entry.codec &&
+                other.container !== entry.container
         );
+
+        if (multipleContainers) {
+            const container = entry.container === 'mp4' ? 'mp4,m4v' : 'webm';
+
+            profiles.push(
+                ...rules.map((rule) =>
+                    Object.freeze({ ...rule, Container: container })
+                )
+            );
+        } else {
+            profiles.push(...rules);
+        }
     }
 
     profiles.push(

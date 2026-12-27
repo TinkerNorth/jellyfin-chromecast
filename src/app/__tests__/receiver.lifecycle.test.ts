@@ -359,6 +359,14 @@ describe('createReceiver lifecycle, boot, shutdown, and fencing integration', ()
         });
         await flushAsync();
 
+        const reports = (): number =>
+            fetchFn.mock.calls.filter(([url]) =>
+                url.includes('/Sessions/Capabilities/Full')
+            ).length;
+
+        expect(reports()).toBe(1);
+        expect(runtime.streamingBandwidthHintBps).toBe(20_000_000);
+
         const sentBeforeDispose = runtime.sentMessages.length;
 
         receiver.dispose();
@@ -368,11 +376,7 @@ describe('createReceiver lifecycle, boot, shutdown, and fencing integration', ()
         await flushAsync();
 
         expect(runtime.sentMessages).toHaveLength(sentBeforeDispose);
-        expect(
-            fetchFn.mock.calls.some(([u]) =>
-                u.includes('/Sessions/Capabilities/Full')
-            )
-        ).toBe(false);
+        expect(reports()).toBe(1);
     });
 
     test('throttles server progress POSTs while still broadcasting sender playbackprogress on rapid TIME_UPDATE ticks', async () => {

@@ -4,7 +4,7 @@ import { isPhotoItem } from '../mediaSource';
 import { advanceQueue } from '../queue';
 import { patchPlaybackSession } from '../reporting';
 import type {
-    PlayOptions,
+    QueueResolution,
     ReceiverEffect,
     ReceiverEvent,
     ReceiverState
@@ -75,26 +75,26 @@ export function isPlaybackCommandEvent(
  * Enter resolving phase for a new PlayNow, Shuffle, or InstantMix request with unified timer cancellation and backdrop stop.
  * @param state - Current ReceiverState.
  * @param pendingItem - Initial Jellyfin item to display on the resolving screen, if known.
- * @param options - Requested PlayOptions preserved for network retry.
  * @param buildResolveEffect - Factory constructing the generation-tagged resolution effect.
  * @returns Frozen ReduceResult entering the resolving phase.
  */
 function beginInitialResolve(
     state: ReceiverState,
     pendingItem: JellyfinItem | null,
-    options: PlayOptions,
-    buildResolveEffect: (generation: number) => ReceiverEffect
+    buildResolveEffect: (generation: number) => QueueResolution
 ): ReduceResult {
     const generation = state.loadGeneration + 1;
+    const request = buildResolveEffect(generation);
 
     return transition(
         {
             ...state,
-            ...createStartLoadingFields(),
+            ...createStartLoadingFields(state.session),
             cinemaIntroFeatureTitle: null,
             loadGeneration: generation,
             pendingItem,
-            pendingPlayOptions: options,
+            pendingPlayOptions: request.options,
+            pendingQueueRequest: request,
             phase: 'resolving'
         },
         [
@@ -103,7 +103,7 @@ function beginInitialResolve(
             { timerId: 'pause_dim', type: 'CancelOverlayTimer' },
             { timerId: 'osd', type: 'CancelOverlayTimer' },
             { type: 'StopBackdropRotation' },
-            buildResolveEffect(generation)
+            request
         ]
     );
 }
@@ -132,7 +132,6 @@ function handlePlayRequested(
     return beginInitialResolve(
         state,
         event.options.items[0] ?? null,
-        event.options,
         (generation) => ({
             generation,
             mode: 'PlayNow',
@@ -152,17 +151,12 @@ function handleShuffleRequested(
     state: ReceiverState,
     event: Extract<PlaybackCommandEvent, { readonly type: 'ShuffleRequested' }>
 ): ReduceResult {
-    return beginInitialResolve(
-        state,
-        event.item,
-        event.options,
-        (generation) => ({
-            generation,
-            item: event.item,
-            options: event.options,
-            type: 'ResolveShuffle'
-        })
-    );
+    return beginInitialResolve(state, event.item, (generation) => ({
+        generation,
+        item: event.item,
+        options: event.options,
+        type: 'ResolveShuffle'
+    }));
 }
 
 /**
@@ -178,17 +172,12 @@ function handleInstantMixRequested(
         { readonly type: 'InstantMixRequested' }
     >
 ): ReduceResult {
-    return beginInitialResolve(
-        state,
-        event.item,
-        event.options,
-        (generation) => ({
-            generation,
-            item: event.item,
-            options: event.options,
-            type: 'ResolveInstantMix'
-        })
-    );
+    return beginInitialResolve(state, event.item, (generation) => ({
+        generation,
+        item: event.item,
+        options: event.options,
+        type: 'ResolveInstantMix'
+    }));
 }
 
 /**

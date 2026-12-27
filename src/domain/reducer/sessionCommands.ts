@@ -1,4 +1,5 @@
 import { resolveLocale, t } from '../i18n';
+import { DEFAULT_RECEIVER_PREFERENCES } from '../preferences';
 import { createEmptyQueue, createQueue, getCurrentQueueItem } from '../queue';
 import { createEmptySession } from '../reporting';
 import { areAuthContextsEqual, type JellyfinAuthContext } from '../serverUrl';
@@ -16,12 +17,18 @@ import {
     createOsdToast,
     EMPTY_SYNC_PLAY,
     isActivePlaybackPhase,
+    localSessionCleanup,
     maybeCloseLiveStreamEffect,
     OSD_STATUS_TOAST_DURATION_MS,
     OSD_TOAST_DURATION_MS,
     type ReduceResult,
     transition
 } from './helpers';
+import { didProfilePreferencesChange } from './prefetch';
+import {
+    detachPreviousServer,
+    restartPendingResolution
+} from './rebindPlayback';
 
 export type SessionCommandEvent = Extract<
     ReceiverEvent,
@@ -72,11 +79,11 @@ export function isSessionCommandEvent(
 }
 
 /**
- * Append stop-reporting and resource-cleanup effects when replacing an active session during ResumeSessionRequested.
+ * Build network teardown for the client that owns the outgoing session.
  * @param state - Current ReceiverState before applying the transferred session.
  * @returns Teardown effects for any active superseded session.
  */
-function buildResumeTeardownEffects(
+export function buildResumeTeardownEffects(
     state: ReceiverState
 ): readonly ReceiverEffect[] {
     if (state.session.itemId === null) {
@@ -93,13 +100,6 @@ function buildResumeTeardownEffects(
 
         effects.push({ params, senderData, type: 'ReportStopped' });
     }
-
-    effects.push(
-        { type: 'StopTranscoderPing' },
-        { type: 'ClearClientSubtitle' },
-        { type: 'ClearFontAttachments' },
-        { type: 'ClearTrickplayCache' }
-    );
 
     if (
         state.session.playMethod === 'Transcode' &&
@@ -121,7 +121,88 @@ function buildResumeTeardownEffects(
 }
 
 /**
- * Store Jellyfin auth credentials, preserve identical auth references, clear stale auth errors, and bootstrap capabilities/preferences/WebSocket once per server/token pair.
+ * Keep a sender's constraint through ordinary commands and active token refreshes.
+ * @param state - Receiver state before authentication.
+ * @param event - Sender credentials and optional bitrate limit.
+ * @returns The current sender's bitrate limit or null for automatic selection.
+ */
+function resolveSenderBitrate(
+    state: ReceiverState,
+    event: Extract<SessionCommandEvent, { readonly type: 'Authenticate' }>
+): number | null {
+    const bitrate = event.maxBitrate ?? 0;
+
+    if (bitrate > 0) {
+        return bitrate;
+    }
+
+    if (
+        state.auth?.serverAddress !== event.auth.serverAddress ||
+        (event.senderId ?? state.senderId) !== state.senderId ||
+        (state.phase === 'idle' &&
+            state.auth.accessToken !== event.auth.accessToken)
+    ) {
+        return null;
+    }
+
+    return state.maxBitrateOverride;
+}
+
+/**
+ * Keep the known TV identity when an intermittent sender omits the name.
+ * @param previous - Existing Jellyfin identity, if any.
+ * @param event - Authentication details from the current command.
+ * @returns The unchanged identity or a replacement with updated credentials.
+ */
+function resolveAuthContext(
+    previous: JellyfinAuthContext | null,
+    event: Extract<SessionCommandEvent, { readonly type: 'Authenticate' }>
+): JellyfinAuthContext {
+    const { auth } = event;
+    const candidate =
+        event.receiverNameMissing === true &&
+        previous?.serverAddress === auth.serverAddress
+            ? Object.freeze({
+                  ...auth,
+                  deviceId: previous.deviceId,
+                  deviceName: previous.deviceName
+              })
+            : auth;
+
+    return previous !== null && areAuthContextsEqual(previous, candidate)
+        ? previous
+        : candidate;
+}
+
+/**
+ * Drop retry and skip targets that belong to a previous Jellyfin account.
+ * @param state - Receiver state before authentication.
+ * @param auth - Incoming Jellyfin credentials.
+ * @returns The original state unless idle recovery could cross accounts.
+ */
+function discardForeignRecovery(
+    state: ReceiverState,
+    auth: JellyfinAuthContext
+): ReceiverState {
+    if (
+        state.phase !== 'idle' ||
+        state.recoveryError === null ||
+        state.auth?.accessToken === auth.accessToken
+    ) {
+        return state;
+    }
+
+    return {
+        ...state,
+        ...createClearedPlaybackFields(),
+        loadGeneration: state.loadGeneration + 1,
+        pendingItem: null,
+        queue: createEmptyQueue()
+    };
+}
+
+/**
+ * Rebind the client when its credentials or receiver identity changes and report updated limits.
  * @param state - Current ReceiverState.
  * @param event - Incoming Authenticate event.
  * @returns Frozen ReduceResult.
@@ -130,45 +211,95 @@ function handleAuthenticate(
     state: ReceiverState,
     event: Extract<SessionCommandEvent, { readonly type: 'Authenticate' }>
 ): ReduceResult {
-    const serverKey = `${event.auth.serverAddress}|${event.auth.accessToken}`;
-    const needsCapabilities = state.capabilitiesReportedKey !== serverKey;
-    const clearAuthError = state.recoveryError?.kind === 'auth';
-    const nextAuth: JellyfinAuthContext =
-        state.auth !== null && areAuthContextsEqual(state.auth, event.auth)
-            ? state.auth
-            : event.auth;
+    const nextAuth = resolveAuthContext(state.auth, event);
+    const detached = detachPreviousServer(state, nextAuth);
+    const current = detached?.state ?? discardForeignRecovery(state, nextAuth);
+    const clearError =
+        current !== state || state.recoveryError?.kind === 'auth';
+    const resetPreferences = state.auth !== null && state.auth !== nextAuth;
+    const preferences = resetPreferences
+        ? DEFAULT_RECEIVER_PREFERENCES
+        : state.preferences;
+    const maxBitrateOverride = resolveSenderBitrate(state, event);
     const nextState: ReceiverState = {
-        ...state,
+        ...current,
         auth: nextAuth,
-        capabilitiesReportedKey: serverKey,
-        ...(clearAuthError ? { recoveryError: null } : {}),
+        ...(clearError ? { recoveryError: null } : {}),
         ...(event.locale !== undefined
             ? { locale: resolveLocale(event.locale) }
             : {}),
-        maxBitrateOverride:
-            event.maxBitrate !== null &&
-            event.maxBitrate !== undefined &&
-            event.maxBitrate > 0
-                ? event.maxBitrate
-                : state.maxBitrateOverride,
-        subtitleAppearance: event.subtitleAppearance ?? state.subtitleAppearance
+        maxBitrateOverride,
+        preferences,
+        senderId: event.senderId ?? current.senderId,
+        statsVisible: resetPreferences
+            ? preferences.showStatsOverlay
+            : state.statsVisible,
+        subtitleAppearance:
+            event.subtitleAppearance ??
+            (resetPreferences ? null : state.subtitleAppearance)
     };
     const effects: ReceiverEffect[] = [];
 
-    if (needsCapabilities) {
-        effects.push(
-            { serverKey, type: 'ReportCapabilities' },
-            { type: 'FetchPreferences' },
-            {
-                feedSource: state.preferences.ambientFeedSource,
-                type: 'FetchBrowseItems'
-            },
-            { auth: nextAuth, type: 'ConnectWebSocket' }
-        );
+    if (detached !== null) {
+        effects.push(...detached.effects, {
+            currentIndex: current.queue.currentIndex,
+            items: current.queue.items,
+            type: 'SyncCastQueue'
+        });
+    } else if (clearError) {
+        effects.push(...cancelErrorTimers());
     }
 
-    if (clearAuthError) {
-        effects.push(...cancelErrorTimers());
+    return finishAuthentication(state, nextState, nextAuth, effects);
+}
+
+/**
+ * Fetch new settings before issuing replacement requests under changed credentials.
+ * @param state - Original receiver state.
+ * @param nextState - Updated identity, playback state and sender limit.
+ * @param auth - Incoming Jellyfin client identity.
+ * @param effects - Local cleanup effects to run before rebinding.
+ * @returns Authentication transition and optional replacement request.
+ */
+function finishAuthentication(
+    state: ReceiverState,
+    nextState: ReceiverState,
+    auth: JellyfinAuthContext,
+    effects: ReceiverEffect[]
+): ReduceResult {
+    const { preferences } = nextState;
+
+    if (state.auth !== auth) {
+        if (state.preferences.bufferProfile !== preferences.bufferProfile) {
+            effects.push({
+                profile: preferences.bufferProfile,
+                type: 'ApplyBufferProfile'
+            });
+        }
+
+        effects.push(
+            { type: 'ReportCapabilities' },
+            { type: 'FetchPreferences' },
+            {
+                feedSource: preferences.ambientFeedSource,
+                type: 'FetchBrowseItems'
+            },
+            { auth, type: 'ConnectWebSocket' }
+        );
+    } else if (
+        didProfilePreferencesChange(
+            state,
+            preferences,
+            nextState.maxBitrateOverride
+        )
+    ) {
+        effects.push({ type: 'ReportCapabilities' });
+    } else {
+        return transition(nextState, effects);
+    }
+
+    if (nextState.phase === 'resolving') {
+        return restartPendingResolution(nextState, effects);
     }
 
     return transition(nextState, effects);
@@ -407,7 +538,6 @@ function handleResumeSessionRequested(
     >
 ): ReduceResult {
     const { transferState } = event;
-    const serverKey = `${transferState.auth.serverAddress}|${transferState.auth.accessToken}`;
     const nextQueue = createQueue(
         transferState.queueItems,
         transferState.currentIndex
@@ -419,15 +549,19 @@ function handleResumeSessionRequested(
         transferState.startPositionTicks > 0
             ? Math.round(transferState.startPositionTicks)
             : 0;
+    const detached = detachPreviousServer(state, transferState.auth);
     const baseEffects: ReceiverEffect[] = [
-        ...cancelErrorTimers(),
-        ...buildResumeTeardownEffects(state),
+        ...(detached?.effects ?? [
+            ...cancelErrorTimers(),
+            ...buildResumeTeardownEffects(state),
+            ...(state.session.itemId !== null ? localSessionCleanup() : [])
+        ]),
         {
             profile: transferState.preferences.bufferProfile,
             type: 'ApplyBufferProfile'
         },
         { auth: transferState.auth, type: 'ConnectWebSocket' },
-        { serverKey, type: 'ReportCapabilities' },
+        { type: 'ReportCapabilities' },
         {
             currentIndex: nextQueue.currentIndex,
             items: nextQueue.items,
@@ -436,18 +570,19 @@ function handleResumeSessionRequested(
     ];
     const generation = state.loadGeneration + 1;
     const baseState: ReceiverState = {
-        ...state,
+        ...(detached?.state ?? state),
         ...createClearedPlaybackFields(),
         auth: transferState.auth,
-        capabilitiesReportedKey: serverKey,
         detailsLoadingItemId: null,
         loadGeneration: generation,
+        maxBitrateOverride: null,
         pendingItem: null,
         phase: 'idle',
         playbackRate,
         preferences: transferState.preferences,
         queue: nextQueue,
         repeatMode: transferState.repeatMode,
+        senderId: null,
         session: createEmptySession(),
         statsVisible: transferState.preferences.showStatsOverlay
     };

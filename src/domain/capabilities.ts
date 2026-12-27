@@ -2,6 +2,8 @@ import type { VideoRangeType } from './jellyfinTypes';
 
 export type VideoCodec = 'av1' | 'h264' | 'hevc' | 'vp8' | 'vp9';
 
+export type VideoContainer = 'mp4' | 'webm';
+
 export type MaxResolutionCap = '1080p' | '4k' | 'auto';
 
 export type CanDisplayTypeFn = (
@@ -30,10 +32,15 @@ export interface Resolution {
     readonly width: number;
 }
 
-export interface ProbedVideoProfile {
+export interface VideoResolutionTier {
+    readonly maxFramerate: number;
+    readonly maxResolution: Resolution;
+}
+
+export interface ProbedVideoProfile extends VideoResolutionTier {
+    readonly fasterTier?: VideoResolutionTier;
     readonly maxBitDepth: number;
     readonly maxLevel: number;
-    readonly maxResolution: Resolution;
     readonly minBitDepth: number;
     readonly profile: string;
     readonly ranges: readonly VideoRangeType[];
@@ -41,6 +48,7 @@ export interface ProbedVideoProfile {
 
 export interface ProbedVideoCodec {
     readonly codec: VideoCodec;
+    readonly container: VideoContainer;
     readonly profiles: readonly ProbedVideoProfile[];
 }
 
@@ -61,7 +69,6 @@ export interface DeviceCapabilitiesSnapshot {
     readonly hlsTsVideoCodecs: readonly VideoCodec[];
     readonly isGroup: boolean;
     readonly maxDefaultBitrate: number;
-    readonly maxFramerate: number;
     readonly mp4AudioCodecs: readonly string[];
     readonly mp4VideoCodecs: readonly VideoCodec[];
     readonly sleepTimerOverlaySupported: boolean;

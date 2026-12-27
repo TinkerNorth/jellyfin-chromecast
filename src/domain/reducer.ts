@@ -20,6 +20,7 @@ import {
     reducePlayerProgressEvent
 } from './reducer/playerProgressEvents';
 import { reducePlayerRecoveryEvent } from './reducer/playerRecoveryEvents';
+import { invalidateStalePrefetch } from './reducer/prefetch';
 import {
     isQueueCommandEvent,
     reduceQueueCommand
@@ -49,7 +50,7 @@ export type { ReduceResult } from './reducer/helpers';
  * @param nowMs - Current timestamp in milliseconds.
  * @returns Frozen ReduceResult containing the next state and side effects.
  */
-export function reduceReceiver(
+function reduceEvent(
     state: ReceiverState,
     event: ReceiverEvent,
     nowMs: number
@@ -95,4 +96,19 @@ export function reduceReceiver(
     }
 
     return reducePlayerRecoveryEvent(state, event, nowMs);
+}
+
+/**
+ * Apply the event and expire speculative playback if its inputs changed.
+ * @param state - Current immutable receiver state.
+ * @param event - Incoming receiver event.
+ * @param nowMs - Current timestamp in milliseconds.
+ * @returns Updated state and ordered effects.
+ */
+export function reduceReceiver(
+    state: ReceiverState,
+    event: ReceiverEvent,
+    nowMs: number
+): ReduceResult {
+    return invalidateStalePrefetch(state, reduceEvent(state, event, nowMs));
 }

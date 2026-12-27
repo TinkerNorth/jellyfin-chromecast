@@ -1,14 +1,5 @@
 import type { Resolution, VideoCodec } from '../domain/capabilities';
 
-export const CODEC_MIME_TYPE: Readonly<Record<VideoCodec, string>> =
-    Object.freeze({
-        av1: 'video/webm',
-        h264: 'video/mp4',
-        hevc: 'video/mp4',
-        vp8: 'video/webm',
-        vp9: 'video/webm'
-    });
-
 export const CODEC_PROFILE_ORDER: Readonly<
     Record<VideoCodec, readonly string[]>
 > = Object.freeze({

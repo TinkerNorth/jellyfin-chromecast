@@ -63,6 +63,7 @@ export interface CodecProfile {
     readonly ApplyConditions?: readonly ProfileCondition[];
     readonly Codec?: string;
     readonly Conditions: readonly ProfileCondition[];
+    readonly Container?: string;
     readonly Type: 'Audio' | 'Video' | 'VideoAudio';
 }
 

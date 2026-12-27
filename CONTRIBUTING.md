@@ -31,7 +31,7 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
     - ESLint runs `strictTypeChecked` + `stylisticTypeChecked` with `--max-warnings=0`, `noInlineConfig: true`, zero `as` type assertions (`consistent-type-assertions: never`), `strict-boolean-expressions`, banned `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`srcdoc`/`document.write`, zero inner/anonymous classes, runtime complexity/size caps (`complexity <= 15`, `max-depth <= 4`, `max-lines <= 700`, `max-lines-per-function <= 100`, `max-params <= 6`), test file size caps (`max-lines <= 2500` across `src/**/__tests__/**/*.ts` and `e2e/**/*.ts`), and a ban on `waitForTimeout(...)` sleeps in `e2e/**/*.ts`.
     - TypeScript compiles cleanly across split ES2021 projects (`tsconfig.app.json`, `tsconfig.test.json`, `tsconfig.node.json`) with `strict: true`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `noPropertyAccessFromIndexSignature`, `verbatimModuleSyntax`, and `erasableSyntaxOnly` (`npm run lint:ts`).
     - CSS is validated with Stylelint 18 (`npm run lint:css`) banning `backdrop-filter`, duplicate selectors, and CSS Level 4 range media queries (plus CastOS `filter: blur()`/`brightness()` and `box-shadow` blur `<= 24px` limits enforced by `src/__tests__/architecture.test.ts`), shell scripts are linted with `shellcheck`, and Python helper scripts are checked with `ruff` and `mypy --strict`.
-- **Coverage thresholds**: All pull requests must satisfy the Vitest V8 coverage thresholds in `vitest.config.ts` (**100% statements, branches, functions, and lines** across all 123 covered runtime modules).
+- **Coverage thresholds**: All pull requests must satisfy the Vitest V8 coverage thresholds in `vitest.config.ts` (**100% statements, branches, functions, and lines** across all 126 covered runtime modules).
 
 ## Verification Commands
 
@@ -46,6 +46,12 @@ Installing git hooks configures `core.hooksPath=.githooks`, running Prettier, ES
 | `npm run test:e2e`                       | Run Playwright real-Chromium E2E tests against `dist/`                         |
 | `sh scripts/ci-local.sh --quick`         | Fast local CI parity without E2E or external scanners                          |
 | `sh scripts/ci-local.sh --allow-missing` | Full local CI parity (warns if `osv-scanner` or `gitleaks` are absent)         |
+
+### Jellyfin playback contract
+
+Run `sh scripts/jellyfin-contract.sh` after installing dependencies with Docker available. The first run downloads a pinned Jellyfin image. It creates a temporary server, generates a short UHD clip and checks the HLS plan, playlists and decoded video. It uses no host media or account credentials. The CI and release workflows run this separately from the standard local checks.
+
+For playback changes, follow [ADR 001](docs/ADR-001-playback-planning.md). Test fresh playback, same-item retry and next-item handoff with the same settings, then change the relevant input during a pending request.
 
 ## Security & Supply-Chain Rules
 

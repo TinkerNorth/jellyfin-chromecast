@@ -13,7 +13,11 @@ import {
     type CapabilityOverrides,
     createInitialRecoveryState
 } from '../recovery';
-import { buildReportingParams, buildSenderReportingData } from '../reporting';
+import {
+    buildReportingParams,
+    buildSenderReportingData,
+    patchPlaybackSession
+} from '../reporting';
 import { buildImageUrl, buildServerUrl } from '../serverUrl';
 import type {
     OsdToastAccent,
@@ -392,10 +396,24 @@ export function transition(
 }
 
 /**
+ * Check whether player callbacks belong to a superseded attempt.
+ * @param state - Current playback state.
+ * @returns True during resolution and network retry backoff.
+ */
+export function isPlaybackPending(state: ReceiverState): boolean {
+    return (
+        state.phase === 'resolving' || state.recoveryError?.kind === 'network'
+    );
+}
+
+/**
  * Create a clean reset patch when initiating loading of a brand-new item.
+ * @param session - Previous playback session retained for stop reporting.
  * @returns Partial ReceiverState resetting first-frame, pause, buffer, toast, pending play options, and error flags.
  */
-export function createStartLoadingFields(): Pick<
+export function createStartLoadingFields(
+    session: ReceiverState['session']
+): Pick<
     ReceiverState,
     | 'bufferingSinceMs'
     | 'detailsLoadingItemId'
@@ -404,8 +422,11 @@ export function createStartLoadingFields(): Pick<
     | 'osdToast'
     | 'pausedSinceMs'
     | 'pendingPlayOptions'
+    | 'pendingQueueRequest'
+    | 'recovery'
     | 'recoveryError'
     | 'recoveryReason'
+    | 'session'
 > {
     return {
         bufferingSinceMs: null,
@@ -415,8 +436,13 @@ export function createStartLoadingFields(): Pick<
         osdToast: null,
         pausedSinceMs: null,
         pendingPlayOptions: null,
+        pendingQueueRequest: null,
+        recovery: createInitialRecoveryState(),
         recoveryError: null,
-        recoveryReason: null
+        recoveryReason: null,
+        session: session.isChangingStream
+            ? patchPlaybackSession(session, { isChangingStream: false })
+            : session
     };
 }
 
@@ -436,6 +462,7 @@ export function createClearedPlaybackFields(): Pick<
     | 'osdToast'
     | 'pausedSinceMs'
     | 'pendingPlayOptions'
+    | 'pendingQueueRequest'
     | 'photoCaptionVisibleUntilMs'
     | 'prefetchedNext'
     | 'recovery'
@@ -462,6 +489,7 @@ export function createClearedPlaybackFields(): Pick<
         osdToast: null,
         pausedSinceMs: null,
         pendingPlayOptions: null,
+        pendingQueueRequest: null,
         photoCaptionVisibleUntilMs: 0,
         prefetchedNext: null,
         recovery: createInitialRecoveryState(),
@@ -613,6 +641,28 @@ export function unpausePhoto(
 }
 
 /**
+ * Detect track and seek commands that would reload the previous item.
+ * @param state - Current receiver state.
+ * @returns True while a new item selection supersedes the previous player.
+ */
+export function isSelectingNewItem(state: ReceiverState): boolean {
+    return state.phase === 'resolving' && !state.session.isChangingStream;
+}
+
+/**
+ * Determine whether an explicit media version replaces the current source.
+ * @param session - Current playback session.
+ * @param sourceId - Requested media source, if specified.
+ * @returns True when previous tracks, tuner and recovery decisions no longer apply.
+ */
+export function isSourceSwitch(
+    session: ReceiverState['session'],
+    sourceId: string | undefined
+): boolean {
+    return sourceId !== undefined && sourceId !== session.mediaSourceId;
+}
+
+/**
  * Build stream-reload PlayOptions preserving active session identifiers and stream indices.
  * @param session - Current PlaybackSession.
  * @param overrides - Fields overriding the active session defaults.
@@ -622,11 +672,16 @@ export function buildReloadOptions(
     session: ReceiverState['session'],
     overrides: ReloadOptionOverrides
 ): PlayOptions {
-    return {
+    if (isSourceSwitch(session, overrides.mediaSourceId)) {
+        return Object.freeze({ items: Object.freeze([]), ...overrides });
+    }
+
+    return Object.freeze({
         ...(session.audioStreamIndex !== null
             ? { audioStreamIndex: session.audioStreamIndex }
             : {}),
-        items: [],
+        ...(session.hasFallenBackToTranscode ? { forceTranscode: true } : {}),
+        items: Object.freeze([]),
         ...(session.liveStreamId !== null
             ? { liveStreamId: session.liveStreamId }
             : {}),
@@ -637,5 +692,30 @@ export function buildReloadOptions(
             ? { subtitleStreamIndex: session.subtitleStreamIndex }
             : {}),
         ...overrides
-    };
+    });
+}
+
+/**
+ * Clear only local playback resources, without contacting a server.
+ * @returns Effects safe to run after rebinding the client.
+ */
+export function localSessionCleanup(): readonly ReceiverEffect[] {
+    return [
+        { type: 'StopTranscoderPing' },
+        { type: 'ClearClientSubtitle' },
+        { type: 'ClearFontAttachments' },
+        { type: 'ClearTrickplayCache' }
+    ];
+}
+
+/**
+ * Stop local playback resources and cancel any outstanding playback timers.
+ * @returns Cleanup effects ready for caller-specific additions.
+ */
+export function buildLocalTeardownEffects(): ReceiverEffect[] {
+    return [
+        ...cancelErrorTimers(),
+        ...cancelPlaybackTimers(),
+        ...localSessionCleanup()
+    ];
 }

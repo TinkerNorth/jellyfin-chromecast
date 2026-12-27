@@ -417,7 +417,11 @@ describe('mediaEnricher', () => {
 
         const firstSlow = enricher.fetchPreferences();
         const resolveFirst = resolveSlow;
-        const waitingNormal = enricher.waitForPreferences();
+        let originalWaitSettled = false;
+        const waitingNormal = (async (): Promise<void> => {
+            await enricher.waitForPreferences();
+            originalWaitSettled = true;
+        })();
         const abortController = new AbortController();
         const waitingAborted = enricher.waitForPreferences(
             abortController.signal
@@ -430,7 +434,7 @@ describe('mediaEnricher', () => {
         const secondWait = enricher.waitForPreferences();
 
         resolveFirst?.(null);
-        await Promise.all([firstSlow, waitingNormal]);
+        await firstSlow;
 
         let thirdWaitSettled = false;
         const thirdWait = (async (): Promise<void> => {
@@ -440,9 +444,11 @@ describe('mediaEnricher', () => {
 
         await flushMicrotasks();
         expect(thirdWaitSettled).toBe(false);
+        expect(originalWaitSettled).toBe(false);
 
         resolveSlow?.({ CustomPrefs: { ambientClock24h: 'true' } });
-        await Promise.all([secondSlow, secondWait, thirdWait]);
+        await Promise.all([waitingNormal, secondSlow, secondWait, thirdWait]);
+        expect(originalWaitSettled).toBe(true);
         expect(thirdWaitSettled).toBe(true);
 
         const pendingAbort = enricher.fetchPreferences();
@@ -664,7 +670,7 @@ describe('mediaEnricher', () => {
             )
         ).toStrictEqual(['vtt']);
 
-        // Superseding in-flight ep-2 prefetch with ep-3 cleans up properly without clobbering ep-3
+        // A new playback context supersedes even a request for the same episode.
         let resolveFirstSlow: ((item: JellyfinItem) => void) | undefined;
         let resolveSecondSlow: ((item: JellyfinItem) => void) | undefined;
         let slowCount = 0;
@@ -681,18 +687,32 @@ describe('mediaEnricher', () => {
             });
         };
 
+        const differentItem = enricher.prefetchNextItem(ANOTHER_EPISODE);
+        const finishDifferent = resolveFirstSlow;
+
+        slowCount = 0;
+
         const superseded = enricher.prefetchNextItem(NEXT_EPISODE);
-        const replacement = enricher.prefetchNextItem(ANOTHER_EPISODE);
+
+        finishDifferent?.(ANOTHER_EPISODE);
+        await differentItem;
+        expect(events).toHaveLength(1);
+
+        const replacement = enricher.prefetchNextItem(NEXT_EPISODE, 1, 1.5);
 
         resolveFirstSlow?.(NEXT_EPISODE);
         await superseded;
         expect(events).toHaveLength(1);
 
-        resolveSecondSlow?.(ANOTHER_EPISODE);
+        resolveSecondSlow?.(NEXT_EPISODE);
         await replacement;
         expect(events).toHaveLength(2);
         expect(events[1]).toMatchObject({
-            prefetched: { itemId: 'ep-3' },
+            prefetched: {
+                itemId: 'ep-2',
+                loadSpec: { playbackRate: 1.5 },
+                revision: 1
+            },
             type: 'NextItemPrefetched'
         });
 

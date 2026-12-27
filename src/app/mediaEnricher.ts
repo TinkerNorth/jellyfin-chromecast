@@ -9,7 +9,7 @@ import {
 } from '../domain/preferences';
 import type { CapabilityOverrides } from '../domain/recovery';
 import { normalizeMediaSegments } from '../domain/segments';
-import type { PlayOptions, ReceiverEvent } from '../domain/state';
+import type { ReceiverEvent } from '../domain/state';
 import type { ClientSubtitleFormat, VttRenderStyle } from '../domain/subtitles';
 import {
     isFontAttachment,
@@ -62,6 +62,7 @@ export interface MediaEnricherDependencies {
 
 export interface MediaEnricher {
     readonly cancelPlaybackEnrichments: () => void;
+    readonly cancelPrefetch: () => void;
     readonly clearClientSubtitle: () => void;
     readonly clearFontAttachments: () => void;
     readonly clearTrickplayCache: () => void;
@@ -82,7 +83,8 @@ export interface MediaEnricher {
     ) => Promise<void>;
     readonly prefetchNextItem: (
         item: JellyfinItem,
-        options?: PlayOptions
+        revision?: number,
+        playbackRate?: number
     ) => Promise<void>;
     readonly waitForPreferences: (signal?: AbortSignal) => Promise<void>;
 }
@@ -196,6 +198,7 @@ export class MediaEnricherController implements MediaEnricher {
     private readonly getEffectiveTimeSec: () => number;
     private inFlightPreferences: Promise<void> | null = null;
     private inFlightPrefetchItemId: string | null = null;
+    private inFlightPrefetchRevision = 0;
     private lyricsAbort: AbortController | null = null;
     private readonly maxTrickplayCacheEntries: number;
     private preferencesAbort: AbortController | null = null;
@@ -283,22 +286,32 @@ export class MediaEnricherController implements MediaEnricher {
             throw createAbortError();
         }
 
-        const pending = this.inFlightPreferences;
+        let pending = this.inFlightPreferences;
 
         if (pending === null) {
             return;
         }
 
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const timeoutPromise = new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, this.preferencesWaitTimeoutMs);
+        const timeoutPromise = new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => {
+                resolve(true);
+            }, this.preferencesWaitTimeoutMs);
         });
 
         try {
-            await raceWithAbort(
-                Promise.race([pending, timeoutPromise]),
-                signal
-            );
+            while (pending !== null) {
+                const timedOut = await raceWithAbort(
+                    Promise.race([pending, timeoutPromise]),
+                    signal
+                );
+
+                if (timedOut === true || pending === this.inFlightPreferences) {
+                    return;
+                }
+
+                pending = this.inFlightPreferences;
+            }
         } finally {
             clearTimeout(timer);
         }
@@ -386,11 +399,13 @@ export class MediaEnricherController implements MediaEnricher {
      * Pre-resolve PlaybackInfo and MediaLoadSpec for the next queued item to enable gapless transitions.
      * Deduplicates concurrent prefetches for the same itemId and skips opening server LiveStreams speculatively.
      * @param item - Next queued Jellyfin item.
-     * @param options - Optional PlayOptions overrides.
+     * @param revision - Queue and profile revision for this request.
+     * @param playbackRate - Receiver playback speed for the next item.
      */
     public readonly prefetchNextItem = async (
         item: JellyfinItem,
-        options: PlayOptions = { items: [] }
+        revision = 0,
+        playbackRate = 1
     ): Promise<void> => {
         const itemId = readNonEmptyString(item.Id);
 
@@ -406,6 +421,7 @@ export class MediaEnricherController implements MediaEnricher {
 
         if (
             this.inFlightPrefetchItemId === itemId &&
+            this.inFlightPrefetchRevision === revision &&
             this.prefetchAbort !== null &&
             !this.prefetchAbort.signal.aborted
         ) {
@@ -416,6 +432,7 @@ export class MediaEnricherController implements MediaEnricher {
 
         this.prefetchAbort = controller;
         this.inFlightPrefetchItemId = itemId;
+        this.inFlightPrefetchRevision = revision;
 
         const { signal } = controller;
 
@@ -425,17 +442,20 @@ export class MediaEnricherController implements MediaEnricher {
                 allowOpenLiveStream: false,
                 bitrateResolver: this.deps.bitrateResolver,
                 capabilities: this.deps.getCapabilities(),
-                capabilityOverrides: this.deps.getCapabilityOverrides(),
                 client,
                 generation: 0,
+                getCapabilityOverrides: this.deps.getCapabilityOverrides,
                 getCurrentTimeSec: this.deps.getCurrentTimeSec,
+                getMaxBitrateOverride: this.deps.getMaxBitrateOverride,
                 isCurrentGeneration: (): boolean =>
                     !isAborted(signal) && !this.deps.isDisposed(),
                 item,
                 maxBitrateOverride: this.deps.getMaxBitrateOverride(),
-                options,
+                options: { items: [] },
+                playbackRate,
                 signal,
-                skipItemLookup: false
+                skipItemLookup: false,
+                waitForPreferences: this.waitForPreferences
             });
 
             if (
@@ -451,7 +471,8 @@ export class MediaEnricherController implements MediaEnricher {
                     item: resolved.item,
                     itemId,
                     loadSpec: resolved.loadSpec,
-                    mediaSource: resolved.mediaSource
+                    mediaSource: resolved.mediaSource,
+                    revision
                 }),
                 type: 'NextItemPrefetched'
             });
@@ -672,6 +693,13 @@ export class MediaEnricherController implements MediaEnricher {
         this.deps.subtitleRenderer.clear();
     };
 
+    /** Cancel a superseded queue or capability revision without disturbing active media. */
+    public readonly cancelPrefetch = (): void => {
+        this.prefetchAbort?.abort();
+        this.prefetchAbort = null;
+        this.inFlightPrefetchItemId = null;
+    };
+
     /**
      * Abort all in-flight playback-scoped enrichments (segments, lyrics, prefetch, fonts, and client subtitle downloads).
      */
@@ -680,9 +708,7 @@ export class MediaEnricherController implements MediaEnricher {
         this.segmentsAbort = null;
         this.lyricsAbort?.abort();
         this.lyricsAbort = null;
-        this.prefetchAbort?.abort();
-        this.prefetchAbort = null;
-        this.inFlightPrefetchItemId = null;
+        this.cancelPrefetch();
         this.subtitleAbort?.abort();
         this.subtitleAbort = null;
         this.fontsAbort?.abort();
@@ -883,6 +909,7 @@ export function createMediaEnricher(
 
     return Object.freeze({
         cancelPlaybackEnrichments: controller.cancelPlaybackEnrichments,
+        cancelPrefetch: controller.cancelPrefetch,
         clearClientSubtitle: controller.clearClientSubtitle,
         clearFontAttachments: controller.clearFontAttachments,
         clearTrickplayCache: controller.clearTrickplayCache,

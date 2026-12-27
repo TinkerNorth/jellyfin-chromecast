@@ -16,6 +16,7 @@ import {
     clampPlaybackRate,
     createOsdToast,
     createStartLoadingFields,
+    isPlaybackPending,
     OSD_RECOVERY_TOAST_DURATION_MS,
     OSD_TOAST_DURATION_MS,
     recordBreadcrumb,
@@ -73,7 +74,7 @@ export function isPlayerLifecycleEvent(
  */
 function isStalePlayerEvent(state: ReceiverState): boolean {
     return (
-        state.phase === 'resolving' ||
+        isPlaybackPending(state) ||
         (state.phase === 'idle' &&
             state.session.itemId !== null &&
             state.session.mediaSource === null)
@@ -119,7 +120,7 @@ function handlePlayItemsResolved(
     if (firstItem === null) {
         return transition({
             ...state,
-            ...createStartLoadingFields(),
+            ...createStartLoadingFields(state.session),
             cinemaIntroFeatureTitle: null,
             pendingItem: null,
             phase: 'idle'
@@ -141,7 +142,7 @@ function handlePlayItemsResolved(
     return transition(
         {
             ...state,
-            ...createStartLoadingFields(),
+            ...createStartLoadingFields(state.session),
             cinemaIntroFeatureTitle,
             pendingItem: firstItem,
             pendingPlayOptions: resolvedOptions,

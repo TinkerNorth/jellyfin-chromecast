@@ -1505,6 +1505,40 @@ describe('TinkerNorth Architecture Contract — CI & Supply-Chain Hardening', ()
         }
     });
 
+    test('CI and release require the same isolated, digest-pinned Jellyfin playback checks', () => {
+        const workflows = path.join(REPO_ROOT, '.github', 'workflows');
+        const release = fs.readFileSync(
+            path.join(workflows, 'release.yml'),
+            'utf8'
+        );
+        const ci = fs.readFileSync(path.join(workflows, 'ci.yml'), 'utf8');
+        const contract = fs.readFileSync(
+            path.join(workflows, '_jellyfin.yml'),
+            'utf8'
+        );
+        const script = fs.readFileSync(
+            path.join(REPO_ROOT, 'scripts', 'jellyfin-contract.sh'),
+            'utf8'
+        );
+
+        for (const workflow of [ci, release]) {
+            expect(workflow).toContain(
+                'uses: ./.github/workflows/_jellyfin.yml'
+            );
+        }
+
+        const buildJob = release
+            .split('  build-and-verify:')[1]
+            ?.split('    runs-on:')[0];
+
+        expect(buildJob).toContain('      - jellyfin');
+        expect(contract).toContain('run: sh scripts/jellyfin-contract.sh');
+        expect(script).toMatch(
+            /jellyfin\/jellyfin:[^@]+@sha256:[a-f0-9]{64}'/u
+        );
+        expect(script).toContain('--network=none');
+    });
+
     test('.github/workflows/ci.yml runs shellcheck, ruff, and mypy', () => {
         const ciYml = fs.readFileSync(
             path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'),

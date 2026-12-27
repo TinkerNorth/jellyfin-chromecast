@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'vitest';
+import { buildDeviceProfile } from '../../domain/deviceProfile';
+import type { DeviceProfile } from '../../domain/jellyfinTypes';
+import { EMPTY_CAPABILITY_OVERRIDES } from '../../domain/recovery';
 import {
     formatCodecString,
     getMaxLumaSamplesForCodecLevel,
@@ -206,7 +209,11 @@ describe('probeDeviceCapabilities', () => {
         expect(snapshot.eac3Supported).toBe(true);
         expect(snapshot.dtsSupported).toBe(true);
         expect(snapshot.isGroup).toBe(false);
-        expect(snapshot.maxFramerate).toBe(60);
+        expect(
+            snapshot.videoCodecs.every((entry) =>
+                entry.profiles.every((profile) => profile.maxFramerate === 60)
+            )
+        ).toBe(true);
         expect(snapshot.sleepTimerOverlaySupported).toBe(true);
         expect(snapshot.surroundSupported).toBe(true);
         expect(snapshot.touchInputSupported).toBe(false);
@@ -268,6 +275,7 @@ describe('probeDeviceCapabilities', () => {
 
         expect(hevcMain10).toStrictEqual({
             maxBitDepth: 10,
+            maxFramerate: 60,
             maxLevel: 186,
             maxResolution: { height: 2160, width: 3840 },
             minBitDepth: 8,
@@ -285,7 +293,9 @@ describe('probeDeviceCapabilities', () => {
         });
         expect(hevcMain?.ranges).toStrictEqual(['SDR']);
 
-        const av1 = findCodec(snapshot.videoCodecs, 'av1');
+        const av1 = snapshot.videoCodecs.find(
+            (entry) => entry.codec === 'av1' && entry.container === 'webm'
+        );
         const av1Main = av1?.profiles.find((p) => p.profile === 'main');
         const av1High = av1?.profiles.find((p) => p.profile === 'high');
         const av1Prof = av1?.profiles.find((p) => p.profile === 'professional');
@@ -349,6 +359,7 @@ describe('probeDeviceCapabilities', () => {
         expect(vp8?.profiles).toStrictEqual([
             {
                 maxBitDepth: 8,
+                maxFramerate: 60,
                 maxLevel: 0,
                 maxResolution: { height: 2160, width: 3840 },
                 minBitDepth: 8,
@@ -901,7 +912,7 @@ describe('probeDeviceCapabilities', () => {
         expect(audioOnly.castLiteOnly).toBe(true);
         expect(audioOnly.displaySupported).toBe(false);
         expect(audioOnly.isGroup).toBe(true);
-        expect(audioOnly.maxFramerate).toBe(0);
+        expect(audioOnly.mp4VideoCodecs).toStrictEqual([]);
         expect(audioOnly.touchInputSupported).toBe(true);
         expect(audioOnly.videoCodecs).toStrictEqual([]);
         expect(audioOnly.maxDefaultBitrate).toBe(1_000_000);
@@ -1032,7 +1043,7 @@ describe('probeDeviceCapabilities', () => {
             hdrSupported: false
         });
 
-        expect(transientResult.mp4VideoCodecs).toStrictEqual(['h264']);
+        expect(transientResult.mp4VideoCodecs).toStrictEqual([]);
         expect(transientResult.videoCodecs).toStrictEqual([]);
 
         let vp9Profile3Calls = 0;
@@ -1073,9 +1084,8 @@ describe('probeDeviceCapabilities', () => {
             if (mimeType === 'video/webm' && codec === 'vp8') {
                 vp8Calls += 1;
 
-                // True for webmVideoCodecs check, base codec check, and profile check,
-                // then false on bit-depth probe so all profiles for vp8 are filtered out.
-                return vp8Calls <= 3;
+                // Only the base and profile probes succeed.
+                return vp8Calls <= 2;
             }
 
             return false;
@@ -1110,7 +1120,7 @@ describe('probeDeviceCapabilities', () => {
 
         expect(ecPlus3Only.eac3Supported).toBe(true);
         expect(ecPlus3Only.surroundSupported).toBe(true);
-        expect(ecPlus3Only.maxFramerate).toBe(0);
+        expect(ecPlus3Only.videoCodecs).toStrictEqual([]);
 
         const probedWidths: number[] = [];
         const probedHeights: number[] = [];
@@ -1151,7 +1161,9 @@ describe('probeDeviceCapabilities', () => {
             { displaySupported: true, hdrSupported: false }
         );
 
-        expect(thirtyFpsSnap.maxFramerate).toBe(30);
+        expect(thirtyFpsSnap.videoCodecs[0]?.profiles[0]?.maxFramerate).toBe(
+            30
+        );
         expect(probedWidths.every((w) => Number.isInteger(w))).toBe(true);
         expect(probedHeights.every((h) => Number.isInteger(h))).toBe(true);
         expect(Math.max(...probedWidths)).toBeLessThanOrEqual(3839);
@@ -1182,11 +1194,8 @@ describe('probeDeviceCapabilities', () => {
             { displaySupported: true, hdrSupported: false }
         );
 
-        expect(
-            findCodec(zeroResFallback.videoCodecs, 'vp8')?.profiles[0]
-                ?.maxResolution
-        ).toStrictEqual({ height: 0, width: 0 });
-        expect(zeroResFallback.maxFramerate).toBe(30);
+        expect(zeroResFallback.videoCodecs).toStrictEqual([]);
+        expect(zeroResFallback.webmVideoCodecs).toStrictEqual([]);
 
         const noFpsSupported = probeDeviceCapabilities(
             (mimeType, codec = '', width = 0, height = 0, framerate) => {
@@ -1204,7 +1213,9 @@ describe('probeDeviceCapabilities', () => {
             { displaySupported: true, hdrSupported: false }
         );
 
-        expect(noFpsSupported.maxFramerate).toBe(30);
+        expect(noFpsSupported.videoCodecs[0]?.profiles[0]?.maxFramerate).toBe(
+            30
+        );
 
         const mixedFps4k = probeDeviceCapabilities(
             (mimeType, codec = '', width = 0, height = 0, framerate) => {
@@ -1225,7 +1236,12 @@ describe('probeDeviceCapabilities', () => {
             { displaySupported: true, hdrSupported: false }
         );
 
-        expect(mixedFps4k.maxFramerate).toBe(60);
+        expect(
+            findCodec(mixedFps4k.videoCodecs, 'hevc')?.profiles[0]?.maxFramerate
+        ).toBe(60);
+        expect(
+            findCodec(mixedFps4k.videoCodecs, 'h264')?.profiles[0]?.maxFramerate
+        ).toBe(30);
 
         const unboundedResolution = probeDeviceCapabilities(
             (mimeType, codec = '') =>
@@ -1472,5 +1488,321 @@ describe('probeDeviceCapabilities', () => {
             height: 1080,
             width: 2052
         });
+    });
+});
+
+/**
+ * Return the frame rate limits and their applicability in the Jellyfin request.
+ * @param profile - Device profile sent to Jellyfin.
+ * @param codec - Video codec of interest.
+ * @returns Ceiling and selectors from each frame rate rule.
+ */
+function frameRateRules(
+    profile: DeviceProfile,
+    codec: string
+): readonly {
+    readonly ceiling: string;
+    readonly selectors: readonly (readonly string[])[];
+}[] {
+    return profile.CodecProfiles.filter(
+        (entry) => entry.Type === 'Video' && entry.Codec === codec
+    ).flatMap((entry) =>
+        entry.Conditions.filter(
+            (condition) => condition.Property === 'VideoFramerate'
+        ).map((condition) => ({
+            ceiling: condition.Value,
+            selectors:
+                entry.ApplyConditions?.map(({ Condition, Property, Value }) => [
+                    Property,
+                    Condition,
+                    Value
+                ]) ?? []
+        }))
+    );
+}
+
+describe('CAF decoder probes through Jellyfin profile generation', () => {
+    const display = { displaySupported: true, hdrSupported: false };
+
+    test('MP4-only AV1 retains SDR, bit depth and resolution limits even without WebM support', () => {
+        const caps = probeDeviceCapabilities(
+            (mime, codec = '', width = 0, height = 0) =>
+                mime === 'video/mp4' &&
+                codec.startsWith('av01.0.') &&
+                width <= 3840 &&
+                height <= 2160,
+            display
+        );
+        const profile = buildDeviceProfile(caps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            maxResolutionCap: '1080p'
+        });
+
+        expect(caps.webmVideoCodecs).toStrictEqual([]);
+        expect(
+            profile.TranscodingProfiles.filter(
+                (entry) => entry.Type === 'Video'
+            )
+        ).toMatchObject([
+            { Container: 'mp4', Protocol: 'hls', VideoCodec: 'av1' }
+        ]);
+        expect(
+            profile.CodecProfiles.find((entry) => entry.Codec === 'av1')
+                ?.Conditions
+        ).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ Property: 'Width', Value: '1920' }),
+                expect.objectContaining({ Property: 'Height', Value: '1080' }),
+                expect.objectContaining({
+                    Condition: 'LessThanEqual',
+                    Property: 'VideoBitDepth',
+                    Value: '8'
+                }),
+                expect.objectContaining({
+                    Property: 'VideoRangeType',
+                    Value: 'SDR'
+                })
+            ])
+        );
+    });
+
+    test.each(['av1', 'vp9'] as const)(
+        'keeps %s MP4 and WebM dimensions, rates and offers isolated',
+        (name) => {
+            const prefix = name === 'av1' ? 'av01.0.' : 'vp09.00.';
+            const caps = probeDeviceCapabilities(
+                (mime, codec = '', width = 0, height = 0, fps = 0) => {
+                    if (!codec.startsWith(prefix)) {
+                        return false;
+                    }
+
+                    return mime === 'video/mp4'
+                        ? width <= 1920 && height <= 1080 && fps <= 30
+                        : width <= 3840 && height <= 2160;
+                },
+                display
+            );
+            const profile = buildDeviceProfile(caps, 40_000_000);
+            const rules = profile.CodecProfiles.filter(
+                (entry) => entry.Codec === name
+            );
+            const bounds = rules.map(({ Conditions, Container }) => [
+                Container,
+                ...Conditions.filter((condition) =>
+                    ['Width', 'Height', 'VideoFramerate'].includes(
+                        condition.Property
+                    )
+                ).map((condition) => condition.Value)
+            ]);
+
+            expect(bounds).toStrictEqual([
+                ['mp4,m4v', '1920', '1080', '30'],
+                ['webm', '3840', '2160', '60']
+            ]);
+            expect(caps.mp4VideoCodecs).toStrictEqual([name]);
+            expect(caps.webmVideoCodecs).toStrictEqual([name]);
+            expect(caps.hlsFmp4VideoCodecs).toStrictEqual(
+                name === 'vp9' ? [] : ['av1']
+            );
+        }
+    );
+
+    test.each([
+        [30, 60],
+        [60, 30]
+    ])(
+        'isolates 4K HEVC %i fps and 1080p H.264 %i fps before and after recovery',
+        (hevcFps, h264Fps) => {
+            const caps = probeDeviceCapabilities(
+                (mime, codec = '', width = 0, height = 0, fps = 0) =>
+                    mime === 'video/mp4' &&
+                    ((codec.startsWith('hev1') &&
+                        width <= 3840 &&
+                        height <= 2160 &&
+                        fps <= hevcFps) ||
+                        (codec.startsWith('avc1') &&
+                            width <= 1920 &&
+                            height <= 1080 &&
+                            fps <= h264Fps)),
+                display
+            );
+            const normal = buildDeviceProfile(caps, 40_000_000);
+            const recovery = buildDeviceProfile(caps, 40_000_000, {
+                ...EMPTY_CAPABILITY_OVERRIDES,
+                disableAv1: true,
+                disableHevc: true
+            });
+
+            expect(frameRateRules(normal, 'hevc')).toStrictEqual([
+                { ceiling: String(hevcFps), selectors: [] }
+            ]);
+            expect(frameRateRules(normal, 'h264')).toStrictEqual([
+                { ceiling: String(h264Fps), selectors: [] }
+            ]);
+            expect(frameRateRules(recovery, 'h264')).toStrictEqual(
+                frameRateRules(normal, 'h264')
+            );
+            expect(
+                recovery.CodecProfiles.some((entry) => entry.Codec === 'hevc')
+            ).toBe(false);
+        }
+    );
+
+    test('allows 1080p60 without allowing 4K60, and removes the 30 fps condition under an HD cap', () => {
+        let rateChecks = 0;
+        const caps = probeDeviceCapabilities(
+            (mime, codec = '', width = 0, height = 0, fps) => {
+                if (fps !== undefined) {
+                    rateChecks += 1;
+                }
+
+                return (
+                    mime === 'video/mp4' &&
+                    codec.startsWith('hev1.1.') &&
+                    width <= 3840 &&
+                    height <= 2160 &&
+                    (fps === undefined ||
+                        fps <= 30 ||
+                        (width <= 1920 && height <= 1080))
+                );
+            },
+            display
+        );
+        const normal = buildDeviceProfile(caps, 40_000_000);
+        const limited = buildDeviceProfile(caps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            maxResolutionCap: '1080p'
+        });
+
+        expect(rateChecks).toBe(2);
+        expect(frameRateRules(normal, 'hevc')).toStrictEqual([
+            { ceiling: '60', selectors: [] },
+            {
+                ceiling: '30',
+                selectors: [['Width', 'GreaterThanEqual', '1921']]
+            },
+            {
+                ceiling: '30',
+                selectors: [['Height', 'GreaterThanEqual', '1081']]
+            }
+        ]);
+        expect(frameRateRules(limited, 'hevc')).toStrictEqual([
+            { ceiling: '60', selectors: [] }
+        ]);
+        expect(caps.videoCodecs[0]?.profiles[0]?.maxFramerate).toBe(30);
+        expect(
+            Object.isFrozen(caps.videoCodecs[0]?.profiles[0]?.fasterTier)
+        ).toBe(true);
+    });
+
+    test('keeps the Main 10 rate condition scoped to Main 10 and clears it after SDR recovery', () => {
+        const caps = probeDeviceCapabilities(
+            (mime, codec = '', width = 0, height = 0, fps = 0) =>
+                mime === 'video/mp4' &&
+                codec.startsWith('hev1') &&
+                width <= 3840 &&
+                height <= 2160 &&
+                (codec.startsWith('hev1.1.') || fps <= 30 || width <= 1920),
+            { ...display, hdrSupported: true }
+        );
+        const normal = buildDeviceProfile(caps, 40_000_000);
+        const sdr = buildDeviceProfile(caps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableHdr: true
+        });
+
+        expect(frameRateRules(normal, 'hevc')).toStrictEqual([
+            {
+                ceiling: '60',
+                selectors: [['VideoProfile', 'Equals', 'main 10']]
+            },
+            {
+                ceiling: '30',
+                selectors: [
+                    ['VideoProfile', 'Equals', 'main 10'],
+                    ['Width', 'GreaterThanEqual', '1921']
+                ]
+            },
+            {
+                ceiling: '30',
+                selectors: [
+                    ['VideoProfile', 'Equals', 'main 10'],
+                    ['Height', 'GreaterThanEqual', '1081']
+                ]
+            },
+            { ceiling: '60', selectors: [['VideoProfile', 'Equals', 'main']] }
+        ]);
+        expect(frameRateRules(sdr, 'hevc')).toStrictEqual([
+            { ceiling: '60', selectors: [] }
+        ]);
+    });
+
+    test('keeps equal-level AVC profiles separate when only High supports a faster HD tier', () => {
+        const caps = probeDeviceCapabilities(
+            (mime, codec = '', width = 0, height = 0, fps = 0) =>
+                mime === 'video/mp4' &&
+                (codec.startsWith('avc1.6400') ||
+                    codec.startsWith('avc1.4200')) &&
+                width <= 3840 &&
+                height <= 2160 &&
+                (fps <= 30 || (codec.startsWith('avc1.6400') && width <= 1920)),
+            display
+        );
+        const limited = buildDeviceProfile(caps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            maxResolutionCap: '1080p'
+        });
+
+        expect(
+            frameRateRules(buildDeviceProfile(caps, 40_000_000), 'h264')
+        ).toHaveLength(4);
+        expect(frameRateRules(limited, 'h264')).toStrictEqual([
+            { ceiling: '60', selectors: [['VideoProfile', 'Equals', 'high']] },
+            {
+                ceiling: '30',
+                selectors: [['VideoProfile', 'Equals', 'baseline']]
+            }
+        ]);
+    });
+
+    test('checks the intermediate 4K tier on an 8K decoder and avoids redundant lower probes', () => {
+        const checked: number[] = [];
+        const caps = probeDeviceCapabilities(
+            (mime, codec = '', width = 0, height = 0, fps) => {
+                if (fps !== undefined) {
+                    checked.push(width);
+                }
+
+                return (
+                    mime === 'video/mp4' &&
+                    codec.startsWith('av01.0.') &&
+                    width <= 7680 &&
+                    height <= 4320 &&
+                    (fps === undefined || fps <= 30 || width <= 3840)
+                );
+            },
+            display
+        );
+        const normal = buildDeviceProfile(caps, 40_000_000);
+        const limited = buildDeviceProfile(caps, 40_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            maxResolutionCap: '4k'
+        });
+
+        expect(checked).toStrictEqual([7680, 3840]);
+        expect(frameRateRules(normal, 'av1')).toStrictEqual([
+            { ceiling: '60', selectors: [] },
+            {
+                ceiling: '30',
+                selectors: [['Width', 'GreaterThanEqual', '3841']]
+            },
+            {
+                ceiling: '30',
+                selectors: [['Height', 'GreaterThanEqual', '2161']]
+            }
+        ]);
+        expect(frameRateRules(limited, 'av1')).toStrictEqual([
+            { ceiling: '60', selectors: [] }
+        ]);
     });
 });

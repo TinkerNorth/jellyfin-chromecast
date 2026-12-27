@@ -401,7 +401,11 @@ export class ReceiverEffectExecutor {
                 this.deps.timers.clearSleepTimer();
                 break;
             case 'PrefetchNextItem':
-                void this.deps.mediaEnricher.prefetchNextItem(effect.item);
+                void this.deps.mediaEnricher.prefetchNextItem(
+                    effect.item,
+                    effect.revision,
+                    this.deps.getState().playbackRate
+                );
                 break;
             case 'PrefetchPhoto': {
                 const state = this.deps.getState();

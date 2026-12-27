@@ -1427,28 +1427,30 @@ describe('reduceReceiver FSM — player events, loading, photos & overlays', () 
             ),
             AUTH.serverAddress
         );
+        const prefetching = reduceReceiver(
+            {
+                ...playingState(ep1, epSource, 'ps-p03-2', [ep1, ep2]),
+                preferences: {
+                    ...createInitialState().preferences,
+                    autoSkipOutro: true
+                }
+            },
+            {
+                itemId: 'p03-ep-1',
+                segments: outroSegments,
+                type: 'MediaSegmentsLoaded'
+            },
+            2_000
+        ).state;
         const withPrefetch = reduceReceiver(
-            reduceReceiver(
-                {
-                    ...playingState(ep1, epSource, 'ps-p03-2', [ep1, ep2]),
-                    preferences: {
-                        ...createInitialState().preferences,
-                        autoSkipOutro: true
-                    }
-                },
-                {
-                    itemId: 'p03-ep-1',
-                    segments: outroSegments,
-                    type: 'MediaSegmentsLoaded'
-                },
-                2_000
-            ).state,
+            prefetching,
             {
                 prefetched: {
                     item: ep2,
                     itemId: 'p03-ep-2',
                     loadSpec: ep2LoadSpec,
-                    mediaSource: epSource
+                    mediaSource: epSource,
+                    revision: prefetching.prefetchRevision
                 },
                 type: 'NextItemPrefetched'
             },

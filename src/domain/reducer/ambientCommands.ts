@@ -1,9 +1,6 @@
 import { t } from '../i18n';
 import { isPhotoItem } from '../mediaSource';
-import {
-    parseReceiverPreferences,
-    type ReceiverPreferences
-} from '../preferences';
+import { parseReceiverPreferences } from '../preferences';
 import { createEmptySession } from '../reporting';
 import type { ReceiverEffect, ReceiverEvent, ReceiverState } from '../state';
 import {
@@ -23,6 +20,8 @@ import {
     buildBaseTeardownEffects,
     buildIdleResetState
 } from './playbackLifecycle';
+import { didProfilePreferencesChange } from './prefetch';
+import { restartPendingResolution } from './rebindPlayback';
 
 export type AmbientCommandEvent = Extract<
     ReceiverEvent,
@@ -75,30 +74,6 @@ export function isAmbientCommandEvent(
 }
 
 /**
- * Determine whether any DeviceProfile-affecting receiver preference changed.
- * @param prev - Previous ReceiverPreferences.
- * @param next - Updated ReceiverPreferences.
- * @returns True when Jellyfin capabilities should be re-reported.
- */
-function didProfilePreferencesChange(
-    prev: ReceiverPreferences,
-    next: ReceiverPreferences
-): boolean {
-    return (
-        prev.disableDolbyVision !== next.disableDolbyVision ||
-        prev.disableHevc !== next.disableHevc ||
-        prev.enableAssSubtitles !== next.enableAssSubtitles ||
-        prev.enableClientSubtitles !== next.enableClientSubtitles ||
-        prev.enableHdr !== next.enableHdr ||
-        prev.enablePgsSubtitles !== next.enablePgsSubtitles ||
-        prev.enableSurroundSound !== next.enableSurroundSound ||
-        prev.forceStereoDownmix !== next.forceStereoDownmix ||
-        prev.maxBitrateCap !== next.maxBitrateCap ||
-        prev.maxResolutionCap !== next.maxResolutionCap
-    );
-}
-
-/**
  * Store loaded Jellyfin DisplayPreferences, apply buffer profile, refresh ambient browse items when authenticated, sync statsVisible, and re-report capabilities if profile overrides changed.
  * @param state - Current ReceiverState.
  * @param event - Incoming PreferencesLoaded event.
@@ -119,11 +94,8 @@ function handlePreferencesLoaded(
     ];
 
     if (state.auth !== null) {
-        if (didProfilePreferencesChange(state.preferences, event.preferences)) {
-            effects.push({
-                serverKey: `${state.auth.serverAddress}|${state.auth.accessToken}`,
-                type: 'ReportCapabilities'
-            });
+        if (didProfilePreferencesChange(state, event.preferences)) {
+            effects.push({ type: 'ReportCapabilities' });
         }
 
         effects.push({
@@ -258,14 +230,11 @@ function handleUpdatePreferencesRequested(
         }
     ];
 
-    if (
-        state.auth !== null &&
-        didProfilePreferencesChange(state.preferences, nextPrefs)
-    ) {
-        effects.push({
-            serverKey: `${state.auth.serverAddress}|${state.auth.accessToken}`,
-            type: 'ReportCapabilities'
-        });
+    const profileChanged =
+        state.auth !== null && didProfilePreferencesChange(state, nextPrefs);
+
+    if (profileChanged) {
+        effects.push({ type: 'ReportCapabilities' });
     }
 
     if (nextPrefs.bufferProfile !== state.preferences.bufferProfile) {
@@ -287,22 +256,23 @@ function handleUpdatePreferencesRequested(
 
     const changedKeys = Object.keys(event.patch).sort().join(',');
 
-    return transition(
-        {
-            ...state,
-            breadcrumbs: recordBreadcrumb(
-                state,
-                'prefs_updated',
-                changedKeys.length > 0 ? changedKeys : 'none',
-                nowMs
-            ),
-            preferences: nextPrefs,
-            statsVisible: statsChanged
-                ? nextPrefs.showStatsOverlay
-                : state.statsVisible
-        },
-        effects
-    );
+    const nextState: ReceiverState = {
+        ...state,
+        breadcrumbs: recordBreadcrumb(
+            state,
+            'prefs_updated',
+            changedKeys.length > 0 ? changedKeys : 'none',
+            nowMs
+        ),
+        preferences: nextPrefs,
+        statsVisible: statsChanged
+            ? nextPrefs.showStatsOverlay
+            : state.statsVisible
+    };
+
+    return profileChanged && state.phase === 'resolving'
+        ? restartPendingResolution(nextState, effects)
+        : transition(nextState, effects);
 }
 
 /**

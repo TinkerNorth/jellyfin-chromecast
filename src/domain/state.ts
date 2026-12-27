@@ -32,6 +32,7 @@ import type {
     PlaybackTelemetry,
     PlayOptions,
     PrefetchedPlayback,
+    QueueResolution,
     ReceiverState,
     SleepTimerMode,
     SyncPlayGroupStatus,
@@ -65,6 +66,7 @@ export type {
     PosterAspect,
     PrefetchedPlayback,
     QueuePreviewItem,
+    QueueResolution,
     RebufferCapsuleViewModel,
     ReceiverPhase,
     ReceiverState,
@@ -87,6 +89,8 @@ export type ReceiverEvent =
           auth: JellyfinAuthContext;
           locale?: string | null;
           maxBitrate?: number | null;
+          receiverNameMissing?: boolean;
+          senderId?: string | null;
           subtitleAppearance?: SubtitleAppearance | null;
           type: 'Authenticate';
       }>
@@ -433,12 +437,13 @@ export type ReceiverEffect =
     | Readonly<{ type: 'PlayerPlay' }>
     | Readonly<{ positionSec: number; type: 'PlayerSeek' }>
     | Readonly<{ type: 'PlayerStop' }>
-    | Readonly<{ item: JellyfinItem; type: 'PrefetchNextItem' }>
-    | Readonly<{ type: 'PrefetchPhoto'; url: string }>
     | Readonly<{
-          serverKey: string;
-          type: 'ReportCapabilities';
+          item: JellyfinItem;
+          revision: number;
+          type: 'PrefetchNextItem';
       }>
+    | Readonly<{ type: 'PrefetchPhoto'; url: string }>
+    | Readonly<{ type: 'ReportCapabilities' }>
     | Readonly<{
           broadcastType: BusMessageType;
           params: PlaybackProgressPayload;
@@ -461,30 +466,13 @@ export type ReceiverEffect =
           itemId: string;
           type: 'ResolveDetails';
       }>
-    | Readonly<{
-          generation: number;
-          item: JellyfinItem;
-          options: PlayOptions;
-          type: 'ResolveInstantMix';
-      }>
+    | QueueResolution
     | Readonly<{
           generation: number;
           item: JellyfinItem;
           options: PlayOptions;
           skipItemLookup: boolean;
           type: 'ResolvePlayback';
-      }>
-    | Readonly<{
-          generation: number;
-          mode: 'PlayLast' | 'PlayNext' | 'PlayNow';
-          options: PlayOptions;
-          type: 'ResolvePlayItems';
-      }>
-    | Readonly<{
-          generation: number;
-          item: JellyfinItem;
-          options: PlayOptions;
-          type: 'ResolveShuffle';
       }>
     | Readonly<{
           delayMs: number;
@@ -542,7 +530,6 @@ export function createInitialState(
         breadcrumbs: Object.freeze([]),
         browseItems: Object.freeze([]),
         bufferingSinceMs: null,
-        capabilitiesReportedKey: null,
         cinemaIntroFeatureTitle: null,
         connectedSenderCount: 0,
         currentMediaTimeSec: 0,
@@ -561,11 +548,13 @@ export function createInitialState(
         pausedSinceMs: null,
         pendingItem: null,
         pendingPlayOptions: null,
+        pendingQueueRequest: null,
         phase: 'idle',
         photoCaptionVisibleUntilMs: 0,
         playbackRate: 1,
         preferences: DEFAULT_RECEIVER_PREFERENCES,
         prefetchedNext: null,
+        prefetchRevision: 0,
         progressThrottle: createProgressThrottleState(),
         queue: createEmptyQueue(),
         recovery: createInitialRecoveryState(),
@@ -574,6 +563,7 @@ export function createInitialState(
         repeatMode: 'RepeatNone',
         segments: Object.freeze([]),
         segmentToast: null,
+        senderId: null,
         session: createEmptySession(),
         skippedSegmentIds: Object.freeze([]),
         sleepTimer: null,

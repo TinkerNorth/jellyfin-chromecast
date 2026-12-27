@@ -565,7 +565,8 @@ describe('mediaSource and metadata modules', () => {
             Protocol: 'File',
             SupportsDirectPlay: true,
             SupportsDirectStream: false,
-            SupportsTranscoding: true
+            SupportsTranscoding: true,
+            TranscodingUrl: '/videos/m-1/main.m3u8'
         };
         const headerSource: MediaSourceInfo = {
             Id: 'hdr-1',
@@ -654,6 +655,80 @@ describe('mediaSource and metadata modules', () => {
                 'missing-id'
             )?.Id
         ).toBe('dp-1');
+    });
+
+    test('skips empty transcode routes even when preferred, preserving direct and openable sources', () => {
+        const missing: MediaSourceInfo = {
+            Id: 'missing',
+            Protocol: 'File',
+            SupportsDirectPlay: true,
+            SupportsTranscoding: true
+        };
+        const usable = {
+            ...missing,
+            Id: 'usable',
+            TranscodingUrl: '/stream.mp4'
+        };
+
+        for (const source of [
+            missing,
+            { ...missing, TranscodingUrl: null },
+            { ...missing, TranscodingUrl: '' },
+            { ...missing, TranscodingUrl: ' \t ' }
+        ]) {
+            expect(selectOptimalMediaSource([source])).toBeNull();
+            expect(
+                selectOptimalMediaSource([source, usable], 'missing')?.Id
+            ).toBe('usable');
+            expect(selectOptimalMediaSource([source, usable])?.Id).toBe(
+                'usable'
+            );
+        }
+
+        expect(
+            selectOptimalMediaSource([{ ...missing, RequiresOpening: true }])
+                ?.Id
+        ).toBe('missing');
+        expect(
+            selectOptimalMediaSource([
+                { ...missing, SupportsDirectStream: true }
+            ])?.Id
+        ).toBe('missing');
+        expect(
+            selectOptimalMediaSource([{ ...missing, Protocol: 'Http' }])?.Id
+        ).toBe('missing');
+    });
+
+    test('uses SegmentContainer for HLS only when the explicit container is missing or blank', () => {
+        const hls = {
+            TranscodingSubProtocol: 'hls',
+            TranscodingUrl: '/main.m3u8?segmentCONTAINER=%20Mp4%20'
+        };
+
+        expect(resolveHlsSegmentFormat(hls)).toBe('FMP4');
+        expect(
+            resolveHlsSegmentFormat({ ...hls, TranscodingContainer: '  ' })
+        ).toBe('FMP4');
+        expect(
+            resolveHlsSegmentFormat({ ...hls, TranscodingContainer: 'ts' })
+        ).toBe('TS');
+        expect(
+            resolveHlsSegmentFormat({
+                ...hls,
+                TranscodingContainer: ' MP4 ',
+                TranscodingUrl: '/main.m3u8?SegmentContainer=ts'
+            })
+        ).toBe('FMP4');
+        expect(
+            resolveHlsSegmentFormat({
+                ...hls,
+                TranscodingContainer: null,
+                TranscodingUrl: '/main.m3u8?SegmentContainer=unknown'
+            })
+        ).toBe('TS');
+        expect(
+            resolveHlsSegmentFormat({ ...hls, TranscodingSubProtocol: 'http' })
+        ).toBeNull();
     });
 
     test('builds external subtitle tracks, HLS/DirectPlay/DirectStream/progressive StreamInfo, and consistent seek offsets', () => {

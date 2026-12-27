@@ -24,14 +24,15 @@ import type { PlayOptions, ReceiverEffect, ReceiverState } from '../state';
 import { resolveClientSubtitleSpec } from '../subtitles';
 import {
     buildFontAttachmentEffect,
+    buildLocalTeardownEffects,
     buildProgressPair,
     buildReloadOptions,
     cancelErrorTimers,
-    cancelPlaybackTimers,
     createClearedPlaybackFields,
     createOsdToast,
     createStartLoadingFields,
     getClientSubtitleOptions,
+    isSourceSwitch,
     maybeCloseLiveStreamEffect,
     OSD_STATUS_TOAST_DURATION_MS,
     type PlaybackCommitPayload,
@@ -43,6 +44,7 @@ import {
     SEGMENT_TOAST_DURATION_MS,
     transition
 } from './helpers';
+import { matchingPrefetch } from './prefetch';
 
 interface OutroSkipContext {
     readonly durationSec: number;
@@ -143,6 +145,7 @@ function commitPhotoLoad(
         pausedSinceMs: null,
         pendingItem: payload.item,
         pendingPlayOptions: null,
+        pendingQueueRequest: null,
         phase: 'loading',
         photoCaptionVisibleUntilMs: 0,
         prefetchedNext: null,
@@ -259,8 +262,6 @@ function buildMediaLoadState(
               hasRenderedFirstFrame: state.hasRenderedFirstFrame,
               lyrics: state.lyrics,
               osdToast: state.osdToast,
-              recovery: state.recovery,
-              recoveryReason: state.recoveryReason,
               segments: state.segments,
               segmentToast: state.segmentToast,
               skippedSegmentIds: state.skippedSegmentIds,
@@ -273,8 +274,6 @@ function buildMediaLoadState(
               hasRenderedFirstFrame: false,
               lyrics: Object.freeze([]),
               osdToast: null,
-              recovery: createInitialRecoveryState(),
-              recoveryReason: null,
               segments: Object.freeze([]),
               segmentToast: null,
               skippedSegmentIds: Object.freeze([]),
@@ -297,6 +296,7 @@ function buildMediaLoadState(
         pausedSinceMs: null,
         pendingItem: payload.item,
         pendingPlayOptions: null,
+        pendingQueueRequest: null,
         phase: 'loading',
         photoCaptionVisibleUntilMs: 0,
         prefetchedNext: null,
@@ -325,9 +325,14 @@ function commitMediaLoad(
     nowMs: number,
     effects: ReceiverEffect[]
 ): ReduceResult {
-    const nextRecovery = isSameItem
-        ? state.recovery
-        : createInitialRecoveryState();
+    const loadState =
+        isSameItem || state.networkRetryAttempt > 0
+            ? state
+            : {
+                  ...state,
+                  recovery: createInitialRecoveryState(),
+                  recoveryReason: null
+              };
     const defaultSubtitleStream =
         nextSession.subtitleStreamIndex !== null &&
         nextSession.subtitleStreamIndex >= 0
@@ -340,7 +345,10 @@ function commitMediaLoad(
     const clientSub = resolveClientSubtitleSpec(
         defaultSubtitleStream,
         state.auth?.serverAddress ?? '',
-        getClientSubtitleOptions(state.preferences, nextRecovery.overrides)
+        getClientSubtitleOptions(
+            state.preferences,
+            loadState.recovery.overrides
+        )
     );
     const committedSession = patchPlaybackSession(nextSession, {
         hasActiveClientSubtitle: clientSub !== null
@@ -386,7 +394,7 @@ function commitMediaLoad(
 
     return transition(
         buildMediaLoadState(
-            state,
+            loadState,
             payload,
             committedSession,
             isSameItem,
@@ -422,7 +430,8 @@ export function commitPlaybackLoad(
         payload.item,
         payload.mediaSource,
         wasChangingStream,
-        prev.hasFallenBackToTranscode && wasChangingStream,
+        (prev.hasFallenBackToTranscode && wasChangingStream) ||
+            state.pendingPlayOptions?.forceTranscode === true,
         isPhoto ? 1 : state.playbackRate
     );
     const isSameItem =
@@ -456,14 +465,12 @@ export function commitPlaybackLoad(
  * Begin a stream reload for the currently active item (seek, audio/subtitle switch, or fallback).
  * @param state - Current ReceiverState.
  * @param options - Stream reload PlayOptions.
- * @param markFallback - True when triggering forced transcode fallback.
  * @param leadingEffects - Optional side effects to emit before resolving playback.
  * @returns ReduceResult scheduling playback resolution.
  */
 export function beginStreamReload(
     state: ReceiverState,
     options: PlayOptions,
-    markFallback = false,
     leadingEffects: readonly ReceiverEffect[] = []
 ): ReduceResult {
     if (state.session.item === null) {
@@ -471,9 +478,12 @@ export function beginStreamReload(
     }
 
     const generation = state.loadGeneration + 1;
+    const switchingSource = isSourceSwitch(
+        state.session,
+        options.mediaSourceId
+    );
     const nextSession = patchPlaybackSession(state.session, {
-        hasFallenBackToTranscode:
-            markFallback || state.session.hasFallenBackToTranscode,
+        hasFallenBackToTranscode: options.forceTranscode === true,
         isChangingStream: true
     });
 
@@ -484,7 +494,13 @@ export function beginStreamReload(
             loadGeneration: generation,
             pausedSinceMs: null,
             pendingItem: state.session.item,
+            pendingPlayOptions: options,
+            pendingQueueRequest: null,
             phase: 'resolving',
+            recovery: switchingSource
+                ? createInitialRecoveryState()
+                : state.recovery,
+            recoveryReason: switchingSource ? null : state.recoveryReason,
             session: nextSession
         },
         [
@@ -522,7 +538,7 @@ export function beginQueueStep(
     return transition(
         {
             ...state,
-            ...createStartLoadingFields(),
+            ...createStartLoadingFields(state.session),
             cinemaIntroFeatureTitle: resolveNextCinemaIntroFeatureTitle(
                 state.cinemaIntroFeatureTitle,
                 step.queue
@@ -562,13 +578,9 @@ export function advanceToNextTrack(
     nowMs: number
 ): ReduceResult {
     const step = advanceQueue(state.queue, state.repeatMode);
-    const prefetched = state.prefetchedNext;
+    const prefetched = matchingPrefetch(state, step.item?.Id);
 
-    if (
-        step.item?.Id !== undefined &&
-        step.item.Id.length > 0 &&
-        prefetched?.itemId === step.item.Id
-    ) {
+    if (prefetched !== null) {
         const generation = state.loadGeneration + 1;
 
         return commitPlaybackLoad(
@@ -581,6 +593,7 @@ export function advanceToNextTrack(
                 hasRenderedFirstFrame: false,
                 loadGeneration: generation,
                 queue: step.queue,
+                recovery: createInitialRecoveryState(),
                 recoveryReason: null
             },
             {
@@ -611,14 +624,7 @@ export function advanceToNextTrack(
 export function buildBaseTeardownEffects(
     session: PlaybackSession
 ): ReceiverEffect[] {
-    const effects: ReceiverEffect[] = [
-        ...cancelErrorTimers(),
-        ...cancelPlaybackTimers(),
-        { type: 'StopTranscoderPing' },
-        { type: 'ClearClientSubtitle' },
-        { type: 'ClearFontAttachments' },
-        { type: 'ClearTrickplayCache' }
-    ];
+    const effects = buildLocalTeardownEffects();
 
     if (session.playMethod === 'Transcode' && session.playSessionId !== null) {
         effects.push({
