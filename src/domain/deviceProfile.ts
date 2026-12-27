@@ -412,7 +412,9 @@ function buildCodecProfiles(
 }
 
 /**
- * Build video TranscodingProfiles prioritizing fMP4 HLS, then MPEG-TS HLS, then HTTP progressive fallbacks.
+ * Prefer fMP4 HLS, then MPEG-TS HLS, then HTTP progressive fallbacks.
+ * Jellyfin applies the tightest dimensions across all video codecs in one
+ * transcoding profile. Keep each fMP4 codec separate so H.264 cannot cap 4K HEVC.
  * @param capabilities - Frozen DeviceCapabilitiesSnapshot.
  * @param channelLimit - Optional stereo MaxAudioChannels spread object.
  * @returns Video TranscodingProfile entries.
@@ -427,24 +429,25 @@ function buildVideoTranscodingProfiles(
         (codec) => codec !== 'vp9'
     );
 
-    if (
-        hlsFmp4VideoCodecs.length > 0 &&
-        capabilities.hlsFmp4AudioCodecs.length > 0
-    ) {
-        profiles.push(
-            Object.freeze({
-                ...channelLimit,
-                AudioCodec: capabilities.hlsFmp4AudioCodecs.join(','),
-                BreakOnNonKeyFrames: true,
-                Container: 'mp4',
-                Context: 'Streaming',
-                CopyTimestamps: true,
-                MinSegments: 1,
-                Protocol: 'hls',
-                Type: 'Video',
-                VideoCodec: hlsFmp4VideoCodecs.join(',')
-            })
-        );
+    if (capabilities.hlsFmp4AudioCodecs.length > 0) {
+        const audioCodec = capabilities.hlsFmp4AudioCodecs.join(',');
+
+        for (const videoCodec of hlsFmp4VideoCodecs) {
+            profiles.push(
+                Object.freeze({
+                    ...channelLimit,
+                    AudioCodec: audioCodec,
+                    BreakOnNonKeyFrames: true,
+                    Container: 'mp4',
+                    Context: 'Streaming',
+                    CopyTimestamps: true,
+                    MinSegments: 1,
+                    Protocol: 'hls',
+                    Type: 'Video',
+                    VideoCodec: videoCodec
+                })
+            );
+        }
     }
 
     if (

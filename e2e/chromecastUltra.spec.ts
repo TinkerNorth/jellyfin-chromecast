@@ -1532,6 +1532,14 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
             firstDeviceProfile !== null
                 ? readRecordArray(firstDeviceProfile, 'CodecProfiles')
                 : [];
+        const firstTranscodingProfiles =
+            firstDeviceProfile !== null
+                ? readRecordArray(firstDeviceProfile, 'TranscodingProfiles')
+                : [];
+        const h264HlsProfiles = [
+            { Container: 'mp4', Protocol: 'hls', VideoCodec: 'h264' },
+            { Container: 'ts', Protocol: 'hls', VideoCodec: 'h264' }
+        ];
         const initialHevcBounds = extractVideoResolutionBounds(
             firstCodecProfiles,
             'hevc'
@@ -1541,6 +1549,12 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
             'h264'
         );
 
+        expect(
+            firstTranscodingProfiles.filter((tp) => tp['Type'] === 'Video')
+        ).toMatchObject([
+            { Container: 'mp4', Protocol: 'hls', VideoCodec: 'hevc' },
+            ...h264HlsProfiles
+        ]);
         expect(initialHevcBounds.length).toBeGreaterThan(0);
 
         for (const bound of initialHevcBounds) {
@@ -1717,13 +1731,8 @@ test('v4.5.6 Chromecast Ultra hardening: ITU H.264 L4.2 <=1080p cap vs HEVC 4K, 
             )
         ).toBe(false);
         expect(
-            retryTranscodingProfiles.some(
-                (tp) =>
-                    tp['Type'] === 'Video' &&
-                    typeof tp['VideoCodec'] === 'string' &&
-                    tp['VideoCodec'].includes('hevc')
-            )
-        ).toBe(false);
+            retryTranscodingProfiles.filter((tp) => tp['Type'] === 'Video')
+        ).toMatchObject(h264HlsProfiles);
         expect(retryH264Bounds.length).toBeGreaterThan(0);
 
         for (const bound of retryH264Bounds) {
