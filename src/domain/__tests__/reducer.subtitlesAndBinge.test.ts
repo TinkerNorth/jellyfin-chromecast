@@ -466,6 +466,7 @@ describe('reduceReceiver FSM — subtitles, offset & binge controls', () => {
         expect(tickAt40Left.state.upNextCountdownSec).toBe(40);
         expect(tickAt40Left.effects).toContainEqual({
             item: ep2,
+            revision: with45sWindow.prefetchRevision,
             type: 'PrefetchNextItem'
         });
 

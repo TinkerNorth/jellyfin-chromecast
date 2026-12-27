@@ -2,8 +2,10 @@ import type {
     DeviceCapabilitiesSnapshot,
     MaxResolutionCap,
     ProbedVideoCodec,
+    ProbedVideoProfile,
     Resolution,
-    VideoCodec
+    VideoCodec,
+    VideoContainer
 } from './capabilities';
 import type { VideoRangeType } from './jellyfinTypes';
 import type { CapabilityOverrides } from './recovery';
@@ -78,17 +80,24 @@ function isVideoCodecAllowed(
 }
 
 /**
- * Filter a list of video codecs according to HEVC and AV1 override flags.
- * @param codecs - Source video codec list.
- * @param overrides - Active capability overrides.
- * @returns Filtered frozen video codec list.
+ * Keep transport offers backed by a usable profile for the same container.
+ * @param codecs - Codecs in protocol preference order.
+ * @param container - Container carrying these codecs.
+ * @param evidence - Effective codecs after profile, range and preference filtering.
+ * @returns Supported video codecs in the original order.
  */
 function filterVideoCodecs(
     codecs: readonly VideoCodec[],
-    overrides: CapabilityOverrides
+    container: VideoContainer,
+    evidence: readonly ProbedVideoCodec[]
 ): readonly VideoCodec[] {
     return Object.freeze(
-        codecs.filter((codec) => isVideoCodecAllowed(codec, overrides))
+        codecs.filter((codec) =>
+            evidence.some(
+                (entry) =>
+                    entry.container === container && entry.codec === codec
+            )
+        )
     );
 }
 
@@ -128,17 +137,54 @@ function clampResolution(
 }
 
 /**
- * Apply HEVC, AV1, Dolby Vision, resolution cap, and HDR/SDR 8-bit constraints to probed video codec entries.
- * On SDR-only outputs (no HDR or Dolby Vision), excludes 10-bit profiles (such as HEVC Main 10
- * and VP9 Profile 2/3) and caps advertised video bit depth to 8-bit so Jellyfin transcodes
- * 10-bit SDR encodes instead of stream-copying them into an 8-bit Cast display pipeline.
- * When Dolby Vision is disabled while HDR remains enabled, strips DOVI ranges while preserving HDR10/HLG.
- * @param videoCodecs - Probed video codecs and profiles.
- * @param overrides - Active capability overrides.
- * @param allowTenBit - True when HDR or Dolby Vision output is enabled on the display.
+ * Select the fastest validated tier that covers the effective output size.
+ * @param profile - Probed codec profile, including faster lower resolution tiers.
+ * @param resolutionCap - User-selected pixel ceiling.
+ * @param allowTenBit - True when HDR or Dolby Vision output is enabled.
  * @param disableDolbyVision - True when Dolby Vision ranges must be excluded.
+ * @returns Frozen profile with matching dimensions, rate, bit depth and ranges.
+ */
+function constrainProfile(
+    profile: ProbedVideoProfile,
+    resolutionCap: Resolution | null,
+    allowTenBit: boolean,
+    disableDolbyVision: boolean
+): ProbedVideoProfile {
+    const maxResolution = clampResolution(profile.maxResolution, resolutionCap);
+    const { fasterTier, ...base } = profile;
+    const useFasterTier =
+        fasterTier !== undefined &&
+        maxResolution.width <= fasterTier.maxResolution.width &&
+        maxResolution.height <= fasterTier.maxResolution.height;
+    let ranges = allowTenBit ? profile.ranges : SDR_ONLY_RANGES;
+
+    if (disableDolbyVision) {
+        ranges = Object.freeze(
+            ranges.filter((range) => !DOVI_VIDEO_RANGES.has(range))
+        );
+    }
+
+    return Object.freeze({
+        ...(useFasterTier ? base : profile),
+        maxBitDepth: allowTenBit
+            ? profile.maxBitDepth
+            : Math.min(profile.maxBitDepth, 8),
+        maxFramerate: useFasterTier
+            ? fasterTier.maxFramerate
+            : profile.maxFramerate,
+        maxResolution,
+        ranges: ranges.length > 0 ? ranges : SDR_ONLY_RANGES
+    });
+}
+
+/**
+ * Filter decoding evidence before deriving the direct play and transcode lists.
+ * @param videoCodecs - Probed container and codec profiles.
+ * @param overrides - Active capability overrides.
+ * @param allowTenBit - Whether the output can accept HDR or Dolby Vision.
+ * @param disableDolbyVision - Whether Dolby Vision ranges must be excluded.
  * @param resolutionCap - Optional maximum width/height ceiling.
- * @returns Frozen effective ProbedVideoCodec list.
+ * @returns Frozen effective profiles with positive dimensions and rates.
  */
 function filterProbedVideoCodecs(
     videoCodecs: readonly ProbedVideoCodec[],
@@ -147,81 +193,45 @@ function filterProbedVideoCodecs(
     disableDolbyVision: boolean,
     resolutionCap: Resolution | null
 ): readonly ProbedVideoCodec[] {
-    const allowedCodecs = videoCodecs.filter((entry) =>
-        isVideoCodecAllowed(entry.codec, overrides)
-    );
+    const result: ProbedVideoCodec[] = [];
 
-    if (allowTenBit && !disableDolbyVision && resolutionCap === null) {
-        return Object.freeze(allowedCodecs);
-    }
+    for (const entry of videoCodecs) {
+        if (!isVideoCodecAllowed(entry.codec, overrides)) {
+            continue;
+        }
 
-    if (allowTenBit) {
-        return Object.freeze(
-            allowedCodecs.map((entry) =>
-                Object.freeze({
-                    codec: entry.codec,
-                    profiles: Object.freeze(
-                        entry.profiles.map((profile) => {
-                            let ranges = profile.ranges;
-
-                            if (disableDolbyVision) {
-                                const filteredRanges = profile.ranges.filter(
-                                    (range) => !DOVI_VIDEO_RANGES.has(range)
-                                );
-
-                                ranges =
-                                    filteredRanges.length > 0
-                                        ? Object.freeze(filteredRanges)
-                                        : SDR_ONLY_RANGES;
-                            }
-
-                            return Object.freeze({
-                                ...profile,
-                                maxResolution: clampResolution(
-                                    profile.maxResolution,
-                                    resolutionCap
-                                ),
-                                ranges
-                            });
-                        })
-                    )
-                })
-            )
-        );
-    }
-
-    const sdrCodecs: ProbedVideoCodec[] = [];
-
-    for (const entry of allowedCodecs) {
-        const eightBitProfiles = entry.profiles
+        const profiles = entry.profiles
             .filter(
                 (profile) =>
-                    profile.minBitDepth <= 8 &&
-                    !TEN_BIT_VIDEO_PROFILES.has(profile.profile.toLowerCase())
+                    profile.maxResolution.width > 0 &&
+                    profile.maxResolution.height > 0 &&
+                    profile.maxFramerate > 0 &&
+                    (allowTenBit ||
+                        (profile.minBitDepth <= 8 &&
+                            !TEN_BIT_VIDEO_PROFILES.has(
+                                profile.profile.toLowerCase()
+                            )))
             )
             .map((profile) =>
-                Object.freeze({
-                    ...profile,
-                    maxBitDepth: Math.min(profile.maxBitDepth, 8),
-                    maxResolution: clampResolution(
-                        profile.maxResolution,
-                        resolutionCap
-                    ),
-                    ranges: SDR_ONLY_RANGES
-                })
+                constrainProfile(
+                    profile,
+                    resolutionCap,
+                    allowTenBit,
+                    disableDolbyVision
+                )
             );
 
-        if (eightBitProfiles.length > 0) {
-            sdrCodecs.push(
+        if (profiles.length > 0) {
+            result.push(
                 Object.freeze({
-                    codec: entry.codec,
-                    profiles: Object.freeze(eightBitProfiles)
+                    ...entry,
+                    profiles: Object.freeze(profiles)
                 })
             );
         }
     }
 
-    return Object.freeze(sdrCodecs);
+    return Object.freeze(result);
 }
 
 /**
@@ -242,7 +252,13 @@ export function applyCapabilityOverrides(
         !disableHdr && !disableDolbyVision && capabilities.dvSupported;
     const effectiveHdrSupported = !disableHdr && capabilities.hdrSupported;
     const allowTenBit = effectiveHdrSupported || effectiveDvSupported;
-    const resolutionCap = resolveResolutionCap(overrides.maxResolutionCap);
+    const videoCodecs = filterProbedVideoCodecs(
+        capabilities.videoCodecs,
+        overrides,
+        allowTenBit,
+        disableDolbyVision,
+        resolveResolutionCap(overrides.maxResolutionCap)
+    );
 
     return Object.freeze({
         ac3Supported: !disableSurround && capabilities.ac3Supported,
@@ -264,7 +280,8 @@ export function applyCapabilityOverrides(
         ),
         hlsFmp4VideoCodecs: filterVideoCodecs(
             capabilities.hlsFmp4VideoCodecs,
-            overrides
+            'mp4',
+            videoCodecs
         ),
         hlsTsAudioCodecs: filterAudioCodecs(
             capabilities.hlsTsAudioCodecs,
@@ -272,33 +289,29 @@ export function applyCapabilityOverrides(
         ),
         hlsTsVideoCodecs: filterVideoCodecs(
             capabilities.hlsTsVideoCodecs,
-            overrides
+            'mp4',
+            videoCodecs
         ),
         isGroup: capabilities.isGroup,
         maxDefaultBitrate: capabilities.maxDefaultBitrate,
-        maxFramerate: capabilities.maxFramerate,
         mp4AudioCodecs: filterAudioCodecs(
             capabilities.mp4AudioCodecs,
             disableSurround
         ),
         mp4VideoCodecs: filterVideoCodecs(
             capabilities.mp4VideoCodecs,
-            overrides
+            'mp4',
+            videoCodecs
         ),
         sleepTimerOverlaySupported: capabilities.sleepTimerOverlaySupported,
         surroundSupported: !disableSurround && capabilities.surroundSupported,
         touchInputSupported: capabilities.touchInputSupported,
-        videoCodecs: filterProbedVideoCodecs(
-            capabilities.videoCodecs,
-            overrides,
-            allowTenBit,
-            disableDolbyVision,
-            resolutionCap
-        ),
+        videoCodecs,
         webmAudioCodecs: capabilities.webmAudioCodecs,
         webmVideoCodecs: filterVideoCodecs(
             capabilities.webmVideoCodecs,
-            overrides
+            'webm',
+            videoCodecs
         )
     });
 }

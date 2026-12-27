@@ -57,6 +57,7 @@ function probeMockCapabilities(
     const displaySupported = options.display ?? true;
     const maxWidth = options.maxWidth ?? 1920;
     const maxHeight = options.maxHeight ?? 1080;
+    const maxFramerate = options.maxFramerate ?? 60;
     const ac3Supported = options.ac3 ?? false;
     const eac3Supported = options.eac3 ?? false;
     const dtsSupported = options.dts ?? false;
@@ -86,9 +87,11 @@ function probeMockCapabilities(
             videoCodecs.push(
                 Object.freeze({
                     codec: 'av1',
+                    container: 'mp4',
                     profiles: Object.freeze([
                         Object.freeze({
                             maxBitDepth: hasTenBitOutput ? 10 : 8,
+                            maxFramerate,
                             maxLevel: 13,
                             maxResolution: res,
                             minBitDepth: 8,
@@ -107,6 +110,7 @@ function probeMockCapabilities(
                 hevcProfiles.push(
                     Object.freeze({
                         maxBitDepth: 10,
+                        maxFramerate,
                         maxLevel: 150,
                         maxResolution: res,
                         minBitDepth: 8,
@@ -119,6 +123,7 @@ function probeMockCapabilities(
             hevcProfiles.push(
                 Object.freeze({
                     maxBitDepth: 8,
+                    maxFramerate,
                     maxLevel: 150,
                     maxResolution: res,
                     minBitDepth: 8,
@@ -130,6 +135,7 @@ function probeMockCapabilities(
             videoCodecs.push(
                 Object.freeze({
                     codec: 'hevc',
+                    container: 'mp4',
                     profiles: Object.freeze(hevcProfiles)
                 })
             );
@@ -141,6 +147,7 @@ function probeMockCapabilities(
                     ? [
                           Object.freeze({
                               maxBitDepth: 10,
+                              maxFramerate,
                               maxLevel: 62,
                               maxResolution: res,
                               minBitDepth: 10,
@@ -151,6 +158,7 @@ function probeMockCapabilities(
                     : []),
                 Object.freeze({
                     maxBitDepth: 8,
+                    maxFramerate,
                     maxLevel: 62,
                     maxResolution: res,
                     minBitDepth: 8,
@@ -159,6 +167,7 @@ function probeMockCapabilities(
                 }),
                 Object.freeze({
                     maxBitDepth: 8,
+                    maxFramerate,
                     maxLevel: 62,
                     maxResolution: res,
                     minBitDepth: 8,
@@ -170,6 +179,7 @@ function probeMockCapabilities(
             videoCodecs.push(
                 Object.freeze({
                     codec: 'vp9',
+                    container: 'webm',
                     profiles: Object.freeze(vp9Profiles)
                 })
             );
@@ -178,11 +188,13 @@ function probeMockCapabilities(
         videoCodecs.push(
             Object.freeze({
                 codec: 'h264',
+                container: 'mp4',
                 profiles: Object.freeze(
                     ['high', 'main', 'baseline', 'constrained baseline'].map(
                         (profile) =>
                             Object.freeze({
                                 maxBitDepth: 8,
+                                maxFramerate,
                                 maxLevel: 52,
                                 maxResolution: res,
                                 minBitDepth: 8,
@@ -194,9 +206,11 @@ function probeMockCapabilities(
             }),
             Object.freeze({
                 codec: 'vp8',
+                container: 'webm',
                 profiles: Object.freeze([
                     Object.freeze({
                         maxBitDepth: 8,
+                        maxFramerate,
                         maxLevel: 0,
                         maxResolution: res,
                         minBitDepth: 8,
@@ -206,6 +220,20 @@ function probeMockCapabilities(
                 ])
             })
         );
+    }
+
+    for (const entry of [...videoCodecs]) {
+        if (entry.codec === 'av1') {
+            videoCodecs.push(
+                Object.freeze({ ...entry, container: 'webm' as const })
+            );
+        }
+
+        if (entry.codec === 'vp9' && options.vp9InMp4 === true) {
+            videoCodecs.push(
+                Object.freeze({ ...entry, container: 'mp4' as const })
+            );
+        }
     }
 
     const mp4VideoCodecs: VideoCodec[] = displaySupported
@@ -276,7 +304,6 @@ function probeMockCapabilities(
             : maxWidth >= 3840
               ? 40_000_000
               : 20_000_000,
-        maxFramerate: options.maxFramerate ?? 60,
         mp4AudioCodecs: Object.freeze([
             ...(eac3Supported ? ['eac3'] : []),
             ...(ac3Supported ? ['ac3'] : []),
@@ -900,6 +927,7 @@ describe('deviceProfile', () => {
 
         interface StreamFixture {
             readonly bitDepth: number;
+            readonly framerate?: number;
             readonly height: number;
             readonly level: number;
             readonly profile: string;
@@ -915,6 +943,7 @@ describe('deviceProfile', () => {
                 Height: String(stream.height),
                 IsAnamorphic: 'false',
                 VideoBitDepth: String(stream.bitDepth),
+                VideoFramerate: String(stream.framerate ?? 24),
                 VideoLevel: String(stream.level),
                 VideoProfile: stream.profile,
                 VideoRangeType: stream.rangeType,
@@ -952,16 +981,21 @@ describe('deviceProfile', () => {
                     entry.Conditions.every((c) => evalCondition(c, stream))
                 );
 
-        expect(
-            accepts({
-                bitDepth: 10,
-                height: 1080,
-                level: 150,
-                profile: 'main 10',
-                rangeType: 'HDR10',
-                width: 1920
-            })
-        ).toBe(true);
+        const main10 = {
+            bitDepth: 10,
+            height: 1080,
+            level: 150,
+            profile: 'main 10',
+            rangeType: 'HDR10',
+            width: 1920
+        };
+
+        for (const framerate of [23.976, 24, 29.97, 30, 50, 59.94, 60]) {
+            expect(accepts({ ...main10, framerate })).toBe(true);
+        }
+
+        expect(accepts({ ...main10, framerate: 60.01 })).toBe(false);
+        expect(accepts({ ...main10, framerate: 120 })).toBe(false);
 
         expect(
             accepts({
@@ -1041,7 +1075,6 @@ describe('deviceProfile', () => {
             hlsTsVideoCodecs: Object.freeze([]),
             isGroup: false,
             maxDefaultBitrate: 10_000_000,
-            maxFramerate: 60,
             mp4AudioCodecs: Object.freeze(['aac']),
             mp4VideoCodecs: Object.freeze(['h264'] as const),
             sleepTimerOverlaySupported: false,
@@ -1050,13 +1083,16 @@ describe('deviceProfile', () => {
             videoCodecs: Object.freeze([
                 Object.freeze({
                     codec: 'av1' as const,
+                    container: 'mp4' as const,
                     profiles: Object.freeze([])
                 }),
                 Object.freeze({
                     codec: 'h264' as const,
+                    container: 'mp4' as const,
                     profiles: Object.freeze([
                         Object.freeze({
                             maxBitDepth: 8,
+                            maxFramerate: 60,
                             maxLevel: 41,
                             maxResolution: Object.freeze({
                                 height: 1080,
@@ -1068,6 +1104,7 @@ describe('deviceProfile', () => {
                         }),
                         Object.freeze({
                             maxBitDepth: 8,
+                            maxFramerate: 60,
                             maxLevel: 40,
                             maxResolution: Object.freeze({
                                 height: 1080,
@@ -1081,9 +1118,11 @@ describe('deviceProfile', () => {
                 }),
                 Object.freeze({
                     codec: 'hevc' as const,
+                    container: 'mp4' as const,
                     profiles: Object.freeze([
                         Object.freeze({
                             maxBitDepth: 10,
+                            maxFramerate: 60,
                             maxLevel: 120,
                             maxResolution: Object.freeze({
                                 height: 2160,
@@ -1095,6 +1134,7 @@ describe('deviceProfile', () => {
                         }),
                         Object.freeze({
                             maxBitDepth: 10,
+                            maxFramerate: 60,
                             maxLevel: 120,
                             maxResolution: Object.freeze({
                                 height: 2160,
@@ -1169,9 +1209,11 @@ describe('deviceProfile', () => {
             videoCodecs: Object.freeze([
                 Object.freeze({
                     codec: 'vp9' as const,
+                    container: 'webm' as const,
                     profiles: Object.freeze([
                         Object.freeze({
                             maxBitDepth: 10,
+                            maxFramerate: 60,
                             maxLevel: 50,
                             maxResolution: Object.freeze({
                                 height: 2160,
@@ -1216,6 +1258,83 @@ describe('deviceProfile', () => {
                 (entry) => entry.Type === 'Video'
             )
         ).toBe(false);
+    });
+
+    test('drops orphaned offers if dimensions fail, SDR removes the only profile or only another container was validated', () => {
+        const base = probeMockCapabilities({
+            av1: true,
+            hdr: true,
+            hevc: true
+        });
+        const stale: DeviceCapabilitiesSnapshot = Object.freeze({
+            ...base,
+            videoCodecs: Object.freeze(
+                base.videoCodecs
+                    .filter(
+                        (entry) =>
+                            entry.codec !== 'av1' || entry.container === 'webm'
+                    )
+                    .map((entry) => {
+                        if (entry.codec === 'hevc') {
+                            return Object.freeze({
+                                ...entry,
+                                profiles: Object.freeze(
+                                    entry.profiles.filter(
+                                        (p) => p.profile === 'main 10'
+                                    )
+                                )
+                            });
+                        }
+
+                        if (entry.codec === 'h264') {
+                            return Object.freeze({
+                                ...entry,
+                                profiles: Object.freeze(
+                                    entry.profiles.map((profile) =>
+                                        Object.freeze({
+                                            ...profile,
+                                            maxResolution: Object.freeze({
+                                                height: 0,
+                                                width: 0
+                                            })
+                                        })
+                                    )
+                                )
+                            });
+                        }
+
+                        return entry;
+                    })
+            )
+        });
+        const profile = buildDeviceProfile(stale, 20_000_000, {
+            ...EMPTY_CAPABILITY_OVERRIDES,
+            disableHdr: true
+        });
+
+        expect(videoHlsProfiles(profile)).toStrictEqual([]);
+        expect(
+            profile.DirectPlayProfiles.filter(
+                (entry) => entry.Type === 'Video'
+            ).map((entry) => [entry.Container, entry.VideoCodec])
+        ).toStrictEqual([
+            ['webm', 'av1'],
+            ['webm', 'vp9'],
+            ['webm', 'vp8']
+        ]);
+        expect(
+            profile.CodecProfiles.some(
+                (entry) =>
+                    entry.Type === 'Video' &&
+                    (entry.Codec === 'h264' || entry.Codec === 'hevc')
+            )
+        ).toBe(false);
+        expect(
+            profile.TranscodingProfiles.filter(
+                (entry) => entry.Type === 'Video'
+            )
+        ).toMatchObject([{ Container: 'webm', Protocol: 'http' }]);
+        expect(stale.mp4VideoCodecs).toStrictEqual(['av1', 'hevc', 'h264']);
     });
 
     test('emits TS-only or fMP4-only HLS transcoding profiles when only one HLS container has codecs', () => {
@@ -1299,37 +1418,33 @@ describe('deviceProfile', () => {
         ).toBe('vp9,h264');
         expect(videoHlsProfiles(standardAudio)[0]?.VideoCodec).toBe('h264');
 
-        const tv30Fps = buildMockProfile({
-            hdr: true,
-            hevc: true,
-            maxFramerate: 30,
-            maxHeight: 2160,
-            maxWidth: 3840
-        });
-        const framerateConditions = tv30Fps.CodecProfiles.filter(
-            (entry) => entry.Type === 'Video'
-        ).flatMap((entry) =>
-            entry.Conditions.filter((c) => c.Property === 'VideoFramerate')
-        );
+        for (const maxFramerate of [30, 60]) {
+            const tv = buildMockProfile({
+                hdr: true,
+                hevc: true,
+                maxFramerate,
+                maxHeight: 2160,
+                maxWidth: 3840
+            });
+            const limits = tv.CodecProfiles.filter(
+                (entry) =>
+                    entry.Type === 'Video' &&
+                    entry.Conditions.some(
+                        (condition) => condition.Property === 'Width'
+                    )
+            );
 
-        expect(framerateConditions.length).toBeGreaterThan(0);
-        expect(
-            framerateConditions.every(
-                (c) => c.Condition === 'LessThanEqual' && c.Value === '30'
-            )
-        ).toBe(true);
+            expect(limits.length).toBeGreaterThan(0);
 
-        const tv60Fps = buildMockProfile({
-            hdr: true,
-            hevc: true,
-            maxFramerate: 60
-        });
-
-        expect(
-            tv60Fps.CodecProfiles.some((entry) =>
-                entry.Conditions.some((c) => c.Property === 'VideoFramerate')
-            )
-        ).toBe(false);
+            for (const entry of limits) {
+                expect(entry.Conditions).toContainEqual({
+                    Condition: 'LessThanEqual',
+                    IsRequired: false,
+                    Property: 'VideoFramerate',
+                    Value: String(maxFramerate)
+                });
+            }
+        }
 
         const flagshipCaps = probeMockCapabilities({
             av1: true,
@@ -1354,7 +1469,9 @@ describe('deviceProfile', () => {
         expect(noDvEffective.hdrSupported).toBe(true);
         expect(noDvEffective.dpadInputSupported).toBe(true);
         expect(noDvEffective.sleepTimerOverlaySupported).toBe(true);
-        expect(noDvEffective.maxFramerate).toBe(60);
+        expect(noDvEffective.videoCodecs[0]?.profiles[0]?.maxFramerate).toBe(
+            60
+        );
 
         const noDvHevcMain10 = noDvEffective.videoCodecs
             .find((c) => c.codec === 'hevc')
@@ -1379,9 +1496,11 @@ describe('deviceProfile', () => {
                 videoCodecs: Object.freeze([
                     Object.freeze({
                         codec: 'hevc' as const,
+                        container: 'mp4' as const,
                         profiles: Object.freeze([
                             Object.freeze({
                                 maxBitDepth: 10,
+                                maxFramerate: 60,
                                 maxLevel: 150,
                                 maxResolution: Object.freeze({
                                     height: 2160,
@@ -1550,9 +1669,11 @@ describe('deviceProfile', () => {
             videoCodecs: Object.freeze([
                 Object.freeze({
                     codec: 'hevc' as const,
+                    container: 'mp4' as const,
                     profiles: Object.freeze([
                         Object.freeze({
                             maxBitDepth: 10,
+                            maxFramerate: 60,
                             maxLevel: 180,
                             maxResolution: Object.freeze({
                                 height: 4320,

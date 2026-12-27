@@ -19,6 +19,7 @@ import {
     buildProgressPair,
     createClearedPlaybackFields,
     createOsdToast,
+    isPlaybackPending,
     isVideoItem,
     maybeCloseLiveStreamEffect,
     OSD_STATUS_TOAST_DURATION_MS,
@@ -35,6 +36,7 @@ import {
     executeSegmentSkip
 } from './playbackLifecycle';
 import { handlePlayerPlaying } from './playerLifecycleEvents';
+import { matchingPrefetch } from './prefetch';
 
 export type PlayerProgressEvent = Extract<
     ReceiverEvent,
@@ -315,10 +317,11 @@ function maybeAppendNextItemPrefetch(
     if (
         nextId !== undefined &&
         nextId.length > 0 &&
-        state.prefetchedNext?.itemId !== nextId
+        matchingPrefetch(state, nextId) === null
     ) {
         effects.push({
             item: nextItem.item,
+            revision: state.prefetchRevision,
             type: 'PrefetchNextItem'
         });
     }
@@ -382,7 +385,11 @@ function handlePlayerTimeUpdate(
     event: Extract<PlayerProgressEvent, { readonly type: 'PlayerTimeUpdate' }>,
     nowMs: number
 ): ReduceResult {
-    if (state.session.isChangingStream || state.session.itemId === null) {
+    if (
+        isPlaybackPending(state) ||
+        state.session.isChangingStream ||
+        state.session.itemId === null
+    ) {
         return transition(state);
     }
 
@@ -480,7 +487,6 @@ function isIgnoredMediaFinished(
     }
 
     if (
-        state.phase === 'resolving' ||
         state.phase === 'loading' ||
         (state.phase === 'buffering' && !state.hasRenderedFirstFrame)
     ) {
@@ -519,13 +525,9 @@ function advanceEndOfStreamQueue(
         state.cinemaIntroFeatureTitle,
         step.queue
     );
-    const prefetched = state.prefetchedNext;
+    const prefetched = matchingPrefetch(state, step.item.Id);
 
-    if (
-        step.item.Id !== undefined &&
-        step.item.Id.length > 0 &&
-        prefetched?.itemId === step.item.Id
-    ) {
+    if (prefetched !== null) {
         return commitPlaybackLoad(
             {
                 ...withBreadcrumb,
@@ -718,6 +720,10 @@ function handleMediaFinished(
     event: Extract<PlayerProgressEvent, { readonly type: 'MediaFinished' }>,
     nowMs: number
 ): ReduceResult {
+    if (isPlaybackPending(state)) {
+        return transition(state);
+    }
+
     if (state.session.isChangingStream) {
         return transition({
             ...state,

@@ -24,7 +24,8 @@ import {
     createBitrateResolver,
     isAbortError,
     raceWithAbort,
-    resolvePlaybackForItem
+    resolvePlaybackForItem,
+    type PlaybackResolutionParams
 } from '../playbackResolver';
 
 const AUTH = Object.freeze({
@@ -83,6 +84,34 @@ function createMockClient(
         openLiveStream: vi.fn(() => Promise.resolve({})),
         ...overrides
     });
+}
+
+/**
+ * Build a playback request with a preferred source and fixed bitrate for source selection tests.
+ * @param client - Mock server with the PlaybackInfo and LiveStream responses under test.
+ * @param mediaSourceId - Preferred source identifier.
+ * @returns Immediately resolvable request without an extra item lookup or network probe.
+ */
+function sourceRequest(
+    client: JellyfinClient,
+    mediaSourceId: string
+): PlaybackResolutionParams {
+    return {
+        bitrateResolver: createBitrateResolver(
+            () => 40_000_000,
+            () => 10_000
+        ),
+        capabilities: CAPS,
+        client,
+        generation: 1,
+        getCurrentTimeSec: () => 0,
+        isCurrentGeneration: () => true,
+        item: MOVIE,
+        maxBitrateOverride: 20_000_000,
+        options: { items: [], mediaSourceId },
+        signal: new AbortController().signal,
+        skipItemLookup: true
+    };
 }
 
 describe('isAbortError', () => {
@@ -755,6 +784,114 @@ describe('resolvePlaybackForItem', () => {
             isConnectionError: true,
             type: 'PlaybackResolutionFailed'
         });
+    });
+
+    test('rejects blank transcode URLs before load, preserves photos, and resolves an alternate HLS source', async () => {
+        const blank = {
+            Id: 'blank',
+            SupportsTranscoding: true,
+            TranscodingUrl: ' \t '
+        };
+        let info: PlaybackInfoResponse = {
+            MediaSources: [blank],
+            PlaySessionId: 'ps-blank'
+        };
+        const client = createMockClient({
+            getPlaybackInfo: vi.fn(() => Promise.resolve(info))
+        });
+        const params = sourceRequest(client, blank.Id);
+
+        expect(await resolvePlaybackForItem(params)).toStrictEqual({
+            errorCode: 'NoCompatibleStream',
+            generation: 1,
+            isConnectionError: false,
+            type: 'PlaybackResolutionFailed'
+        });
+        expect(
+            await resolvePlaybackForItem({
+                ...params,
+                item: { Id: 'photo-1', Type: 'Photo' }
+            })
+        ).toMatchObject({
+            loadSpec: {
+                contentId:
+                    'https://jf.example/Items/photo-1/Download?ApiKey=tok-1',
+                contentType: 'image/jpeg'
+            },
+            type: 'PlaybackReady'
+        });
+
+        const alternate = {
+            Id: 'valid',
+            SupportsTranscoding: true,
+            TranscodingSubProtocol: 'hls',
+            TranscodingUrl: '/main.m3u8?SegmentContainer=mp4'
+        };
+
+        info = { ...info, MediaSources: [blank, alternate] };
+        expect(await resolvePlaybackForItem(params)).toMatchObject({
+            loadSpec: {
+                contentId: 'https://jf.example/main.m3u8?SegmentContainer=mp4',
+                hlsSegmentFormat: 'FMP4'
+            },
+            mediaSource: { Id: 'valid' },
+            type: 'PlaybackReady'
+        });
+    });
+
+    test('validates a live URL after opening, releases unusable handles and tries an already playable alternate', async () => {
+        const source = {
+            Id: 'tuner',
+            RequiresOpening: true,
+            SupportsTranscoding: true
+        };
+        const closeLiveStream = vi.fn(() => Promise.resolve());
+        let opened: LiveStreamResponse = {
+            MediaSource: { LiveStreamId: 'good', TranscodingUrl: '/live.mp4' }
+        };
+        let info: PlaybackInfoResponse = {
+            MediaSources: [source],
+            PlaySessionId: 'ps-tuner'
+        };
+        const openLiveStream = vi.fn(() => Promise.resolve(opened));
+        const client = createMockClient({
+            closeLiveStream,
+            getPlaybackInfo: vi.fn(() => Promise.resolve(info)),
+            openLiveStream
+        });
+        const params = sourceRequest(client, source.Id);
+
+        expect(await resolvePlaybackForItem(params)).toMatchObject({
+            loadSpec: { contentId: 'https://jf.example/live.mp4' },
+            type: 'PlaybackReady'
+        });
+        expect(closeLiveStream).not.toHaveBeenCalled();
+
+        opened = {
+            MediaSource: { LiveStreamId: 'unusable', TranscodingUrl: '  ' }
+        };
+        expect(await resolvePlaybackForItem(params)).toMatchObject({
+            errorCode: 'NoCompatibleStream',
+            isConnectionError: false,
+            type: 'PlaybackResolutionFailed'
+        });
+        expect(closeLiveStream).toHaveBeenCalledWith('unusable');
+
+        opened = {};
+        info = {
+            ...info,
+            MediaSources: [
+                source,
+                { Id: 'alternate', SupportsDirectStream: true }
+            ]
+        };
+        expect(await resolvePlaybackForItem(params)).toMatchObject({
+            loadSpec: { customData: { playMethod: 'DirectStream' } },
+            mediaSource: { Id: 'alternate' },
+            type: 'PlaybackReady'
+        });
+        expect(openLiveStream).toHaveBeenCalledTimes(3);
+        expect(closeLiveStream).toHaveBeenCalledTimes(1);
     });
 
     test('forwards audioStreamIndex and subtitleStreamIndex to openLiveStream and handles both returned and omitted MediaSource', async () => {

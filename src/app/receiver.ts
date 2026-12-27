@@ -5,12 +5,14 @@ import {
 import type { CastDeviceUiCapabilities, CastRuntimePort } from '../cast/types';
 import type { BreadcrumbStorage } from '../domain/breadcrumbs';
 import { getStreamByIndex, ticksToSeconds } from '../domain/mediaSource';
-import type { AmbientFeedSource } from '../domain/preferences';
 import {
-    mergeCapabilityOverrides,
-    type CapabilityOverrides
-} from '../domain/recovery';
+    resolveBitrateCap,
+    resolvePlaybackOverrides
+} from '../domain/playbackPlan';
+import type { AmbientFeedSource } from '../domain/preferences';
+import type { CapabilityOverrides } from '../domain/recovery';
 import { reduceReceiver } from '../domain/reducer';
+import { buildResumeTeardownEffects } from '../domain/reducer/sessionCommands';
 import { computePositionTicks } from '../domain/reporting';
 import { areAuthContextsEqual } from '../domain/serverUrl';
 import {
@@ -383,7 +385,8 @@ export class ReceiverController {
             dispatch: this.dispatch,
             getCapabilities: (): DeviceCapabilitiesSnapshot =>
                 this.capabilities,
-            getCapabilityOverrides: this.getEffectiveCapabilityOverrides,
+            getCapabilityOverrides: (): CapabilityOverrides =>
+                resolvePlaybackOverrides(this.state.preferences),
             getClient: this.ensureApiClient,
             getCurrentTimeSec: (): number =>
                 this.deps.castRuntime.getCurrentTimeSec(),
@@ -496,30 +499,21 @@ export class ReceiverController {
      * @returns Frozen effective CapabilityOverrides.
      */
     private readonly getEffectiveCapabilityOverrides =
-        (): CapabilityOverrides => {
-            const prefs = this.state.preferences;
-
-            return mergeCapabilityOverrides(this.state.recovery.overrides, {
-                disableDolbyVision: prefs.disableDolbyVision,
-                disableHevc: prefs.disableHevc,
-                enableAssSubtitles:
-                    prefs.enableClientSubtitles && prefs.enableAssSubtitles,
-                enableClientSubtitles: prefs.enableClientSubtitles,
-                enableHdr: prefs.enableHdr,
-                enablePgsSubtitles:
-                    prefs.enableClientSubtitles && prefs.enablePgsSubtitles,
-                enableSurroundSound: prefs.enableSurroundSound,
-                forceStereoDownmix: prefs.forceStereoDownmix,
-                maxResolutionCap: prefs.maxResolutionCap
-            });
-        };
+        (): CapabilityOverrides =>
+            resolvePlaybackOverrides(
+                this.state.preferences,
+                this.state.recovery.overrides
+            );
 
     /**
-     * Resolve effective max bitrate override, prioritizing sender override over user DisplayPreferences cap.
+     * Resolve the tightest active sender or saved bitrate ceiling.
      * @returns Bitrate cap in bits per second, or null when uncapped.
      */
     private readonly getEffectiveMaxBitrateOverride = (): number | null =>
-        this.state.maxBitrateOverride ?? this.state.preferences.maxBitrateCap;
+        resolveBitrateCap(
+            this.state.maxBitrateOverride,
+            this.state.preferences.maxBitrateCap
+        );
 
     /**
      * Forward Cast device UI input capabilities to the DOM renderer when supported.
@@ -578,7 +572,27 @@ export class ReceiverController {
         const currentNowMs = this.nowMs();
         const result = this.reduce(prevState, event, currentNowMs);
 
+        if (
+            prevState.auth !== null &&
+            prevState.auth.serverAddress !== result.state.auth?.serverAddress
+        ) {
+            this.wsRouter.clearSyncPlayTimer();
+            this.effectExecutor.cancelActiveLoad();
+            this.effectExecutor.cancelQueueResolutions();
+            this.effectExecutor.cancelPhotoPrefetch();
+            this.mediaEnricher.cancelPlaybackEnrichments();
+
+            for (const effect of buildResumeTeardownEffects(prevState)) {
+                this.effectExecutor.execute(effect);
+            }
+        }
+
         this.state = result.state;
+
+        if (prevState.prefetchRevision !== this.state.prefetchRevision) {
+            this.mediaEnricher.cancelPrefetch();
+        }
+
         this.syncPreRenderTimers(prevState, event);
         this.samplePlaybackTelemetry(event, currentNowMs);
 

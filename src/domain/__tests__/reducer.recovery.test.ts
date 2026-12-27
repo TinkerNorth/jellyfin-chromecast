@@ -8,6 +8,7 @@ import {
     AUTH,
     CANCEL_ERROR_TIMERS,
     CANCEL_PLAYBACK_TIMERS,
+    completeReload,
     DIRECT_SOURCE,
     MOVIE_A,
     MOVIE_B,
@@ -492,7 +493,7 @@ describe('reduceReceiver FSM — error recovery, stalls & network retries', () =
         expect(secondStall.state.recovery.overrides.disableHdr).toBe(false);
 
         const hdrFallback = reduceReceiver(
-            secondStall.state,
+            completeReload(secondStall.state, flagshipSource),
             {
                 currentMediaTimeSec: 43,
                 detailedErrorCode: '905',
@@ -505,7 +506,7 @@ describe('reduceReceiver FSM — error recovery, stalls & network retries', () =
         expect(hdrFallback.state.recovery.overrides.disableHdr).toBe(true);
 
         const hevcFallback = reduceReceiver(
-            hdrFallback.state,
+            completeReload(hdrFallback.state, flagshipSource),
             {
                 currentMediaTimeSec: 43,
                 detailedErrorCode: '905',
@@ -519,7 +520,7 @@ describe('reduceReceiver FSM — error recovery, stalls & network retries', () =
         expect(hevcFallback.state.recovery.overrides.disableAv1).toBe(true);
 
         const forceTx = reduceReceiver(
-            hevcFallback.state,
+            completeReload(hevcFallback.state, flagshipSource),
             {
                 currentMediaTimeSec: 43,
                 detailedErrorCode: '905',
@@ -537,7 +538,7 @@ describe('reduceReceiver FSM — error recovery, stalls & network retries', () =
         });
 
         const exhausted = reduceReceiver(
-            forceTx.state,
+            completeReload(forceTx.state, flagshipSource),
             {
                 currentMediaTimeSec: 43,
                 detailedErrorCode: '905',
@@ -954,7 +955,6 @@ describe('reduceReceiver FSM — error recovery, stalls & network retries', () =
             { profile: 'balanced', type: 'ApplyBufferProfile' },
             { auth: AUTH, type: 'ConnectWebSocket' },
             {
-                serverKey: 'https://jellyfin.example|token-1',
                 type: 'ReportCapabilities'
             },
             {
@@ -999,7 +999,6 @@ describe('reduceReceiver FSM — error recovery, stalls & network retries', () =
             { profile: 'balanced', type: 'ApplyBufferProfile' },
             { auth: AUTH, type: 'ConnectWebSocket' },
             {
-                serverKey: 'https://jellyfin.example|token-1',
                 type: 'ReportCapabilities'
             },
             {

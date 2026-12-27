@@ -2,6 +2,7 @@ import type { DeviceCapabilitiesSnapshot } from '../cast/capabilityProbe';
 import type { CastRuntimePort } from '../cast/types';
 import { buildDeviceProfile } from '../domain/deviceProfile';
 import { isRecord, readNonEmptyString } from '../domain/guards';
+import { resolvePlaybackOverrides } from '../domain/playbackPlan';
 import type { CapabilityOverrides } from '../domain/recovery';
 import { areAuthContextsEqual } from '../domain/serverUrl';
 import type {
@@ -296,7 +297,11 @@ export class AsyncEffectRunners {
                 type: 'PlayItemsResolved'
             });
         } catch (error) {
-            if (!isAbortError(error) && !this.deps.isDisposed()) {
+            if (
+                !isAbortError(error) &&
+                !signal.aborted &&
+                !this.deps.isDisposed()
+            ) {
                 this.deps.dispatch({
                     ...classifyFetchFailure(error, 'ShuffleFailed', false),
                     generation: effect.generation,
@@ -337,7 +342,11 @@ export class AsyncEffectRunners {
                 type: 'PlayItemsResolved'
             });
         } catch (error) {
-            if (!isAbortError(error) && !this.deps.isDisposed()) {
+            if (
+                !isAbortError(error) &&
+                !signal.aborted &&
+                !this.deps.isDisposed()
+            ) {
                 this.deps.dispatch({
                     ...classifyFetchFailure(error, 'InstantMixFailed', false),
                     generation: effect.generation,
@@ -550,7 +559,7 @@ export class AsyncEffectRunners {
             const deviceProfile = buildDeviceProfile(
                 this.deps.getCapabilities(),
                 bitrate,
-                this.deps.getEffectiveCapabilityOverrides()
+                resolvePlaybackOverrides(this.deps.getState().preferences)
             );
 
             try {

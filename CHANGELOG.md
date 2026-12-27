@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.0] - 2026-12-27
+
+### Added
+
+- A disposable Jellyfin playback test now checks the negotiated stream, HLS playlist and decoded video in CI and before release.
+
+### Changed
+
+- The lower of the sender and saved bitrate limits now applies. Automatic measurement remains available when neither supplies a limit.
+- Video limits follow the probed container, codec, profile and resolution. A 4K30 limit can coexist with 1080p60 on the same receiver.
+
+### Fixed
+
+- A temporary codec downgrade stays with its movie. Next Track, Play Now and autoplay can use 4K HEVC again when supported.
+- Changing playback settings discards outdated prefetches. A TV identified after connection picks up its own settings, and switching senders or servers releases stale constraints.
+- A server switch releases the previous stream and prevents delayed results from starting on the new connection. Invalid transcode URLs are skipped, and partial HLS responses use the segment format specified in the stream URL.
+- Network retries retain the pending source, tracks, position and fallback. Late decoder errors cannot replace a newer selection.
+
 ## [4.7.1] - 2026-12-27
 
 ### Fixed

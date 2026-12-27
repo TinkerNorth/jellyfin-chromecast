@@ -612,10 +612,9 @@ function handleLegacyCustomMessage(
         return;
     }
 
-    const fallbackId =
-        deps.castRuntime.getPrimarySenderId() ??
-        messageEvent.senderId ??
-        String(deps.nowMs());
+    const primaryId = deps.castRuntime.getPrimarySenderId();
+    const senderId = messageEvent.senderId ?? primaryId;
+    const fallbackId = primaryId ?? senderId ?? String(deps.nowMs());
     const translated = translateLegacyMessage(
         parsed,
         fallbackId,
@@ -633,7 +632,16 @@ function handleLegacyCustomMessage(
     }
 
     for (const event of translated.events) {
-        if (event.type === 'SetAudioStreamIndexRequested') {
+        if (event.type === 'Authenticate') {
+            deps.dispatch(
+                Object.freeze({
+                    ...event,
+                    receiverNameMissing:
+                        (parsed.receiverName?.trim() ?? '') === '',
+                    senderId
+                })
+            );
+        } else if (event.type === 'SetAudioStreamIndexRequested') {
             const state = deps.getState();
             const audioStream = getStreamByIndex(
                 state.session.mediaSource?.MediaStreams ?? [],

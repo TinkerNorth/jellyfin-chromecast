@@ -166,6 +166,7 @@ describe('reduceReceiver FSM — queue, seek, chapters, segments & trickplay', (
         expect(inOutro.state.upNextCountdownSec).toBe(40);
         expect(inOutro.effects).toContainEqual({
             item: ep2,
+            revision: inOutro.state.prefetchRevision,
             type: 'PrefetchNextItem'
         });
 
@@ -189,7 +190,8 @@ describe('reduceReceiver FSM — queue, seek, chapters, segments & trickplay', (
                     item: ep2,
                     itemId: 'ep-2',
                     loadSpec: ep2LoadSpec,
-                    mediaSource: epSource
+                    mediaSource: epSource,
+                    revision: inOutro.state.prefetchRevision
                 },
                 type: 'NextItemPrefetched'
             },
@@ -264,6 +266,7 @@ describe('reduceReceiver FSM — queue, seek, chapters, segments & trickplay', (
         expect(last30sNoOutro.state.upNextCountdownSec).toBe(20);
         expect(last30sNoOutro.effects).toContainEqual({
             item: ep2,
+            revision: last30sNoOutro.state.prefetchRevision,
             type: 'PrefetchNextItem'
         });
 
@@ -1214,6 +1217,7 @@ describe('reduceReceiver FSM — queue, seek, chapters, segments & trickplay', (
         expect(audioTailTick.state.upNextCountdownSec).toBeNull();
         expect(audioTailTick.effects).toContainEqual({
             item: song2,
+            revision: audioPlaying.prefetchRevision,
             type: 'PrefetchNextItem'
         });
 
@@ -1665,7 +1669,8 @@ describe('reduceReceiver FSM — queue, seek, chapters, segments & trickplay', (
                     item: ep2,
                     itemId: 'ep-outro-2',
                     loadSpec: ep2PrefetchSpec,
-                    mediaSource: epSource
+                    mediaSource: epSource,
+                    revision: autoSkipDe.state.prefetchRevision
                 },
                 type: 'NextItemPrefetched'
             },

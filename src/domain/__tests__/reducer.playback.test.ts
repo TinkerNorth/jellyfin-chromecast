@@ -8,6 +8,7 @@ import {
     AUTH,
     CANCEL_ERROR_TIMERS,
     CANCEL_PLAYBACK_TIMERS,
+    completeReload,
     DIRECT_SOURCE,
     MOVIE_A,
     MOVIE_B,
@@ -967,7 +968,6 @@ describe('reduceReceiver FSM — playback lifecycle & stream switching', () => {
         expect(authZeroBitrate.state.maxBitrateOverride).toBe(15_000_000);
         expect(authZeroBitrate.effects).toStrictEqual([
             {
-                serverKey: 'https://jellyfin.example|token-2',
                 type: 'ReportCapabilities'
             },
             {
@@ -1017,7 +1017,10 @@ describe('reduceReceiver FSM — playback lifecycle & stream switching', () => {
         });
 
         const directFallbackFailed = reduceReceiver(
-            fallbackFromDirectWithMeta.state,
+            completeReload(fallbackFromDirectWithMeta.state, {
+                ...DIRECT_SOURCE,
+                LiveStreamId: 'live-dp'
+            }),
             {
                 currentMediaTimeSec: 12,
                 recoverable: false,

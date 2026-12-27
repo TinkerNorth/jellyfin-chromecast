@@ -1,3 +1,4 @@
+import { getNextQueueItem } from '../queue';
 import type { ReceiverEvent, ReceiverState } from '../state';
 import { type ReduceResult, transition } from './helpers';
 
@@ -105,6 +106,14 @@ function handleNextItemPrefetched(
     state: ReceiverState,
     event: Extract<EnrichmentEvent, { readonly type: 'NextItemPrefetched' }>
 ): ReduceResult {
+    if (
+        event.prefetched.revision !== state.prefetchRevision ||
+        event.prefetched.itemId !==
+            getNextQueueItem(state.queue, state.repeatMode)?.item.Id
+    ) {
+        return transition(state);
+    }
+
     return transition({
         ...state,
         prefetchedNext: event.prefetched

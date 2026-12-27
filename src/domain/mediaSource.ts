@@ -1,4 +1,4 @@
-import { readOwnProperty } from './guards';
+import { readOwnProperty, readTrimmedString } from './guards';
 import type {
     JellyfinItem,
     MediaSourceInfo,
@@ -7,6 +7,7 @@ import type {
 } from './jellyfinTypes';
 import { buildImageUrl, buildServerUrl } from './serverUrl';
 import { classifyClientSubtitleFormat } from './subtitles';
+import { parseTranscodingQuery } from './transcodingQuery';
 
 export const TICKS_PER_SECOND = 10_000_000;
 
@@ -118,16 +119,41 @@ export function normalizeMediaSource(source: MediaSourceInfo): MediaSourceInfo {
 }
 
 /**
+ * Direct streams and photos get receiver-built URLs. Transcodes require a path from Jellyfin.
+ * @param source - Normalized source, after opening the live stream when required.
+ * @param item - Optional item for identifying photo downloads.
+ * @returns True when the receiver can build a stream URL.
+ */
+export function hasStreamPath(
+    source: MediaSourceInfo,
+    item?: JellyfinItem
+): boolean {
+    return (
+        source.SupportsDirectPlay === true ||
+        source.SupportsDirectStream === true ||
+        isPhotoItem(item) ||
+        readTrimmedString(source.TranscodingUrl) !== undefined
+    );
+}
+
+/**
  * Choose the optimal playable MediaSourceInfo (preferredMediaSourceId if playable, else DirectPlay > DirectStream > Transcode).
  * @param versions - Candidate MediaSourceInfo list from Jellyfin PlaybackInfo.
  * @param preferredMediaSourceId - Optional preferred MediaSourceId to honor first when playable.
+ * @param item - Optional item for identifying photo downloads.
  * @returns Normalized chosen MediaSourceInfo, or null if none can play.
  */
 export function selectOptimalMediaSource(
     versions: readonly MediaSourceInfo[],
-    preferredMediaSourceId?: string | null
+    preferredMediaSourceId?: string | null,
+    item?: JellyfinItem
 ): MediaSourceInfo | null {
-    const normalized = versions.map(normalizeMediaSource);
+    const normalized = versions
+        .map(normalizeMediaSource)
+        .filter(
+            (source) =>
+                source.RequiresOpening === true || hasStreamPath(source, item)
+        );
 
     if (
         preferredMediaSourceId !== null &&
@@ -176,9 +202,11 @@ export function resolveHlsSegmentFormat(
         return null;
     }
 
-    return mediaSource.TranscodingContainer?.toLowerCase() === 'mp4'
-        ? 'FMP4'
-        : 'TS';
+    const container =
+        readTrimmedString(mediaSource.TranscodingContainer) ??
+        parseTranscodingQuery(mediaSource.TranscodingUrl).segmentContainer;
+
+    return container?.toLowerCase() === 'mp4' ? 'FMP4' : 'TS';
 }
 
 /**
@@ -584,7 +612,7 @@ function buildTranscodeStreamInfo(
     serverAddress: string
 ): StreamInfo {
     const hls = isHlsMediaSource(mediaSource);
-    const transcodingUrl = mediaSource.TranscodingUrl ?? '';
+    const transcodingUrl = readTrimmedString(mediaSource.TranscodingUrl) ?? '';
     const container = mediaSource.TranscodingContainer ?? 'mp4';
 
     return Object.freeze({

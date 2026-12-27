@@ -6,13 +6,13 @@ import type {
     ProbedVideoProfile,
     RawDeviceCapabilities,
     Resolution,
-    VideoCodec
+    VideoCodec,
+    VideoContainer
 } from '../domain/capabilities';
 import type { VideoRangeType } from '../domain/jellyfinTypes';
 import {
     AV1_DOVI_TIERS,
     CODEC_LEVELS,
-    CODEC_MIME_TYPE,
     CODEC_PROFILE_ORDER,
     fitsLumaSampleCap,
     formatCodecString,
@@ -40,13 +40,13 @@ export {
     getMinimumBitDepth
 };
 
-const ALL_VIDEO_CODECS: readonly VideoCodec[] = Object.freeze([
-    'h264',
-    'hevc',
-    'vp8',
-    'vp9',
-    'av1'
-]);
+type ContainerProbe = (
+    codec: string,
+    width?: number,
+    height?: number,
+    framerate?: number
+) => boolean;
+
 const MP4_VIDEO_CODEC_ORDER: readonly VideoCodec[] = Object.freeze([
     'av1',
     'hevc',
@@ -85,55 +85,49 @@ interface ProbedAudioCapabilities {
 
 /**
  * Probe the highest supported level for a codec and profile.
- * @param canDisplayType - Cast media support predicate.
+ * @param supports - Cast predicate bound to this container.
  * @param codec - Video codec.
  * @param profile - Codec profile name.
  * @returns Highest supported level, or 0 if none apply.
  */
 function probeMaxLevel(
-    canDisplayType: CanDisplayTypeFn,
+    supports: ContainerProbe,
     codec: VideoCodec,
     profile: string
 ): number {
-    const mimeType = CODEC_MIME_TYPE[codec];
-    let highest = 0;
+    const levels = CODEC_LEVELS[codec];
+    let lower = 0;
+    let upper = levels.length;
 
-    for (const level of CODEC_LEVELS[codec]) {
-        const codecString = formatCodecString(codec, profile, level);
+    while (lower < upper) {
+        const mid = Math.floor((lower + upper) / 2);
 
-        if (!canDisplayType(mimeType, codecString)) {
-            break;
+        if (supports(formatCodecString(codec, profile, levels[mid]))) {
+            lower = mid + 1;
+        } else {
+            upper = mid;
         }
-
-        highest = level;
     }
 
-    return highest;
+    return levels[lower - 1] ?? 0;
 }
 
 /**
  * Probe the highest supported bit depth for a codec, profile, and level.
- * @param canDisplayType - Cast media support predicate.
+ * @param supports - Cast predicate bound to this container.
  * @param codec - Video codec.
  * @param profile - Codec profile name.
  * @param level - Codec level.
  * @returns Highest supported bit depth, or 0 if unsupported.
  */
 function probeMaxBitDepth(
-    canDisplayType: CanDisplayTypeFn,
+    supports: ContainerProbe,
     codec: VideoCodec,
     profile: string,
     level: number
 ): number {
-    const mimeType = CODEC_MIME_TYPE[codec];
-
     for (const bitDepth of getCandidateBitDepths(codec, profile)) {
-        if (
-            canDisplayType(
-                mimeType,
-                formatCodecString(codec, profile, level, bitDepth)
-            )
-        ) {
+        if (supports(formatCodecString(codec, profile, level, bitDepth))) {
             return bitDepth;
         }
     }
@@ -163,7 +157,7 @@ function buildAspectCandidates(base: Resolution): readonly Resolution[] {
 
 /**
  * Probe the maximum supported 16:9 or cinema/portrait aspect resolution.
- * @param canDisplayType - Cast media support predicate.
+ * @param supports - Cast predicate bound to this container.
  * @param codec - Video codec.
  * @param profile - Codec profile name.
  * @param level - Codec level.
@@ -171,51 +165,54 @@ function buildAspectCandidates(base: Resolution): readonly Resolution[] {
  * @returns Frozen maximum Resolution supported by the device.
  */
 function probeMaxResolution(
-    canDisplayType: CanDisplayTypeFn,
+    supports: ContainerProbe,
     codec: VideoCodec,
     profile: string,
     level: number,
     bitDepth: number
 ): Resolution {
-    const mimeType = CODEC_MIME_TYPE[codec];
     const codecString = formatCodecString(codec, profile, level, bitDepth);
     const maxLumaSamples = getMaxLumaSamplesForCodecLevel(codec, level);
-    let maxRes: Resolution = { height: 0, width: 0 };
-    let candidate: Resolution = { height: 0, width: 0 };
+    const supportsWidth = (width: number): boolean => {
+        const height = (width * 9) / 16;
 
-    while (candidate.width < 30720) {
-        const stepWidth =
-            candidate.height >= 2160
-                ? 1280
-                : candidate.height >= 1080
-                  ? 640
-                  : 320;
-        const stepHeight =
-            candidate.height >= 2160
-                ? 720
-                : candidate.height >= 1080
-                  ? 360
-                  : 180;
+        return (
+            fitsLumaSampleCap({ height, width }, codec, maxLumaSamples) &&
+            supports(codecString, width, height)
+        );
+    };
 
-        candidate = {
-            height: candidate.height + stepHeight,
-            width: candidate.width + stepWidth
-        };
+    // Search each band at the original 320/640/1280 pixel granularity.
+    // Only enter the next band after confirming its lower boundary.
+    let maxWidth = 0;
 
-        if (
-            !fitsLumaSampleCap(candidate, codec, maxLumaSamples) ||
-            !canDisplayType(
-                mimeType,
-                codecString,
-                candidate.width,
-                candidate.height
-            )
-        ) {
-            break;
+    for (const [step, limit] of [
+        [320, 1920],
+        [640, 3840],
+        [1280, 5120],
+        [1280, 30720]
+    ] as const) {
+        let low = maxWidth / step;
+        let high = limit / step;
+
+        while (low < high) {
+            const mid = Math.ceil((low + high) / 2);
+
+            if (supportsWidth(mid * step)) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
         }
 
-        maxRes = candidate;
+        maxWidth = low * step;
+
+        if (maxWidth < limit) {
+            break;
+        }
     }
+
+    const maxRes: Resolution = { height: (maxWidth * 9) / 16, width: maxWidth };
 
     if (maxRes.width === 0) {
         return Object.freeze(maxRes);
@@ -224,7 +221,7 @@ function probeMaxResolution(
     for (const aspect of buildAspectCandidates(maxRes)) {
         if (
             fitsLumaSampleCap(aspect, codec, maxLumaSamples) &&
-            canDisplayType(mimeType, codecString, aspect.width, aspect.height)
+            supports(codecString, aspect.width, aspect.height)
         ) {
             return Object.freeze(aspect);
         }
@@ -236,7 +233,7 @@ function probeMaxResolution(
 /**
  * Probe HDR and Dolby Vision ranges for HEVC profiles.
  * @param ranges - Target set to populate.
- * @param canDisplayType - Cast media support predicate.
+ * @param supports - Cast predicate bound to this container.
  * @param hdrSupported - Whether display reports HDR support.
  * @param allowDolbyVision - Whether Dolby Vision should be probed.
  * @param normalizedProfile - Lowercase HEVC profile name.
@@ -244,7 +241,7 @@ function probeMaxResolution(
  */
 function probeHevcRanges(
     ranges: Set<VideoRangeType>,
-    canDisplayType: CanDisplayTypeFn,
+    supports: ContainerProbe,
     hdrSupported: boolean,
     allowDolbyVision: boolean,
     normalizedProfile: string,
@@ -253,8 +250,6 @@ function probeHevcRanges(
     if (normalizedProfile !== 'main 10') {
         return;
     }
-
-    const mimeType = CODEC_MIME_TYPE.hevc;
 
     if (hdrSupported) {
         ranges.add('HDR10');
@@ -268,11 +263,11 @@ function probeHevcRanges(
 
     const doviLevel = lookupDoviLevel(level, HEVC_DOVI_TIERS);
 
-    if (canDisplayType(mimeType, `dvhe.05.${doviLevel}`)) {
+    if (supports(`dvhe.05.${doviLevel}`)) {
         ranges.add('DOVI');
     }
 
-    if (canDisplayType(mimeType, `dvhe.08.${doviLevel}`)) {
+    if (supports(`dvhe.08.${doviLevel}`)) {
         ranges.add('DOVIWithSDR');
         ranges.add('DOVIWithHLG');
         ranges.add('DOVIWithHDR10');
@@ -282,7 +277,7 @@ function probeHevcRanges(
 /**
  * Probe HDR and Dolby Vision ranges for AV1 profiles.
  * @param ranges - Target set to populate.
- * @param canDisplayType - Cast media support predicate.
+ * @param supports - Cast predicate bound to this container.
  * @param hdrSupported - Whether display reports HDR support.
  * @param allowDolbyVision - Whether Dolby Vision should be probed.
  * @param tenBitCodec - 10-bit AV1 RFC 6381 codec prefix.
@@ -290,21 +285,19 @@ function probeHevcRanges(
  */
 function probeAv1Ranges(
     ranges: Set<VideoRangeType>,
-    canDisplayType: CanDisplayTypeFn,
+    supports: ContainerProbe,
     hdrSupported: boolean,
     allowDolbyVision: boolean,
     tenBitCodec: string,
     level: number
 ): void {
-    const mimeType = CODEC_MIME_TYPE.av1;
-
     if (hdrSupported) {
-        if (canDisplayType(mimeType, `${tenBitCodec}.110.09.16.09.0`)) {
+        if (supports(`${tenBitCodec}.110.09.16.09.0`)) {
             ranges.add('HDR10');
             ranges.add('HDR10Plus');
         }
 
-        if (canDisplayType(mimeType, `${tenBitCodec}.110.09.18.09.0`)) {
+        if (supports(`${tenBitCodec}.110.09.18.09.0`)) {
             ranges.add('HLG');
         }
     }
@@ -315,7 +308,7 @@ function probeAv1Ranges(
 
     const doviLevel = lookupDoviLevel(level, AV1_DOVI_TIERS);
 
-    if (canDisplayType(mimeType, `dav1.10.${doviLevel}`)) {
+    if (supports(`dav1.10.${doviLevel}`)) {
         ranges.add('DOVI');
         ranges.add('DOVIWithSDR');
         ranges.add('DOVIWithHLG');
@@ -325,7 +318,7 @@ function probeAv1Ranges(
 
 /**
  * Probe supported SDR, HDR, HLG, and Dolby Vision video ranges for a codec profile.
- * @param canDisplayType - Cast media support predicate.
+ * @param supports - Cast predicate bound to this container.
  * @param hdrSupported - Whether device + display report HDR support.
  * @param allowDolbyVision - Whether Dolby Vision ranges should be probed.
  * @param codec - Video codec.
@@ -334,7 +327,7 @@ function probeAv1Ranges(
  * @returns Frozen ordered list of supported VideoRangeType values.
  */
 function probeVideoRanges(
-    canDisplayType: CanDisplayTypeFn,
+    supports: ContainerProbe,
     hdrSupported: boolean,
     allowDolbyVision: boolean,
     codec: VideoCodec,
@@ -343,14 +336,13 @@ function probeVideoRanges(
 ): readonly VideoRangeType[] {
     const ranges = new Set<VideoRangeType>(['SDR']);
     const normalized = profile.toLowerCase();
-    const mimeType = CODEC_MIME_TYPE[codec];
     const tenBitCodec = formatCodecString(codec, normalized, level, 10);
 
     switch (codec) {
         case 'hevc':
             probeHevcRanges(
                 ranges,
-                canDisplayType,
+                supports,
                 hdrSupported,
                 allowDolbyVision,
                 normalized,
@@ -360,7 +352,7 @@ function probeVideoRanges(
         case 'av1':
             probeAv1Ranges(
                 ranges,
-                canDisplayType,
+                supports,
                 hdrSupported,
                 allowDolbyVision,
                 tenBitCodec,
@@ -368,10 +360,7 @@ function probeVideoRanges(
             );
             break;
         case 'vp9':
-            if (
-                hdrSupported &&
-                canDisplayType(mimeType, `${tenBitCodec}.01.09.16.09.01`)
-            ) {
+            if (hdrSupported && supports(`${tenBitCodec}.01.09.16.09.01`)) {
                 ranges.add('HDR10');
             }
 
@@ -380,7 +369,7 @@ function probeVideoRanges(
             if (normalized === 'high' && allowDolbyVision) {
                 const doviLevel = lookupDoviLevel(level, H264_DOVI_TIERS);
 
-                if (canDisplayType(mimeType, `dvav.09.${doviLevel}`)) {
+                if (supports(`dvav.09.${doviLevel}`)) {
                     ranges.add('DOVIWithSDR');
                 }
             }
@@ -419,76 +408,49 @@ function resolveDefaultMaxBitrate(
 }
 
 /**
- * Probe the maximum supported framerate (60 vs 30 fps) at the device's peak probed resolution.
- * @param canDisplayType - Cast media support predicate.
- * @param displaySupported - Whether video output is supported.
- * @param videoCodecs - Probed supported video codecs and profiles.
- * @returns 0 for audio-only devices, or 60 / 30 for video-capable devices.
+ * Probe the frame rate at this profile's peak and at smaller preference caps.
+ * A 60 fps peak already covers lower resolutions. Some CAF versions reject
+ * every explicit frame rate, so preserve the existing 30 fps baseline.
+ * @param supports - Cast predicate bound to this container.
+ * @param codecString - Probed codec, profile, level and depth.
+ * @param maxResolution - Maximum resolution validated without a frame rate.
+ * @returns Peak frame rate and lower tiers with a higher measured ceiling.
  */
-function probeMaxFramerate(
-    canDisplayType: CanDisplayTypeFn,
-    displaySupported: boolean,
-    videoCodecs: readonly ProbedVideoCodec[]
-): number {
-    if (!displaySupported) {
-        return 0;
+function probeFrameRates(
+    supports: ContainerProbe,
+    codecString: string,
+    maxResolution: Resolution
+): Pick<ProbedVideoProfile, 'maxFramerate' | 'fasterTier'> {
+    const { width, height } = maxResolution;
+
+    if (supports(codecString, width, height, 60)) {
+        return { maxFramerate: 60 };
     }
 
-    let maxPixels = 0;
+    for (const targetWidth of [3840, 1920]) {
+        const targetHeight = (targetWidth * 9) / 16;
 
-    for (const entry of videoCodecs) {
-        for (const profile of entry.profiles) {
-            const pixels =
-                profile.maxResolution.width * profile.maxResolution.height;
+        if (width <= targetWidth && height <= targetHeight) {
+            continue;
+        }
 
-            if (pixels > maxPixels) {
-                maxPixels = pixels;
-            }
+        const tier = Object.freeze({
+            height: Math.min(height, targetHeight),
+            width: Math.min(width, targetWidth)
+        });
+
+        if (supports(codecString, tier.width, tier.height, 60)) {
+            return {
+                fasterTier: Object.freeze({
+                    maxFramerate: 60,
+                    maxResolution: tier
+                }),
+                maxFramerate: 30
+            };
         }
     }
 
-    if (maxPixels === 0) {
-        return 30;
-    }
-
-    const peakTargets = videoCodecs.flatMap((entry) =>
-        entry.profiles
-            .filter(
-                (profile) =>
-                    profile.maxResolution.width *
-                        profile.maxResolution.height ===
-                    maxPixels
-            )
-            .map((profile) => ({
-                codecString: formatCodecString(
-                    entry.codec,
-                    profile.profile,
-                    profile.maxLevel,
-                    profile.maxBitDepth
-                ),
-                height: profile.maxResolution.height,
-                mimeType: CODEC_MIME_TYPE[entry.codec],
-                width: profile.maxResolution.width
-            }))
-    );
-
-    for (const fps of [60, 30]) {
-        if (
-            peakTargets.some((target) =>
-                canDisplayType(
-                    target.mimeType,
-                    target.codecString,
-                    target.width,
-                    target.height,
-                    fps
-                )
-            )
-        ) {
-            return fps;
-        }
-    }
-
-    return 30;
+    return { maxFramerate: 30 };
 }
 
 /**
@@ -552,33 +514,33 @@ function probeAudioCapabilities(
 
 /**
  * Probe all valid profiles for a single video codec, filtering out any profile with bit depth 0.
- * @param canDisplayType - Cast media support predicate.
+ * @param supports - Cast media support predicate.
+ * @param container - Video container being probed.
  * @param codec - Target video codec.
  * @param hdrSupported - Whether display reports HDR support.
  * @param allowDolbyVision - Whether Dolby Vision ranges should be probed.
  * @returns Frozen ProbedVideoCodec or null when no valid profiles are supported.
  */
 function probeSingleVideoCodec(
-    canDisplayType: CanDisplayTypeFn,
+    supports: ContainerProbe,
+    container: VideoContainer,
     codec: VideoCodec,
     hdrSupported: boolean,
     allowDolbyVision: boolean
 ): ProbedVideoCodec | null {
-    const mimeType = CODEC_MIME_TYPE[codec];
-
-    if (!canDisplayType(mimeType, formatCodecString(codec))) {
+    if (!supports(formatCodecString(codec))) {
         return null;
     }
 
     const supportedProfileNames = CODEC_PROFILE_ORDER[codec].filter((profile) =>
-        canDisplayType(mimeType, formatCodecString(codec, profile))
+        supports(formatCodecString(codec, profile))
     );
     const profiles: ProbedVideoProfile[] = [];
 
     for (const profile of supportedProfileNames) {
-        const maxLevel = probeMaxLevel(canDisplayType, codec, profile);
+        const maxLevel = probeMaxLevel(supports, codec, profile);
         const maxBitDepth = probeMaxBitDepth(
-            canDisplayType,
+            supports,
             codec,
             profile,
             maxLevel
@@ -590,14 +552,24 @@ function probeSingleVideoCodec(
 
         const minBitDepth = getMinimumBitDepth(codec, profile);
         const maxResolution = probeMaxResolution(
-            canDisplayType,
+            supports,
             codec,
             profile,
             maxLevel,
             maxBitDepth
         );
+
+        if (maxResolution.width === 0) {
+            continue;
+        }
+
+        const frameRates = probeFrameRates(
+            supports,
+            formatCodecString(codec, profile, maxLevel, maxBitDepth),
+            maxResolution
+        );
         const ranges = probeVideoRanges(
-            canDisplayType,
+            supports,
             hdrSupported,
             allowDolbyVision,
             codec,
@@ -607,6 +579,7 @@ function probeSingleVideoCodec(
 
         profiles.push(
             Object.freeze({
+                ...frameRates,
                 maxBitDepth,
                 maxLevel,
                 maxResolution,
@@ -623,8 +596,47 @@ function probeSingleVideoCodec(
 
     return Object.freeze({
         codec,
+        container,
         profiles: Object.freeze(profiles)
     });
+}
+
+/**
+ * Probe each container using its own MIME type for all levels and profiles.
+ * @param canDisplayType - CastReceiverContext.canDisplayType predicate.
+ * @param rawCaps - Device display and HDR capability flags.
+ * @param container - Container being probed.
+ * @param codecs - Codecs in negotiation order for this container.
+ * @returns Validated codecs in negotiation order.
+ */
+function probeContainer(
+    canDisplayType: CanDisplayTypeFn,
+    rawCaps: RawDeviceCapabilities,
+    container: VideoContainer,
+    codecs: readonly VideoCodec[]
+): ProbedVideoCodec[] {
+    const mimeType = `video/${container}`;
+    const supports: ContainerProbe = (codec, width, height, fps) =>
+        canDisplayType(mimeType, codec, width, height, fps);
+    const result: ProbedVideoCodec[] = [];
+
+    if (rawCaps.displaySupported) {
+        for (const codec of codecs) {
+            const entry = probeSingleVideoCodec(
+                supports,
+                container,
+                codec,
+                rawCaps.hdrSupported,
+                rawCaps.dvSupported ?? rawCaps.hdrSupported
+            );
+
+            if (entry !== null) {
+                result.push(entry);
+            }
+        }
+    }
+
+    return result;
 }
 
 /**
@@ -656,17 +668,20 @@ export function probeDeviceCapabilities(
         canDisplayType,
         Boolean(rawCaps.dolbyAtmosSupported)
     );
-    const allowDolbyVision = rawCaps.dvSupported ?? rawCaps.hdrSupported;
-    const mp4VideoCodecs = Object.freeze(
-        MP4_VIDEO_CODEC_ORDER.filter((codec) =>
-            canDisplayType('video/mp4', formatCodecString(codec))
-        )
+    const mp4 = probeContainer(
+        canDisplayType,
+        rawCaps,
+        'mp4',
+        MP4_VIDEO_CODEC_ORDER
     );
-    const webmVideoCodecs = Object.freeze(
-        WEBM_VIDEO_CODEC_ORDER.filter((codec) =>
-            canDisplayType('video/webm', formatCodecString(codec))
-        )
+    const webm = probeContainer(
+        canDisplayType,
+        rawCaps,
+        'webm',
+        WEBM_VIDEO_CODEC_ORDER
     );
+    const mp4VideoCodecs = Object.freeze(mp4.map((entry) => entry.codec));
+    const webmVideoCodecs = Object.freeze(webm.map((entry) => entry.codec));
     // Keep VP9 DirectPlay-only (MP4/WebM): Jellyfin transcodes to the first advertised HLS codec,
     // and targeting VP9 in fMP4 HLS crashes FFmpeg (exit code 222) when HEVC is disabled.
     const hlsFmp4VideoCodecs = Object.freeze(
@@ -676,24 +691,7 @@ export function probeDeviceCapabilities(
         mp4VideoCodecs.filter((codec) => codec === 'h264')
     );
 
-    const videoCodecs: ProbedVideoCodec[] = [];
-
-    if (rawCaps.displaySupported) {
-        for (const codec of ALL_VIDEO_CODECS) {
-            const probed = probeSingleVideoCodec(
-                canDisplayType,
-                codec,
-                rawCaps.hdrSupported,
-                allowDolbyVision
-            );
-
-            if (probed !== null) {
-                videoCodecs.push(probed);
-            }
-        }
-    }
-
-    const frozenVideoCodecs = Object.freeze(videoCodecs);
+    const frozenVideoCodecs = Object.freeze([...mp4, ...webm]);
     const dvSupported =
         rawCaps.dvSupported ?? hasProbedDolbyVisionRange(frozenVideoCodecs);
 
@@ -714,11 +712,6 @@ export function probeDeviceCapabilities(
         hlsTsVideoCodecs,
         isGroup: Boolean(rawCaps.isGroup),
         maxDefaultBitrate: resolveDefaultMaxBitrate(
-            rawCaps.displaySupported,
-            frozenVideoCodecs
-        ),
-        maxFramerate: probeMaxFramerate(
-            canDisplayType,
             rawCaps.displaySupported,
             frozenVideoCodecs
         ),

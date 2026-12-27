@@ -31,7 +31,6 @@ describe('reduceReceiver FSM — session, auth, details & shutdown', () => {
 
         expect(r1.effects).toStrictEqual([
             {
-                serverKey: 'https://jellyfin.example|token-1',
                 type: 'ReportCapabilities'
             },
             {
@@ -757,7 +756,6 @@ describe('reduceReceiver FSM — session, auth, details & shutdown', () => {
                 type: 'ApplyBufferProfile'
             },
             {
-                serverKey: `${AUTH.serverAddress}|${AUTH.accessToken}`,
                 type: 'ReportCapabilities'
             },
             {
@@ -784,7 +782,6 @@ describe('reduceReceiver FSM — session, auth, details & shutdown', () => {
                 type: 'BroadcastBus'
             },
             {
-                serverKey: `${AUTH.serverAddress}|${AUTH.accessToken}`,
                 type: 'ReportCapabilities'
             }
         ]);
@@ -1020,16 +1017,15 @@ describe('reduceReceiver FSM — session, auth, details & shutdown', () => {
             type: 'ReportStopped'
         });
         expect(resumeToIdleFromLiveTx.effects.slice(4)).toStrictEqual([
+            { playSessionId: 'ps-ltx-1', type: 'StopActiveEncodings' },
+            { liveStreamId: 'live-tuner-1', type: 'CloseLiveStream' },
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
-            { playSessionId: 'ps-ltx-1', type: 'StopActiveEncodings' },
-            { liveStreamId: 'live-tuner-1', type: 'CloseLiveStream' },
             { profile: 'balanced', type: 'ApplyBufferProfile' },
             { auth: AUTH, type: 'ConnectWebSocket' },
             {
-                serverKey: 'https://jellyfin.example|token-1',
                 type: 'ReportCapabilities'
             },
             { currentIndex: -1, items: [], type: 'SyncCastQueue' }
@@ -1065,12 +1061,12 @@ describe('reduceReceiver FSM — session, auth, details & shutdown', () => {
             type: 'ReportStopped'
         });
         expect(resumeToItemFromLiveTx.effects.slice(4, 11)).toStrictEqual([
+            { playSessionId: 'ps-ltx-1', type: 'StopActiveEncodings' },
+            { liveStreamId: 'live-tuner-1', type: 'CloseLiveStream' },
             { type: 'StopTranscoderPing' },
             { type: 'ClearClientSubtitle' },
             { type: 'ClearFontAttachments' },
             { type: 'ClearTrickplayCache' },
-            { playSessionId: 'ps-ltx-1', type: 'StopActiveEncodings' },
-            { liveStreamId: 'live-tuner-1', type: 'CloseLiveStream' },
             { profile: 'balanced', type: 'ApplyBufferProfile' }
         ]);
 
@@ -1153,7 +1149,6 @@ describe('reduceReceiver FSM — session, auth, details & shutdown', () => {
             { profile: 'balanced', type: 'ApplyBufferProfile' },
             { auth: AUTH, type: 'ConnectWebSocket' },
             {
-                serverKey: 'https://jellyfin.example|token-1',
                 type: 'ReportCapabilities'
             },
             { currentIndex: -1, items: [], type: 'SyncCastQueue' }

@@ -9,6 +9,7 @@ import {
     buildProgressPair,
     buildReloadOptions,
     createOsdToast,
+    isSelectingNewItem,
     isVideoItem,
     OSD_TOAST_DURATION_MS,
     type ReduceResult,
@@ -197,11 +198,13 @@ function handleSetMediaSourceIdRequested(
         event.currentMediaTimeSec
     );
 
-    return beginStreamReload(state, {
-        items: [],
-        mediaSourceId: event.mediaSourceId,
-        startPositionTicks: positionTicks
-    });
+    return beginStreamReload(
+        state,
+        buildReloadOptions(state.session, {
+            mediaSourceId: event.mediaSourceId,
+            startPositionTicks: positionTicks
+        })
+    );
 }
 
 /**
@@ -397,6 +400,10 @@ export function reduceSeekCommand(
     event: SeekCommandEvent,
     nowMs: number
 ): ReduceResult {
+    if (isSelectingNewItem(state)) {
+        return transition(state);
+    }
+
     switch (event.type) {
         case 'NativeSeekPerformed':
             return handleNativeSeekPerformed(state, event, nowMs);

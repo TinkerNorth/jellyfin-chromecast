@@ -47,6 +47,94 @@ describe('createReceiver playback, queue, bitrate, and live stream integration',
         vi.restoreAllMocks();
     });
 
+    test('cross-server reauthentication releases playback only through the previous server', async () => {
+        const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+            recordedCalls.push({
+                headers: readRequestHeaders(init),
+                method: init?.method ?? 'GET',
+                signal: init?.signal,
+                url
+            });
+
+            if (url.endsWith('/Items/movie-a')) {
+                return Promise.resolve(jsonOk(MOVIE_A));
+            }
+
+            if (url.includes('/PlaybackInfo')) {
+                return Promise.resolve(
+                    jsonOk({
+                        MediaSources: [
+                            {
+                                Id: 'src-old',
+                                LiveStreamId: 'live-old',
+                                SupportsTranscoding: true,
+                                TranscodingContainer: 'mp4',
+                                TranscodingSubProtocol: 'hls',
+                                TranscodingUrl: '/videos/movie-a/main.m3u8'
+                            }
+                        ],
+                        PlaySessionId: 'session-old'
+                    })
+                );
+            }
+
+            return Promise.resolve(jsonOk({}));
+        });
+
+        receiver = createReceiver({
+            castRuntime: runtime,
+            clientVersion: '3.1.0',
+            createWebSocket,
+            fetchFn,
+            nowMs: () => now,
+            renderer: createDomRenderer(document, true)
+        });
+        receiver.start();
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-a',
+            command: 'PlayNow',
+            maxBitrate: 20_000_000,
+            options: { items: [MOVIE_A] },
+            serverAddress: 'https://jellyfin.example'
+        });
+        await flushAsync();
+        expect(runtime.loadSpecs).toHaveLength(1);
+
+        recordedCalls = [];
+        runtime.receiveCustomMessage(LEGACY_CONNECTSDK_NAMESPACE, {
+            accessToken: 'token-b',
+            command: 'Identify',
+            maxBitrate: 20_000_000,
+            options: {},
+            serverAddress: 'https://jellyfin-b.example'
+        });
+        await flushAsync();
+
+        for (const path of [
+            '/Playing/Stopped',
+            '/ActiveEncodings',
+            '/LiveStreams/Close'
+        ]) {
+            const matched = recordedCalls.filter((call) =>
+                call.url.includes(path)
+            );
+
+            expect(matched).toHaveLength(1);
+            expect(matched[0]?.url).toMatch(/^https:\/\/jellyfin\.example\//u);
+            expect(
+                Object.values(matched[0]?.headers ?? {}).join(' ')
+            ).toContain('token-a');
+        }
+
+        expect(
+            recordedCalls.some((call) =>
+                call.url.startsWith(
+                    'https://jellyfin-b.example/DisplayPreferences/'
+                )
+            )
+        ).toBe(true);
+    });
+
     test('switches Movie A transcode to Movie B seamlessly, keeps UI out of waiting, sets activeTrackIds=[], and cleans up on dispose', async () => {
         const transcodeA: PlaybackInfoResponse = {
             MediaSources: [

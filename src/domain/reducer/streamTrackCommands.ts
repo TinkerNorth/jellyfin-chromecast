@@ -16,6 +16,7 @@ import {
     clampSubtitleOffsetMs,
     createOsdToast,
     getClientSubtitleOptions,
+    isSelectingNewItem,
     isVideoItem,
     OSD_TOAST_DURATION_MS,
     recordBreadcrumb,
@@ -406,7 +407,6 @@ function applySubtitleStreamReload(
             startPositionTicks: positionTicks,
             subtitleStreamIndex: targetIndex
         }),
-        false,
         [{ type: 'ClearClientSubtitle' }, { type: 'ClearFontAttachments' }]
     );
 
@@ -573,6 +573,10 @@ export function reduceStreamTrackCommand(
     event: StreamTrackCommandEvent,
     nowMs: number
 ): ReduceResult {
+    if (isSelectingNewItem(state)) {
+        return transition(state);
+    }
+
     switch (event.type) {
         case 'SetAudioStreamIndexRequested':
             return handleSetAudioStreamIndexRequested(state, event, nowMs);

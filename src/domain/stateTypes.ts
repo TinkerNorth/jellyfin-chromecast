@@ -148,6 +148,26 @@ export interface PlayOptions {
     readonly subtitleStreamIndex?: number;
 }
 
+export type QueueResolution =
+    | Readonly<{
+          generation: number;
+          item: JellyfinItem;
+          options: PlayOptions;
+          type: 'ResolveInstantMix';
+      }>
+    | Readonly<{
+          generation: number;
+          mode: 'PlayLast' | 'PlayNext' | 'PlayNow';
+          options: PlayOptions;
+          type: 'ResolvePlayItems';
+      }>
+    | Readonly<{
+          generation: number;
+          item: JellyfinItem;
+          options: PlayOptions;
+          type: 'ResolveShuffle';
+      }>;
+
 export interface WaitingBackdropState {
     readonly imageUrl: string | null;
     readonly label: string;
@@ -166,6 +186,7 @@ export interface PrefetchedPlayback {
     readonly itemId: string;
     readonly loadSpec: MediaLoadSpec;
     readonly mediaSource: MediaSourceInfo;
+    readonly revision: number;
 }
 
 export interface SegmentToastState {
@@ -197,7 +218,6 @@ export interface ReceiverState {
     readonly breadcrumbs: readonly DiagnosticBreadcrumb[];
     readonly browseItems: readonly BrowseShelfItem[];
     readonly bufferingSinceMs: number | null;
-    readonly capabilitiesReportedKey: string | null;
     readonly cinemaIntroFeatureTitle: string | null;
     readonly connectedSenderCount: number;
     readonly currentMediaTimeSec: number;
@@ -216,10 +236,12 @@ export interface ReceiverState {
     readonly pausedSinceMs: number | null;
     readonly pendingItem: JellyfinItem | null;
     readonly pendingPlayOptions: PlayOptions | null;
+    readonly pendingQueueRequest: QueueResolution | null;
     readonly phase: ReceiverPhase;
     readonly photoCaptionVisibleUntilMs: number;
     readonly playbackRate: number;
     readonly prefetchedNext: PrefetchedPlayback | null;
+    readonly prefetchRevision: number;
     readonly preferences: ReceiverPreferences;
     readonly progressThrottle: ProgressThrottleState;
     readonly queue: PlaybackQueue;
@@ -229,6 +251,7 @@ export interface ReceiverState {
     readonly repeatMode: RepeatMode;
     readonly segmentToast: SegmentToastState | null;
     readonly segments: readonly MediaSegment[];
+    readonly senderId: string | null;
     readonly session: PlaybackSession;
     readonly skippedSegmentIds: readonly string[];
     readonly sleepTimer: SleepTimerState | null;

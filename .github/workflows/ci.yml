@@ -95,3 +95,8 @@ jobs:
 
       - name: Run Playwright E2E suite
         run: npm run test:e2e
+
+  jellyfin:
+    uses: ./.github/workflows/_jellyfin.yml
+    with:
+      revision: ${{ github.sha }}

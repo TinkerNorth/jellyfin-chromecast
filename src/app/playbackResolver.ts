@@ -6,6 +6,7 @@ import {
 import { ignorePromiseErrors, readNonEmptyString } from '../domain/guards';
 import {
     buildStreamInfo,
+    hasStreamPath,
     normalizeMediaSource,
     selectOptimalMediaSource
 } from '../domain/mediaSource';
@@ -79,10 +80,12 @@ interface LiveStreamOpenContext {
     readonly chosenSource: MediaSourceInfo;
     readonly deviceProfile: DeviceProfile;
     readonly effectiveMaxBitrate: number;
+    readonly fullItem: JellyfinItem;
     readonly isStale: () => boolean;
     readonly params: PlaybackResolutionParams;
     readonly playSessionId: string;
     readonly resolvedItemId: string;
+    readonly versions: readonly MediaSourceInfo[];
 }
 
 /**
@@ -537,14 +540,14 @@ function buildPlaybackInfoRequest(
 }
 
 /**
- * Open a Jellyfin LiveStream when required, closing the newly opened handle immediately if the load became stale
- * and refusing to allocate a server LiveStream during speculative prefetches.
+ * Open a Jellyfin LiveStream only for active loads, releasing stale or unusable tuner handles.
+ * If the opened stream has no path, try a playable alternate without allocating another tuner.
  * @param context - LiveStream opening context and cancellation guard.
- * @returns Playable MediaSourceInfo, or null when aborted/stale or disallowed.
+ * @returns Playable source, NoCompatibleStream if unusable, or null when stale or disallowed.
  */
 async function openLiveStreamIfRequired(
     context: LiveStreamOpenContext
-): Promise<MediaSourceInfo | null> {
+): Promise<MediaSourceInfo | 'NoCompatibleStream' | null> {
     const {
         chosenSource,
         deviceProfile,
@@ -578,25 +581,39 @@ async function openLiveStreamIfRequired(
         },
         params.signal
     );
+    const stale = isStale();
+    const opened =
+        liveRes.MediaSource !== null && liveRes.MediaSource !== undefined
+            ? normalizeMediaSource(liveRes.MediaSource)
+            : chosenSource;
+
+    if (!stale && hasStreamPath(opened, context.fullItem)) {
+        return opened;
+    }
+
     const openedLiveStreamId = readNonEmptyString(
         liveRes.MediaSource?.LiveStreamId
     );
 
-    if (isStale()) {
-        if (openedLiveStreamId !== undefined) {
-            void ignorePromiseErrors(
-                params.client.closeLiveStream(openedLiveStreamId)
-            );
-        }
+    if (openedLiveStreamId !== undefined) {
+        void ignorePromiseErrors(
+            params.client.closeLiveStream(openedLiveStreamId)
+        );
+    }
 
+    if (stale) {
         return null;
     }
 
-    if (liveRes.MediaSource !== null && liveRes.MediaSource !== undefined) {
-        return normalizeMediaSource(liveRes.MediaSource);
-    }
-
-    return chosenSource;
+    return (
+        selectOptimalMediaSource(
+            context.versions.filter(
+                (source) => source.RequiresOpening !== true
+            ),
+            params.options.mediaSourceId,
+            context.fullItem
+        ) ?? 'NoCompatibleStream'
+    );
 }
 
 /**
@@ -720,9 +737,11 @@ export async function resolvePlaybackForItem(
             return createResolutionFailureEvent(params.generation, errorCode);
         }
 
+        const versions = playbackInfo.MediaSources ?? [];
         const chosenSource = selectOptimalMediaSource(
-            playbackInfo.MediaSources ?? [],
-            params.options.mediaSourceId
+            versions,
+            params.options.mediaSourceId,
+            fullItem
         );
         const playSessionId = readNonEmptyString(playbackInfo.PlaySessionId);
 
@@ -737,14 +756,23 @@ export async function resolvePlaybackForItem(
             chosenSource,
             deviceProfile,
             effectiveMaxBitrate,
+            fullItem,
             isStale,
             params,
             playSessionId,
-            resolvedItemId
+            resolvedItemId,
+            versions
         });
 
         if (playableSource === null) {
             return null;
+        }
+
+        if (playableSource === 'NoCompatibleStream') {
+            return createResolutionFailureEvent(
+                params.generation,
+                playableSource
+            );
         }
 
         return buildPlaybackReadyEvent(

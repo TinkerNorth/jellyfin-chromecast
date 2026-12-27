@@ -71,10 +71,19 @@ jobs:
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
         run: python3 scripts/check_version_consistency.py --tag "$RELEASE_TAG"
 
+  jellyfin:
+    needs: version-consistency
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_jellyfin.yml
+    with:
+      revision: refs/tags/${{ needs.version-consistency.outputs.tag }}
+
   build-and-verify:
     name: Build, verify, and package
     needs:
       - gates
+      - jellyfin
       - version-consistency
     runs-on: ubuntu-24.04
     timeout-minutes: 20

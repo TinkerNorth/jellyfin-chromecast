@@ -26,6 +26,7 @@ import {
     createClearedPlaybackFields,
     ERROR_AUTO_RETURN_MS,
     ERROR_SKIP_NEXT_MS,
+    isPlaybackPending,
     NETWORK_RETRY_DELAYS_MS,
     recordBreadcrumb,
     type ReduceResult,
@@ -211,8 +212,7 @@ function runRecoveryOrFail(
                 buildReloadOptions(session, {
                     ...(step.forceTranscode ? { forceTranscode: true } : {}),
                     startPositionTicks: positionTicks
-                }),
-                step.forceTranscode
+                })
             );
         }
 
@@ -521,6 +521,23 @@ function selectResolutionFailureOutcome(
 }
 
 /**
+ * Keep the requested tracks and position, dropping a tuner closed by teardown.
+ * @param state - State before the failed load releases the previous session.
+ * @returns Retry options with only a closed live stream identifier removed.
+ */
+function buildRetryOptions(state: ReceiverState): PlayOptions | null {
+    if (state.pendingPlayOptions === null) {
+        return null;
+    }
+
+    const { liveStreamId, ...remaining } = state.pendingPlayOptions;
+
+    return liveStreamId === state.session.liveStreamId
+        ? Object.freeze(remaining)
+        : state.pendingPlayOptions;
+}
+
+/**
  * Handle failed item or PlaybackInfo resolution for the active load generation with full overlay timer cleanup, structured error cards, and backoff/skip timers.
  * @param state - Current ReceiverState.
  * @param event - Incoming PlaybackResolutionFailed event.
@@ -595,10 +612,13 @@ function handlePlaybackResolutionFailed(
             loadGeneration: state.loadGeneration + 1,
             networkRetryAttempt: outcome.nextRetryAttempt,
             pendingItem: outcome.nextPendingItem,
-            pendingPlayOptions:
-                outcome.nextPendingItem !== null
-                    ? state.pendingPlayOptions
-                    : null,
+            ...(outcome.nextPendingItem !== null
+                ? {
+                      pendingPlayOptions: buildRetryOptions(state),
+                      recovery: state.recovery,
+                      recoveryReason: state.recoveryReason
+                  }
+                : {}),
             phase: 'idle',
             recoveryError: outcome.recoveryError,
             session: createEmptySession()
@@ -693,7 +713,6 @@ function handleClientSubtitleLoadFailed(
             buildReloadOptions(state.session, {
                 startPositionTicks: positionTicks
             }),
-            false,
             cleanupEffects
         );
     }
@@ -767,6 +786,15 @@ export function reducePlayerRecoveryEvent(
     event: PlayerRecoveryEvent,
     nowMs: number
 ): ReduceResult {
+    if (
+        isPlaybackPending(state) &&
+        (event.type === 'PlayerError' ||
+            event.type === 'PlaybackStalled' ||
+            event.type === 'ClientSubtitleLoadFailed')
+    ) {
+        return transition(state);
+    }
+
     switch (event.type) {
         case 'ClientSubtitleLoadFailed':
             return handleClientSubtitleLoadFailed(state, event);

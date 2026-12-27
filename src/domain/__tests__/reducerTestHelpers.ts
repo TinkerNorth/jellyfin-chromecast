@@ -156,3 +156,46 @@ export function playingState(
         1_400
     ).state;
 }
+
+/**
+ * Complete a same-item request so later player callbacks refer to the new load.
+ * @param state - Resolving state after a reload request.
+ * @param source - Selected media source.
+ * @returns State after receiving PlaybackReady.
+ */
+export function completeReload(
+    state: ReceiverState,
+    source: MediaSourceInfo
+): ReceiverState {
+    const item = state.pendingItem;
+
+    if (item === null) {
+        throw new Error('Expected a pending reload');
+    }
+
+    const info = buildStreamInfo(
+        item,
+        source,
+        state.pendingPlayOptions?.startPositionTicks ?? 0,
+        AUTH.serverAddress,
+        AUTH.accessToken
+    );
+
+    return reduceReceiver(
+        state,
+        {
+            currentMediaTimeSec: state.currentMediaTimeSec,
+            generation: state.loadGeneration,
+            item,
+            loadSpec: buildMediaLoadSpec(
+                `ps-reload-${state.loadGeneration}`,
+                item,
+                info,
+                AUTH.serverAddress
+            ),
+            mediaSource: source,
+            type: 'PlaybackReady'
+        },
+        2_000
+    ).state;
+}
