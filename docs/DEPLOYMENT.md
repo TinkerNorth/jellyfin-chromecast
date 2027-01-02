@@ -9,7 +9,7 @@ flowchart LR
     Cast["Chromecast / Browser"] -->|HTTPS HTTP/2+3| CF["Cloudflare (Cloud Connector + Rules)"]
     CF -->|HTTPS Origin| GCS["GCS Bucket (tinkernorth-web-jellyfin-cast-tinkernorth-com)"]
     GHA["GitHub Actions (environment: production)"] -->|Direct WIF OIDC| WIF["GCP Workload Identity Pool (github)"]
-    WIF -->|gcloud storage rsync| GCS
+    WIF -->|GCS JSON API sync| GCS
 ```
 
 ### Infrastructure Inventory (`tinkernorth-web` + Cloudflare)
