@@ -196,7 +196,7 @@ jobs:
           if-no-files-found: error
 
   deploy-production:
-    name: Deploy Cast Receiver to AWS S3 & CloudFront
+    name: Deploy Cast Receiver to Google Cloud Storage
     needs:
       - version-consistency
       - build-and-verify
@@ -216,45 +216,44 @@ jobs:
           name: dist-site
           path: dist
 
-      - name: Configure AWS credentials via GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+      - name: Authenticate to Google Cloud via Workload Identity
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: us-east-1
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
 
-      - name: Sync production bundle to S3 with split Cache-Control
+      - name: Sync production bundle to GCS with split Cache-Control
         shell: bash
         env:
-          AWS_CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.AWS_CLOUDFRONT_DISTRIBUTION_ID }}
-          AWS_S3_BUCKET: ${{ vars.AWS_S3_BUCKET }}
+          GCP_GCS_BUCKET: ${{ vars.GCP_GCS_BUCKET }}
           RELEASE_TAG: ${{ needs.version-consistency.outputs.tag }}
         run: |
           set -euo pipefail
-          aws s3 sync dist/assets "s3://${AWS_S3_BUCKET}/assets" \
-            --cache-control "public, max-age=31536000, immutable"
-          aws s3 sync dist "s3://${AWS_S3_BUCKET}" \
-            --delete \
-            --exclude "assets/*" \
-            --exclude "_headers" \
-            --exclude "CNAME" \
-            --cache-control "no-cache"
+          if [[ -d dist/assets ]]; then
+            gcloud storage rsync --recursive --checksums-only \
+              --cache-control="public, max-age=31536000, immutable" \
+              dist/assets "gs://${GCP_GCS_BUCKET}/assets"
+          fi
 
-          invalidation_id="$(aws cloudfront create-invalidation \
-            --distribution-id "${AWS_CLOUDFRONT_DISTRIBUTION_ID}" \
-            --paths "/" "/index.html" "/settings" "/settings/" "/settings.html" \
-            --query "Invalidation.Id" \
-            --output text)"
+          gcloud storage rsync --recursive --checksums-only \
+            --delete-unmatched-destination-objects \
+            --exclude='^(assets/.*|_headers|CNAME)$' \
+            --cache-control="no-cache" \
+            dist "gs://${GCP_GCS_BUCKET}"
 
-          aws s3 sync dist/assets "s3://${AWS_S3_BUCKET}/assets" \
-            --delete \
-            --cache-control "public, max-age=31536000, immutable"
+          if [[ -d dist/assets ]]; then
+            gcloud storage rsync --recursive --checksums-only \
+              --delete-unmatched-destination-objects \
+              --cache-control="public, max-age=31536000, immutable" \
+              dist/assets "gs://${GCP_GCS_BUCKET}/assets"
+          fi
 
           {
             echo "### Cast Receiver Production Deployment"
             echo ""
             echo "- **Release tag**: \`${RELEASE_TAG}\`"
             echo "- **Production URL**: https://jellyfin-cast.tinkernorth.com/"
-            echo "- **CloudFront invalidation**: \`${invalidation_id}\`"
+            echo "- **GCS bucket**: \`gs://${GCP_GCS_BUCKET}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
   publish-release:
